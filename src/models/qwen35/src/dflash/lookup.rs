@@ -17,6 +17,11 @@
 //! rejected for an earlier match: the nearest repeat of a passage often ends
 //! at a user message's closing tag and header, and copying them repeatedly
 //! wastes verification. Thinking and tool tokens remain copyable.
+//!
+//! A copy of a request that the verifier checks alone may run past the
+//! ordinary draft length, up to the backend's current copy width
+//! (`copy_limit`); the draft's backend grows that width while whole copies
+//! keep being accepted.
 
 use gufo_core::prompt_lookup::{self, LookupState, NO_STATE, PromptLookup};
 
@@ -38,6 +43,9 @@ pub struct LookupLimits<'a> {
     pub neural_mean: f32,
     /// The draft's maximum proposal length.
     pub max_draft_tokens: u32,
+    /// The longest copy (`copy_limit`): the ordinary draft length, or the
+    /// wide copy width less the anchor.
+    pub copy_limit: u32,
     pub vocab_size: u32,
     pub boundaries: &'a [u32],
 }
@@ -108,7 +116,7 @@ impl DraftLookup {
         }
         let committed = &tokens[..position];
         self.index.extend(committed, sampled);
-        let cap = limit.min(limits.max_draft_tokens) as usize;
+        let cap = limit.min(limits.copy_limit) as usize;
         let indexed = self.index.indexed_tokens();
         let boundary = |token: &u32| limits.boundaries.contains(token);
         let found = self.index.find_accepted(

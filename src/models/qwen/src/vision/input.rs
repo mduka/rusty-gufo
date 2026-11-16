@@ -85,6 +85,11 @@ impl VisionInput {
         &self.layout
     }
 
+    /// The installed request prompt (`PromptAttachment`), `None` for text.
+    pub fn prompt(&self) -> Option<&Arc<Prompt>> {
+        self.prompt.as_ref()
+    }
+
     /// The table for the attention kernels; `None` for a session that never
     /// had an image layout (plain positions).
     pub fn rope(&self) -> Option<&RowTable<i32, 3>> {

@@ -31,7 +31,8 @@ void LaunchBatchedSSMConvRecurrenceRowSplitFlat(
     QwenRecurrentStateStorage state_storage, void* fp16_out);
 
 /// LaunchSSMConvRecurrence with FP32 recurrent state and the replay capture
-/// as separate pointers (all null: no capture).
+/// as separate pointers (all null: no capture) into rings of
+/// `replay_capacity` slots per layer (SsmReplayCapture::capacity).
 void LaunchSSMConvRecurrenceFlat(
     const float* qkv_in, const float* conv_weights, float* conv_state,
     const float* conv_in, float* conv_out, float* deltanet_state,
@@ -42,7 +43,7 @@ void LaunchSSMConvRecurrenceFlat(
     std::uint32_t key_dim, std::uint32_t val_dim, float* replay_qkv,
     float* replay_alpha, float* replay_beta,
     const std::uint32_t* replay_position, const std::uint32_t* replay_enabled,
-    hipStream_t stream);
+    std::uint32_t replay_capacity, hipStream_t stream);
 
 /// PrepareBatchedGPUArgmax as a launcher: true once the batched argmax
 /// kernels are loaded (nothing is launched).
@@ -69,8 +70,9 @@ void LaunchBatchedGPUArgmaxFlat(const float* logits, std::uint32_t* out_tokens,
 
 /// LaunchSSMConvRecurrenceBatch with FP32 recurrent state over flat lists:
 /// sequence `i` has its conv and DeltaNet state, its replay capture (null
-/// when absent) and rows `row_offset[i]..+rows[i]` of the shared inputs, as
-/// batched decode and batched verification run them.
+/// when absent) into rings of `replay_capacity[i]` slots per layer and rows
+/// `row_offset[i]..+rows[i]` of the shared inputs, as batched decode and
+/// batched verification run them.
 void LaunchSSMConvRecurrenceSequencesFlat(
     const float* qkv_in, const float* conv_weights, float* conv_out,
     const float* alpha_buf, const float* beta_buf, const float* ssm_a,
@@ -79,7 +81,8 @@ void LaunchSSMConvRecurrenceSequencesFlat(
     float* const* deltanet_state, const float* const* deltanet_in,
     float* const* replay_qkv, float* const* replay_alpha,
     float* const* replay_beta, const std::uint32_t* const* replay_position,
-    const std::uint32_t* const* replay_enabled, const std::uint32_t* row_offset,
+    const std::uint32_t* const* replay_enabled,
+    const std::uint32_t* replay_capacity, const std::uint32_t* row_offset,
     const std::uint32_t* rows, std::uint32_t count, std::uint32_t layer_idx,
     std::size_t qkv_size, std::uint32_t num_key_heads, std::uint32_t num_heads,
     std::uint32_t key_dim, std::uint32_t val_dim,
@@ -87,9 +90,9 @@ void LaunchSSMConvRecurrenceSequencesFlat(
     hipStream_t stream);
 
 /// LaunchSSMConvRecurrenceRows with FP32 recurrent state and the replay
-/// capture as separate pointers: `rows` consecutive tokens of one sequence,
-/// as the single-sequence verification (LaunchSSMConvRecurrenceBatch) and the
-/// SSM replay run them.
+/// capture as separate pointers into rings of `replay_capacity` slots per
+/// layer: `rows` consecutive tokens of one sequence, as the single-sequence
+/// verification (LaunchSSMConvRecurrenceBatch) and the SSM replay run them.
 void LaunchSSMConvRecurrenceRowsFlat(
     const float* qkv_in, const float* conv_weights, float* conv_state,
     const float* conv_in, float* conv_out, float* deltanet_state,
@@ -101,7 +104,7 @@ void LaunchSSMConvRecurrenceRowsFlat(
     std::size_t projection_row_stride, std::size_t inner_row_stride,
     float* replay_qkv, float* replay_alpha, float* replay_beta,
     const std::uint32_t* replay_position, const std::uint32_t* replay_enabled,
-    hipStream_t stream);
+    std::uint32_t replay_capacity, hipStream_t stream);
 
 /// LaunchCausalDecodeAttention over the FP16 cache (no FP32 cache) with the
 /// split-K scratch as pointer and length.
@@ -181,6 +184,49 @@ void LaunchDFlashSelectorSampledFlat(
     std::uint32_t repeat_last_n, const std::uint32_t* penalties,
     std::uint32_t penalty_count, const std::uint32_t* history,
     std::uint32_t history_count, hipStream_t stream);
+
+/// LaunchDFlashSelectorFlat (`temperature` 0) or
+/// LaunchDFlashSelectorSampledFlat over the request's draft vocabulary
+/// (kernels::DFlashSelectorVocab): the logits rows hold the head's first
+/// `prefix` IDs, `table_logits` [count][table_rows] the scores of the
+/// request's table, whose IDs are `table_ids` (-1 for an empty slot, scored
+/// -inf). The proposals and candidates are full vocabulary IDs.
+void LaunchDFlashSelectorVocabFlat(
+    const float* logits, const float* projected_hidden,
+    const void* predecessor_codebook_bf16, const void* successor_codebook_bf16,
+    const std::uint32_t* anchor, std::uint32_t* tokens, float* confidences,
+    float* partial_scores, std::uint32_t* partial_ids, const float* uniforms,
+    std::uint32_t* candidate_ids, float* candidate_probabilities,
+    const float* table_logits, const std::int32_t* table_ids,
+    std::uint32_t table_rows, std::uint32_t prefix, std::uint32_t count,
+    float temperature, std::uint32_t vocab_size, std::uint32_t selector_rank,
+    std::uint32_t selector_top_k, float repeat_penalty, float frequency_penalty,
+    float presence_penalty, std::uint32_t repeat_last_n,
+    const std::uint32_t* penalties, std::uint32_t penalty_count,
+    const std::uint32_t* history, std::uint32_t history_count,
+    hipStream_t stream);
+
+/// LaunchDFlashSelectorVocabFlat over logits rows `logits_stride` apart, of
+/// which each row's first `prefix` columns are read: a batch whose other
+/// requests draft over the full head projects every row over the whole
+/// vocabulary (stride `vocab_size`), a batch that drafts only through draft
+/// vocabularies over the prefix (stride `prefix`), as
+/// QwenDFlashGpuExecutor::ForwardBlockBatch passes its stride.
+void LaunchDFlashSelectorVocabStridedFlat(
+    const float* logits, std::uint32_t logits_stride,
+    const float* projected_hidden, const void* predecessor_codebook_bf16,
+    const void* successor_codebook_bf16, const std::uint32_t* anchor,
+    std::uint32_t* tokens, float* confidences, float* partial_scores,
+    std::uint32_t* partial_ids, const float* uniforms,
+    std::uint32_t* candidate_ids, float* candidate_probabilities,
+    const float* table_logits, const std::int32_t* table_ids,
+    std::uint32_t table_rows, std::uint32_t prefix, std::uint32_t count,
+    float temperature, std::uint32_t vocab_size, std::uint32_t selector_rank,
+    std::uint32_t selector_top_k, float repeat_penalty, float frequency_penalty,
+    float presence_penalty, std::uint32_t repeat_last_n,
+    const std::uint32_t* penalties, std::uint32_t penalty_count,
+    const std::uint32_t* history, std::uint32_t history_count,
+    hipStream_t stream);
 
 /// LaunchGPUSortLogits over caller buffers: the finite logits in descending
 /// order with ascending IDs on ties into `sorted_logits`/`sorted_token_ids`,

@@ -143,7 +143,7 @@ Download Qwen3.8 27B with its DFlash2 drafter and start the server:
 
 ```sh
 hf download unsloth/Qwen3.8-27B-GGUF \
-  --revision 4ca720788d1e01f1bff70c033e0d0028fd02e502 \
+  --revision ce331efc48d5722b4b8041f72793e530eae18d9b \
   Qwen3.8-27B-UD-Q4_K_XL.gguf --local-dir models/qwen3.8-27b
 hf download z-lab/Qwen3.8-27B-DFlash2-GGUF \
   --revision 2d9571f8ce46e151f61c6499c99dee6079e1d610 \

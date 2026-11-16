@@ -958,7 +958,7 @@ mod hugging_face_tokens {
             .unwrap_or_else(|| {
                 PathBuf::from(std::env::var_os("HOME").unwrap()).join(
                     ".cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots/\
-                     4ca720788d1e01f1bff70c033e0d0028fd02e502/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+                     ce331efc48d5722b4b8041f72793e530eae18d9b/Qwen3.8-27B-UD-Q4_K_XL.gguf",
                 )
             })
     }

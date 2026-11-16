@@ -244,6 +244,8 @@ pub struct Session {
     /// replay, which ends without a host wait: a capture on another stream
     /// waits for it instead of relying on a later call to.
     settled: Event,
+    /// Recurrent layers, for component views.
+    ssm_layers: usize,
 }
 
 /// Device storage of a snapshot's recurrent state, allocated before its
@@ -639,6 +641,7 @@ impl Model {
             device_rows: false,
             verification_offset: 0,
             settled: Event::new().map_err(|e| format!("HIP event: {e}"))?,
+            ssm_layers: c.ssm_layer_count() as usize,
         };
         self.reset(&mut session)?;
         Ok(session)
@@ -2133,5 +2136,188 @@ impl Engine {
     /// See [`Model::final_row`].
     pub fn final_row(&self) -> Result<DeviceSlice<'_, f32>, String> {
         self.model.final_row(&self.session)
+    }
+}
+
+/// Byte views of a session's continuation components for the component
+/// cache (`ContinuationAdapter`): K/V rows of one attention layer, one
+/// recurrent layer's convolution or DeltaNet state, and the logits.
+impl Session {
+    fn kv_range(
+        &self,
+        value: bool,
+        layer: usize,
+        first: usize,
+        end: usize,
+    ) -> Result<std::ops::Range<usize>, String> {
+        if layer >= self.layers || first > end || end > self.max_context as usize {
+            return Err("Qwen KV component range is out of bounds".into());
+        }
+        let plane = self.layers * self.max_context as usize * self.width;
+        let base = usize::from(value) * plane + layer * self.max_context as usize * self.width;
+        Ok(base + first * self.width..base + end * self.width)
+    }
+
+    /// Rows `first..end` of attention layer `layer`'s K (or V) plane.
+    pub(crate) fn kv_rows(
+        &self,
+        value: bool,
+        layer: usize,
+        first: usize,
+        end: usize,
+    ) -> Result<DeviceSlice<'_, u8>, String> {
+        let range = self.kv_range(value, layer, first, end)?;
+        self.buffers
+            .kv
+            .slice(range)
+            .cast::<u8>()
+            .ok_or_else(|| "Qwen KV cache is not byte addressable".into())
+    }
+
+    pub(crate) fn kv_rows_mut(
+        &mut self,
+        value: bool,
+        layer: usize,
+        first: usize,
+        end: usize,
+    ) -> Result<DeviceSliceMut<'_, u8>, String> {
+        let range = self.kv_range(value, layer, first, end)?;
+        self.buffers
+            .kv
+            .slice_mut(range)
+            .cast::<u8>()
+            .ok_or_else(|| "Qwen KV cache is not byte addressable".into())
+    }
+
+    /// One recurrent layer's live convolution (or DeltaNet) state.
+    pub(crate) fn recurrent_layer(
+        &self,
+        deltanet: bool,
+        index: usize,
+    ) -> Result<DeviceSlice<'_, u8>, String> {
+        let layers = self.layers_ssm()?;
+        if index >= layers {
+            return Err("Qwen recurrent component is out of bounds".into());
+        }
+        let state = self.buffers.recurrent.live();
+        let buffer = if deltanet {
+            &state.deltanet
+        } else {
+            &state.conv
+        };
+        let per = buffer.len() / layers;
+        buffer
+            .slice(index * per..(index + 1) * per)
+            .cast::<u8>()
+            .ok_or_else(|| "Qwen recurrent state is not byte addressable".into())
+    }
+
+    pub(crate) fn recurrent_layer_mut(
+        &mut self,
+        deltanet: bool,
+        index: usize,
+    ) -> Result<DeviceSliceMut<'_, u8>, String> {
+        let layers = self.layers_ssm()?;
+        if index >= layers {
+            return Err("Qwen recurrent component is out of bounds".into());
+        }
+        let state = self.buffers.recurrent.live_mut();
+        let buffer = if deltanet {
+            &mut state.deltanet
+        } else {
+            &mut state.conv
+        };
+        let per = buffer.len() / layers;
+        buffer
+            .slice_mut(index * per..(index + 1) * per)
+            .cast::<u8>()
+            .ok_or_else(|| "Qwen recurrent state is not byte addressable".into())
+    }
+
+    /// Recurrent layers, from the per-layer sizes the buffers were
+    /// allocated with.
+    fn layers_ssm(&self) -> Result<usize, String> {
+        match self.ssm_layers {
+            0 => Err("Qwen session has no recurrent layers".into()),
+            layers => Ok(layers),
+        }
+    }
+
+    /// The logits of the last row that computed them, `vocab` floats.
+    pub(crate) fn logits_bytes(&self, vocab: usize) -> Result<DeviceSlice<'_, u8>, String> {
+        self.buffers
+            .logits
+            .slice(0..vocab)
+            .cast::<u8>()
+            .ok_or_else(|| "Qwen logits are not byte addressable".into())
+    }
+
+    pub(crate) fn logits_bytes_mut(
+        &mut self,
+        vocab: usize,
+    ) -> Result<DeviceSliceMut<'_, u8>, String> {
+        self.buffers
+            .logits
+            .slice_mut(0..vocab)
+            .cast::<u8>()
+            .ok_or_else(|| "Qwen logits are not byte addressable".into())
+    }
+
+    /// The token after the retained sequence (`next_token_`).
+    pub(crate) fn next_token(&self) -> Option<u32> {
+        self.next_token
+    }
+
+    /// The request's image prompt, if any (`PromptAttachment`).
+    pub(crate) fn vision_prompt(&self) -> Option<&Arc<Prompt>> {
+        self.buffers.vision.prompt()
+    }
+}
+
+impl Model {
+    /// Before a component restore loads a session's rows and state: a fresh
+    /// sequence (buffer 0 live, zero state, no replay), settled so the loads
+    /// on other streams follow it.
+    pub(crate) fn begin_component_restore(&self, st: &mut Session) -> Result<(), String> {
+        self.reset(st)?;
+        self.stream
+            .synchronize()
+            .map_err(|e| format!("Qwen component restore: {e}"))
+    }
+
+    /// After every component loaded: the retained frontier token and the
+    /// image layout of the restored prefix (`Validate`). `layout` is `None`
+    /// for a text sequence without an attached image prompt.
+    pub(crate) fn finish_component_restore(
+        &self,
+        st: &mut Session,
+        next_token: Option<u32>,
+        layout: Option<&RopeLayout>,
+    ) -> Result<(), String> {
+        st.check(self)?;
+        match layout {
+            Some(layout) => st
+                .buffers
+                .vision
+                .restore_layout(layout, &self.stream)
+                .map_err(|e| e.message().to_string())?,
+            None => {
+                let encoder = None;
+                st.buffers
+                    .vision
+                    .configure(None, encoder, &self.stream)
+                    .map_err(|e| e.message().to_string())?;
+            }
+        }
+        self.disable_replay_capture(st)?;
+        st.replay = ReplayState::default();
+        st.replaying = false;
+        st.next_token = next_token;
+        st.verification_hidden.clear();
+        st.last_verification_rows = 0;
+        st.last_hidden_offset = 0;
+        self.stream
+            .synchronize()
+            .map_err(|e| format!("Qwen component restore: {e}"))
     }
 }

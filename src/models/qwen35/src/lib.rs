@@ -12,6 +12,7 @@
 mod arena;
 mod batch;
 pub mod config;
+pub mod continuation;
 mod decode;
 pub mod dflash;
 pub mod engine;

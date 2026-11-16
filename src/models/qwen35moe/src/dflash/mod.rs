@@ -11,7 +11,6 @@
 //! injects them in one call, as in C++.
 
 pub mod draft;
-pub mod draft_vocab;
 pub mod executor;
 pub mod lookup;
 pub mod model;

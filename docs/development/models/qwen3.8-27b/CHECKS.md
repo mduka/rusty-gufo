@@ -41,7 +41,21 @@ residual correction do not. The Rust checks:
 - Penalized cohorts: two to eight sessions at distinct positions,
   temperatures and fixed/adaptive policies, with repeat, frequency and
   presence penalties, keep each session's tokens, selector probabilities,
-  draws and persistent state byte for byte against drafting alone.
+  draws and persistent state byte for byte against drafting alone, and some
+  of them draft through the draft vocabulary.
+- Draft vocabulary: blocks of two to eight sessions over the full head,
+  every session's prefix-plus-table head or a mix equal each session's own
+  block bit for bit (`src/models/qwen35/tests/dflash.rs`); the selector over
+  the prefix and a table, gathered from full rows or scored on its own with
+  empty slots, selects what the full-vocabulary selector selects with every
+  other ID at -inf (`src/models/qwen/kernels/tests/dflash.rs`); the table's
+  miss window and capacity follow `qwen_draft_vocab_test.cpp`
+  (`src/models/qwen/src/draft_vocab.rs`).
+- Wide verification (`src/models/qwen35/tests/verify.rs`): one pass of 64,
+  20 and 9 rows behind 100 and 2,000 prompt tokens gives every row the
+  predictions, logits and target features of consecutive eight-row
+  verifications bit for bit, and decoding after keeping 1 to 63 rows equals
+  decoding after the same cut-back ordinary verifications.
 - Draft q (`src/models/qwen35/tests/sampling.rs`): eight penalty policies,
   including repeat-window expiry and negative penalties, match an
   independent CPU distribution conditional on the earlier drafts, and every

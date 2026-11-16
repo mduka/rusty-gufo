@@ -163,8 +163,9 @@ responsible for the terms governing their location and use.
 
 - **Artifact**: Unsloth's GGUFs of Qwen's Qwen3.8 27B
   ([unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)
-  at `4ca720788d1e01f1bff70c033e0d0028fd02e502`, with its BF16 vision
-  sidecar), z-lab's DFlash2 drafter
+  at `ce331efc48d5722b4b8041f72793e530eae18d9b` for the UD-Q4_K_XL and its
+  BF16 vision sidecar, at `4ca720788d1e01f1bff70c033e0d0028fd02e502` for the
+  UD-Q8_K_XL), z-lab's DFlash2 drafter
   ([z-lab/Qwen3.8-27B-DFlash2-GGUF](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF)
   at `2d9571f8ce46e151f61c6499c99dee6079e1d610`) and the dense Qwen3.5 0.8B
   to 9B (`unsloth/Qwen3.5-*-GGUF`, revisions in the model page).

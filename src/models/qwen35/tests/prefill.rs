@@ -55,7 +55,7 @@ struct Checkpoint {
 const QWEN38_27B_Q4_K_XL: Checkpoint = Checkpoint {
     fixture: include_str!("fixtures/qwen3.8-27b-prefill.json"),
     repository: "unsloth/Qwen3.8-27B-GGUF",
-    revision: "4ca720788d1e01f1bff70c033e0d0028fd02e502",
+    revision: "ce331efc48d5722b4b8041f72793e530eae18d9b",
     file: "Qwen3.8-27B-UD-Q4_K_XL.gguf",
     agreement: Agreement::Bits,
 };

@@ -17,7 +17,7 @@
 //! one session: its GEMMs and selector take the same routes as C++'s
 //! `ForwardBlock` (no shape of this draft has a `verify_gemm_27b` tile).
 //!
-//! Each session keeps its draft table ([`draft_vocab`](crate::dflash::draft_vocab)):
+//! Each session keeps its draft table ([`draft_vocab`](gufo_qwen::draft_vocab)):
 //! head rows, their IDs (-1 empty) on the device and a host mirror of the
 //! IDs. A block drafted through it scores the head's leading rows in place
 //! and the table's rows; empty slots score -inf.
@@ -29,11 +29,11 @@ use gufo_hip::{
     DeviceBuffer, DeviceIndices, DeviceSlice, DeviceSliceMut, DeviceTensor, IndexSpec, Launch,
     LaunchError, QuantSlice, Stream,
 };
+use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 use gufo_qwen35moe_kernels as k;
 
 use crate::arena::alloc;
 use crate::config::NORM_EPS;
-use crate::dflash::draft_vocab::DRAFT_EXTRA_ROWS;
 use crate::dflash::model::{DFlashModel, Matrix};
 
 /// Rows the single-session block buffers hold (`kDFlashMaxSharedBatch`).
@@ -49,7 +49,7 @@ const SELECTOR_SLICE: usize = 2048;
 /// (`kDFlashInjectWmmaMinRows`).
 const INJECT_WMMA_MIN_ROWS: usize = k::sizes::BF16_WMMA_MIN_PREFILL_BATCH;
 /// Table rows per session (`kDraftRows`).
-const TABLE_ROWS: usize = DRAFT_EXTRA_ROWS as usize;
+const TABLE_ROWS: usize = DRAFT_VOCAB_EXTRA_ROWS as usize;
 
 fn launch(error: LaunchError) -> String {
     format!("DFlash2 forward pass: {error}")
@@ -582,6 +582,41 @@ impl DraftSession {
     pub fn reset(&mut self) {
         self.injected = 0;
         self.context_floor = 0;
+    }
+
+    /// Layer `layer`'s whole K (or V) ring, `[slot][kv width]` FP32
+    /// (`d_injected_k_`), for the component cache.
+    pub(crate) fn ring(&self, value: bool, layer: usize) -> Option<DeviceSlice<'_, f32>> {
+        let rings = if value {
+            &self.injected_v
+        } else {
+            &self.injected_k
+        };
+        rings.get(layer).map(DeviceBuffer::as_slice)
+    }
+
+    pub(crate) fn ring_mut(
+        &mut self,
+        value: bool,
+        layer: usize,
+    ) -> Option<DeviceSliceMut<'_, f32>> {
+        let rings = if value {
+            &mut self.injected_v
+        } else {
+            &mut self.injected_k
+        };
+        rings.get_mut(layer).map(DeviceBuffer::as_mut_slice)
+    }
+
+    /// Sets the injected context after the rings were loaded directly; every
+    /// restored position has its K/V.
+    pub(crate) fn set_injected(&mut self, injected: u32) -> Result<(), String> {
+        if injected > self.max_context {
+            return Err("DFlash2 injected context exceeds the session".into());
+        }
+        self.injected = injected;
+        self.context_floor = 0;
+        Ok(())
     }
 
     fn check(&self, s: &Stream, x: &DraftScratch) -> Result<(), String> {

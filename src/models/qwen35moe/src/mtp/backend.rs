@@ -81,7 +81,7 @@ impl MtpBackend {
     }
 
     /// Copies the session's image positions.
-    fn follow(&mut self, stream: &Stream, st: &Session) -> Result<(), String> {
+    pub(crate) fn follow(&mut self, stream: &Stream, st: &Session) -> Result<(), String> {
         self.rope
             .restore_layout(st.vision_layout(), stream)
             .map_err(|e| e.message().to_string())

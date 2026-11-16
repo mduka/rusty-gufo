@@ -1,5 +1,5 @@
 {
- "source": "src/models/qwen35/tests/reference/cpp_decode_dump.cpp prefill|generate against the C++ baseline (gufo-org/gufo f783fed), Qwen3.8-27B-UD-Q8_K_XL.gguf, max_context 6144",
+ "source": "src/models/qwen35/tests/reference/cpp_decode_dump.cpp prefill|generate against C++ Gufo v0.34.0 (gufo-org/gufo 2845939b, ROCm 10.1), Qwen3.8-27B-UD-Q8_K_XL.gguf (unsloth/Qwen3.8-27B-GGUF 4ca72078), max_context 6144",
  "prompt": "head + body + tail; body[i] = 1000 + (7919 i + 13) % 50000",
  "head": [248045, 846, 198],
  "tail": [248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271],

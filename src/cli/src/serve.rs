@@ -838,6 +838,7 @@ fn start_text(
         max_context: options.max_context,
         persistence: disk_cache,
         dflash,
+        sessions: session_count,
         vision_model_path: (!options.vision_model.is_empty())
             .then(|| options.vision_model.clone().into()),
     })?;

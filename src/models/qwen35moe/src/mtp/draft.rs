@@ -292,6 +292,39 @@ impl MtpDraft {
         self.primed
     }
 
+    pub(crate) fn proposal_active(&self) -> bool {
+        self.proposal_active
+    }
+
+    /// The head's cache rows: one per committed token but the last once
+    /// primed (`GetNextPosition`).
+    pub(crate) fn cursor(&self) -> u32 {
+        self.head.next_position()
+    }
+
+    pub(crate) fn head_mut(&mut self) -> &mut MtpHead {
+        &mut self.head
+    }
+
+    /// The newest committed target row (`target_hidden_`), for the
+    /// component cache.
+    pub(crate) fn target_row(&self) -> DeviceSlice<'_, f32> {
+        self.target_row.as_slice()
+    }
+
+    pub(crate) fn target_row_mut(&mut self) -> DeviceSliceMut<'_, f32> {
+        self.target_row.as_mut_slice()
+    }
+
+    /// Takes a component restore whose cache rows and target row were
+    /// loaded directly (`Validate`): `rows` cache rows, no proposal, and the
+    /// table rebuilds from the next proposal's sequence.
+    pub(crate) fn restore_component(&mut self, rows: u32, primed: bool) -> Result<(), String> {
+        self.head.set_next_position(rows)?;
+        self.after_restore(primed);
+        Ok(())
+    }
+
     /// `Reset`. The C++ backend zeroes its host row; nothing reads this one
     /// before priming writes it.
     pub fn reset(&mut self) {

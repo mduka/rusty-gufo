@@ -21,6 +21,20 @@ QwenRecurrentStateIo StateIo(float* conv, const float* conv_in,
           recurrent_in != nullptr ? recurrent_in : recurrent, recurrent};
 }
 
+/// The replay capture of one pass; a ring of `capacity` slots per layer.
+SsmReplayCapture Replay(float* qkv, float* alpha, float* beta,
+                        const std::uint32_t* position,
+                        const std::uint32_t* enabled, std::uint32_t capacity) {
+  if (capacity == 0)
+    throw std::invalid_argument("SSM replay ring without slots");
+  return {.qkv = qkv,
+          .alpha = alpha,
+          .beta = beta,
+          .position = position,
+          .enabled = enabled,
+          .capacity = capacity};
+}
+
 }  // namespace
 
 void LaunchSSMConvRecurrenceFlat(
@@ -33,18 +47,16 @@ void LaunchSSMConvRecurrenceFlat(
     std::uint32_t num_heads, std::uint32_t key_dim, std::uint32_t val_dim,
     float* replay_qkv, float* replay_alpha, float* replay_beta,
     const std::uint32_t* replay_position, const std::uint32_t* replay_enabled,
-    hipStream_t stream) {
+    std::uint32_t replay_capacity, hipStream_t stream) {
   LaunchSSMConvRecurrence(qkv_in, conv_weights,
                           StateIo(conv_state, conv_in, deltanet_state,
                                   deltanet_in),
                           conv_out, alpha_buf, beta_buf, ssm_a, ssm_dt,
                           ssm_norm, gate, out_buf, layer_idx, qkv_size,
                           num_key_heads, num_heads, key_dim, val_dim, stream,
-                          SsmReplayCapture{.qkv = replay_qkv,
-                                           .alpha = replay_alpha,
-                                           .beta = replay_beta,
-                                           .position = replay_position,
-                                           .enabled = replay_enabled},
+                          Replay(replay_qkv, replay_alpha, replay_beta,
+                                 replay_position, replay_enabled,
+                                 replay_capacity),
                           QwenRecurrentStateStorage::kFp32);
 }
 
@@ -109,7 +121,8 @@ void LaunchSSMConvRecurrenceRowsFlat(
     std::uint32_t rows, std::size_t projection_row_stride,
     std::size_t inner_row_stride, float* replay_qkv, float* replay_alpha,
     float* replay_beta, const std::uint32_t* replay_position,
-    const std::uint32_t* replay_enabled, hipStream_t stream) {
+    const std::uint32_t* replay_enabled, std::uint32_t replay_capacity,
+    hipStream_t stream) {
   LaunchSSMConvRecurrenceRows(
       qkv_in, conv_weights,
       StateIo(conv_state, conv_in, deltanet_state, deltanet_in), conv_out,
@@ -117,11 +130,8 @@ void LaunchSSMConvRecurrenceRowsFlat(
       qkv_size,
       num_key_heads, num_heads, key_dim, val_dim, rows, projection_row_stride,
       inner_row_stride, stream,
-      SsmReplayCapture{.qkv = replay_qkv,
-                       .alpha = replay_alpha,
-                       .beta = replay_beta,
-                       .position = replay_position,
-                       .enabled = replay_enabled},
+      Replay(replay_qkv, replay_alpha, replay_beta, replay_position,
+             replay_enabled, replay_capacity),
       QwenRecurrentStateStorage::kFp32);
 }
 
@@ -133,7 +143,8 @@ void LaunchSSMConvRecurrenceSequencesFlat(
     float* const* deltanet_state, const float* const* deltanet_in,
     float* const* replay_qkv, float* const* replay_alpha,
     float* const* replay_beta, const std::uint32_t* const* replay_position,
-    const std::uint32_t* const* replay_enabled, const std::uint32_t* row_offset,
+    const std::uint32_t* const* replay_enabled,
+    const std::uint32_t* replay_capacity, const std::uint32_t* row_offset,
     const std::uint32_t* rows, std::uint32_t count, std::uint32_t layer_idx,
     std::size_t qkv_size, std::uint32_t num_key_heads, std::uint32_t num_heads,
     std::uint32_t key_dim, std::uint32_t val_dim,
@@ -146,11 +157,9 @@ void LaunchSSMConvRecurrenceSequencesFlat(
     sequences[i] = {
         .state = StateIo(conv_state[i], conv_in[i], deltanet_state[i],
                          deltanet_in[i]),
-        .replay = {.qkv = replay_qkv[i],
-                   .alpha = replay_alpha[i],
-                   .beta = replay_beta[i],
-                   .position = replay_position[i],
-                   .enabled = replay_enabled[i]},
+        .replay = Replay(replay_qkv[i], replay_alpha[i], replay_beta[i],
+                         replay_position[i], replay_enabled[i],
+                         replay_capacity[i]),
         .row_offset = row_offset[i],
         .rows = rows[i],
     };
@@ -339,6 +348,69 @@ void LaunchDFlashSelectorSampledFlat(
       successor_codebook_bf16, tokens, confidences, partial_scores, partial_ids,
       uniforms, candidate_ids, candidate_probabilities, std::span(&sequence, 1),
       vocab_size, selector_rank, selector_top_k, stream);
+}
+
+void LaunchDFlashSelectorVocabFlat(
+    const float* logits, const float* projected_hidden,
+    const void* predecessor_codebook_bf16, const void* successor_codebook_bf16,
+    const std::uint32_t* anchor, std::uint32_t* tokens, float* confidences,
+    float* partial_scores, std::uint32_t* partial_ids, const float* uniforms,
+    std::uint32_t* candidate_ids, float* candidate_probabilities,
+    const float* table_logits, const std::int32_t* table_ids,
+    std::uint32_t table_rows, std::uint32_t prefix, std::uint32_t count,
+    float temperature, std::uint32_t vocab_size, std::uint32_t selector_rank,
+    std::uint32_t selector_top_k, float repeat_penalty, float frequency_penalty,
+    float presence_penalty, std::uint32_t repeat_last_n,
+    const std::uint32_t* penalties, std::uint32_t penalty_count,
+    const std::uint32_t* history, std::uint32_t history_count,
+    hipStream_t stream) {
+  // The logits rows hold only the prefix columns.
+  LaunchDFlashSelectorVocabStridedFlat(
+      logits, prefix, projected_hidden, predecessor_codebook_bf16,
+      successor_codebook_bf16, anchor, tokens, confidences, partial_scores,
+      partial_ids, uniforms, candidate_ids, candidate_probabilities,
+      table_logits, table_ids, table_rows, prefix, count, temperature,
+      vocab_size, selector_rank, selector_top_k, repeat_penalty,
+      frequency_penalty, presence_penalty, repeat_last_n, penalties,
+      penalty_count, history, history_count, stream);
+}
+
+void LaunchDFlashSelectorVocabStridedFlat(
+    const float* logits, std::uint32_t logits_stride,
+    const float* projected_hidden, const void* predecessor_codebook_bf16,
+    const void* successor_codebook_bf16, const std::uint32_t* anchor,
+    std::uint32_t* tokens, float* confidences, float* partial_scores,
+    std::uint32_t* partial_ids, const float* uniforms,
+    std::uint32_t* candidate_ids, float* candidate_probabilities,
+    const float* table_logits, const std::int32_t* table_ids,
+    std::uint32_t table_rows, std::uint32_t prefix, std::uint32_t count,
+    float temperature, std::uint32_t vocab_size, std::uint32_t selector_rank,
+    std::uint32_t selector_top_k, float repeat_penalty, float frequency_penalty,
+    float presence_penalty, std::uint32_t repeat_last_n,
+    const std::uint32_t* penalties, std::uint32_t penalty_count,
+    const std::uint32_t* history, std::uint32_t history_count,
+    hipStream_t stream) {
+  if (prefix == 0 || logits_stride < prefix)
+    throw std::invalid_argument("draft vocabulary without a prefix");
+  if (hipMemcpyAsync(tokens, anchor, sizeof(std::uint32_t),
+                     hipMemcpyDeviceToDevice, stream) != hipSuccess)
+    return;  // The shim reports the error from hipGetLastError.
+  const kernels::DFlashSelectorSequence sequence{
+      .count = count,
+      .temperature = temperature,
+      .sampling = DraftSampling(repeat_penalty, frequency_penalty,
+                                presence_penalty, repeat_last_n, penalties,
+                                penalty_count, history, history_count),
+      .vocab = {.prefix = prefix,
+                .logits = table_logits,
+                .ids = table_ids,
+                .rows = table_rows}};
+  kernels::LaunchDFlashSelectorBatch(
+      logits, projected_hidden, predecessor_codebook_bf16,
+      successor_codebook_bf16, tokens, confidences, partial_scores, partial_ids,
+      temperature > 0.0F ? uniforms : nullptr, candidate_ids,
+      candidate_probabilities, std::span(&sequence, 1), vocab_size,
+      selector_rank, selector_top_k, stream, logits_stride);
 }
 
 void LaunchGPUSortLogitsFlat(const float* logits, float* adjusted_logits,

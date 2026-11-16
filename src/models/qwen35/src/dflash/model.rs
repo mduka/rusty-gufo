@@ -7,11 +7,16 @@
 //! rounded to nearest even); the other matrices stay in their Q8_0, Q4_K or
 //! Q6_K blocks. Each tensor gets its own exactly sized allocation, as in C++.
 //! The draft shares the target's embedding table and LM head.
+//!
+//! A row-addressable head also gives the draft its small vocabulary
+//! ([`draft_vocab`](gufo_qwen::draft_vocab)): the head's leading rows and
+//! the special tokens above them, which open every request's table.
 
 use std::path::Path;
 
 use gufo_core::gguf::{Gguf, Tensor, Value};
 use gufo_hip::{Bf16, DeviceTensor, GgmlType, MappedFile, QuantTensor, Stream};
+use gufo_qwen::draft_vocab::{DRAFT_VOCAB_EXTRA_ROWS, DRAFT_VOCAB_PREFIX};
 
 use crate::arena::alloc;
 use crate::weights::Weights;
@@ -106,6 +111,17 @@ pub struct DFlashModel {
     /// and `<|endoftext|>`, as far as it has them: prompt-history copies
     /// stop before these tokens (`lookup_boundaries_`).
     pub message_boundaries: Vec<u32>,
+    /// The draft vocabulary: the head's leading rows scored in place, zero
+    /// when every draft scores the full head (`DraftPrefixRows`).
+    pub draft_prefix_rows: u32,
+    /// Special tokens at or above the prefix, ascending; they open every
+    /// request's table (`DraftSpecials`).
+    pub draft_specials: Vec<i32>,
+    /// Bytes of one head row (`DraftRowBytes`).
+    pub draft_row_bytes: usize,
+    /// Every special token of the target tokenizer, ascending
+    /// (`IsSpecialToken`).
+    special_tokens: Vec<u32>,
 }
 
 /// The Q8_0 copy of a BF16 LM head of `elements` weights
@@ -407,6 +423,11 @@ impl DFlashModel {
             .iter()
             .filter_map(|name| target.tokenizer.special(name))
             .collect();
+        let mut special_tokens: Vec<u32> = target.tokenizer.special_ids().collect();
+        special_tokens.sort_unstable();
+        special_tokens.dedup();
+        let (draft_prefix_rows, draft_specials, draft_row_bytes) =
+            draft_vocabulary(&output, &config, &special_tokens);
         Ok(Self {
             config,
             fc_norm,
@@ -420,6 +441,54 @@ impl DFlashModel {
             output,
             packed_bytes,
             message_boundaries,
+            draft_prefix_rows,
+            draft_specials,
+            draft_row_bytes,
+            special_tokens,
         })
     }
+
+    /// In the prefix or special: never needs a table row (`InDraftSubset`).
+    pub fn in_draft_subset(&self, token: u32) -> bool {
+        token < self.draft_prefix_rows || self.special_tokens.binary_search(&token).is_ok()
+    }
+}
+
+/// The draft vocabulary of `head` (the `QwenDFlashGpuModel` constructor):
+/// the table copies head rows, so the head must be row-addressable, and a
+/// vocabulary with more special tokens than table rows drafts over the full
+/// head. `(prefix rows, specials, row bytes)`, all zero when it has none.
+fn draft_vocabulary(
+    head: &QuantTensor,
+    config: &DFlashConfig,
+    special_tokens: &[u32],
+) -> (u32, Vec<i32>, usize) {
+    let none = (0, Vec::new(), 0);
+    let format = head.format();
+    let Some(row_bytes) = format
+        .encoded_bytes(u64::from(config.hidden_size))
+        .and_then(|b| usize::try_from(b).ok())
+    else {
+        return none;
+    };
+    let whole = format
+        .encoded_bytes(u64::from(config.hidden_size) * u64::from(config.vocab_size))
+        .and_then(|b| usize::try_from(b).ok());
+    if config.vocab_size <= DRAFT_VOCAB_PREFIX
+        || row_bytes == 0
+        || !row_bytes.is_multiple_of(4)
+        || whole != Some(row_bytes * config.vocab_size as usize)
+        || head.bytes().len() < row_bytes * config.vocab_size as usize
+    {
+        return none;
+    }
+    let specials: Vec<i32> = special_tokens
+        .iter()
+        .filter(|&&id| (DRAFT_VOCAB_PREFIX..config.vocab_size).contains(&id))
+        .map(|&id| id as i32)
+        .collect();
+    if specials.len() >= DRAFT_VOCAB_EXTRA_ROWS as usize {
+        return none;
+    }
+    (DRAFT_VOCAB_PREFIX, specials, row_bytes)
 }

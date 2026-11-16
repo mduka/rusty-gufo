@@ -9,16 +9,16 @@
 //! The draft shares the target's embedding table and LM head.
 //!
 //! A row-addressable head also gives the draft its small vocabulary
-//! ([`draft_vocab`](crate::dflash::draft_vocab)): the head's leading rows and
+//! ([`draft_vocab`](gufo_qwen::draft_vocab)): the head's leading rows and
 //! the special tokens above them, which open every request's table.
 
 use std::path::Path;
 
 use gufo_core::gguf::{Gguf, Tensor, Value};
 use gufo_hip::{Bf16, DeviceTensor, GgmlType, MappedFile, QuantTensor, Stream};
+use gufo_qwen::draft_vocab::{DRAFT_VOCAB_EXTRA_ROWS, DRAFT_VOCAB_PREFIX};
 
 use crate::arena::alloc;
-use crate::dflash::draft_vocab::{DRAFT_EXTRA_ROWS, DRAFT_VOCAB_PREFIX};
 use crate::weights::Weights;
 use gufo_qwen35moe_kernels as k;
 
@@ -492,7 +492,7 @@ fn draft_vocabulary(
         .filter(|&&id| (DRAFT_VOCAB_PREFIX..config.vocab_size).contains(&id))
         .map(|&id| id as i32)
         .collect();
-    if specials.len() >= DRAFT_EXTRA_ROWS as usize {
+    if specials.len() >= DRAFT_VOCAB_EXTRA_ROWS as usize {
         return none;
     }
     (DRAFT_VOCAB_PREFIX, specials, row_bytes)

@@ -259,14 +259,18 @@ impl RecurrentState {
     }
 }
 
-/// Recurrence inputs of the last 16 positions per recurrent layer
-/// (`[layer][16][width]`, slot `position % 16`) and the device flag that
-/// switches capture on (`QwenGpuArena` replay log).
+/// Recurrence inputs of the last `capacity` positions per recurrent layer
+/// (`[layer][capacity][width]`, slot `position % capacity`) and the device
+/// flag that switches capture on (`QwenGpuArena` replay log). The capacity
+/// is [`REPLAY_CAPACITY`] until a wide verification grows it to a larger
+/// power of two ([`ReplayRing::grow`]).
 pub(crate) struct ReplayRing {
     pub(crate) qkv: DeviceBuffer<f32>,
     pub(crate) alpha: DeviceBuffer<f32>,
     pub(crate) beta: DeviceBuffer<f32>,
     pub(crate) enabled: DeviceBuffer<u32>,
+    /// Slots per layer (`replay_capacity_`), a power of two.
+    pub(crate) capacity: usize,
 }
 
 /// What every forward pass reads: the stream, the weights and the context
@@ -280,22 +284,75 @@ pub(crate) struct Forward<'a> {
 
 /// Rows of one verification or decode batch (`kMaxDecodeBatch`).
 pub const MAX_VERIFY_ROWS: usize = 8;
-/// Positions each recurrent layer's replay ring holds (`kSsmReplayCapacity`).
+/// Rows one session may verify alone in a single pass
+/// (`kMaxWideVerificationRows`): a chain longer than [`MAX_VERIFY_ROWS`] (a
+/// prompt-lookup copy) shares every projection across its rows and runs
+/// attention in eight-row segments; the replay ring grows to hold it.
+pub const MAX_WIDE_VERIFY_ROWS: usize = 64;
+/// Positions each recurrent layer's replay ring holds until a wide
+/// verification grows it (`kSsmReplayCapacity`): an ordinary verification's
+/// rows.
 pub(crate) const REPLAY_CAPACITY: usize = 16;
 /// Tapped target layers the draft model may read (`kMaxTargetLayerTaps`).
 pub const MAX_TARGET_TAPS: usize = 5;
 
 impl ReplayRing {
-    pub(crate) fn new(stream: &Stream, c: &ModelConfig) -> Result<Self, String> {
-        let slots = c.ssm_layer_count() as usize * REPLAY_CAPACITY;
-        let rank = c.ssm_time_step_rank as usize;
+    /// A ring of `capacity` slots per layer (`AllocateSsmReplayLog`).
+    pub(crate) fn with_capacity(
+        stream: &Stream,
+        c: &ModelConfig,
+        capacity: usize,
+    ) -> Result<Self, String> {
+        let (qkv, alpha, beta) = Self::slots(stream, c, capacity)?;
         Ok(Self {
-            qkv: alloc(stream, slots * c.ssm_qkv_size() as usize)?,
-            alpha: alloc(stream, slots * rank)?,
-            beta: alloc(stream, slots * rank)?,
+            qkv,
+            alpha,
+            beta,
             enabled: alloc(stream, 1)?,
+            capacity,
         })
     }
+
+    #[allow(clippy::type_complexity)]
+    fn slots(
+        stream: &Stream,
+        c: &ModelConfig,
+        capacity: usize,
+    ) -> Result<(DeviceBuffer<f32>, DeviceBuffer<f32>, DeviceBuffer<f32>), String> {
+        let slots = c.ssm_layer_count() as usize * capacity;
+        let rank = c.ssm_time_step_rank as usize;
+        Ok((
+            alloc(stream, slots * c.ssm_qkv_size() as usize)?,
+            alloc(stream, slots * rank)?,
+            alloc(stream, slots * rank)?,
+        ))
+    }
+
+    /// Replaces the slots with `capacity` empty ones per layer
+    /// (`EnsureSsmReplayCapacity`); the capture flag stays as it is. The old
+    /// slots are freed once the work queued before is done.
+    pub(crate) fn grow(
+        &mut self,
+        stream: &Stream,
+        c: &ModelConfig,
+        capacity: usize,
+    ) -> Result<(), String> {
+        (self.qkv, self.alpha, self.beta) = Self::slots(stream, c, capacity)?;
+        self.capacity = capacity;
+        Ok(())
+    }
+
+    /// The slot capacity as the kernels take it.
+    pub(crate) fn capacity_u32(&self) -> u32 {
+        u32::try_from(self.capacity).unwrap_or(u32::MAX)
+    }
+}
+
+/// The slots per layer a launch capturing into `ring` takes
+/// (`SsmReplayCapture::capacity`); [`REPLAY_CAPACITY`] without a ring, whose
+/// launches capture nothing.
+pub(crate) fn replay_capacity(ring: Option<&ReplayRing>) -> u32 {
+    ring.map_or(REPLAY_CAPACITY as u32, ReplayRing::capacity_u32)
 }
 
 impl Scratch {

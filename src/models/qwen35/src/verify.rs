@@ -1,10 +1,14 @@
-//! Decode-equivalent verification of up to eight consecutive rows of one to
-//! eight sessions, a port of `QwenGpuExecutor::ForwardVerificationBatch`
+//! Decode-equivalent verification of consecutive rows of one to eight
+//! sessions, a port of `QwenGpuExecutor::ForwardVerificationBatch`
 //! (`hip/batched_decode.cpp`) under the production policy. Every projection
 //! uses the exact small-batch GEMM, which keeps the decode GEMV's per-output
 //! arithmetic at any row count, and attention runs per session and the
 //! recurrence of all sessions in one launch pair as in decode, so each row's
-//! greedy token equals what autoregressive decoding would produce.
+//! greedy token equals what autoregressive decoding would produce. Several
+//! sessions take up to eight rows each; one session alone may verify a wide
+//! chain of up to [`MAX_WIDE_VERIFY_ROWS`] rows, whose attention runs in
+//! segments of eight rows, each with the arithmetic of an ordinary
+//! verification of those rows.
 //!
 //! C++ keeps the tapped rows and logits of one session in that session's
 //! buffer; here they pass through the scratch and are copied to each session,
@@ -15,7 +19,9 @@ use gufo_hip::{
 };
 use gufo_qwen_kernels as k;
 
-use crate::arena::{Forward, MAX_VERIFY_ROWS, Scratch, SessionBuffers};
+use crate::arena::{
+    Forward, MAX_VERIFY_ROWS, MAX_WIDE_VERIFY_ROWS, Scratch, SessionBuffers, replay_capacity,
+};
 use crate::config::NORM_EPS;
 use crate::routes::{bf16_weights, supports_exact_shared_projection};
 use crate::weights::{LayerWeights, Mixer};
@@ -91,15 +97,21 @@ pub(crate) fn verify_batch(
     capture_hidden: bool,
 ) -> Result<(), LaunchError> {
     let vocab = f.weights.config.vocab_size as usize;
+    // One session may verify a wide chain; batched sessions keep eight rows.
+    let max_rows = if items.len() == 1 {
+        MAX_WIDE_VERIFY_ROWS
+    } else {
+        MAX_VERIFY_ROWS
+    };
     if items.is_empty()
         || items.len() > MAX_VERIFY_ROWS
         || items
             .iter()
-            .any(|item| item.rows == 0 || item.rows > MAX_VERIFY_ROWS)
+            .any(|item| item.rows == 0 || item.rows > max_rows)
     {
         return Err(invalid(
             "items",
-            "verification takes one to eight sessions of one to eight rows",
+            "verification takes one session of up to 64 rows or up to eight of up to eight",
         ));
     }
     for item in items.iter_mut() {
@@ -250,58 +262,68 @@ fn run(
                     c.head_dim,
                 )?;
                 let attention_layer = l / c.full_attention_interval;
-                for (item, &offset) in items.iter_mut().zip(offsets) {
-                    let (rows, start_pos) = (item.rows, item.position);
-                    let (q, kr) = (offset * attention, offset * kv);
-                    let kv_plane = item.buffers.kv.len() / 2;
-                    let (k_cache, v_cache) = item.buffers.kv.as_mut_slice().split_at(kv_plane);
-                    k::batched_fused_qk_norm_rope_kv_write(
-                        s,
-                        x.v.slice(kr..kr + rows * kv),
-                        at.q_norm.view(),
-                        at.k_norm.view(),
-                        x.q.slice_mut(q..q + rows * attention),
-                        x.k.slice_mut(kr..kr + rows * kv),
-                        k_cache,
-                        v_cache,
-                        attention_layer,
-                        start_pos,
-                        rows,
-                        max_context,
-                        c.num_attention_heads,
-                        c.num_key_value_heads,
-                        c.head_dim,
-                        c.rotary_dim,
-                        c.rope_theta,
-                        NORM_EPS,
-                        item.buffers.vision.rope(),
-                    )?;
-                    // The weight scratch holds a split-K row per verified row
-                    // when it is large enough, else the decode's single row.
-                    let row_scratch = x.split_k.len();
-                    let scratch = if x.packed.len() >= rows * row_scratch {
-                        x.packed.slice_mut(0..rows * row_scratch)
-                    } else {
-                        x.split_k.as_mut_slice()
-                    };
-                    let scratch_len = scratch.len();
-                    k::causal_decode_attention(
-                        s,
-                        x.q.slice(q..q + rows * attention),
-                        x.ssm_gate.slice(q..q + rows * attention),
-                        item.buffers.kv.slice(0..kv_plane),
-                        item.buffers.kv.slice(kv_plane..2 * kv_plane),
-                        x.ssm_out.slice_mut(q..q + rows * attention),
-                        attention_layer,
-                        start_pos,
-                        rows,
-                        max_context,
-                        c.num_attention_heads,
-                        c.num_key_value_heads,
-                        c.head_dim,
-                        scratch,
-                        scratch_len,
-                    )?;
+                // Attention runs in segments of at most eight rows, each with
+                // the start position (split-K count, online route) of an
+                // ordinary verification of those rows. Only a wide
+                // single-session chain has more than one.
+                for (item, &first) in items.iter_mut().zip(offsets) {
+                    let mut item_row = 0;
+                    while item_row < item.rows {
+                        let rows = MAX_VERIFY_ROWS.min(item.rows - item_row);
+                        let offset = first + item_row;
+                        let start_pos = item.position + item_row as u32;
+                        item_row += rows;
+                        let (q, kr) = (offset * attention, offset * kv);
+                        let kv_plane = item.buffers.kv.len() / 2;
+                        let (k_cache, v_cache) = item.buffers.kv.as_mut_slice().split_at(kv_plane);
+                        k::batched_fused_qk_norm_rope_kv_write(
+                            s,
+                            x.v.slice(kr..kr + rows * kv),
+                            at.q_norm.view(),
+                            at.k_norm.view(),
+                            x.q.slice_mut(q..q + rows * attention),
+                            x.k.slice_mut(kr..kr + rows * kv),
+                            k_cache,
+                            v_cache,
+                            attention_layer,
+                            start_pos,
+                            rows,
+                            max_context,
+                            c.num_attention_heads,
+                            c.num_key_value_heads,
+                            c.head_dim,
+                            c.rotary_dim,
+                            c.rope_theta,
+                            NORM_EPS,
+                            item.buffers.vision.rope(),
+                        )?;
+                        // The weight scratch holds a split-K row per verified row
+                        // when it is large enough, else the decode's single row.
+                        let row_scratch = x.split_k.len();
+                        let scratch = if x.packed.len() >= rows * row_scratch {
+                            x.packed.slice_mut(0..rows * row_scratch)
+                        } else {
+                            x.split_k.as_mut_slice()
+                        };
+                        let scratch_len = scratch.len();
+                        k::causal_decode_attention(
+                            s,
+                            x.q.slice(q..q + rows * attention),
+                            x.ssm_gate.slice(q..q + rows * attention),
+                            item.buffers.kv.slice(0..kv_plane),
+                            item.buffers.kv.slice(kv_plane..2 * kv_plane),
+                            x.ssm_out.slice_mut(q..q + rows * attention),
+                            attention_layer,
+                            start_pos,
+                            rows,
+                            max_context,
+                            c.num_attention_heads,
+                            c.num_key_value_heads,
+                            c.head_dim,
+                            scratch,
+                            scratch_len,
+                        )?;
+                    }
                 }
                 project(
                     s,
@@ -392,8 +414,11 @@ fn run(
                         Vec::with_capacity(count),
                         Vec::with_capacity(count),
                     );
-                    let (mut replay_position, mut replay_enabled) =
-                        (Vec::with_capacity(count), Vec::with_capacity(count));
+                    let (mut replay_position, mut replay_enabled, mut capacity) = (
+                        Vec::with_capacity(count),
+                        Vec::with_capacity(count),
+                        Vec::with_capacity(count),
+                    );
                     let mut row_offsets = Vec::with_capacity(count);
                     let mut row_counts = Vec::with_capacity(count);
                     for (item, &offset) in items.iter_mut().zip(offsets) {
@@ -401,6 +426,7 @@ fn run(
                         row_offsets.push(offset as u32);
                         row_counts.push(rows as u32);
                         let b = &mut *item.buffers;
+                        capacity.push(replay_capacity(b.replay.as_ref()));
                         let io = b.recurrent.io();
                         conv.push(io.conv);
                         conv_in.push(io.conv_in);
@@ -445,6 +471,7 @@ fn run(
                         &mut replay_beta,
                         &replay_position,
                         &replay_enabled,
+                        &capacity,
                         &row_offsets,
                         &row_counts,
                         count as u32,
@@ -475,6 +502,7 @@ fn run(
                             )
                         };
                         let b = &mut *item.buffers;
+                        let replay_capacity = replay_capacity(b.replay.as_ref());
                         let (
                             replay_qkv,
                             replay_alpha,
@@ -522,6 +550,7 @@ fn run(
                             replay_beta,
                             replay_position,
                             replay_enabled,
+                            replay_capacity,
                         )?;
                     }
                 }

@@ -20,7 +20,9 @@ use std::sync::Mutex;
 use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_qwen35::dflash::DFlash;
 use gufo_qwen35::dflash::draft::{Draft, DraftConfig, DraftContext, ProposalRequest};
-use gufo_qwen35::dflash::executor::{DraftPenalties, DraftScratch, Proposal};
+use gufo_qwen35::dflash::executor::{
+    self, BlockRequest, DraftPenalties, DraftScratch, DraftSession, Proposal, Selection,
+};
 use gufo_qwen35::dflash::model::DFlashModel;
 use gufo_qwen35::dflash::policy::DraftPolicy;
 use gufo_qwen35::{Engine, Model, Speculative};
@@ -48,11 +50,15 @@ fn u32s(value: &Value) -> Vec<u32> {
 /// One target model on the device at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-/// The pinned file of the 27B repository.
+/// The pinned file of the 27B repository: the UD-Q4_K_XL at its Unsloth
+/// Dynamic 3.1 revision, the UD-Q8_K_XL at the revision before.
 fn target(variable: Option<&str>, file: &str) -> PathBuf {
-    let relative = format!(
-        "models--unsloth--Qwen3.8-27B-GGUF/snapshots/4ca720788d1e01f1bff70c033e0d0028fd02e502/{file}"
-    );
+    let revision = if file == "Qwen3.8-27B-UD-Q4_K_XL.gguf" {
+        "ce331efc48d5722b4b8041f72793e530eae18d9b"
+    } else {
+        "4ca720788d1e01f1bff70c033e0d0028fd02e502"
+    };
+    let relative = format!("models--unsloth--Qwen3.8-27B-GGUF/snapshots/{revision}/{file}");
     match variable {
         Some(variable) => cached(variable, &relative),
         None => PathBuf::from(std::env::var_os("HOME").unwrap())
@@ -282,7 +288,7 @@ fn greedy_lookup_gate_follows_the_neural_acceptance() {
                 "{policy:?}: greedy copy gate failed to open"
             );
             let correction = 1 + sequence.len() as u32 % 16;
-            draft.accept(0).unwrap();
+            draft.accept(&mut ctx, 0).unwrap();
             draft.update_hidden(&features[..width]).unwrap();
             sequence.push(correction);
         }
@@ -350,7 +356,7 @@ fn sampled_history_lookup_skips_message_boundaries_and_restores() {
             );
             assert_eq!(proposal.candidate_ids.len(), proposal.tokens.len());
             let correction = at(sequence.len() + proposal.tokens.len());
-            draft.accept(proposal.tokens.len()).unwrap();
+            draft.accept(&mut ctx, proposal.tokens.len()).unwrap();
             for _ in 0..=proposal.tokens.len() {
                 draft.update_hidden(&features[..width]).unwrap();
             }
@@ -363,7 +369,7 @@ fn sampled_history_lookup_skips_message_boundaries_and_restores() {
             "neural drafting draws its private random values"
         );
         let correction = at(sequence.len());
-        draft.accept(0).unwrap();
+        draft.accept(&mut ctx, 0).unwrap();
         draft.update_hidden(&features[..width]).unwrap();
         sequence.push(correction);
     }
@@ -408,7 +414,7 @@ fn sampled_history_lookup_skips_message_boundaries_and_restores() {
         "old snapshots remain readable and start without lookup history"
     );
     // A lookup position beyond the restored history is refused.
-    draft.accept(0).unwrap();
+    draft.accept(&mut ctx, 0).unwrap();
     let mut beyond = serving.persistent(&draft);
     let committed = sequence.len() as u32 - 1;
     beyond[72..76].copy_from_slice(&(committed + 1).to_le_bytes());
@@ -516,7 +522,7 @@ fn batched_penalized_proposals_match_single_sessions() {
                 )
                 .unwrap();
             accepted[index] = (index % 4).min(proposal.tokens.len());
-            draft.accept(accepted[index]).unwrap();
+            draft.accept(&mut ctx, accepted[index]).unwrap();
             expected_state.push(serving.persistent(draft));
             draft.restore(&ctx, &initial[index]).unwrap();
             expected.push(proposal);
@@ -592,7 +598,7 @@ fn batched_penalized_proposals_match_single_sessions() {
         check(&batch, 0, &rng, "all sessions");
         for index in 0..SESSIONS {
             let draft = &mut drafts[index];
-            draft.accept(accepted[index]).unwrap();
+            draft.accept(&mut ctx, accepted[index]).unwrap();
             assert!(
                 serving.persistent(draft) == expected_state[index],
                 "round {round}: batched feedback changed session {index}'s state"
@@ -606,6 +612,156 @@ fn batched_penalized_proposals_match_single_sessions() {
             sequences[index].extend(&batch[index].tokens[..accepted[index]]);
             sequences[index].push(4);
             positions[index] += accepted[index] as u32 + 1;
+        }
+    }
+    let subset_blocks: u64 = drafts.iter().map(Draft::draft_subset_blocks).sum();
+    assert!(
+        subset_blocks > 0,
+        "batched backends drafted through the draft vocabulary"
+    );
+}
+
+/// The block half of `TestConcurrentBlocks` over its three heads: the full
+/// head, every session's draft vocabulary, and a mix. Blocks of two to
+/// eight sessions drafted in one pass equal each session's own block, its
+/// tokens, candidates and selector probabilities bit for bit, at ragged and
+/// full block lengths.
+#[test]
+fn batched_blocks_match_single_blocks_on_every_head() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    const SESSIONS: usize = 8;
+    let mut serving = Serving::load(128);
+    let model = &serving.draft;
+    assert!(
+        model.draft_prefix_rows > 0,
+        "the 27B head has a draft vocabulary"
+    );
+    let width = serving.width();
+    let taps = model.config.target_layer_ids.clone();
+    let mut prompt = serving.target.weights().tokenizer.encode(
+        "Virtual memory gives every process a separate address space. The operating system \
+         maps virtual pages to physical memory, handles page faults, and keeps unrelated \
+         processes from changing each other's data.",
+    );
+    prompt.truncate(25);
+    let features = {
+        let mut session = serving.target.new_session().unwrap();
+        session
+            .set_hidden_capture(serving.target.config(), true, &taps)
+            .unwrap();
+        serving
+            .target
+            .forward_prompt(&mut session, &prompt, 0, false)
+            .unwrap();
+        serving.target.prompt_hidden().unwrap().to_vec()
+    };
+    let model = &serving.draft;
+    let s = serving.target.stream();
+    let mut scratch = DraftScratch::new(s, model, 128).unwrap();
+    let temperatures = [0.0f32, 0.2, 0.8, 1.3, 2.0, 0.0, 0.7, 1.0];
+    let positions: [u32; SESSIONS] = std::array::from_fn(|i| 3 * (i as u32 + 1));
+    let uniforms: [[f32; 7]; SESSIONS] = std::array::from_fn(|index| {
+        std::array::from_fn(|row| (((index * 13 + row * 7) % 101) as f32 + 0.5) / 101.0)
+    });
+    let specials = model.draft_specials.len() as u32;
+    let mut sessions: Vec<DraftSession> = (0..SESSIONS)
+        .map(|index| {
+            let mut session = DraftSession::new(s, model, 128).unwrap();
+            let rows = positions[index] as usize;
+            executor::inject(
+                s,
+                model,
+                &mut scratch,
+                &mut session,
+                &features[..rows * width],
+                0,
+                rows as u32,
+            )
+            .unwrap();
+            // Rare rows beside the special tokens.
+            let rare: Vec<i32> = (0..24)
+                .map(|slot| (model.draft_prefix_rows + 4096 * slot + 97 * index as u32) as i32)
+                .collect();
+            session
+                .append_draft_rows(s, model, specials, &rare)
+                .unwrap();
+            session
+        })
+        .collect();
+    let selection = |index: usize, count: u32| {
+        if temperatures[index] > 0.0 {
+            Selection::Sampled {
+                temperature: temperatures[index],
+                uniforms: &uniforms[index][..count as usize],
+            }
+        } else {
+            Selection::Greedy
+        }
+    };
+    let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    // Heads: 0 full, 1 every session's draft vocabulary, 2 mixed.
+    for head in 0..3 {
+        for full_block in [false, true] {
+            let subset = |index: usize| head == 1 || (head == 2 && index.is_multiple_of(2));
+            let counts: [u32; SESSIONS] = std::array::from_fn(|index| {
+                if full_block {
+                    7
+                } else {
+                    1 + (index % 7) as u32
+                }
+            });
+            let expected: Vec<Proposal> = (0..SESSIONS)
+                .map(|index| {
+                    executor::forward_block(
+                        s,
+                        model,
+                        &mut scratch,
+                        &sessions[index],
+                        prompt[positions[index] as usize],
+                        positions[index],
+                        counts[index],
+                        selection(index, counts[index]),
+                        None,
+                        subset(index),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            for batch_width in 2..=SESSIONS {
+                let order: Vec<usize> = (0..batch_width)
+                    .map(|row| (row + batch_width / 2) % SESSIONS)
+                    .collect();
+                let mut slots: Vec<Option<&mut DraftSession>> =
+                    sessions.iter_mut().map(Some).collect();
+                let mut requests: Vec<BlockRequest<'_>> = order
+                    .iter()
+                    .map(|&index| BlockRequest {
+                        session: slots[index].take().unwrap(),
+                        anchor: prompt[positions[index] as usize],
+                        position: positions[index],
+                        count: counts[index],
+                        selection: selection(index, counts[index]),
+                        penalties: None,
+                        draft_subset: subset(index),
+                    })
+                    .collect();
+                let actual =
+                    executor::forward_block_batch(s, model, &mut scratch, &mut requests).unwrap();
+                assert_eq!(actual.len(), batch_width);
+                for (row, &index) in order.iter().enumerate() {
+                    let reference = &expected[index];
+                    assert!(
+                        actual[row].tokens == reference.tokens
+                            && actual[row].candidate_ids == reference.candidate_ids
+                            && bits(&actual[row].candidate_probabilities)
+                                == bits(&reference.candidate_probabilities),
+                        "head {head}, full block {full_block}, width {batch_width}: \
+                         session {index} differs from its own block"
+                    );
+                }
+            }
         }
     }
 }

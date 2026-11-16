@@ -749,7 +749,8 @@ probes = [
 name = "ssm_conv_recurrence"
 cpp = "LaunchSSMConvRecurrenceFlat"
 returns = "void"
-doc = "Causal conv (kernel 4) and gated DeltaNet recurrence of one row for layer `layer_idx`, FP32 state, optional replay capture."
+doc = "Causal conv (kernel 4) and gated DeltaNet recurrence of one row for layer `layer_idx`, FP32 state, optional replay capture into rings of `replay_capacity` slots per layer."
+requires = ["replay_capacity >= 1"]
 params = [
   { name = "qkv_in", kind = "in", elem = "f32", len = "qkv_size" },
   { name = "conv_weights", kind = "in", elem = "f32", len = "qkv_size * 4" },
@@ -774,16 +775,20 @@ params = [
   { name = "num_heads", kind = "scalar", type = "u32" },
   { name = "key_dim", kind = "scalar", type = "u32" },
   { name = "val_dim", kind = "scalar", type = "u32" },
-  # Replay rings [layer][16][width], written at slot `position % 16`.
-  { name = "replay_qkv", kind = "inout", elem = "f32", optional = true, len = "(layer_idx + 1) * 16 * qkv_size" },
-  { name = "replay_alpha", kind = "inout", elem = "f32", optional = true, len = "(layer_idx + 1) * 16 * num_heads" },
-  { name = "replay_beta", kind = "inout", elem = "f32", optional = true, len = "(layer_idx + 1) * 16 * num_heads" },
+  # Replay rings [layer][replay_capacity][width], written at slot
+  # `position & (replay_capacity - 1)` (16 slots, or a power of two up to 64
+  # once a wide verification grew the ring).
+  { name = "replay_qkv", kind = "inout", elem = "f32", optional = true, len = "(layer_idx + 1) * replay_capacity * qkv_size" },
+  { name = "replay_alpha", kind = "inout", elem = "f32", optional = true, len = "(layer_idx + 1) * replay_capacity * num_heads" },
+  { name = "replay_beta", kind = "inout", elem = "f32", optional = true, len = "(layer_idx + 1) * replay_capacity * num_heads" },
   { name = "replay_position", kind = "in", elem = "u32", optional = true, len = "1" },
   { name = "replay_enabled", kind = "in", elem = "u32", optional = true, len = "1" },
+  { name = "replay_capacity", kind = "scalar", type = "u32" },
 ]
 probes = [
-  { layer_idx = 1, qkv_size = 10240, num_key_heads = 16, num_heads = 48, key_dim = 128, val_dim = 128, replay_position = 15, replay_enabled = 1, with = ["replay_qkv", "replay_alpha", "replay_beta", "replay_position", "replay_enabled"] },
-  { layer_idx = 0, qkv_size = 96, num_key_heads = 2, num_heads = 4, key_dim = 16, val_dim = 16 },
+  { layer_idx = 1, qkv_size = 10240, num_key_heads = 16, num_heads = 48, key_dim = 128, val_dim = 128, replay_position = 15, replay_enabled = 1, replay_capacity = 16, with = ["replay_qkv", "replay_alpha", "replay_beta", "replay_position", "replay_enabled"] },
+  { layer_idx = 1, qkv_size = 10240, num_key_heads = 16, num_heads = 48, key_dim = 128, val_dim = 128, replay_position = 63, replay_enabled = 1, replay_capacity = 64, with = ["replay_qkv", "replay_alpha", "replay_beta", "replay_position", "replay_enabled"] },
+  { layer_idx = 0, qkv_size = 96, num_key_heads = 2, num_heads = 4, key_dim = 16, val_dim = 16, replay_capacity = 16 },
 ]
 
 [[launcher]]
@@ -1369,8 +1374,9 @@ probes = [{ num_elements = 17408 }, { num_elements = 5 }]
 name = "ssm_conv_recurrence_rows"
 cpp = "LaunchSSMConvRecurrenceRowsFlat"
 returns = "void"
-doc = "Causal conv and DeltaNet recurrence of `rows` consecutive tokens of one sequence for layer `layer_idx` (FP32 state, 128 x 128 per head); gated output when `out_buf` is given, and replay capture at slot `position % 16` when enabled."
+doc = "Causal conv and DeltaNet recurrence of `rows` consecutive tokens of one sequence for layer `layer_idx` (FP32 state, 128 x 128 per head); gated output when `out_buf` is given, and replay capture at slot `position & (replay_capacity - 1)` when enabled."
 requires = [
+  "replay_capacity >= 1",
   "key_dim == 128",
   "val_dim == 128",
   "rows > 0",
@@ -1405,25 +1411,28 @@ params = [
   { name = "rows", kind = "scalar", type = "u32" },
   { name = "projection_row_stride", kind = "scalar", type = "usize" },
   { name = "inner_row_stride", kind = "scalar", type = "usize" },
-  # Replay rings [layer][16][width].
-  { name = "replay_qkv", kind = "inout", elem = "f32", optional = true, len = "(layer_idx + 1) * 16 * qkv_size" },
-  { name = "replay_alpha", kind = "inout", elem = "f32", optional = true, len = "(layer_idx + 1) * 16 * num_heads" },
-  { name = "replay_beta", kind = "inout", elem = "f32", optional = true, len = "(layer_idx + 1) * 16 * num_heads" },
+  # Replay rings [layer][replay_capacity][width].
+  { name = "replay_qkv", kind = "inout", elem = "f32", optional = true, len = "(layer_idx + 1) * replay_capacity * qkv_size" },
+  { name = "replay_alpha", kind = "inout", elem = "f32", optional = true, len = "(layer_idx + 1) * replay_capacity * num_heads" },
+  { name = "replay_beta", kind = "inout", elem = "f32", optional = true, len = "(layer_idx + 1) * replay_capacity * num_heads" },
   { name = "replay_position", kind = "in", elem = "u32", optional = true, len = "rows" },
   { name = "replay_enabled", kind = "in", elem = "u32", optional = true, len = "1" },
+  { name = "replay_capacity", kind = "scalar", type = "u32" },
 ]
 probes = [
-  { layer_idx = 2, qkv_size = 10240, num_key_heads = 16, num_heads = 48, key_dim = 128, val_dim = 128, rows = 8, projection_row_stride = 96, inner_row_stride = 6144, replay_position = 15, replay_enabled = 1, with = ["ssm_norm", "gate", "out_buf", "replay_qkv", "replay_alpha", "replay_beta", "replay_position", "replay_enabled"] },
-  { layer_idx = 1, qkv_size = 10240, num_key_heads = 16, num_heads = 48, key_dim = 128, val_dim = 128, rows = 5, projection_row_stride = 48, inner_row_stride = 6144 },
-  { layer_idx = 0, qkv_size = 1024, num_key_heads = 2, num_heads = 4, key_dim = 128, val_dim = 128, rows = 1, projection_row_stride = 4, inner_row_stride = 512, with = ["ssm_norm", "gate", "out_buf"] },
+  { layer_idx = 2, qkv_size = 10240, num_key_heads = 16, num_heads = 48, key_dim = 128, val_dim = 128, rows = 8, projection_row_stride = 96, inner_row_stride = 6144, replay_position = 15, replay_enabled = 1, replay_capacity = 16, with = ["ssm_norm", "gate", "out_buf", "replay_qkv", "replay_alpha", "replay_beta", "replay_position", "replay_enabled"] },
+  { layer_idx = 2, qkv_size = 10240, num_key_heads = 16, num_heads = 48, key_dim = 128, val_dim = 128, rows = 64, projection_row_stride = 96, inner_row_stride = 6144, replay_position = 63, replay_enabled = 1, replay_capacity = 64, with = ["ssm_norm", "gate", "out_buf", "replay_qkv", "replay_alpha", "replay_beta", "replay_position", "replay_enabled"] },
+  { layer_idx = 1, qkv_size = 10240, num_key_heads = 16, num_heads = 48, key_dim = 128, val_dim = 128, rows = 5, projection_row_stride = 48, inner_row_stride = 6144, replay_capacity = 16 },
+  { layer_idx = 0, qkv_size = 1024, num_key_heads = 2, num_heads = 4, key_dim = 128, val_dim = 128, rows = 1, projection_row_stride = 4, inner_row_stride = 512, replay_capacity = 16, with = ["ssm_norm", "gate", "out_buf"] },
 ]
 
 [[launcher]]
 name = "ssm_conv_recurrence_sequences"
 cpp = "LaunchSSMConvRecurrenceSequencesFlat"
 returns = "void"
-doc = "Causal conv and DeltaNet recurrence for layer `layer_idx` of `count` sequences in one launch pair (`LaunchSSMConvRecurrenceBatch`): sequence `i` runs rows `row_offset[i]..+rows[i]` of the shared inputs on its own FP32 state (128 x 128 per head), with gated output when `out_buf` is given and its replay capture when enabled."
+doc = "Causal conv and DeltaNet recurrence for layer `layer_idx` of `count` sequences in one launch pair (`LaunchSSMConvRecurrenceBatch`): sequence `i` runs rows `row_offset[i]..+rows[i]` of the shared inputs on its own FP32 state (128 x 128 per head), with gated output when `out_buf` is given and its replay capture, into rings of `replay_capacity[i]` slots per layer, when enabled."
 requires = [
+  "replay_capacity >= 1",
   "key_dim == 128",
   "val_dim == 128",
   "count > 1",
@@ -1452,12 +1461,14 @@ params = [
   { name = "conv_in", kind = "in", elem = "f32", list = "count", optional = true, len = "(layer_idx + 1) * qkv_size * 4" },
   { name = "deltanet_state", kind = "inout", elem = "f32", list = "count", len = "(layer_idx + 1) * num_heads * key_dim * val_dim" },
   { name = "deltanet_in", kind = "in", elem = "f32", list = "count", optional = true, len = "(layer_idx + 1) * num_heads * key_dim * val_dim" },
-  # Per sequence replay rings [layer][16][width], its rows' positions and flag.
-  { name = "replay_qkv", kind = "inout", elem = "f32", list = "count", optional = true, len = "(layer_idx + 1) * 16 * qkv_size" },
-  { name = "replay_alpha", kind = "inout", elem = "f32", list = "count", optional = true, len = "(layer_idx + 1) * 16 * num_heads" },
-  { name = "replay_beta", kind = "inout", elem = "f32", list = "count", optional = true, len = "(layer_idx + 1) * 16 * num_heads" },
+  # Per sequence replay rings [layer][replay_capacity][width], its rows'
+  # positions and flag.
+  { name = "replay_qkv", kind = "inout", elem = "f32", list = "count", optional = true, len = "(layer_idx + 1) * replay_capacity * qkv_size" },
+  { name = "replay_alpha", kind = "inout", elem = "f32", list = "count", optional = true, len = "(layer_idx + 1) * replay_capacity * num_heads" },
+  { name = "replay_beta", kind = "inout", elem = "f32", list = "count", optional = true, len = "(layer_idx + 1) * replay_capacity * num_heads" },
   { name = "replay_position", kind = "in", elem = "u32", list = "count", optional = true, len = "rows" },
   { name = "replay_enabled", kind = "in", elem = "u32", list = "count", optional = true, len = "1" },
+  { name = "replay_capacity", kind = "scalar", type = "u32", list = "count" },
   { name = "row_offset", kind = "scalar", type = "u32", list = "count" },
   { name = "rows", kind = "scalar", type = "u32", list = "count" },
   { name = "count", kind = "scalar", type = "u32" },
@@ -1472,9 +1483,9 @@ params = [
   { name = "inner_row_stride", kind = "scalar", type = "usize" },
 ]
 probes = [
-  { count = 4, total_rows = 4, row_offset = [0, 1, 2, 3], rows = 1, layer_idx = 2, qkv_size = 10240, num_key_heads = 16, num_heads = 48, key_dim = 128, val_dim = 128, projection_row_stride = 96, inner_row_stride = 6144, replay_position = 15, replay_enabled = 1, with = ["ssm_norm", "gate", "out_buf", "replay_qkv", "replay_alpha", "replay_beta", "replay_position", "replay_enabled"] },
-  { count = 3, total_rows = 15, row_offset = [0, 8, 11], rows = [8, 3, 4], layer_idx = 1, qkv_size = 10240, num_key_heads = 16, num_heads = 48, key_dim = 128, val_dim = 128, projection_row_stride = 48, inner_row_stride = 6144, replay_position = 7, replay_enabled = 1, with = ["ssm_norm", "gate", "out_buf", "replay_qkv", "replay_alpha", "replay_beta", "replay_position", "replay_enabled"] },
-  { count = 2, total_rows = 2, row_offset = [0, 1], rows = 1, layer_idx = 0, qkv_size = 1024, num_key_heads = 2, num_heads = 4, key_dim = 128, val_dim = 128, projection_row_stride = 4, inner_row_stride = 512 },
+  { count = 4, total_rows = 4, row_offset = [0, 1, 2, 3], rows = 1, layer_idx = 2, qkv_size = 10240, num_key_heads = 16, num_heads = 48, key_dim = 128, val_dim = 128, projection_row_stride = 96, inner_row_stride = 6144, replay_position = 15, replay_enabled = 1, replay_capacity = [16, 16, 64, 32], with = ["ssm_norm", "gate", "out_buf", "replay_qkv", "replay_alpha", "replay_beta", "replay_position", "replay_enabled"] },
+  { count = 3, total_rows = 15, row_offset = [0, 8, 11], rows = [8, 3, 4], layer_idx = 1, qkv_size = 10240, num_key_heads = 16, num_heads = 48, key_dim = 128, val_dim = 128, projection_row_stride = 48, inner_row_stride = 6144, replay_position = 7, replay_enabled = 1, replay_capacity = [16, 64, 16], with = ["ssm_norm", "gate", "out_buf", "replay_qkv", "replay_alpha", "replay_beta", "replay_position", "replay_enabled"] },
+  { count = 2, total_rows = 2, row_offset = [0, 1], rows = 1, layer_idx = 0, qkv_size = 1024, num_key_heads = 2, num_heads = 4, key_dim = 128, val_dim = 128, projection_row_stride = 4, inner_row_stride = 512, replay_capacity = 16 },
 ]
 
 [[launcher]]
@@ -1621,6 +1632,149 @@ probes = [
   { count = 7, vocab_size = 248320, selector_rank = 256, selector_top_k = 16, repeat_penalty = 1.0, frequency_penalty = 0.0, presence_penalty = 0.0, repeat_last_n = 0, penalty_count = 0, history_count = 0 },
   { count = 1, vocab_size = 100, selector_rank = 8, selector_top_k = 4, repeat_penalty = 1.0, frequency_penalty = 0.0, presence_penalty = 0.0, repeat_last_n = 0, penalty_count = 0, history_count = 0 },
   { count = 7, vocab_size = 248320, selector_rank = 256, selector_top_k = 16, repeat_penalty = 0.8, frequency_penalty = -0.2, presence_penalty = 0.5, repeat_last_n = 3, penalty_count = 2, history_count = 3, with = ["penalties", "history"] },
+]
+
+[[launcher]]
+name = "dflash_gather_rows"
+cpp = "kernels::LaunchDFlashGatherRows"
+returns = "void"
+doc = "Copies the `count` rows `ids` names of a row-major `source` of `source_rows` rows into consecutive rows of `destination` (the draft table's output-head rows); `row_bytes` a multiple of four."
+requires = ["row_bytes % 4 == 0", "row_bytes > 0", "row_bytes / 4 < 4294967296"]
+params = [
+  { name = "source", kind = "in", elem = "bytes", len = "source_rows * row_bytes" },
+  { name = "row_bytes", kind = "scalar", type = "usize" },
+  { name = "ids", kind = "indices", signed = true, len = "count", below = "source_rows" },
+  { name = "destination", kind = "out", elem = "bytes", len = "count * row_bytes" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "source_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+probes = [{ row_bytes = 2176, count = 20, source_rows = 300 }, { row_bytes = 4, count = 1, source_rows = 1 }]
+
+[[launcher]]
+name = "dflash_draft_table_logits"
+cpp = "kernels::LaunchDFlashDraftTableLogits"
+returns = "void"
+doc = "`rows` x `table_rows` draft-table scores: `source[row * stride + ids[slot]]` when `source` is given (full-vocabulary rows), otherwise the table's own projection already in `table_logits`; empty slots (-1) become -inf either way."
+requires = ["rows > 0", "table_rows > 0"]
+params = [
+  { name = "source", kind = "in", elem = "f32", optional = true, len = "(rows - 1) * stride + vocab_size" },
+  { name = "stride", kind = "scalar", type = "u32" },
+  { name = "ids", kind = "indices", signed = true, padded = true, len = "table_rows", below = "vocab_size" },
+  { name = "table_logits", kind = "inout", elem = "f32", len = "rows * table_rows" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "table_rows", kind = "scalar", type = "u32" },
+  { name = "vocab_size", kind = "scalar", type = "u32", contract_only = true },
+]
+probes = [
+  { stride = 248320, rows = 8, table_rows = 1024, vocab_size = 248320, with = ["source"] },
+  { stride = 0, rows = 3, table_rows = 100, vocab_size = 1000 },
+]
+
+[[launcher]]
+name = "dflash_selector_vocab"
+cpp = "LaunchDFlashSelectorVocabFlat"
+returns = "void"
+doc = "dflash_selector (`temperature` 0) or dflash_selector_sampled over the draft vocabulary: the logits rows hold the head's first `prefix` IDs, `table_logits` the scores of the request's table (`table_ids`, -1 empty); proposals and candidates are full vocabulary IDs. Candidates are optional (both or neither). Empty slots must score -inf, as dflash_draft_table_logits writes them: a finite score would make -1 a candidate and the selector read its codebook row out of bounds (a read, no write leaves the buffers)."
+requires = [
+  "count > 0",
+  "selector_rank > 0",
+  "selector_top_k > 0",
+  "selector_top_k <= 16",
+  "prefix > 0",
+  "table_rows > 0",
+  "prefix + table_rows <= vocab_size",
+  "selector_top_k <= prefix + table_rows",
+]
+params = [
+  { name = "logits", kind = "in", elem = "f32", len = "count * prefix" },
+  { name = "projected_hidden", kind = "in", elem = "f32", len = "count * selector_rank" },
+  { name = "predecessor_codebook", kind = "in", elem = "bf16", len = "vocab_size * selector_rank" },
+  { name = "successor_codebook", kind = "in", elem = "bf16", len = "vocab_size * selector_rank" },
+  { name = "anchor", kind = "indices", len = "1", below = "vocab_size" },
+  { name = "tokens", kind = "out", elem = "u32", len = "count + 1" },
+  { name = "confidences", kind = "out", elem = "f32", len = "count" },
+  # [row][ceil(vocab / 2048)][16]
+  { name = "partial_scores", kind = "out", elem = "f32", len = "count * ((vocab_size + 2047) / 2048) * 16" },
+  { name = "partial_ids", kind = "out", elem = "u32", len = "count * ((vocab_size + 2047) / 2048) * 16" },
+  { name = "uniforms", kind = "in", elem = "f32", len = "count" },
+  { name = "candidate_ids", kind = "out", elem = "u32", optional = true, len = "count * selector_top_k" },
+  { name = "candidate_probabilities", kind = "out", elem = "f32", optional = true, len = "count * selector_top_k" },
+  { name = "table_logits", kind = "in", elem = "f32", len = "count * table_rows" },
+  { name = "table_ids", kind = "indices", signed = true, padded = true, len = "table_rows", below = "vocab_size" },
+  { name = "table_rows", kind = "scalar", type = "u32" },
+  { name = "prefix", kind = "scalar", type = "u32" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "temperature", kind = "scalar", type = "f32" },
+  { name = "vocab_size", kind = "scalar", type = "u32" },
+  { name = "selector_rank", kind = "scalar", type = "u32" },
+  { name = "selector_top_k", kind = "scalar", type = "u32" },
+  { name = "repeat_penalty", kind = "scalar", type = "f32" },
+  { name = "frequency_penalty", kind = "scalar", type = "f32" },
+  { name = "presence_penalty", kind = "scalar", type = "f32" },
+  { name = "repeat_last_n", kind = "scalar", type = "u32" },
+  { name = "penalties", kind = "in", elem = "u32", len = "penalty_count * 3", optional = true },
+  { name = "penalty_count", kind = "scalar", type = "u32" },
+  { name = "history", kind = "in", elem = "u32", len = "history_count", optional = true },
+  { name = "history_count", kind = "scalar", type = "u32" },
+]
+probes = [
+  { table_rows = 1024, prefix = 32768, count = 7, temperature = 0.0, vocab_size = 248320, selector_rank = 256, selector_top_k = 16, repeat_penalty = 1.0, frequency_penalty = 0.0, presence_penalty = 0.0, repeat_last_n = 0, penalty_count = 0, history_count = 0, table_ids = 7 },
+  { table_rows = 10, prefix = 50, count = 3, temperature = 0.8, vocab_size = 100, selector_rank = 8, selector_top_k = 4, repeat_penalty = 1.1, frequency_penalty = 0.1, presence_penalty = 0.0, repeat_last_n = 4, penalty_count = 2, history_count = 4, table_ids = 7, with = ["candidate_ids", "candidate_probabilities", "penalties", "history"] },
+]
+
+[[launcher]]
+name = "dflash_selector_vocab_strided"
+cpp = "LaunchDFlashSelectorVocabStridedFlat"
+returns = "void"
+doc = "dflash_selector_vocab over logits rows `logits_stride` apart, of which each row's first `prefix` columns are read: full-vocabulary rows (stride `vocab_size`) of a batch whose other requests draft over the full head, or prefix rows (stride `prefix`). Empty table slots must score -inf (see dflash_selector_vocab)."
+requires = [
+  "count > 0",
+  "selector_rank > 0",
+  "selector_top_k > 0",
+  "selector_top_k <= 16",
+  "prefix > 0",
+  "table_rows > 0",
+  "prefix + table_rows <= vocab_size",
+  "selector_top_k <= prefix + table_rows",
+  "logits_stride >= prefix",
+]
+params = [
+  { name = "logits", kind = "in", elem = "f32", len = "(count - 1) * logits_stride + prefix" },
+  { name = "logits_stride", kind = "scalar", type = "u32" },
+  { name = "projected_hidden", kind = "in", elem = "f32", len = "count * selector_rank" },
+  { name = "predecessor_codebook", kind = "in", elem = "bf16", len = "vocab_size * selector_rank" },
+  { name = "successor_codebook", kind = "in", elem = "bf16", len = "vocab_size * selector_rank" },
+  { name = "anchor", kind = "indices", len = "1", below = "vocab_size" },
+  { name = "tokens", kind = "out", elem = "u32", len = "count + 1" },
+  { name = "confidences", kind = "out", elem = "f32", len = "count" },
+  # [row][ceil(vocab / 2048)][16]
+  { name = "partial_scores", kind = "out", elem = "f32", len = "count * ((vocab_size + 2047) / 2048) * 16" },
+  { name = "partial_ids", kind = "out", elem = "u32", len = "count * ((vocab_size + 2047) / 2048) * 16" },
+  { name = "uniforms", kind = "in", elem = "f32", len = "count" },
+  { name = "candidate_ids", kind = "out", elem = "u32", optional = true, len = "count * selector_top_k" },
+  { name = "candidate_probabilities", kind = "out", elem = "f32", optional = true, len = "count * selector_top_k" },
+  { name = "table_logits", kind = "in", elem = "f32", len = "count * table_rows" },
+  { name = "table_ids", kind = "indices", signed = true, padded = true, len = "table_rows", below = "vocab_size" },
+  { name = "table_rows", kind = "scalar", type = "u32" },
+  { name = "prefix", kind = "scalar", type = "u32" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "temperature", kind = "scalar", type = "f32" },
+  { name = "vocab_size", kind = "scalar", type = "u32" },
+  { name = "selector_rank", kind = "scalar", type = "u32" },
+  { name = "selector_top_k", kind = "scalar", type = "u32" },
+  { name = "repeat_penalty", kind = "scalar", type = "f32" },
+  { name = "frequency_penalty", kind = "scalar", type = "f32" },
+  { name = "presence_penalty", kind = "scalar", type = "f32" },
+  { name = "repeat_last_n", kind = "scalar", type = "u32" },
+  { name = "penalties", kind = "in", elem = "u32", len = "penalty_count * 3", optional = true },
+  { name = "penalty_count", kind = "scalar", type = "u32" },
+  { name = "history", kind = "in", elem = "u32", len = "history_count", optional = true },
+  { name = "history_count", kind = "scalar", type = "u32" },
+]
+probes = [
+  { logits_stride = 248320, table_rows = 1024, prefix = 98304, count = 7, temperature = 0.0, vocab_size = 248320, selector_rank = 256, selector_top_k = 16, repeat_penalty = 1.0, frequency_penalty = 0.0, presence_penalty = 0.0, repeat_last_n = 0, penalty_count = 0, history_count = 0, table_ids = 7 },
+  { logits_stride = 98304, table_rows = 1024, prefix = 98304, count = 7, temperature = 0.8, vocab_size = 248320, selector_rank = 256, selector_top_k = 16, repeat_penalty = 1.0, frequency_penalty = 0.0, presence_penalty = 0.0, repeat_last_n = 0, penalty_count = 0, history_count = 0, table_ids = 7, with = ["candidate_ids", "candidate_probabilities"] },
+  { logits_stride = 100, table_rows = 10, prefix = 50, count = 3, temperature = 0.8, vocab_size = 100, selector_rank = 8, selector_top_k = 4, repeat_penalty = 1.1, frequency_penalty = 0.1, presence_penalty = 0.0, repeat_last_n = 4, penalty_count = 2, history_count = 4, table_ids = 7, with = ["candidate_ids", "candidate_probabilities", "penalties", "history"] },
 ]
 
 [[launcher]]

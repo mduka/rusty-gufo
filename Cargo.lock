@@ -608,12 +608,14 @@ dependencies = [
 name = "gufo-qwen35"
 version = "0.1.0"
 dependencies = [
+ "gufo-cache",
  "gufo-core",
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
  "gufo-qwen",
  "gufo-qwen-kernels",
+ "gufo-serve",
  "png",
  "serde_json",
  "sha2",
@@ -623,6 +625,7 @@ dependencies = [
 name = "gufo-qwen35moe"
 version = "0.1.0"
 dependencies = [
+ "gufo-cache",
  "gufo-core",
  "gufo-formats",
  "gufo-hip",

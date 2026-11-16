@@ -14,14 +14,20 @@
 //! injection input, so their numeric penalties are packed into it and
 //! uploaded once before the pass, where each C++ executor copies its own
 //! asynchronously before its selector.
+//!
+//! Each session keeps its draft table ([`draft_vocab`](gufo_qwen::draft_vocab)):
+//! head rows, their IDs (-1 empty) on the device and a host mirror of the
+//! IDs. A block drafted through it scores the head's leading rows in place
+//! and the table's rows; empty slots score -inf.
 
 use std::ops::Range;
 
 use gufo_core::sampling::SamplerState;
 use gufo_hip::{
-    DeviceBuffer, DeviceIndices, DeviceSlice, DeviceSliceMut, DeviceTensor, Launch, LaunchError,
-    Stream,
+    DeviceBuffer, DeviceIndices, DeviceSlice, DeviceSliceMut, DeviceTensor, IndexSpec, Launch,
+    LaunchError, QuantSlice, Stream,
 };
+use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 use gufo_qwen_kernels as k;
 
 use crate::arena::alloc;
@@ -36,6 +42,8 @@ const BATCH_ROWS: usize = 64;
 const INJECTION_CAPACITY: u32 = 256;
 /// Selector partials per 2048-token vocabulary slice.
 const SELECTOR_SLICE: usize = 2048;
+/// Table rows per session (`kDraftRows`).
+const TABLE_ROWS: usize = DRAFT_VOCAB_EXTRA_ROWS as usize;
 
 fn launch(error: LaunchError) -> String {
     format!("DFlash2 forward pass: {error}")
@@ -64,6 +72,26 @@ fn block_gemm(
         }
         Matrix::Bf16(b) => k::exact_bf16_gemm_f32(s, b.view(), x, y, rows, m, kk),
     }
+}
+
+/// The draft table's projection of `rows` block rows: a single block takes
+/// `RunBlockGemm`'s quantized route, a batched pass `ProjectBlock`'s.
+fn table_gemm(
+    s: &Stream,
+    w: QuantSlice<'_>,
+    x: DeviceSlice<'_, f32>,
+    mut y: DeviceSliceMut<'_, f32>,
+    rows: usize,
+    single: bool,
+    kk: usize,
+) -> Result<(), LaunchError> {
+    if single
+        && rows <= MAX_SHARED_BATCH
+        && k::verify_gemm_27b(s, w, x, y.reborrow(), rows, TABLE_ROWS, kk)? == Launch::Launched
+    {
+        return Ok(());
+    }
+    k::batched_quant_gemm_f32(s, w, x, y, rows, TABLE_ROWS, kk)
 }
 
 /// BF16 injection projections share weight reads over 16 rows, tails over 8
@@ -125,9 +153,17 @@ pub struct DraftPenalties {
     words: Vec<u32>,
     penalty_count: u32,
     history_count: u32,
+    /// The request's sampler has no seed (`seed < 0`): its proposals need
+    /// not be reproducible across schedules, so a copy may verify wide.
+    unseeded: bool,
 }
 
 impl DraftPenalties {
+    /// Whether the request's sampler is unseeded.
+    pub fn unseeded(&self) -> bool {
+        self.unseeded
+    }
+
     /// The controls of `sampler`. The selector already restricts q to a
     /// small lattice; filtering it a second time (top-k, top-p, min-p) lost
     /// useful coverage on short sampled completions, so only the penalties
@@ -157,6 +193,7 @@ impl DraftPenalties {
             words,
             penalty_count: penalties.len() as u32,
             history_count: history.len() as u32,
+            unseeded: config.seed < 0,
         }
     }
 }
@@ -236,6 +273,9 @@ pub struct DraftScratch {
     ffn_up: DeviceBuffer<f32>,
     ffn_down: DeviceBuffer<f32>,
     logits: DeviceBuffer<f32>,
+    /// One block of table scores per proposal row (`draft_logits`); empty
+    /// when the model drafts over the full head.
+    draft_logits: DeviceBuffer<f32>,
     selector_hidden: DeviceBuffer<f32>,
     confidences: DeviceBuffer<f32>,
     /// `[anchor, mask...]` per session for the embedding lookup.
@@ -247,7 +287,7 @@ pub struct DraftScratch {
     candidate_probabilities: DeviceBuffer<f32>,
 }
 
-/// One sequence's injected K/V history.
+/// One sequence's injected K/V history and its draft table.
 pub struct DraftSession {
     stream_id: u64,
     max_context: u32,
@@ -255,6 +295,20 @@ pub struct DraftSession {
     history_capacity: u32,
     injected_k: Vec<DeviceBuffer<f32>>,
     injected_v: Vec<DeviceBuffer<f32>>,
+    table: Option<DraftTable>,
+}
+
+/// A session's draft table (`d_draft_rows_`, `d_draft_ids_`): head rows and
+/// their IDs, -1 for an empty slot.
+struct DraftTable {
+    /// `[TABLE_ROWS][row_bytes]` in the head's format; stale rows stay.
+    rows: DeviceBuffer<u8>,
+    /// The slots' IDs as the scoring kernels read them, padding empty.
+    ids: DeviceIndices,
+    /// The appended IDs for the gather kernel.
+    gather: DeviceIndices,
+    /// Host mirror of `ids`.
+    host: Vec<u32>,
 }
 
 /// The occupied ring slots of every layer (`QwenDFlashGpuSnapshot`),
@@ -335,6 +389,14 @@ impl DraftScratch {
             ffn_up: alloc(s, rows * ffn_width)?,
             ffn_down: alloc(s, rows * hidden)?,
             logits: alloc(s, rows * vocab)?,
+            draft_logits: alloc(
+                s,
+                if model.draft_prefix_rows == 0 {
+                    0
+                } else {
+                    rows * TABLE_ROWS
+                },
+            )?,
             selector_hidden: alloc(s, rows * c.selector_rank as usize)?,
             confidences: alloc(s, rows)?,
             block_tokens: s
@@ -362,14 +424,114 @@ impl DraftSession {
             injected_k.push(alloc(s, history)?);
             injected_v.push(alloc(s, history)?);
         }
-        Ok(Self {
+        let table = if model.draft_prefix_rows == 0 {
+            None
+        } else {
+            let error = |e| format!("DFlash2 draft table: {e}");
+            let spec = IndexSpec::below(c.vocab_size).signed();
+            Some(DraftTable {
+                rows: alloc(s, TABLE_ROWS * model.draft_row_bytes)?,
+                ids: s
+                    .zeroed_indices_with(alloc(s, TABLE_ROWS)?, spec.padded())
+                    .map_err(error)?,
+                gather: s
+                    .zeroed_indices_with(alloc(s, TABLE_ROWS)?, spec)
+                    .map_err(error)?,
+                host: vec![u32::MAX; TABLE_ROWS],
+            })
+        };
+        let mut session = Self {
             stream_id: s.id(),
             max_context,
             injected: 0,
             history_capacity,
             injected_k,
             injected_v,
-        })
+            table,
+        };
+        if session.table.is_some() {
+            // The table starts with the special tokens; every other slot is
+            // empty.
+            session.clear_draft_rows(s, 0)?;
+            session.append_draft_rows(s, model, 0, &model.draft_specials)?;
+            s.synchronize()
+                .map_err(|e| format!("DFlash2 draft table: {e}"))?;
+        }
+        Ok(session)
+    }
+
+    /// Device bytes of a session's draft table: head rows, IDs and one
+    /// block of scores (`DraftTableBytes`); zero when the model drafts over
+    /// the full head.
+    pub fn table_bytes(model: &DFlashModel) -> usize {
+        if model.draft_prefix_rows == 0 {
+            return 0;
+        }
+        TABLE_ROWS * (model.draft_row_bytes + 4 + model.config.block_size as usize * 4)
+    }
+
+    /// Whether the session has a draft table to draft through.
+    pub fn has_draft_table(&self) -> bool {
+        self.table.is_some()
+    }
+
+    /// Empties the draft table from slot `first` on: the slots score -inf
+    /// (`ClearDraftRows`). Stale rows stay.
+    pub fn clear_draft_rows(&mut self, s: &Stream, first: u32) -> Result<(), String> {
+        let table = self
+            .table
+            .as_mut()
+            .filter(|_| first as usize <= TABLE_ROWS && self.stream_id == s.id())
+            .ok_or("invalid DFlash draft table clear")?;
+        if first as usize == TABLE_ROWS {
+            return Ok(());
+        }
+        table.host[first as usize..].fill(u32::MAX);
+        s.upload_indices(&table.host, &mut table.ids)
+            .map_err(|e| format!("DFlash2 draft table: {e}"))
+    }
+
+    /// Copies the head rows of `ids` into the draft table from slot `first`
+    /// on (`AppendDraftRows`).
+    pub fn append_draft_rows(
+        &mut self,
+        s: &Stream,
+        model: &DFlashModel,
+        first: u32,
+        ids: &[i32],
+    ) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let vocab = model.config.vocab_size;
+        let first = first as usize;
+        let table = self
+            .table
+            .as_mut()
+            .filter(|_| {
+                self.stream_id == s.id()
+                    && first <= TABLE_ROWS
+                    && ids.len() <= TABLE_ROWS - first
+                    && ids.iter().all(|&id| id >= 0 && (id as u32) < vocab)
+            })
+            .ok_or("invalid DFlash draft table append")?;
+        let error = |e| format!("DFlash2 draft table: {e}");
+        let host: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
+        s.upload_indices(&host, &mut table.gather).map_err(error)?;
+        table.host[first..first + ids.len()].copy_from_slice(&host);
+        s.upload_indices(&table.host, &mut table.ids)
+            .map_err(error)?;
+        let row = model.draft_row_bytes;
+        k::dflash_gather_rows(
+            s,
+            model.output.view().bytes(),
+            row,
+            table.gather.slice(0..ids.len()),
+            table.rows.slice_mut(first * row..(first + ids.len()) * row),
+            ids.len() as u32,
+            vocab as usize,
+        )
+        .map_err(launch)
     }
 
     pub fn injected(&self) -> u32 {
@@ -384,9 +546,43 @@ impl DraftSession {
         self.max_context
     }
 
-    /// Forgets the injected context; new rows overwrite the ring.
+    /// Forgets the injected context; new rows overwrite the ring. The draft
+    /// table stays (the backend restarts it from the next history).
     pub fn reset(&mut self) {
         self.injected = 0;
+    }
+
+    /// Layer `layer`'s whole K (or V) ring, `[slot][kv width]` FP32
+    /// (`d_injected_k_`), for the component cache.
+    pub(crate) fn ring(&self, value: bool, layer: usize) -> Option<DeviceSlice<'_, f32>> {
+        let rings = if value {
+            &self.injected_v
+        } else {
+            &self.injected_k
+        };
+        rings.get(layer).map(DeviceBuffer::as_slice)
+    }
+
+    pub(crate) fn ring_mut(
+        &mut self,
+        value: bool,
+        layer: usize,
+    ) -> Option<DeviceSliceMut<'_, f32>> {
+        let rings = if value {
+            &mut self.injected_v
+        } else {
+            &mut self.injected_k
+        };
+        rings.get_mut(layer).map(DeviceBuffer::as_mut_slice)
+    }
+
+    /// Sets the injected context after the rings were loaded directly.
+    pub(crate) fn set_injected(&mut self, injected: u32) -> Result<(), String> {
+        if injected > self.max_context {
+            return Err("DFlash2 injected context exceeds the session".into());
+        }
+        self.injected = injected;
+        Ok(())
     }
 
     fn check(&self, s: &Stream, x: &DraftScratch) -> Result<(), String> {
@@ -801,6 +997,8 @@ pub struct BlockRequest<'a> {
     pub selection: Selection<'a>,
     /// The request's numeric penalties, which guide q.
     pub penalties: Option<&'a DraftPenalties>,
+    /// Score the session's draft vocabulary instead of the full head.
+    pub draft_subset: bool,
 }
 
 /// Proposal rows `(offset, count)` of a block of `rows` session rows.
@@ -808,10 +1006,13 @@ struct Block {
     /// First row of the session (its anchor) in the pass.
     offset: usize,
     count: usize,
+    /// Drafted through the session's draft vocabulary.
+    subset: bool,
 }
 
 /// Up to `count` proposals after `anchor` at `position`, which must be the
 /// injected length (`ForwardBlock`); `penalties` evolve across the chain.
+/// With `draft_subset` the block scores the session's draft vocabulary.
 #[allow(clippy::too_many_arguments)]
 pub fn forward_block(
     s: &Stream,
@@ -823,6 +1024,7 @@ pub fn forward_block(
     count: u32,
     selection: Selection<'_>,
     penalties: Option<&DraftPenalties>,
+    draft_subset: bool,
 ) -> Result<Proposal, String> {
     st.check(s, x)?;
     let c = &model.config;
@@ -831,6 +1033,7 @@ pub fn forward_block(
         || c.mask_token_id >= c.vocab_size
         || position != st.injected
         || position >= st.max_context
+        || (draft_subset && st.table.is_none())
     {
         return Err("DFlash block token or committed position is invalid".into());
     }
@@ -841,6 +1044,7 @@ pub fn forward_block(
     let blocks = [Block {
         offset: 0,
         count: count as usize,
+        subset: draft_subset,
     }];
     let mut tokens = vec![c.mask_token_id; count as usize + 1];
     tokens[0] = anchor;
@@ -883,6 +1087,7 @@ pub fn forward_block_batch(
             || request.position >= request.session.max_context
             || !temperature.is_finite()
             || temperature < 0.0
+            || (request.draft_subset && request.session.table.is_none())
         {
             return Err("DFlash2 block batch has an invalid request".into());
         }
@@ -911,6 +1116,7 @@ pub fn forward_block_batch(
                     request.count,
                     request.selection,
                     request.penalties,
+                    request.draft_subset,
                 )
             })
             .collect();
@@ -921,6 +1127,7 @@ pub fn forward_block_batch(
         blocks.push(Block {
             offset: tokens.len(),
             count: count as usize,
+            subset: request.draft_subset,
         });
         tokens.push(request.anchor);
         tokens.extend(std::iter::repeat_n(c.mask_token_id, count as usize));
@@ -1257,24 +1464,90 @@ fn run_blocks(
             rank,
             hidden,
         )?;
-        k::batched_quant_gemm_f32(
-            s,
-            model.output.view(),
-            input,
-            x.logits.slice_mut(0..proposals * vocab as usize),
-            proposals,
-            vocab as usize,
-            hidden,
-        )?;
-        // The finished FFN rows hold the selector's top-k partials.
-        let per_row = (vocab as usize).div_ceil(SELECTOR_SLICE) * 16;
-        let top_k = c.selector_top_k as usize;
         let mut firsts = Vec::with_capacity(blocks.len());
         let mut compact = 0;
         for block in blocks {
             firsts.push(compact);
             compact += block.count;
         }
+        // Each block keeps the head it chose. When every block drafts
+        // through its draft vocabulary, one projection reads the shared
+        // prefix and each block's table follows. A mixed pass reads the full
+        // head anyway, so every row goes through it once and each
+        // draft-vocabulary block reads its table scores from its own full
+        // rows.
+        let prefix = model.draft_prefix_rows as usize;
+        let all_subset = blocks.iter().all(|b| b.subset);
+        let stride = if all_subset { prefix } else { vocab as usize };
+        let head = if all_subset {
+            QuantSlice::new(
+                model
+                    .output
+                    .view()
+                    .bytes()
+                    .range(0..prefix * model.draft_row_bytes),
+                model.output.format(),
+            )
+        } else {
+            model.output.view()
+        };
+        k::batched_quant_gemm_f32(
+            s,
+            head,
+            input,
+            x.logits.slice_mut(0..proposals * stride),
+            proposals,
+            stride,
+            hidden,
+        )?;
+        for ((block, st), &first) in blocks.iter().zip(sessions).zip(&firsts) {
+            if !block.subset {
+                continue;
+            }
+            let table = st.table.as_ref().ok_or(LaunchError::InvalidArgument {
+                param: "draft_subset",
+                reason: "the session has no draft table",
+            })?;
+            let n = block.count;
+            if all_subset {
+                table_gemm(
+                    s,
+                    QuantSlice::new(table.rows.as_slice(), model.output.format()),
+                    x.block_hidden.slice(first * hidden..(first + n) * hidden),
+                    x.draft_logits
+                        .slice_mut(first * TABLE_ROWS..(first + n) * TABLE_ROWS),
+                    n,
+                    blocks.len() == 1,
+                    hidden,
+                )?;
+                k::dflash_draft_table_logits(
+                    s,
+                    None,
+                    0,
+                    table.ids.view(),
+                    x.draft_logits
+                        .slice_mut(first * TABLE_ROWS..(first + n) * TABLE_ROWS),
+                    n as u32,
+                    TABLE_ROWS as u32,
+                    vocab,
+                )?;
+            } else {
+                k::dflash_draft_table_logits(
+                    s,
+                    Some(x.logits.slice(first * stride..(first + n) * stride)),
+                    stride as u32,
+                    table.ids.view(),
+                    x.draft_logits
+                        .slice_mut(first * TABLE_ROWS..(first + n) * TABLE_ROWS),
+                    n as u32,
+                    TABLE_ROWS as u32,
+                    vocab,
+                )?;
+            }
+        }
+        // The finished FFN rows hold the selector's top-k partials.
+        let per_row = (vocab as usize).div_ceil(SELECTOR_SLICE) * 16;
+        let top_k = c.selector_top_k as usize;
         // Packed controls stay valid until a late upload overwrites them.
         let order = (0..blocks.len())
             .filter(|index| !late.contains(index))
@@ -1301,14 +1574,74 @@ fn run_blocks(
                     reason: "FFN rows are not whole u32 values",
                 },
             )?;
+            // A draft-vocabulary block reads the first `prefix` columns of
+            // its rows.
+            let width = if block.subset { prefix } else { stride };
             let logits = x
                 .logits
-                .slice(first * vocab as usize..(first + n) * vocab as usize);
+                .slice(first * stride..(first + n - 1) * stride + width);
             let selector = x.selector_hidden.slice(first * rank..(first + n) * rank);
             let anchor = x.block_tokens.slice(block.offset..block.offset + 1);
             let tokens = x
                 .selector_tokens
                 .slice_mut(block.offset..block.offset + n + 1);
+            if block.subset {
+                let table = sessions[index]
+                    .table
+                    .as_ref()
+                    .ok_or(LaunchError::InvalidArgument {
+                        param: "draft_subset",
+                        reason: "the session has no draft table",
+                    })?;
+                let (temperature, candidates) = match *selection {
+                    Selection::Greedy => (0.0, None),
+                    Selection::Sampled { temperature, .. } => (
+                        temperature,
+                        Some((
+                            x.candidate_ids
+                                .slice_mut(first * top_k..(first + n) * top_k),
+                            x.candidate_probabilities
+                                .slice_mut(first * top_k..(first + n) * top_k),
+                        )),
+                    ),
+                };
+                let (candidate_ids, candidate_probabilities) = candidates.unzip();
+                k::dflash_selector_vocab_strided(
+                    s,
+                    logits,
+                    stride as u32,
+                    selector,
+                    model.selector_predecessor.view(),
+                    model.selector_successor.view(),
+                    anchor,
+                    tokens,
+                    x.confidences.slice_mut(first..first + n),
+                    x.ffn_gate.slice_mut(partials),
+                    partial_ids,
+                    x.uniforms.slice(first..first + n),
+                    candidate_ids,
+                    candidate_probabilities,
+                    x.draft_logits
+                        .slice(first * TABLE_ROWS..(first + n) * TABLE_ROWS),
+                    table.ids.view(),
+                    TABLE_ROWS as u32,
+                    prefix as u32,
+                    n as u32,
+                    temperature,
+                    vocab,
+                    c.selector_rank,
+                    c.selector_top_k,
+                    control.repeat_penalty,
+                    control.frequency_penalty,
+                    control.presence_penalty,
+                    control.repeat_last_n,
+                    penalty_words,
+                    control.penalty_count,
+                    history_words,
+                    control.history_count,
+                )?;
+                continue;
+            }
             match *selection {
                 Selection::Greedy => k::dflash_selector(
                     s,
@@ -1490,13 +1823,15 @@ impl DFlashExecutor {
         )
     }
 
-    /// Up to `count` greedy proposals after `anchor` at `position`.
+    /// Up to `count` greedy proposals after `anchor` at `position`, through
+    /// the draft vocabulary with `draft_subset`.
     pub fn forward_block(
         &mut self,
         model: &DFlashModel,
         anchor: u32,
         position: u32,
         count: u32,
+        draft_subset: bool,
     ) -> Result<Vec<u32>, String> {
         forward_block(
             &self.stream,
@@ -1508,8 +1843,30 @@ impl DFlashExecutor {
             count,
             Selection::Greedy,
             None,
+            draft_subset,
         )
         .map(|p| p.tokens)
+    }
+
+    /// The executor's stream and session.
+    pub(crate) fn session_mut(&mut self) -> (&Stream, &mut DraftSession) {
+        (&self.stream, &mut self.session)
+    }
+
+    /// [`DraftSession::clear_draft_rows`] of the executor's session.
+    pub fn clear_draft_rows(&mut self, first: u32) -> Result<(), String> {
+        self.session.clear_draft_rows(&self.stream, first)
+    }
+
+    /// [`DraftSession::append_draft_rows`] of the executor's session.
+    pub fn append_draft_rows(
+        &mut self,
+        model: &DFlashModel,
+        first: u32,
+        ids: &[i32],
+    ) -> Result<(), String> {
+        self.session
+            .append_draft_rows(&self.stream, model, first, ids)
     }
 
     pub fn save_snapshot(&self, model: &DFlashModel) -> Result<DFlashSnapshot, String> {

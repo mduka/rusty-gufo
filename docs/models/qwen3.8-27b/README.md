@@ -1,7 +1,7 @@
 # Qwen3.8 27B
 
 Dense text/image model on gfx1151. Production target GGUFs are **UD-Q4_K_XL**
-(16.35 GiB weights) and **UD-Q8_K_XL** (29.30 GiB); request state and an optional
+(16.45 GiB weights) and **UD-Q8_K_XL** (29.30 GiB); request state and an optional
 draft/projector need additional memory. BF16 targets are reference-only.
 
 Speed: [performance](../../PERFORMANCE.md#qwen38-27b) · Quality:
@@ -12,7 +12,7 @@ which applies because the outputs are Gufo's ([verification](#verification)).
 
 ```sh
 hf download unsloth/Qwen3.8-27B-GGUF \
-  --revision 4ca720788d1e01f1bff70c033e0d0028fd02e502 \
+  --revision ce331efc48d5722b4b8041f72793e530eae18d9b \
   Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf \
   --local-dir models/qwen3.8-27b
 hf download z-lab/Qwen3.8-27B-DFlash2-GGUF \
@@ -31,7 +31,27 @@ have matching precision. Use the Q4_K_M DFlash2 draft with either target.
 | Mode | Selection | Behavior |
 | --- | --- | --- |
 | AR | No speculative option | Target-only generation. |
-| DFlash2 | `--speculative dflash2 --dflash-model PATH` | Adaptive default; `--draft-tokens` caps proposals, `--draft-policy fixed` is a comparison mode. |
+| DFlash2 | `--speculative dflash2 --dflash-model PATH` | Adaptive blocks of up to 7 proposals. |
+
+The DFlash2 block head scores the target head's first 98,304 rows plus a
+per-request table of 1,024 rows (the special tokens, then the request's own
+rarer tokens) while the request's recent tokens stay in that vocabulary;
+verification still covers the full vocabulary, so greedy output is unchanged.
+
+In `serve`, a request decoding alone can verify a prompt-lookup copy wider
+than the DFlash2 block: greedy requests, and sampled ones without a seed.
+Copy-only steps start at the ordinary eight rows; two whole copies in a row at
+the current width double it, up to 64 rows, and any rejected copy returns it
+to eight. The wide pass shares every projection across its rows and runs
+attention in eight-row segments, so each row's logits and DFlash2 target
+features equal those of consecutive ordinary verifications. Rollback replays
+the captured recurrent inputs of every kept row, so the session's SSM replay
+ring grows from 16 to 64 rows (about 91 MiB) on first use; the resource claim
+includes it, and the load narrows the widest pass when the configured
+sessions would not fit. When more than eight rows are kept, the draft injects
+all but the last at once, so snapshots and batched steps still hold at most
+eight pending rows. Seeded sampled requests and batched steps keep the
+ordinary width.
 
 Greedy speculation must match AR. Sampled modes preserve the target policy,
 but AR and speculation need not share the same-seed sequence. See the

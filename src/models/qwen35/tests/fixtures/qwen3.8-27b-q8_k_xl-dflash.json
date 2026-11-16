@@ -1,5 +1,5 @@
 {
- "source": "src/models/qwen35/tests/reference/cpp_decode_dump.cpp dflash against the C++ baseline (gufo-org/gufo f783fed), Qwen3.8-27B-UD-Q8_K_XL.gguf with Qwen3.8-27B-DFlash2-Q4_K_M.gguf, max_context 6144, 7 draft tokens, adaptive policy, EOS 999999",
+ "source": "src/models/qwen35/tests/reference/cpp_decode_dump.cpp dflash against C++ Gufo v0.34.0 (gufo-org/gufo 2845939b, ROCm 10.1), Qwen3.8-27B-UD-Q8_K_XL.gguf (unsloth/Qwen3.8-27B-GGUF 4ca72078) with Qwen3.8-27B-DFlash2-Q4_K_M.gguf (z-lab/Qwen3.8-27B-DFlash2-GGUF 2d9571f8), max_context 6144, 7 draft tokens, adaptive policy, EOS 999999",
  "max_context": 6144,
  "tokens": 64,
  "steps_format": "drafted accepted emitted...",

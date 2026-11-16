@@ -16,8 +16,9 @@ models = []
 
 [dependencies]
 gufo-core.workspace = true
+gufo-cache.workspace = true
 gufo-formats.workspace = true
-gufo-hip.workspace = true
+gufo-hip = { workspace = true, features = ["cache"] }
 gufo-qwen = { path = "../qwen" }
 gufo-qwen35moe-kernels.workspace = true
 sha2.workspace = true

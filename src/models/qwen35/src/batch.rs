@@ -8,7 +8,7 @@
 use gufo_hip::{DeviceBuffer, GgmlType, LaunchError, Stream};
 use gufo_qwen_kernels as k;
 
-use crate::arena::{Forward, MAX_VERIFY_ROWS, Scratch, SessionBuffers};
+use crate::arena::{Forward, MAX_VERIFY_ROWS, Scratch, SessionBuffers, replay_capacity};
 use crate::config::NORM_EPS;
 use crate::decode::split_k_attention;
 use crate::verify::{ffn_activation, project};
@@ -268,10 +268,14 @@ fn run(
                         Vec::with_capacity(n),
                         Vec::with_capacity(n),
                     );
-                    let (mut replay_position, mut replay_enabled) =
-                        (Vec::with_capacity(n), Vec::with_capacity(n));
+                    let (mut replay_position, mut replay_enabled, mut capacity) = (
+                        Vec::with_capacity(n),
+                        Vec::with_capacity(n),
+                        Vec::with_capacity(n),
+                    );
                     for (index, row) in rows.iter_mut().enumerate() {
                         let b = &mut *row.buffers;
+                        capacity.push(replay_capacity(b.replay.as_ref()));
                         let io = b.recurrent.io();
                         conv.push(io.conv);
                         conv_in.push(io.conv_in);
@@ -316,6 +320,7 @@ fn run(
                         &mut replay_beta,
                         &replay_position,
                         &replay_enabled,
+                        &capacity,
                         &offsets,
                         &vec![1; n],
                         n as u32,
@@ -344,6 +349,7 @@ fn run(
                             )
                         };
                         let b = &mut *row.buffers;
+                        let replay_capacity = replay_capacity(b.replay.as_ref());
                         let (
                             replay_qkv,
                             replay_alpha,
@@ -391,6 +397,7 @@ fn run(
                             replay_beta,
                             replay_position,
                             replay_enabled,
+                            replay_capacity,
                         )?;
                     }
                 }

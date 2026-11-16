@@ -20,6 +20,7 @@ use gufo_hip::{
 };
 use gufo_qwen_kernels as k;
 
+pub use crate::arena::MAX_WIDE_VERIFY_ROWS;
 use crate::arena::{
     Forward, MAX_PROMPT_BATCH, MAX_TARGET_TAPS, MAX_VERIFY_ROWS, REPLAY_CAPACITY, ReplayRing,
     Scratch, SessionBuffers, alloc,
@@ -27,7 +28,7 @@ use crate::arena::{
 use crate::batch::{Row, decode_rows};
 use crate::config::ModelConfig;
 use crate::decode::{decode_step, split_k_attention};
-use crate::prefill::{PrefillError, prefill_chunk};
+use crate::prefill::{ChunkPass, PrefillError, reborrow};
 use crate::verify::{Item, verify_batch};
 use crate::weights::{Mixer, Weights};
 use gufo_qwen::vision::{Encoder, Prompt, RopeLayout, VisionInput};
@@ -107,8 +108,87 @@ fn host_sample(sampler: &mut SamplerState, logits: &[f32]) -> Result<u32, String
     sampler.sample(logits).map_err(|e| e.message().to_string())
 }
 
+/// Slots per recurrent layer of a session's SSM replay ring until a wide
+/// verification grows it (`kSsmReplayCapacity`): an ordinary verification's
+/// rows.
+pub const SSM_REPLAY_CAPACITY: usize = REPLAY_CAPACITY;
+
+/// Bytes of an SSM replay ring of `capacity` slots per recurrent layer
+/// (`QwenGpuArena::SsmReplayLogBytes`). A session that verifies a wide
+/// chain of `rows` grows its ring to `rows.next_power_of_two()` slots, which
+/// the serving runner claims beyond [`SSM_REPLAY_CAPACITY`].
+pub fn ssm_replay_bytes(c: &ModelConfig, capacity: usize) -> usize {
+    c.ssm_layer_count() as usize
+        * capacity
+        * (c.ssm_qkv_size() as usize + 2 * c.ssm_time_step_rank as usize)
+        * 4
+}
+
 /// The error of a cancelled prompt forward.
 const PREFILL_CANCELLED: &str = "Qwen prefill cancelled";
+
+/// Rows of the hidden scratch a prompt pass parks while it waits between
+/// layer groups: the most a decode, batch or verification step of another
+/// session writes there (eight sessions of eight rows, or one session's wide
+/// verification). The other scratch buffers do not carry from one layer to
+/// the next.
+const PARKED_ROWS: usize = MAX_WIDE_VERIFY_ROWS;
+const _: () = assert!(MAX_VERIFY_ROWS * MAX_VERIFY_ROWS <= PARKED_ROWS);
+
+/// The layers a pass split into `groups` layer groups stops before
+/// (`SetPrefillYield`): `k * layers / groups` for `k` in `1..groups`,
+/// ascending and distinct.
+pub fn yield_layers(layers: u32, groups: usize) -> Vec<u32> {
+    let mut stops: Vec<u32> = Vec::new();
+    for k in 1..groups {
+        let layer = (k as u64 * u64::from(layers) / groups as u64) as u32;
+        if layer != 0 && layer < layers && stops.last() != Some(&layer) {
+            stops.push(layer);
+        }
+    }
+    stops
+}
+
+/// A session's prompt pass over a token run (`ForwardPromptBatch`) that may
+/// stop between layer groups while other sessions decode (#1079). It owns
+/// what the stopped pass carries: the chunk in flight and the first rows
+/// of its residual, which the other sessions' steps overwrite in the shared
+/// scratch. Dropping a stopped pass abandons it; its session then needs a
+/// reset, as after any failed prefill.
+pub struct PromptPass {
+    tokens: Vec<u32>,
+    start_pos: u32,
+    compute_logits: bool,
+    /// The layers each chunk stops before, ascending.
+    yield_layers: Vec<u32>,
+    /// The chunk in flight and the index of its first token.
+    chunk: Option<(usize, ChunkPass)>,
+    /// The first token of the next chunk.
+    next: usize,
+    /// While stopped: the parked residual rows of the chunk in flight.
+    parked: Option<DeviceBuffer<f32>>,
+}
+
+impl PromptPass {
+    /// The prompt tokens the pass covers.
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    /// Whether the pass stopped between two layer groups.
+    pub fn stopped(&self) -> bool {
+        self.parked.is_some()
+    }
+}
+
+/// Where a [`PromptPass`] stands after [`Model::run_prompt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptProgress {
+    /// Stopped before a layer of [`yield_layers`], with the stream drained.
+    Stopped,
+    /// Ended: with logits, the greedy token after the last row.
+    Done(Option<u32>),
+}
 
 fn prefill_error(error: PrefillError) -> String {
     match error {
@@ -137,6 +217,9 @@ pub struct Model {
     /// zeroed again.
     prompt_hidden: Option<PinnedBuffer<f32>>,
     prompt_hidden_len: usize,
+    /// Storage for the rows a stopped prompt pass parks
+    /// ([`PromptPass`]), lent to the pass while it waits.
+    park: Option<DeviceBuffer<f32>>,
 }
 
 /// `GpuSamplingWorkspace`: the adjusted and sorted logits, their token IDs,
@@ -185,6 +268,8 @@ pub struct Session {
     /// Attention layers and KV width, for snapshots.
     layers: usize,
     width: usize,
+    /// Recurrent layers, for component views.
+    ssm_layers: usize,
     buffers: SessionBuffers,
     /// The decode step below the split-K context, which reads token and
     /// position from device memory (one graph, like the C++ executor). Its
@@ -201,6 +286,9 @@ pub struct Session {
     /// `[row][tap][hidden]` of the last verification.
     verification_hidden: Vec<f32>,
     replay: ReplayState,
+    /// Slots per layer of the replay ring (`replay_capacity_`): 16 until a
+    /// wide verification grows it; it survives resets, as in C++.
+    replay_capacity: usize,
     /// After `restore_state`: committed rows replay the recorded recurrence.
     replaying: bool,
     /// Rows of the last verification (`last_verification_rows_`).
@@ -495,9 +583,60 @@ impl Session {
         r.has_saved
             && self.buffers.replay.is_some()
             && r.captured > 0
-            && r.captured <= REPLAY_CAPACITY
+            && r.captured <= self.replay_capacity
             && position >= r.saved_context
             && position <= r.last_position
+    }
+
+    /// Slots per recurrent layer of the replay ring (`replay_capacity_`):
+    /// [`SSM_REPLAY_CAPACITY`], or more once a wide verification grew it.
+    pub fn replay_capacity(&self) -> usize {
+        self.replay_capacity
+    }
+
+    /// Device bytes the replay ring holds beyond its ordinary
+    /// [`SSM_REPLAY_CAPACITY`] slots once a wide verification grew it:
+    /// rollback scratch, not snapshot state (`GetMemoryUsage`).
+    pub fn wide_replay_bytes(&self) -> usize {
+        match &self.buffers.replay {
+            Some(ring) if ring.capacity > REPLAY_CAPACITY => {
+                let bytes = (ring.qkv.len() + ring.alpha.len() + ring.beta.len()) * 4;
+                bytes / ring.capacity * (ring.capacity - REPLAY_CAPACITY)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Grows the replay ring to hold `rows` rows of one pass, a power of two
+    /// slots (`EnsureSsmReplayCapacity`); a pass grows it only before it
+    /// captures anything. Returns whether an allocated ring moved, which
+    /// invalidates the captured decode graphs.
+    fn ensure_replay_capacity(
+        &mut self,
+        stream: &Stream,
+        config: &ModelConfig,
+        rows: usize,
+    ) -> Result<bool, String> {
+        if rows <= self.replay_capacity {
+            return Ok(false);
+        }
+        // Positions captured so far belong to a ring of the old size.
+        if self.replay.active && self.replay.captured != 0 {
+            return Err("SSM replay ring grows while rows are captured".into());
+        }
+        self.replay.captured = 0;
+        let mut capacity = self.replay_capacity;
+        while capacity < rows {
+            capacity *= 2;
+        }
+        self.replay_capacity = capacity;
+        match self.buffers.replay.as_mut() {
+            Some(ring) => {
+                ring.grow(stream, config, capacity)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 }
 
@@ -524,6 +663,7 @@ impl Model {
             sampling: None,
             prompt_hidden: None,
             prompt_hidden_len: 0,
+            park: None,
         })
     }
 
@@ -566,6 +706,7 @@ impl Model {
             max_context: self.max_context,
             layers: c.full_attention_layer_count() as usize,
             width: c.kv_size() as usize,
+            ssm_layers: c.ssm_layer_count() as usize,
             buffers: SessionBuffers::new(&self.stream, c, self.max_context)?,
             graphs: GraphCache::new(),
             next_token: None,
@@ -573,6 +714,7 @@ impl Model {
             capture_hidden: false,
             verification_hidden: Vec::new(),
             replay: ReplayState::default(),
+            replay_capacity: REPLAY_CAPACITY,
             replaying: false,
             last_verification_rows: 0,
             last_hidden_offset: 0,
@@ -687,12 +829,39 @@ impl Model {
         start_pos: u32,
         compute_logits: bool,
     ) -> Result<Option<u32>, String> {
+        let mut pass = self.begin_prompt(st, tokens, start_pos, compute_logits, 1)?;
+        match self.run_prompt(st, &mut pass)? {
+            PromptProgress::Done(token) => Ok(token),
+            PromptProgress::Stopped => Err("Qwen prompt pass stopped without a layer group".into()),
+        }
+    }
+
+    /// Starts [`Model::forward_prompt`] as a pass that stops before the
+    /// layers [`yield_layers`] gives for `groups` in each chunk; one group
+    /// runs it through. [`Model::run_prompt`] runs it.
+    pub fn begin_prompt(
+        &mut self,
+        st: &mut Session,
+        tokens: &[u32],
+        start_pos: u32,
+        compute_logits: bool,
+        groups: usize,
+    ) -> Result<PromptPass, String> {
         st.check(self)?;
         if st.buffers.cancelled() {
             return Err(PREFILL_CANCELLED.into());
         }
+        let mut pass = PromptPass {
+            tokens: Vec::new(),
+            start_pos,
+            compute_logits,
+            yield_layers: yield_layers(self.weights.config.num_layers, groups),
+            chunk: None,
+            next: 0,
+            parked: None,
+        };
         if tokens.is_empty() {
-            return Ok(None);
+            return Ok(pass);
         }
         let end = start_pos as usize + tokens.len();
         if end > self.max_context as usize {
@@ -710,65 +879,150 @@ impl Model {
             self.prompt_hidden = None;
             self.prompt_hidden = Some(PinnedBuffer::zeroed(needed).map_err(error)?);
         }
+        pass.tokens = tokens.to_vec();
+        Ok(pass)
+    }
+
+    /// Runs `pass` to its next stop or its end. A stopped pass has drained
+    /// the stream and parked its rows: other sessions of this model may run
+    /// any step until `pass` resumes here; nothing else may touch `st`.
+    pub fn run_prompt(
+        &mut self,
+        st: &mut Session,
+        pass: &mut PromptPass,
+    ) -> Result<PromptProgress, String> {
+        st.check(self)?;
+        if pass.tokens.is_empty() {
+            return Ok(PromptProgress::Done(None));
+        }
+        let hidden = self.weights.config.hidden_size as usize;
+        let features = st.taps.len().max(1) * hidden;
+        let error = |e| format!("Qwen prompt features: {e}");
+        let park_error = |e| format!("Qwen prompt pass rows: {e}");
         let max_batch = self.max_prompt_batch() as usize;
+        // A stopped pass resumes before the layer it stopped at.
+        let mut resumed = false;
+        if let Some(parked) = pass.parked.take() {
+            let rows = pass
+                .chunk
+                .as_ref()
+                .map_or(0, |(_, chunk)| chunk.rows().min(PARKED_ROWS));
+            self.stream
+                .copy(
+                    parked.slice(0..rows * hidden),
+                    self.scratch.hidden.slice_mut(0..rows * hidden),
+                )
+                .map_err(park_error)?;
+            self.park = Some(parked);
+            resumed = true;
+        }
         let mut download = match self.prompt_hidden.as_mut() {
             Some(buffer) if st.capture_hidden => {
                 Some(self.stream.begin_download(buffer).map_err(error)?)
             }
             _ => None,
         };
-        for (index, chunk) in tokens.chunks(max_batch).enumerate() {
-            if st.buffers.cancelled() {
-                return Err(PREFILL_CANCELLED.into());
-            }
-            let offset = (index * max_batch) as u32;
-            let last = offset as usize + chunk.len() == tokens.len();
-            let cancel = st.buffers.cancel.clone();
-            st.buffers
-                .vision
-                .prepare(
-                    start_pos + offset,
-                    chunk.len() as u32,
-                    cancel.as_deref().map(|c| c as &dyn Fn() -> bool),
+        let f = Forward {
+            stream: &self.stream,
+            weights: &self.weights,
+            max_context: self.max_context,
+        };
+        while pass.chunk.is_some() || pass.next < pass.tokens.len() {
+            if pass.chunk.is_none() {
+                if st.buffers.cancelled() {
+                    return Err(PREFILL_CANCELLED.into());
+                }
+                let first = pass.next;
+                let rows = (pass.tokens.len() - first).min(max_batch);
+                let last = first + rows == pass.tokens.len();
+                let cancel = st.buffers.cancel.clone();
+                st.buffers
+                    .vision
+                    .prepare(
+                        pass.start_pos + first as u32,
+                        rows as u32,
+                        cancel.as_deref().map(|c| c as &dyn Fn() -> bool),
+                    )
+                    .map_err(|e| e.message().to_string())?;
+                self.stream
+                    .upload_indices(&pass.tokens[first..first + rows], &mut self.scratch.tokens)
+                    .map_err(|e| format!("Qwen prompt tokens: {e}"))?;
+                let chunk = ChunkPass::begin(
+                    f,
+                    &mut self.scratch,
+                    &mut st.buffers,
+                    rows,
+                    pass.start_pos + first as u32,
+                    pass.compute_logits && last,
                 )
-                .map_err(|e| e.message().to_string())?;
-            self.stream
-                .upload_indices(chunk, &mut self.scratch.tokens)
-                .map_err(|e| format!("Qwen prompt tokens: {e}"))?;
-            let captured = self.prompt_hidden_len;
+                .map_err(prefill_error)?;
+                pass.chunk = Some((first, chunk));
+            }
+            let Some((first, chunk)) = pass.chunk.as_mut() else {
+                break;
+            };
+            let mut capture = download
+                .as_mut()
+                .map(|download| (st.taps.as_slice(), download, *first * features));
+            while !chunk.layers_done(f) {
+                if !std::mem::take(&mut resumed)
+                    && pass.yield_layers.binary_search(&chunk.layer()).is_ok()
+                {
+                    // Drain the queued layers, as C++ does before its yield,
+                    // so the decode round has the device to itself.
+                    let rows = chunk.rows().min(PARKED_ROWS);
+                    let mut parked = match self.park.take() {
+                        Some(parked) => parked,
+                        None => alloc(&self.stream, PARKED_ROWS * hidden)?,
+                    };
+                    self.stream
+                        .copy(
+                            self.scratch.hidden.slice(0..rows * hidden),
+                            parked.slice_mut(0..rows * hidden),
+                        )
+                        .map_err(park_error)?;
+                    pass.parked = Some(parked);
+                    if let Some(download) = download {
+                        download.finish().map_err(error)?;
+                    }
+                    self.stream.synchronize().map_err(park_error)?;
+                    return Ok(PromptProgress::Stopped);
+                }
+                chunk
+                    .run_layer(
+                        f,
+                        &mut self.scratch,
+                        &mut st.buffers,
+                        reborrow(&mut capture),
+                    )
+                    .map_err(prefill_error)?;
+            }
+            let Some((first, chunk)) = pass.chunk.take() else {
+                break;
+            };
+            let rows = chunk.rows();
             let capture = download
                 .as_mut()
-                .map(|download| (st.taps.as_slice(), download, captured));
-            let f = Forward {
-                stream: &self.stream,
-                weights: &self.weights,
-                max_context: self.max_context,
-            };
-            prefill_chunk(
-                f,
-                &mut self.scratch,
-                &mut st.buffers,
-                chunk.len(),
-                start_pos + offset,
-                compute_logits && last,
-                capture,
-            )
-            .map_err(prefill_error)?;
+                .map(|download| (st.taps.as_slice(), download, first * features));
+            chunk
+                .finish(f, &mut self.scratch, &mut st.buffers, capture)
+                .map_err(prefill_error)?;
             if download.is_some() {
-                self.prompt_hidden_len = captured + chunk.len() * features;
+                self.prompt_hidden_len = (first + rows) * features;
             }
-            st.last_hidden_offset = (chunk.len() - 1) * hidden;
+            st.last_hidden_offset = (rows - 1) * hidden;
+            pass.next = first + rows;
         }
         download
             .map(|download| download.finish())
             .transpose()
             .map_err(error)?;
         // The last chunk computed the logits.
-        Ok(if compute_logits {
+        Ok(PromptProgress::Done(if pass.compute_logits {
             Some(self.sampled_tokens(1, "sampled")?[0])
         } else {
             None
-        })
+        }))
     }
 
     /// One decode step of two to eight sessions, each running its token at
@@ -1059,7 +1313,11 @@ impl Model {
         // Begin the replay capture (`BeginSsmReplayCapture`); the flag word is
         // 0x01010101 as in C++.
         if b.replay.is_none() {
-            b.replay = Some(ReplayRing::new(s, &self.weights.config)?);
+            b.replay = Some(ReplayRing::with_capacity(
+                s,
+                &self.weights.config,
+                st.replay_capacity,
+            )?);
         }
         if let Some(ring) = b.replay.as_mut() {
             s.fill_bytes(ring.enabled.as_mut_slice(), 1)
@@ -1090,10 +1348,11 @@ impl Model {
         self.disable_replay_capture(st)
     }
 
-    /// Runs up to eight `tokens` at positions `start_pos..` with decode
-    /// arithmetic and returns each row's greedy next token
-    /// (`ForwardDecodeEquivalentVerificationChunk`). Writes their KV rows and
-    /// advances the recurrent state over all of them.
+    /// Runs up to [`MAX_WIDE_VERIFY_ROWS`] `tokens` at positions
+    /// `start_pos..` with decode arithmetic and returns each row's greedy
+    /// next token (`ForwardDecodeEquivalentVerificationChunk`). Writes their
+    /// KV rows and advances the recurrent state over all of them; a chain
+    /// longer than the replay ring grows it first.
     pub fn verify(
         &mut self,
         st: &mut Session,
@@ -1112,7 +1371,9 @@ impl Model {
 
     /// Verifies the tokens of one to eight sessions in one pass
     /// (`ForwardVerificationBatch`); each session's rows run at its
-    /// position. The sessions must capture the same target layers.
+    /// position. One session takes up to [`MAX_WIDE_VERIFY_ROWS`] rows,
+    /// several up to [`MAX_VERIFY_ROWS`] each. The sessions must capture the
+    /// same target layers.
     pub fn verify_batch(
         &mut self,
         requests: &mut [VerifyRequest<'_>],
@@ -1124,21 +1385,47 @@ impl Model {
         if requests.len() > MAX_VERIFY_ROWS {
             return Err("Qwen verification requires one to eight sessions".into());
         }
-        let mut tokens = Vec::new();
-        let mut positions = Vec::new();
-        for request in requests.iter_mut() {
+        // One session may verify a wide chain; batched sessions keep eight
+        // rows.
+        let max_rows = if requests.len() == 1 {
+            MAX_WIDE_VERIFY_ROWS
+        } else {
+            MAX_VERIFY_ROWS
+        };
+        for request in requests.iter() {
             request.session.check(self)?;
             let rows = request.tokens.len();
             if request.session.capture_hidden != capture
                 || request.session.taps != taps
                 || rows == 0
-                || rows > MAX_VERIFY_ROWS
+                || rows > max_rows
             {
                 return Err("Qwen verification has incompatible sessions or token counts".into());
             }
             if request.position as usize + rows > self.max_context as usize {
                 return Err("Qwen verification exceeds a session context".into());
             }
+        }
+        let total: usize = requests.iter().map(|request| request.tokens.len()).sum();
+        if total > self.max_prompt_batch() as usize {
+            return Err("Qwen verification exceeds coordinator scratch capacity".into());
+        }
+        // Rollback replays every committed row of a chain from the pinned
+        // state; a ring that moved invalidates the session's decode graphs.
+        for request in requests.iter_mut() {
+            let st = &mut *request.session;
+            if st.ensure_replay_capacity(
+                &self.stream,
+                &self.weights.config,
+                request.tokens.len(),
+            )? {
+                st.graphs.clear();
+            }
+        }
+        let mut tokens = Vec::new();
+        let mut positions = Vec::new();
+        for request in requests.iter_mut() {
+            let rows = request.tokens.len();
             let st = &mut *request.session;
             st.replaying = false;
             st.last_verification_rows = rows;
@@ -1362,11 +1649,11 @@ impl Model {
                     b.recurrent.continued()
                 };
                 let start = position + offset;
-                let slot = start as usize % REPLAY_CAPACITY;
+                let slot = start as usize % ring.capacity;
                 let rows = (count - offset)
-                    .min((REPLAY_CAPACITY - slot) as u32)
+                    .min((ring.capacity - slot) as u32)
                     .min(max_batch);
-                let base = ssm_layer * REPLAY_CAPACITY + slot;
+                let base = ssm_layer * ring.capacity + slot;
                 let n = rows as usize;
                 k::ssm_conv_recurrence_rows(
                     s,
@@ -1398,6 +1685,7 @@ impl Model {
                     None,
                     None,
                     None,
+                    ring.capacity_u32(),
                 )
                 .map_err(launch)?;
                 offset += rows;
@@ -1961,5 +2249,187 @@ impl Engine {
     /// See [`Model::final_row`].
     pub fn final_row(&self) -> Result<DeviceSlice<'_, f32>, String> {
         self.model.final_row(&self.session)
+    }
+}
+
+/// Byte views of a session's continuation components for the component
+/// cache (`ContinuationAdapter`): K/V rows of one attention layer, one
+/// recurrent layer's convolution or DeltaNet state, and the logits.
+impl Session {
+    fn kv_range(
+        &self,
+        value: bool,
+        layer: usize,
+        first: usize,
+        end: usize,
+    ) -> Result<std::ops::Range<usize>, String> {
+        if layer >= self.layers || first > end || end > self.max_context as usize {
+            return Err("Qwen KV component range is out of bounds".into());
+        }
+        let plane = self.layers * self.max_context as usize * self.width;
+        let base = usize::from(value) * plane + layer * self.max_context as usize * self.width;
+        Ok(base + first * self.width..base + end * self.width)
+    }
+
+    /// Rows `first..end` of attention layer `layer`'s K (or V) plane.
+    pub(crate) fn kv_rows(
+        &self,
+        value: bool,
+        layer: usize,
+        first: usize,
+        end: usize,
+    ) -> Result<DeviceSlice<'_, u8>, String> {
+        let range = self.kv_range(value, layer, first, end)?;
+        self.buffers
+            .kv
+            .slice(range)
+            .cast::<u8>()
+            .ok_or_else(|| "Qwen KV cache is not byte addressable".into())
+    }
+
+    pub(crate) fn kv_rows_mut(
+        &mut self,
+        value: bool,
+        layer: usize,
+        first: usize,
+        end: usize,
+    ) -> Result<DeviceSliceMut<'_, u8>, String> {
+        let range = self.kv_range(value, layer, first, end)?;
+        self.buffers
+            .kv
+            .slice_mut(range)
+            .cast::<u8>()
+            .ok_or_else(|| "Qwen KV cache is not byte addressable".into())
+    }
+
+    /// One recurrent layer's live convolution (or DeltaNet) state.
+    pub(crate) fn recurrent_layer(
+        &self,
+        deltanet: bool,
+        index: usize,
+    ) -> Result<DeviceSlice<'_, u8>, String> {
+        let state = self.buffers.recurrent.live();
+        let buffer = if deltanet {
+            &state.deltanet
+        } else {
+            &state.conv
+        };
+        let per = buffer.len() / self.layers_ssm()?;
+        if index >= self.layers_ssm()? {
+            return Err("Qwen recurrent component is out of bounds".into());
+        }
+        buffer
+            .slice(index * per..(index + 1) * per)
+            .cast::<u8>()
+            .ok_or_else(|| "Qwen recurrent state is not byte addressable".into())
+    }
+
+    pub(crate) fn recurrent_layer_mut(
+        &mut self,
+        deltanet: bool,
+        index: usize,
+    ) -> Result<DeviceSliceMut<'_, u8>, String> {
+        let layers = self.layers_ssm()?;
+        if index >= layers {
+            return Err("Qwen recurrent component is out of bounds".into());
+        }
+        let state = self.buffers.recurrent.live_mut();
+        let buffer = if deltanet {
+            &mut state.deltanet
+        } else {
+            &mut state.conv
+        };
+        let per = buffer.len() / layers;
+        buffer
+            .slice_mut(index * per..(index + 1) * per)
+            .cast::<u8>()
+            .ok_or_else(|| "Qwen recurrent state is not byte addressable".into())
+    }
+
+    /// Recurrent layers, from the per-layer sizes the buffers were
+    /// allocated with.
+    fn layers_ssm(&self) -> Result<usize, String> {
+        match self.ssm_layers {
+            0 => Err("Qwen session has no recurrent layers".into()),
+            layers => Ok(layers),
+        }
+    }
+
+    /// The logits of the last row that computed them, `vocab` floats.
+    pub(crate) fn logits_bytes(&self, vocab: usize) -> Result<DeviceSlice<'_, u8>, String> {
+        self.buffers
+            .logits
+            .slice(0..vocab)
+            .cast::<u8>()
+            .ok_or_else(|| "Qwen logits are not byte addressable".into())
+    }
+
+    pub(crate) fn logits_bytes_mut(
+        &mut self,
+        vocab: usize,
+    ) -> Result<DeviceSliceMut<'_, u8>, String> {
+        self.buffers
+            .logits
+            .slice_mut(0..vocab)
+            .cast::<u8>()
+            .ok_or_else(|| "Qwen logits are not byte addressable".into())
+    }
+
+    /// The token after the retained sequence (`next_token_`).
+    pub(crate) fn next_token(&self) -> Option<u32> {
+        self.next_token
+    }
+
+    /// The request's image prompt, if any (`PromptAttachment`).
+    pub(crate) fn vision_prompt(&self) -> Option<&Arc<Prompt>> {
+        self.buffers.vision.prompt()
+    }
+}
+
+impl Model {
+    /// Before a component restore loads a session's rows and state: a fresh
+    /// sequence (buffer 0 live, zero state, no replay), settled so the loads
+    /// on other streams follow it.
+    pub(crate) fn begin_component_restore(&self, st: &mut Session) -> Result<(), String> {
+        self.reset(st)?;
+        self.stream
+            .synchronize()
+            .map_err(|e| format!("Qwen component restore: {e}"))
+    }
+
+    /// After every component loaded: the retained frontier token and the
+    /// image layout of the restored prefix (`Validate`). `layout` is `None`
+    /// for a text sequence without an attached image prompt.
+    pub(crate) fn finish_component_restore(
+        &self,
+        st: &mut Session,
+        next_token: Option<u32>,
+        layout: Option<&RopeLayout>,
+    ) -> Result<(), String> {
+        st.check(self)?;
+        match layout {
+            Some(layout) => st
+                .buffers
+                .vision
+                .restore_layout(layout, &self.stream)
+                .map_err(|e| e.message().to_string())?,
+            None => {
+                let encoder = None;
+                st.buffers
+                    .vision
+                    .configure(None, encoder, &self.stream)
+                    .map_err(|e| e.message().to_string())?;
+            }
+        }
+        self.disable_replay_capture(st)?;
+        st.replay = ReplayState::default();
+        st.replaying = false;
+        st.next_token = next_token;
+        st.verification_hidden.clear();
+        st.last_verification_rows = 0;
+        st.last_hidden_offset = 0;
+        self.stream
+            .synchronize()
+            .map_err(|e| format!("Qwen component restore: {e}"))
     }
 }

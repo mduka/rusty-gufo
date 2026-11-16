@@ -352,6 +352,34 @@ impl MtpHead {
         self.next_position
     }
 
+    /// The whole FP32 K (or V) cache plane, `[kv head][max_context][head_dim]`
+    /// (`d_kv_cache_`), for the component cache.
+    pub(crate) fn kv_plane(&self, value: bool) -> DeviceSlice<'_, f32> {
+        if value {
+            self.v_cache.as_slice()
+        } else {
+            self.k_cache.as_slice()
+        }
+    }
+
+    pub(crate) fn kv_plane_mut(&mut self, value: bool) -> DeviceSliceMut<'_, f32> {
+        if value {
+            self.v_cache.as_mut_slice()
+        } else {
+            self.k_cache.as_mut_slice()
+        }
+    }
+
+    /// Sets the cursor after a component restore loaded the cache rows
+    /// below it (`next_position_`).
+    pub(crate) fn set_next_position(&mut self, position: u32) -> Result<(), String> {
+        if position > self.max_context {
+            return Err("MTP cursor exceeds the executor context".into());
+        }
+        self.next_position = position;
+        Ok(())
+    }
+
     pub fn max_context(&self) -> u32 {
         self.max_context
     }

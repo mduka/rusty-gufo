@@ -179,59 +179,117 @@ fn unfused_norm(
     )
 }
 
-/// Runs `batch` prompt rows whose token IDs are in `x.tokens` at positions
-/// `start_pos..`; with `compute_logits`, leaves the logits of the last row
-/// and its greedy token in `st.logits` and `x.sampled`. `capture` downloads the
-/// hidden rows after each tapped layer as `[row][tap][hidden]`, or without
-/// taps each row's final hidden state, from element `offset` of its pinned
-/// buffer and without waiting (the reader waits once). With a
-/// cancellation check on `st`, each layer first passes
-/// `SessionBuffers::prefill_layer_checkpoint`.
-pub(crate) fn prefill_chunk(
-    f: Forward<'_>,
-    x: &mut Scratch,
-    st: &mut SessionBuffers,
+/// Where a chunk downloads its hidden rows: the tapped layers, the pinned
+/// download and the element offset of the chunk's first row. With taps, it
+/// receives the hidden rows after each tapped layer as `[row][tap][hidden]`,
+/// without taps each row's final hidden state; the copies do not wait (the
+/// reader waits once).
+pub(crate) type Capture<'a, 'b> = (&'a [u32], &'a mut PinnedDownload<'b, f32>, usize);
+
+/// `capture` for one more call.
+pub(crate) fn reborrow<'a, 'b>(
+    capture: &'a mut Option<Capture<'_, 'b>>,
+) -> Option<Capture<'a, 'b>> {
+    capture
+        .as_mut()
+        .map(|(taps, download, offset)| (*taps, &mut **download, *offset))
+}
+
+/// One chunk of prompt rows in flight (`ForwardPromptChunk`), layer by
+/// layer: [`begin`](Self::begin) embeds the rows whose token IDs are in
+/// `x.tokens` at positions `start_pos..`, [`run_layer`](Self::run_layer)
+/// runs the next layer (with a cancellation check on the session, after
+/// `SessionBuffers::prefill_layer_checkpoint`) and [`finish`](Self::finish)
+/// the output head: with `compute_logits`, the logits of the last row in
+/// `st.logits` and its greedy token in `x.sampled`. Of the scratch, only the
+/// residual rows `x.hidden` carry from one layer to the next, so a pass may
+/// stop between layers while other sessions use the rest.
+pub(crate) struct ChunkPass {
     batch: usize,
     start_pos: u32,
     compute_logits: bool,
-    mut capture: Option<(&[u32], &mut PinnedDownload<'_, f32>, usize)>,
-) -> Result<(), PrefillError> {
-    // One recurrent-state pass per chunk.
-    st.recurrent.begin_write();
-    let (s, w, max_context) = (f.stream, f.weights, f.max_context);
-    let c = &w.config;
-    let hidden = c.hidden_size as usize;
-    let attention = c.attention_size() as usize;
-    let kv = c.kv_size() as usize;
-    let qkv = c.ssm_qkv_size() as usize;
-    let inner = c.ssm_inner_size as usize;
-    let rank = c.ssm_time_step_rank as usize;
-    let ffn = c.intermediate_size as usize;
-    let vocab = c.vocab_size as usize;
-    let kv_plane = st.kv.len() / 2;
-    let half = use_fp16_prefill(w, batch);
-    let q8_bytes = |k: usize| quantized_activation_bytes(batch, k);
+    /// The next layer to run.
+    layer: u32,
+}
 
-    k::batched_embedding_lookup(
-        s,
-        w.token_embd.view(),
-        x.tokens.slice(0..batch),
-        x.hidden.slice_mut(0..batch * hidden),
-        batch,
-        hidden,
-        vocab,
-    )?;
-    st.vision.inject(
-        s,
-        x.hidden.slice_mut(0..batch * hidden),
-        start_pos,
-        batch as u32,
-        hidden as u32,
-        1,
-    )?;
+impl ChunkPass {
+    /// Embeds the rows and injects image embeddings; starts the session's
+    /// recurrent-state pass.
+    pub(crate) fn begin(
+        f: Forward<'_>,
+        x: &mut Scratch,
+        st: &mut SessionBuffers,
+        batch: usize,
+        start_pos: u32,
+        compute_logits: bool,
+    ) -> Result<Self, PrefillError> {
+        // One recurrent-state pass per chunk.
+        st.recurrent.begin_write();
+        let (s, w) = (f.stream, f.weights);
+        let c = &w.config;
+        let hidden = c.hidden_size as usize;
+        k::batched_embedding_lookup(
+            s,
+            w.token_embd.view(),
+            x.tokens.slice(0..batch),
+            x.hidden.slice_mut(0..batch * hidden),
+            batch,
+            hidden,
+            c.vocab_size as usize,
+        )?;
+        st.vision.inject(
+            s,
+            x.hidden.slice_mut(0..batch * hidden),
+            start_pos,
+            batch as u32,
+            hidden as u32,
+            1,
+        )?;
+        Ok(Self {
+            batch,
+            start_pos,
+            compute_logits,
+            layer: 0,
+        })
+    }
 
-    let fusable_norm = fused_norm_quantize_supported(hidden);
-    for (l, layer) in (0u32..).zip(&w.layers) {
+    /// The layer [`run_layer`](Self::run_layer) runs next.
+    pub(crate) fn layer(&self) -> u32 {
+        self.layer
+    }
+
+    /// The chunk's prompt rows.
+    pub(crate) fn rows(&self) -> usize {
+        self.batch
+    }
+
+    pub(crate) fn layers_done(&self, f: Forward<'_>) -> bool {
+        self.layer >= f.weights.config.num_layers
+    }
+
+    /// Runs the next layer, after its checkpoint.
+    pub(crate) fn run_layer(
+        &mut self,
+        f: Forward<'_>,
+        x: &mut Scratch,
+        st: &mut SessionBuffers,
+        mut capture: Option<Capture<'_, '_>>,
+    ) -> Result<(), PrefillError> {
+        let (batch, start_pos, l) = (self.batch, self.start_pos, self.layer);
+        let (s, w, max_context) = (f.stream, f.weights, f.max_context);
+        let c = &w.config;
+        let layer = &w.layers[l as usize];
+        let hidden = c.hidden_size as usize;
+        let attention = c.attention_size() as usize;
+        let kv = c.kv_size() as usize;
+        let qkv = c.ssm_qkv_size() as usize;
+        let inner = c.ssm_inner_size as usize;
+        let rank = c.ssm_time_step_rank as usize;
+        let ffn = c.intermediate_size as usize;
+        let kv_plane = st.kv.len() / 2;
+        let half = use_fp16_prefill(w, batch);
+        let q8_bytes = |k: usize| quantized_activation_bytes(batch, k);
+        let fusable_norm = fused_norm_quantize_supported(hidden);
         st.prefill_layer_checkpoint(s, l)?;
         // Cache updates retain every row. The final layer's query and FFN
         // outputs only feed the last token unless this layer is captured
@@ -493,12 +551,12 @@ pub(crate) fn prefill_chunk(
                     reads_q8(&r.out) && fused_ssm_epilogue_supported(c.ssm_value_size(), inner);
                 let io = st.recurrent.io();
                 let deltanet_in = match io.deltanet_in {
-                    Some(state) => Some(state.cast::<u8>().ok_or(LaunchError::InvalidArgument {
-                        param: "deltanet_in",
-                        reason: "buffer does not hold whole, aligned values of the element type",
-                    })?),
-                    None => None,
-                };
+                Some(state) => Some(state.cast::<u8>().ok_or(LaunchError::InvalidArgument {
+                    param: "deltanet_in",
+                    reason: "buffer does not hold whole, aligned values of the element type",
+                })?),
+                None => None,
+            };
                 k::batched_ssm_conv_recurrence_row_split(
                     s,
                     x.ssm_qkv.slice(0..batch * qkv),
@@ -720,42 +778,60 @@ pub(crate) fn prefill_chunk(
                 batch,
             )?;
         }
-    }
-    // Without taps the capture is each row's final hidden state.
-    if let Some((taps, download, offset)) = capture.as_mut()
-        && taps.is_empty()
-    {
-        download.copy_2d(
-            x.hidden.slice(0..batch * hidden),
-            hidden,
-            *offset,
-            hidden,
-            hidden,
-            batch,
-        )?;
+        self.layer += 1;
+        Ok(())
     }
 
-    if compute_logits {
-        let last = (batch - 1) * hidden;
-        k::rms_norm(
-            s,
-            x.hidden.slice(last..last + hidden),
-            w.output_norm.view(),
-            x.normed.slice_mut(0..hidden),
-            hidden,
-            NORM_EPS,
-        )?;
-        k::gemv(
-            s,
-            w.output.view(),
-            x.normed.slice(0..hidden),
-            st.logits.as_mut_slice(),
-            vocab,
-            hidden,
-        )?;
-        k::argmax(s, st.logits.as_slice(), x.sampled.as_mut_slice(), vocab)?;
+    /// After the last layer: the final hidden rows of a capture without
+    /// taps, and the logits.
+    pub(crate) fn finish(
+        self,
+        f: Forward<'_>,
+        x: &mut Scratch,
+        st: &mut SessionBuffers,
+        mut capture: Option<Capture<'_, '_>>,
+    ) -> Result<(), PrefillError> {
+        let (batch, compute_logits) = (self.batch, self.compute_logits);
+        let (s, w) = (f.stream, f.weights);
+        let c = &w.config;
+        let hidden = c.hidden_size as usize;
+        let vocab = c.vocab_size as usize;
+        // Without taps the capture is each row's final hidden state.
+        if let Some((taps, download, offset)) = capture.as_mut()
+            && taps.is_empty()
+        {
+            download.copy_2d(
+                x.hidden.slice(0..batch * hidden),
+                hidden,
+                *offset,
+                hidden,
+                hidden,
+                batch,
+            )?;
+        }
+
+        if compute_logits {
+            let last = (batch - 1) * hidden;
+            k::rms_norm(
+                s,
+                x.hidden.slice(last..last + hidden),
+                w.output_norm.view(),
+                x.normed.slice_mut(0..hidden),
+                hidden,
+                NORM_EPS,
+            )?;
+            k::gemv(
+                s,
+                w.output.view(),
+                x.normed.slice(0..hidden),
+                st.logits.as_mut_slice(),
+                vocab,
+                hidden,
+            )?;
+            k::argmax(s, st.logits.as_slice(), x.sampled.as_mut_slice(), vocab)?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// `slice` as `U` values, for buffers the C++ chunk reuses under another

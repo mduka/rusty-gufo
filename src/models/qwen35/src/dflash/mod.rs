@@ -1,7 +1,8 @@
 //! DFlash2 speculative decoding: the draft model, its length policy, the
-//! prompt-history lookup and the draft-side bookkeeping of
-//! `QwenDFlashGpuDraftBackend` (`hip/dflash/backend.cpp`) for one greedy
-//! session.
+//! prompt-history lookup, the draft vocabulary and the draft-side
+//! bookkeeping of `QwenDFlashGpuDraftBackend` (`hip/dflash/backend.cpp`) for
+//! one greedy session, as `gufo bench` and `gufo prompt` configure it (no
+//! wide copies).
 //!
 //! Target features of committed rows arrive one row at a time
 //! ([`DFlash::update_hidden`]) and wait on the host until the next proposal
@@ -19,6 +20,7 @@ use gufo_core::prompt_lookup::LookupState;
 use gufo_hip::GgmlType;
 
 use crate::weights::Weights;
+use draft::DraftVocabState;
 use executor::{DFlashExecutor, DFlashSnapshot};
 use lookup::{DraftLookup, LookupLimits};
 use model::DFlashModel;
@@ -37,6 +39,8 @@ pub struct DFlash {
     proposed: Vec<u32>,
     primed: bool,
     proposal_active: bool,
+    /// The request's draft vocabulary; the executor's table follows it.
+    vocab: DraftVocabState,
 }
 
 /// Draft state at a committed boundary (`Snapshot` of the draft backend).
@@ -82,6 +86,7 @@ impl DFlash {
             proposed: Vec::new(),
             primed: false,
             proposal_active: false,
+            vocab: DraftVocabState::new(),
         })
     }
 
@@ -98,6 +103,11 @@ impl DFlash {
         self.max_draft_tokens
     }
 
+    /// Neural drafts that scored the draft vocabulary (`DraftSubsetBlocks`).
+    pub fn draft_subset_blocks(&self) -> u64 {
+        self.vocab.subset_blocks()
+    }
+
     fn width(&self) -> usize {
         self.model.config.target_features()
     }
@@ -110,6 +120,7 @@ impl DFlash {
         self.proposed.clear();
         self.primed = false;
         self.proposal_active = false;
+        self.vocab.mark_stale();
     }
 
     /// Starts the draft over a prefilled prompt (`PrimeTargetContext`).
@@ -195,6 +206,7 @@ impl DFlash {
         let limits = LookupLimits {
             neural_mean: self.controller.state().0,
             max_draft_tokens: self.max_draft_tokens,
+            copy_limit: self.max_draft_tokens,
             vocab_size: self.model.config.vocab_size,
             boundaries: &self.model.message_boundaries,
         };
@@ -210,9 +222,14 @@ impl DFlash {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let tokens = self
-            .executor
-            .forward_block(&self.model, anchor, position, count)?;
+        // This request decodes alone: the draft vocabulary is allowed.
+        let (stream, session) = self.executor.session_mut();
+        let draft_subset =
+            self.vocab
+                .use_subset(stream, &self.model, session, tokens, position, true)?;
+        let tokens =
+            self.executor
+                .forward_block(&self.model, anchor, position, count, draft_subset)?;
         self.proposed = tokens.clone();
         self.proposal_active = !tokens.is_empty();
         Ok(tokens)
@@ -263,6 +280,7 @@ impl DFlash {
         self.proposed.clear();
         self.primed = state.primed;
         self.proposal_active = false;
+        self.vocab.mark_stale();
         Ok(())
     }
 }

@@ -285,25 +285,46 @@ impl Verifier {
         prompt: &[u32],
         compute_logits: bool,
     ) -> Result<u32, String> {
-        if prompt.is_empty() {
-            return Err("speculative prompt must not be empty".into());
-        }
-        self.reset();
-        exec.model.reset(st)?;
-        Self::capture(exec, st)?;
+        self.begin_prime(exec, st, prompt.len())?;
         let first = exec
             .model
             .forward_prompt(st, prompt, 0, compute_logits)?
             .unwrap_or(0);
+        self.finish_prime(exec, prompt.len())?;
+        Ok(first)
+    }
+
+    /// [`prime`](Self::prime) before the target's pass over `prompt_len`
+    /// tokens: both sides reset, the feature capture on.
+    pub fn begin_prime(
+        &mut self,
+        exec: &mut SpecExec<'_>,
+        st: &mut Session,
+        prompt_len: usize,
+    ) -> Result<(), String> {
+        if prompt_len == 0 {
+            return Err("speculative prompt must not be empty".into());
+        }
+        self.reset();
+        exec.model.reset(st)?;
+        Self::capture(exec, st)
+    }
+
+    /// [`prime`](Self::prime) after the target's pass over `prompt_len`
+    /// tokens: the draft primes with their features.
+    pub fn finish_prime(
+        &mut self,
+        exec: &mut SpecExec<'_>,
+        prompt_len: usize,
+    ) -> Result<(), String> {
         let (model, mut draft) = exec.target_and_draft();
         let hidden = model.prompt_hidden()?;
-        if hidden.is_empty() || !hidden.len().is_multiple_of(prompt.len()) {
+        if hidden.is_empty() || !hidden.len().is_multiple_of(prompt_len) {
             return Err("target executor did not capture complete prompt hidden states".into());
         }
         self.draft
-            .prime(&mut draft, hidden, prompt.len())
-            .map_err(|_| err("draft backend failed to prime target context"))?;
-        Ok(first)
+            .prime(&mut draft, hidden, prompt_len)
+            .map_err(|_| err("draft backend failed to prime target context"))
     }
 
     /// Prefills `tokens` at `position` behind the retained prefix and
@@ -316,23 +337,46 @@ impl Verifier {
         position: u32,
         compute_logits: bool,
     ) -> Result<u32, String> {
-        if tokens.is_empty() || position == 0 {
-            return Err("prompt extension needs a nonempty retained prefix".into());
-        }
-        Self::capture(exec, st)?;
+        self.begin_extend(exec, st, tokens.len(), position)?;
         let next = exec
             .model
             .forward_prompt(st, tokens, position, compute_logits)?
             .unwrap_or(0);
+        self.finish_extend(exec, tokens.len(), position)?;
+        Ok(next)
+    }
+
+    /// [`extend_prompt`](Self::extend_prompt) before the target's pass over
+    /// `len` tokens at `position`: the feature capture on.
+    pub fn begin_extend(
+        &mut self,
+        exec: &mut SpecExec<'_>,
+        st: &mut Session,
+        len: usize,
+        position: u32,
+    ) -> Result<(), String> {
+        if len == 0 || position == 0 {
+            return Err("prompt extension needs a nonempty retained prefix".into());
+        }
+        Self::capture(exec, st)
+    }
+
+    /// [`extend_prompt`](Self::extend_prompt) after the target's pass: the
+    /// draft appends the features of its `len` tokens at `position`.
+    pub fn finish_extend(
+        &mut self,
+        exec: &mut SpecExec<'_>,
+        len: usize,
+        position: u32,
+    ) -> Result<(), String> {
         let (model, mut draft) = exec.target_and_draft();
         let hidden = model.prompt_hidden()?;
-        if hidden.is_empty() || !hidden.len().is_multiple_of(tokens.len()) {
+        if hidden.is_empty() || !hidden.len().is_multiple_of(len) {
             return Err("draft failed to append target prompt features".into());
         }
         self.draft
-            .append(&mut draft, hidden, tokens.len(), position)
-            .map_err(|_| err("draft failed to append target prompt features"))?;
-        Ok(next)
+            .append(&mut draft, hidden, len, position)
+            .map_err(|_| err("draft failed to append target prompt features"))
     }
 
     /// A plain decode step whose features go straight to the draft
@@ -959,7 +1003,7 @@ impl Verifier {
         if let Some(working) = &step.working {
             request.sampler.set_rng_state(working.rng_state());
         }
-        verifier.draft.accept(accepted)?;
+        verifier.draft.accept(&mut exec.draft(), accepted)?;
         let copied = step.proposal.from_lookup;
         Ok(Some(StepResult {
             emitted,

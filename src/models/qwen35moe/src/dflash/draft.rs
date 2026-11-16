@@ -17,8 +17,8 @@
 use gufo_core::prompt_lookup::LookupState;
 use gufo_core::sampling;
 use gufo_hip::{GgmlType, Stream};
+use gufo_qwen::draft_vocab::{DRAFT_VOCAB_EXTRA_ROWS, DraftVocab, draft_subset_allowed};
 
-use crate::dflash::draft_vocab::{DRAFT_EXTRA_ROWS, DraftVocab, draft_subset_allowed};
 use crate::dflash::executor::{
     self, BlockRequest, DFlashSnapshot, DraftPenalties, DraftScratch, DraftSession, Proposal,
     Selection,
@@ -428,14 +428,14 @@ impl Draft {
         let specials = model.draft_specials.len() as u32;
         if self.draft_vocab_stale || self.draft_vocab.scanned() > committed.len() {
             self.session.clear_draft_rows(stream, specials)?;
-            self.draft_vocab = DraftVocab::new(DRAFT_EXTRA_ROWS - specials);
+            self.draft_vocab = DraftVocab::new(DRAFT_VOCAB_EXTRA_ROWS - specials);
             self.draft_vocab_stale = false;
         }
         let common = |token: i32| token >= 0 && model.in_draft_subset(token as u32);
         let tabled = self.draft_vocab.rare().len() as u32;
         self.draft_added.clear();
         self.draft_vocab
-            .catch_up(committed, common, &mut self.draft_added);
+            .catch_up(committed, common, Some(&mut self.draft_added));
         self.session
             .append_draft_rows(stream, model, specials + tabled, &self.draft_added)?;
         let anchor = tokens[position as usize] as i32;
@@ -987,4 +987,77 @@ impl Draft {
     pub fn history_capacity(&self) -> u32 {
         self.session.history_capacity()
     }
+
+    /// The host part of the draft at a committed boundary, for the
+    /// component cache (`DraftMetadata`).
+    pub(crate) fn component_state(&self) -> DraftComponentState {
+        DraftComponentState {
+            injected: self.session.injected(),
+            pending_rows: (self.pending.len() / self.width.max(1)) as u32,
+            primed: self.primed,
+            controller: self.controller.state(),
+            lookup: self.lookup.save(),
+        }
+    }
+
+    /// Committed feature rows not yet injected, `[row][taps * hidden]`.
+    pub(crate) fn pending_features(&self) -> &[f32] {
+        &self.pending
+    }
+
+    pub(crate) fn proposal_active(&self) -> bool {
+        self.proposal_active
+    }
+
+    /// Floats per target feature row.
+    pub(crate) fn feature_width(&self) -> usize {
+        self.width
+    }
+
+    pub(crate) fn session(&self) -> &DraftSession {
+        &self.session
+    }
+
+    pub(crate) fn session_mut(&mut self) -> &mut DraftSession {
+        &mut self.session
+    }
+
+    /// Takes the host part of a component restore whose rings were loaded
+    /// directly (`Validate`): the copy width starts over and the draft table
+    /// restarts from the next history.
+    pub(crate) fn restore_component(
+        &mut self,
+        state: DraftComponentState,
+        pending: Vec<f32>,
+    ) -> Result<(), String> {
+        let mut controller = self.controller.clone();
+        controller.restore(state.controller)?;
+        if pending.len() != state.pending_rows as usize * self.width {
+            return Err("DFlash draft component has malformed pending features".into());
+        }
+        let committed = state.injected as usize + state.pending_rows as usize;
+        if !state.lookup.valid(committed) {
+            return Err("DFlash lookup component has invalid positions".into());
+        }
+        self.session.set_injected(state.injected)?;
+        self.controller = controller;
+        self.lookup.restore(state.lookup);
+        self.reset_copy_width();
+        self.pending = pending;
+        self.proposed.clear();
+        self.primed = state.primed;
+        self.proposal_active = false;
+        self.draft_vocab_stale = true;
+        Ok(())
+    }
+}
+
+/// The host part of a draft at a committed boundary (`DraftMetadata`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DraftComponentState {
+    pub(crate) injected: u32,
+    pub(crate) pending_rows: u32,
+    pub(crate) primed: bool,
+    pub(crate) controller: (f32, u32),
+    pub(crate) lookup: LookupState,
 }

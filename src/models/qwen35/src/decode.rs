@@ -5,7 +5,7 @@
 use gufo_hip::{LaunchError, Stream};
 use gufo_qwen_kernels as k;
 
-use crate::arena::{Forward, Scratch, SessionBuffers};
+use crate::arena::{Forward, Scratch, SessionBuffers, replay_capacity};
 use crate::config::{ModelConfig, NORM_EPS};
 use crate::weights::Mixer;
 
@@ -162,6 +162,7 @@ pub(crate) fn decode_step(
                 )?;
             }
             Mixer::Recurrent(r) => {
+                let replay_capacity = replay_capacity(st.replay.as_ref());
                 let (replay_qkv, replay_alpha, replay_beta, replay_position, replay_enabled) =
                     match st.replay.as_mut() {
                         Some(ring) => (
@@ -217,6 +218,7 @@ pub(crate) fn decode_step(
                     replay_beta,
                     replay_position,
                     replay_enabled,
+                    replay_capacity,
                 )?;
                 k::gemv(
                     s,
