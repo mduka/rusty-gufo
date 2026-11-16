@@ -180,11 +180,14 @@ impl Backend {
             selection,
             clamp,
             x,
+            None,
             n_tokens,
         )
     }
 
-    /// `ds4_gpu_routed_moe_one_tensor`: the routed experts of one token.
+    /// `ds4_gpu_routed_moe_one_tensor`: the routed experts of one token;
+    /// `xq8k`, when given, is x's Q8_K form from its producer
+    /// ([`super::q8_k_act_bytes`]), which replaces the quantize pass.
     pub fn routed_moe_one(
         &self,
         mut t: RoutedMoe<'_>,
@@ -192,8 +195,18 @@ impl Backend {
         selection: &mut ExpertSelection,
         clamp: f32,
         x: &impl Input,
+        xq8k: Option<&dyn Input>,
     ) -> Result<()> {
-        self.routed_moe("routed moe one", &mut t, experts, selection, clamp, x, 1)
+        self.routed_moe(
+            "routed moe one",
+            &mut t,
+            experts,
+            selection,
+            clamp,
+            x,
+            xq8k,
+            1,
+        )
     }
 
     /// `ds4_gpu_set_routed_defer_sum`: asks the next routed calls to leave
@@ -218,6 +231,7 @@ impl Backend {
         sel: &mut ExpertSelection,
         clamp: f32,
         x: &impl Input,
+        xq8k: Option<&dyn Input>,
         n: u32,
     ) -> Result<()> {
         ensure(
@@ -252,7 +266,10 @@ impl Backend {
         let x = typed::<f32>(op, x.input())?;
         match path {
             ExpertPath::Q2k => self.routed_q2k(op, t, e, sel, clamp, x, n, &w),
-            _ => self.routed_quantized(op, path, t, e, sel, clamp, x, n, &w),
+            _ => {
+                let xq8k = xq8k.map(|xq8k| xq8k.input());
+                self.routed_quantized(op, path, t, e, sel, clamp, x, xq8k, n, &w)
+            }
         }
     }
 
@@ -266,6 +283,7 @@ impl Backend {
         sel: &mut ExpertSelection,
         clamp: f32,
         x: gufo_hip::DeviceSlice<'_, f32>,
+        xq8k: Option<gufo_hip::DeviceSlice<'_, u8>>,
         n: u32,
         w: &ExpertWeights<'_>,
     ) -> Result<()> {
@@ -283,6 +301,14 @@ impl Backend {
             op,
             t.down.output().len() as u64 >= xq_bytes && t.gate.output().len() as u64 >= midq_bytes,
         )?;
+        // A producer may already have written x's Q8_K form.
+        let xq8k = xq8k
+            .map(|xq8k| {
+                let bytes = product(op, &[u64::from(n), u64::from(xq_blocks), Q8K])?;
+                ensure(op, xq8k.len() as u64 >= bytes)?;
+                Ok(xq8k.range(0..bytes as usize))
+            })
+            .transpose()?;
         let pairs = n * N_EXPERT_USED;
         let mode = self.batch_mode();
         let verifier = mode == BatchMode::Verifier;
@@ -309,7 +335,7 @@ impl Backend {
         let use_decode_lut = (n == 1 || (small_batch && !grouped_gate)) && xq_blocks <= 16;
         let use_direct_sum6 = n == 1 || verifier;
 
-        if !use_mmq {
+        if !use_mmq && xq8k.is_none() {
             self.routed_quantize_x(op, t, x, in_dim, n)?;
         }
         let mut counts = None;
@@ -426,6 +452,7 @@ impl Backend {
                 e,
                 sel,
                 clamp,
+                xq8k,
                 n,
                 w,
                 use_sorted,
@@ -926,6 +953,7 @@ impl Backend {
         e: &RoutedExperts,
         sel: &ExpertSelection,
         clamp: f32,
+        xq8k: Option<gufo_hip::DeviceSlice<'_, u8>>,
         n: u32,
         w: &ExpertWeights<'_>,
         use_sorted: bool,
@@ -939,7 +967,12 @@ impl Backend {
         let (in_dim, mid_dim) = (e.in_dim, e.mid_dim);
         let rows_cap = sel.rows;
         let weights = typed::<f32>(op, sel.weights.input())?;
-        let xq = t.down.output();
+        // The Q8_K rows of x: the producer's, or quantized into `down`.
+        let down = t.down.output();
+        let xq = match xq8k {
+            Some(xq8k) => xq8k,
+            None => down.as_const(),
+        };
         let mid = typed_mut::<f32>(op, t.mid.output())?;
         if use_sorted {
             let plan = sel.plan_views(n);
@@ -952,7 +985,7 @@ impl Backend {
                         mid,
                         w.gate,
                         w.up,
-                        xq.as_const(),
+                        xq,
                         plan.selected,
                         plan.sorted,
                         plan.offsets,
@@ -974,7 +1007,7 @@ impl Backend {
                         mid,
                         w.gate,
                         w.up,
-                        xq.as_const(),
+                        xq,
                         plan.selected,
                         plan.sorted,
                         plan.offsets,
@@ -997,7 +1030,7 @@ impl Backend {
                         mid,
                         w.gate,
                         w.up,
-                        xq.as_const(),
+                        xq,
                         plan.selected,
                         plan.sorted,
                         plan.offsets,
@@ -1025,17 +1058,7 @@ impl Backend {
             return launched(
                 op,
                 generated::moe_q4k_gate_up_decode(
-                    stream,
-                    mid,
-                    w.gate,
-                    w.up,
-                    xq.as_const(),
-                    selected,
-                    weights,
-                    in_dim,
-                    mid_dim,
-                    n,
-                    clamp,
+                    stream, mid, w.gate, w.up, xq, selected, weights, in_dim, mid_dim, n, clamp,
                 ),
             );
         }
@@ -1043,17 +1066,7 @@ impl Backend {
             return launched(
                 op,
                 generated::moe_iq2_gate_up_lut(
-                    stream,
-                    mid,
-                    w.gate,
-                    w.up,
-                    xq.as_const(),
-                    selected,
-                    weights,
-                    in_dim,
-                    mid_dim,
-                    n,
-                    clamp,
+                    stream, mid, w.gate, w.up, xq, selected, weights, in_dim, mid_dim, n, clamp,
                 ),
             );
         }
@@ -1066,7 +1079,7 @@ impl Backend {
                 mid,
                 w.gate,
                 w.up,
-                xq.as_const(),
+                xq,
                 selected,
                 weights,
                 in_dim,

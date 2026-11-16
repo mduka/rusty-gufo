@@ -24,6 +24,15 @@ __device__ __forceinline__ static bool router_score_better(float av, uint32_t ai
     return av > bv || (av == bv && ai < bi);
 }
 
+// With kThreadPerExpert one thread per expert computes the FP64 probabilities
+// of up to DS4_ROCM_ROUTER_ROWS rows, then one wave per row selects, so a
+// decode row spreads its FP64 work over eight waves. On gfx1151 that is faster
+// for up to DS4_ROCM_ROUTER_EXPERT_THREAD_MAX_ROWS rows and slower from five.
+constexpr uint32_t DS4_ROCM_ROUTER_ROWS = DS4_ROCM_N_EXPERT / 32u;
+constexpr uint32_t DS4_ROCM_ROUTER_EXPERT_THREAD_MAX_ROWS = 4u;
+constexpr uint32_t DS4_ROCM_ROUTER_WAVE_ROWS = 4u;
+
+template <bool kThreadPerExpert>
 __global__ static void router_select_warp_topk_kernel(
         int32_t *selected,
         float *weights,
@@ -43,30 +52,58 @@ __global__ static void router_select_warp_topk_kernel(
     const uint32_t lane = threadIdx.x;
     const uint32_t row_in_block = threadIdx.y;
     const uint32_t t = blockIdx.x * blockDim.y + row_in_block;
-    if (t >= n_tokens || lane >= 32u) return;
-
-    const float *log = logits + (uint64_t)t * DS4_ROCM_N_EXPERT;
-    float *prob = probs + (uint64_t)t * DS4_ROCM_N_EXPERT;
-    int32_t *sel = selected + (uint64_t)t * DS4_ROCM_N_EXPERT_USED;
-    float *w = weights + (uint64_t)t * DS4_ROCM_N_EXPERT_USED;
-    __shared__ float sprob[4][DS4_ROCM_N_EXPERT];
+    constexpr uint32_t rows = kThreadPerExpert ? DS4_ROCM_ROUTER_ROWS : DS4_ROCM_ROUTER_WAVE_ROWS;
+    __shared__ float sprob[rows][DS4_ROCM_N_EXPERT];
     float local_prob[DS4_ROCM_N_EXPERT / 32u];
     float local_score[DS4_ROCM_N_EXPERT / 32u];
 
-    #pragma unroll
-    for (uint32_t j = 0; j < DS4_ROCM_N_EXPERT / 32u; j++) {
-        const uint32_t e = lane + j * 32u;
+    if constexpr (kThreadPerExpert) {
+        const uint32_t row0 = blockIdx.x * rows;
+        const uint32_t expert = row_in_block * 32u + lane;
+        __shared__ float sscore[rows][DS4_ROCM_N_EXPERT];
+        const float expert_bias = has_bias ? bias[expert] : 0.0f;
+        #pragma unroll
+        for (uint32_t r = 0; r < rows; r++) {
+            if (row0 + r >= n_tokens) break;
+            const uint64_t i = (uint64_t)(row0 + r) * DS4_ROCM_N_EXPERT + expert;
 #if __clang_major__ >= 24
-        const float p = router_probability(log[e]);
+            const float p = router_probability(logits[i]);
 #else
-        const float p = ds4_precise_sqrtf(softplus_dev(log[e]));
+            const float p = ds4_precise_sqrtf(softplus_dev(logits[i]));
 #endif
-        local_prob[j] = p;
-        local_score[j] = p + (has_bias ? bias[e] : 0.0f);
-        sprob[row_in_block][e] = p;
-        prob[e] = p;
+            sprob[r][expert] = p;
+            sscore[r][expert] = p + expert_bias;
+            probs[i] = p;
+        }
+        __syncthreads();
+        if (t >= n_tokens) return;
+        #pragma unroll
+        for (uint32_t j = 0; j < DS4_ROCM_N_EXPERT / 32u; j++) {
+            local_prob[j] = sprob[row_in_block][lane + j * 32u];
+            local_score[j] = sscore[row_in_block][lane + j * 32u];
+        }
+    } else {
+        if (t >= n_tokens || lane >= 32u) return;
+        const float *log = logits + (uint64_t)t * DS4_ROCM_N_EXPERT;
+        float *prob = probs + (uint64_t)t * DS4_ROCM_N_EXPERT;
+        #pragma unroll
+        for (uint32_t j = 0; j < DS4_ROCM_N_EXPERT / 32u; j++) {
+            const uint32_t e = lane + j * 32u;
+#if __clang_major__ >= 24
+            const float p = router_probability(log[e]);
+#else
+            const float p = ds4_precise_sqrtf(softplus_dev(log[e]));
+#endif
+            local_prob[j] = p;
+            local_score[j] = p + (has_bias ? bias[e] : 0.0f);
+            sprob[row_in_block][e] = p;
+            prob[e] = p;
+        }
+        __syncwarp();
     }
-    __syncwarp();
+
+    int32_t *sel = selected + (uint64_t)t * DS4_ROCM_N_EXPERT_USED;
+    float *w = weights + (uint64_t)t * DS4_ROCM_N_EXPERT_USED;
 
     if (hash_mode) {
         if (lane == 0) {

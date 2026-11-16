@@ -250,6 +250,8 @@ fn encode_sessions_attention_batch(
     b.hc_split_weighted_sum_norm(
         &mut attn_cur,
         &mut ws.attn_norm,
+        None,
+        None,
         &mut hc_split,
         &hc_mix,
         cur_hc,
@@ -375,6 +377,12 @@ pub fn eval_sessions_batch(
     let coordinator = lent(workspaces, &items[0].graph.workspace)?;
     let ws = &mut workspaces[coordinator];
     let n_tokens = count as u32;
+    // The decode workspace of a stopped prompt pass holds fewer rows.
+    if n_tokens > ws.prefill_cap {
+        return Err(Error {
+            op: "sessions batch",
+        });
+    }
     items[0].graph.spec_prepare(b, t.weights, n_tokens)?;
     for item in items.iter_mut() {
         item.graph.dspark_capture_reset();

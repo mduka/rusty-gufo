@@ -6,6 +6,7 @@
 
 pub mod chat_template;
 pub mod config;
+pub mod continuation;
 pub mod dspark_model;
 pub mod dspark_policy;
 pub mod dspark_sampler;

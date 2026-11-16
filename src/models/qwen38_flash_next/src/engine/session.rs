@@ -38,6 +38,12 @@ impl Session {
         self.stats
     }
 
+    /// The PLE n-gram rows this session gathered since creation, prefetches
+    /// included (`NgramRowTotals`).
+    pub fn ngram_row_totals(&self) -> crate::ngram::NgramTotals {
+        self.native.ngram_counters.load()
+    }
+
     /// A new request reusing cached context starts its own acceptance
     /// history.
     pub fn reset_draft_policy(&mut self) {
@@ -97,7 +103,7 @@ impl Model {
             anchor_hint: None,
             valid: true,
             draft_vocab: DraftVocab::new(
-                DRAFT_EXTRA_ROWS - self.draft_specials.as_ref().map_or(0, |s| s.len() as u32),
+                DRAFT_VOCAB_EXTRA_ROWS - self.draft_specials.as_ref().map_or(0, |s| s.len() as u32),
             ),
             draft_vocab_stale: false,
             lookup: PromptLookup::default(),
@@ -108,7 +114,7 @@ impl Model {
     /// (`InDraftSubset`).
     pub(super) fn in_draft_subset(&self, token: i32) -> bool {
         token >= 0
-            && ((token as u32) < DRAFT_VOCAB
+            && ((token as u32) < DRAFT_VOCAB_PREFIX
                 || self
                     .draft_specials
                     .as_ref()
@@ -219,108 +225,284 @@ impl Model {
         Ok(())
     }
 
-    /// Appends `tokens` in passes of at most the prefill capacity, or one
-    /// pass when the rest fits the through capacity. The pass crossing a
-    /// nonzero `boundary` (a token count) also returns its checkpoint's
-    /// payload and the milliseconds its copy took (`Feed`). Each prefill
-    /// pass names the one after it, the last one the start of `after`, so
-    /// its n-gram rows are read on the way.
-    pub(super) fn feed(
-        &mut self,
-        s: &mut Session,
-        tokens: &[i32],
-        prefill: bool,
-        boundary: usize,
-        after: &[i32],
-    ) -> Result<Option<(SessionSnapshot, f64)>, String> {
+    /// Appends `tokens` (one decode token, without boundaries) as a feed of
+    /// one layer group (`Feed`).
+    pub(super) fn feed(&mut self, s: &mut Session, tokens: &[i32]) -> Result<(), String> {
+        let mut feed = Feed::new(tokens, false, Vec::new(), &[], 1, Captures::None);
+        if !self.run_feed(s, &mut feed)? {
+            return Err("an unsplit pass stopped between layer groups".into());
+        }
+        Ok(())
+    }
+
+    /// Runs `feed` to its end (`Ok(true)`) or to a stop of a prefill pass
+    /// between layer groups (`Ok(false)`), which `feed` then holds.
+    ///
+    /// The tokens go in passes of at most the prefill capacity, or one pass
+    /// when the rest fits the through capacity; a prefill pass that another
+    /// one follows ends on a selection block (sparse attention groups the
+    /// queries from each pass start). The feed's ascending boundaries (token
+    /// counts) are captured inside the passes that cover them, at most
+    /// [`MAX_PASS_CHECKPOINTS`] per pass, which then ends at the last of
+    /// them. Without device room for the checkpoint storage a pass ends at
+    /// its first boundary and the live session is captured there; the
+    /// split-pass rows equal the in-pass rows. Each prefill pass names the
+    /// one after it, the last one the start of `after`, so its n-gram rows
+    /// are read on the way.
+    fn run_feed(&mut self, s: &mut Session, feed: &mut Feed) -> Result<bool, String> {
         let max_batch = self.executor.options().max_batch as usize;
-        let max_speculative = self.executor.options().max_speculative as usize;
-        let mut payload = None;
-        let mut off = 0;
-        while off < tokens.len() {
-            let remaining = tokens.len() - off;
+        let max_speculative = self.executor.options().max_speculative;
+        let ratio = self.config().compress_ratio.max(1) as usize;
+        // The caller has consumed the boundaries the feed paused at.
+        feed.reached.clear();
+        if std::mem::take(&mut feed.release_pending) {
+            self.executor.release_pass_checkpoints();
+        }
+        loop {
+            if let Some(mut pass) = feed.pass.take() {
+                if !self
+                    .executor
+                    .run_layered(&mut s.native, &mut pass.layered)?
+                {
+                    feed.pass = Some(pass);
+                    return Ok(false);
+                }
+                let FeedPass {
+                    n,
+                    mut checkpoints,
+                    first,
+                    last,
+                    live,
+                    layered,
+                } = pass;
+                self.executor.finish_layered(
+                    &mut s.native,
+                    layered,
+                    Some(&mut s.logits),
+                    &mut checkpoints,
+                )?;
+                self.after_pass(s, feed, n, checkpoints, first..last, live)?;
+                if !feed.reached.is_empty() {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if feed.off >= feed.tokens.len() {
+                return Ok(true);
+            }
+            let remaining = feed.tokens.len() - feed.off;
             let capacity = if remaining <= max_batch {
                 max_batch
             } else {
                 self.prefill_capacity() as usize
             };
             let mut n = capacity.min(remaining);
+            let frontier = s.tokens.len();
+            // A following pass starts on a selection block
+            // (`WmmaCausalAttention`).
+            let over = (frontier + n) % ratio;
+            if feed.prefill && feed.off + n < feed.tokens.len() && over != 0 && n > over {
+                n -= over;
+            }
+            // This pass captures boundaries [first, last) in place.
+            let first = feed.next_boundary;
+            let mut last = first;
+            // The pass ends at its only boundary and the live session is
+            // captured there, without an in-pass checkpoint.
+            let mut live = false;
+            let boundaries = &feed.boundaries;
+            while last < boundaries.len() && boundaries[last] <= frontier + n {
+                last += 1;
+            }
+            // A pass holds a bounded number of checkpoints; the next one
+            // starts where the last of them ends.
+            if last - first > MAX_PASS_CHECKPOINTS {
+                last = first + MAX_PASS_CHECKPOINTS;
+                n = boundaries[last - 1] - frontier;
+            }
             // Past the fused WMMA kernel's extent (only with YaRN) attention
             // falls back to the per-token kernel, which an in-pass
-            // checkpoint cannot use: the pass ends at the boundary instead,
-            // keeping split-pass arithmetic on both sides.
-            if boundary > s.tokens.len()
-                && boundary < s.tokens.len() + n
-                && s.tokens.len() + n > wmma_context_limit(self.config()) as usize
+            // checkpoint cannot use: the pass ends at the first boundary
+            // instead, keeping split-pass arithmetic on both sides.
+            if last > first
+                && boundaries[first] < frontier + n
+                && frontier + n > wmma_context_limit(self.config()) as usize
             {
-                n = boundary - s.tokens.len();
+                n = boundaries[first] - frontier;
+                last = first + 1;
             }
-            let chunk = &tokens[off..off + n];
+            if last > first && !self.executor.reserve_checkpoint()? {
+                n = boundaries[first] - frontier;
+                last = first + 1;
+                live = true;
+            }
+            let off = feed.off;
+            if self.executor.dynamic_yarn() {
+                let level = self.executor.yarn_level_for(frontier + n);
+                self.executor.set_yarn_factor(&mut s.native, level)?;
+            }
             if s.mtp_enabled() && !s.tokens.is_empty() {
-                self.draft_catch_up(s, chunk[0], false, None, false)?;
+                self.draft_catch_up(s, feed.tokens[off], false, None, false)?;
             }
-            let mode = if prefill {
+            let mut checkpoints: Vec<PrefillCheckpoint> = Vec::new();
+            for i in first..if live { first } else { last } {
+                let prefix = (feed.boundaries[i] - frontier) as u32;
+                let previous = checkpoints.last().map_or(0, |c| c.tokens);
+                let checkpoint = PrefillCheckpoint::new(
+                    self.config(),
+                    &s.native,
+                    &feed.tokens[off..off + n],
+                    prefix,
+                    previous,
+                    i - first,
+                    max_speculative,
+                )?;
+                if !self.executor.checkpoint_slot(i - first)? {
+                    // No device room for another checkpoint in this pass:
+                    // it ends at the previous one, which the next pass
+                    // follows.
+                    if checkpoints.is_empty() {
+                        return Err("no device headroom for the prefill checkpoint".into());
+                    }
+                    n = previous as usize;
+                    last = i;
+                    break;
+                }
+                checkpoints.push(checkpoint);
+            }
+            let chunk = &feed.tokens[off..off + n];
+            let mode = if feed.prefill {
                 ForwardMode::Prefill
             } else {
                 ForwardMode::Decode
             };
-            let mut checkpoint = if boundary > s.tokens.len() && boundary <= s.tokens.len() + n {
-                Some(PrefillCheckpoint::new(
-                    self.config(),
-                    &s.native,
-                    chunk,
-                    (boundary - s.tokens.len()) as u32,
-                    max_speculative as u32,
-                )?)
-            } else {
-                None
-            };
             // The chunk this loop, or the following sync, takes next.
-            let rest = if off + n < tokens.len() {
-                &tokens[off + n..]
+            let rest = if off + n < feed.tokens.len() {
+                &feed.tokens[off + n..]
             } else {
-                after
+                &feed.after
             };
             let next_len = if rest.len() <= max_batch {
                 max_batch
             } else {
                 self.prefill_capacity() as usize
             };
-            let next = if prefill {
+            let next = if feed.prefill {
                 &rest[..next_len.min(rest.len())]
             } else {
                 &[]
             };
+            if feed.prefill && feed.groups > 1 {
+                let layered = self.executor.begin_layered(
+                    &mut s.native,
+                    chunk,
+                    1,
+                    &checkpoints,
+                    next,
+                    feed.groups,
+                )?;
+                feed.pass = Some(FeedPass {
+                    n,
+                    checkpoints,
+                    first,
+                    last,
+                    live,
+                    layered,
+                });
+                continue;
+            }
             self.executor.forward_checkpoint(
                 &mut s.native,
                 chunk,
                 1,
                 Some(&mut s.logits),
                 mode,
-                checkpoint.as_mut(),
+                &mut checkpoints,
                 next,
             )?;
-            // Past a checkpoint the session keeps only the rows after it.
-            let kept = match &checkpoint {
-                Some(c) if (c.tokens as usize) < n => n - c.tokens as usize,
-                _ => n,
-            };
-            s.hidden_base = (s.tokens.len() + n - kept.min(max_speculative)) as u32;
-            s.tokens.extend_from_slice(chunk);
-            if let Some(checkpoint) = &checkpoint {
-                let storage = self
-                    .executor
-                    .core
-                    .checkpoint
-                    .as_ref()
-                    .ok_or("checkpoint storage is missing")?;
-                let started = std::time::Instant::now();
-                let captured = self.snapshots.capture_checkpoint(s, checkpoint, storage)?;
-                payload = Some((captured, started.elapsed().as_secs_f64() * 1e3));
+            self.after_pass(s, feed, n, checkpoints, first..last, live)?;
+            if !feed.reached.is_empty() {
+                return Ok(false);
             }
-            off += n;
         }
-        Ok(payload)
+    }
+
+    /// The session's bookkeeping after a pass over the feed's next `n`
+    /// tokens, and the captures of its boundaries `captured`: from the
+    /// pass's `checkpoints`, or of the live session.
+    fn after_pass(
+        &mut self,
+        s: &mut Session,
+        feed: &mut Feed,
+        n: usize,
+        checkpoints: Vec<PrefillCheckpoint>,
+        captured: std::ops::Range<usize>,
+        live: bool,
+    ) -> Result<(), String> {
+        let max_speculative = self.executor.options().max_speculative as usize;
+        // Past a checkpoint the session keeps only the rows after it.
+        let kept = match checkpoints.last() {
+            Some(c) if (c.tokens as usize) < n => n - c.tokens as usize,
+            _ => n,
+        };
+        s.hidden_base = (s.tokens.len() + n - kept.min(max_speculative)) as u32;
+        s.tokens
+            .extend_from_slice(&feed.tokens[feed.off..feed.off + n]);
+        feed.off += n;
+        feed.next_boundary = captured.end;
+        if let Captures::Pause = feed.captures {
+            // The caller reads the checkpoints before the feed resumes,
+            // which then returns the pass's extra slots.
+            feed.release_pending = checkpoints.len() > 1;
+            let mut checkpoints = checkpoints.into_iter();
+            for i in captured {
+                feed.reached.push(ReachedBoundary {
+                    index: i,
+                    boundary: feed.boundaries[i],
+                    checkpoint: if live { None } else { checkpoints.next() },
+                });
+            }
+            return Ok(());
+        }
+        let result = (|| {
+            for i in captured.clone() {
+                let view = if live {
+                    None
+                } else {
+                    let checkpoint = &checkpoints[i - captured.start];
+                    Some((
+                        checkpoint,
+                        self.executor.checkpoint_storage(checkpoint.slot)?,
+                    ))
+                };
+                let boundary = feed.boundaries[i];
+                match &mut feed.captures {
+                    Captures::None | Captures::Pause => {}
+                    Captures::Collect(snapshots) => {
+                        let started = std::time::Instant::now();
+                        let snapshot = match view {
+                            Some((checkpoint, storage)) => {
+                                self.snapshots.capture_checkpoint(s, checkpoint, storage)?
+                            }
+                            None => self.snapshots.capture_frontier(s)?,
+                        };
+                        snapshots.push((snapshot, started.elapsed().as_secs_f64() * 1e3));
+                    }
+                    Captures::Consume(consume) => consume(InPassCheckpoint {
+                        index: i,
+                        boundary,
+                        snapshots: &self.snapshots,
+                        session: s,
+                        view,
+                    })?,
+                }
+            }
+            Ok(())
+        })();
+        if checkpoints.len() > 1 {
+            self.executor.release_pass_checkpoints();
+        }
+        result
     }
 
     /// Makes the session's state equal to `prompt`, keeping the longest
@@ -339,6 +521,151 @@ impl Model {
         prompt: &[i32],
         next: &[i32],
     ) -> Result<(), String> {
+        match self.begin_sync(s, prompt, next, &[], 1)? {
+            SyncProgress::Done(_) => Ok(()),
+            SyncProgress::Paused(_) => Err("an unsplit pass stopped between layer groups".into()),
+        }
+    }
+
+    /// [`sync`](Self::sync) through a text boundary in the same pass
+    /// (`SyncThrough`): returns the boundary's checkpoint, which restores
+    /// like a snapshot of a session synced to `prompt[..boundary]`, and the
+    /// milliseconds its copy took. The boundary must extend the frontier.
+    pub fn sync_through(
+        &mut self,
+        s: &mut Session,
+        prompt: &[i32],
+        boundary: usize,
+    ) -> Result<(SessionSnapshot, f64), String> {
+        let (mut snapshots, capture_ms) = self.sync_through_all(s, prompt, &[boundary])?;
+        let snapshot = snapshots
+            .pop()
+            .ok_or("the prefill did not cross its checkpoint")?;
+        Ok((snapshot, capture_ms))
+    }
+
+    /// [`sync_through`](Self::sync_through) for ascending `boundaries`
+    /// anywhere beyond the frontier: each is captured inside the pass that
+    /// covers it (at most [`MAX_PASS_CHECKPOINTS`] per pass) without
+    /// splitting it. Returns one snapshot per boundary and the milliseconds
+    /// all copies took.
+    pub fn sync_through_all(
+        &mut self,
+        s: &mut Session,
+        prompt: &[i32],
+        boundaries: &[usize],
+    ) -> Result<(Vec<SessionSnapshot>, f64), String> {
+        if boundaries.is_empty() {
+            return Err("checkpoints must ascend beyond the frontier in the prompt".into());
+        }
+        match self.begin_sync(s, prompt, &[], boundaries, 1)? {
+            SyncProgress::Done(captured) => {
+                let capture_ms = captured.iter().map(|(_, ms)| ms).sum();
+                Ok((captured.into_iter().map(|(s, _)| s).collect(), capture_ms))
+            }
+            SyncProgress::Paused(_) => Err("an unsplit pass stopped between layer groups".into()),
+        }
+    }
+
+    /// [`sync_before`](Self::sync_before) that hands each of `boundaries`
+    /// (as for [`sync_through_all`](Self::sync_through_all)) to `consume`
+    /// right after the pass that captured it (`SyncThroughComponents`).
+    pub fn sync_through_with(
+        &mut self,
+        s: &mut Session,
+        prompt: &[i32],
+        next: &[i32],
+        boundaries: &[usize],
+        consume: InPassConsumer,
+    ) -> Result<(), String> {
+        if boundaries.is_empty() {
+            return Err(
+                "component checkpoints must ascend beyond the frontier in the prompt".into(),
+            );
+        }
+        match self.begin_sync_with(s, prompt, next, boundaries, 1, consume)? {
+            SyncProgress::Done(_) => Ok(()),
+            SyncProgress::Paused(_) => Err("an unsplit pass stopped between layer groups".into()),
+        }
+    }
+
+    /// [`sync_before`](Self::sync_before), or with `boundaries`
+    /// [`sync_through_all`](Self::sync_through_all), whose prefill passes
+    /// stop between `groups` layer groups (`SetPrefillYield`): at a stop the
+    /// session holds no other call until [`resume_sync`](Self::resume_sync)
+    /// takes the returned [`PausedSync`] back, while other sessions may run.
+    /// Every layer keeps the arithmetic of the unsplit pass.
+    pub fn begin_sync(
+        &mut self,
+        s: &mut Session,
+        prompt: &[i32],
+        next: &[i32],
+        boundaries: &[usize],
+        groups: usize,
+    ) -> Result<SyncProgress, String> {
+        let captures = if boundaries.is_empty() {
+            Captures::None
+        } else {
+            Captures::Collect(Vec::with_capacity(boundaries.len()))
+        };
+        self.start_sync(s, prompt, next, boundaries, groups, captures)
+    }
+
+    /// [`begin_sync`](Self::begin_sync) that pauses after each pass that
+    /// reached boundaries: the returned [`PausedSync`] lists them
+    /// ([`PausedSync::reached`]) with the session's tokens and kept rows
+    /// already past the pass, and the checkpoints stay in their executor
+    /// slots until [`resume_sync`](Self::resume_sync) continues the sync
+    /// (or the next forward with checkpoints overwrites them). Layer-group
+    /// stops and boundary pauses may follow each other.
+    pub fn begin_sync_paused(
+        &mut self,
+        s: &mut Session,
+        prompt: &[i32],
+        next: &[i32],
+        boundaries: &[usize],
+        groups: usize,
+    ) -> Result<SyncProgress, String> {
+        self.start_sync(s, prompt, next, boundaries, groups, Captures::Pause)
+    }
+
+    /// [`begin_sync`](Self::begin_sync) that hands each boundary to
+    /// `consume` instead of collecting its snapshot.
+    pub fn begin_sync_with(
+        &mut self,
+        s: &mut Session,
+        prompt: &[i32],
+        next: &[i32],
+        boundaries: &[usize],
+        groups: usize,
+        consume: InPassConsumer,
+    ) -> Result<SyncProgress, String> {
+        self.start_sync(
+            s,
+            prompt,
+            next,
+            boundaries,
+            groups,
+            Captures::Consume(consume),
+        )
+    }
+
+    fn start_sync(
+        &mut self,
+        s: &mut Session,
+        prompt: &[i32],
+        next: &[i32],
+        boundaries: &[usize],
+        groups: usize,
+        captures: Captures,
+    ) -> Result<SyncProgress, String> {
+        if boundaries.iter().enumerate().any(|(i, &boundary)| {
+            boundary <= s.tokens.len()
+                || boundary > prompt.len()
+                || (i != 0 && boundary <= boundaries[i - 1])
+        }) {
+            return Err("checkpoints must ascend beyond the frontier in the prompt".into());
+        }
         if prompt.is_empty() {
             return Err("prompt is empty".into());
         }
@@ -355,8 +682,8 @@ impl Model {
             .zip(prompt)
             .take_while(|(a, b)| a == b)
             .count();
-        if common == prompt.len() && common == s.tokens.len() {
-            return Ok(());
+        if boundaries.is_empty() && common == prompt.len() && common == s.tokens.len() {
+            return Ok(SyncProgress::Done(Vec::new()));
         }
         let common = if common != s.tokens.len() {
             self.reset(s);
@@ -365,52 +692,37 @@ impl Model {
             common
         };
         s.valid = false;
-        self.feed(s, &prompt[common..], true, 0, next)?;
-        s.valid = true;
-        Ok(())
+        let feed = Feed::new(
+            &prompt[common..],
+            true,
+            boundaries.to_vec(),
+            next,
+            groups,
+            captures,
+        );
+        self.continue_sync(s, feed)
     }
 
-    /// [`sync`](Self::sync) through a stable text boundary in the same
-    /// pass (`SyncThrough`): returns the boundary's checkpoint, which
-    /// restores like a snapshot of a session synced to `prompt[..boundary]`,
-    /// and the milliseconds its copy took. The boundary must extend the
-    /// frontier and lie at most [`state::VEC_BATCH`] tokens before the end.
-    pub fn sync_through(
+    /// Continues a sync that stopped between two layer groups.
+    pub fn resume_sync(
         &mut self,
         s: &mut Session,
-        prompt: &[i32],
-        boundary: usize,
-    ) -> Result<(SessionSnapshot, f64), String> {
-        if boundary == 0
-            || boundary > prompt.len()
-            || prompt.len() - boundary > state::VEC_BATCH as usize
-            || boundary <= s.tokens.len()
-        {
-            return Err("checkpoint must extend the frontier in the text tail".into());
+        paused: PausedSync,
+    ) -> Result<SyncProgress, String> {
+        self.continue_sync(s, *paused.feed)
+    }
+
+    fn continue_sync(&mut self, s: &mut Session, mut feed: Feed) -> Result<SyncProgress, String> {
+        if !self.run_feed(s, &mut feed)? {
+            return Ok(SyncProgress::Paused(PausedSync {
+                feed: Box::new(feed),
+            }));
         }
-        if prompt.len() > s.context_size() as usize {
-            return Err("prompt exceeds the session context".into());
-        }
-        s.lookup.begin_request();
-        if !s.valid {
-            self.reset(s);
-        }
-        let common = s
-            .tokens
-            .iter()
-            .zip(prompt)
-            .take_while(|(a, b)| a == b)
-            .count();
-        let common = if common != s.tokens.len() {
-            self.reset(s);
-            0
-        } else {
-            common
-        };
-        s.valid = false;
-        let payload = self.feed(s, &prompt[common..], true, boundary, &[])?;
         s.valid = true;
-        payload.ok_or_else(|| "the prefill did not cross its checkpoint".into())
+        Ok(SyncProgress::Done(match feed.captures {
+            Captures::Collect(snapshots) => snapshots,
+            _ => Vec::new(),
+        }))
     }
 
     /// [`Snapshotter::checkpoint_bytes`].
@@ -427,8 +739,163 @@ impl Model {
             return Err("session context is full".into());
         }
         s.valid = false;
-        self.feed(s, &[token], false, 0, &[])?;
+        self.feed(s, &[token])?;
         s.valid = true;
         Ok(())
     }
+}
+
+/// Where [`Model::begin_sync`] stands.
+pub enum SyncProgress {
+    /// A prefill pass waits between two layer groups.
+    Paused(PausedSync),
+    /// The session holds the prompt; with collected boundaries, each
+    /// boundary's checkpoint and the milliseconds its copy took.
+    Done(Vec<(SessionSnapshot, f64)>),
+}
+
+/// A sync whose prefill pass waits between two layer groups, or that
+/// paused at the boundaries a pass reached ([`Model::begin_sync_paused`]);
+/// dropping it leaves the session to be synced again.
+pub struct PausedSync {
+    feed: Box<Feed>,
+}
+
+impl PausedSync {
+    /// The stopped pass (for checks).
+    pub fn pass(&self) -> Option<&LayeredPass> {
+        self.feed.pass.as_ref().map(|pass| &pass.layered)
+    }
+
+    /// The boundaries the last pass reached, ascending; empty at a stop
+    /// between layer groups.
+    pub fn reached(&self) -> &[ReachedBoundary] {
+        &self.feed.reached
+    }
+}
+
+/// A boundary a paused sync reached.
+pub struct ReachedBoundary {
+    /// The boundary's index among the sync's boundaries.
+    pub index: usize,
+    /// Its token count.
+    pub boundary: usize,
+    /// The pass's in-pass checkpoint of it (frontier, n-gram window, logits,
+    /// kept rows, storage slot of `Executor::checkpoint_storage`); `None`
+    /// when the live session is at the boundary.
+    pub(crate) checkpoint: Option<PrefillCheckpoint>,
+}
+
+impl ReachedBoundary {
+    /// Whether the live session is at the boundary.
+    pub fn is_live(&self) -> bool {
+        self.checkpoint.is_none()
+    }
+
+    pub fn checkpoint(&self) -> Option<&PrefillCheckpoint> {
+        self.checkpoint.as_ref()
+    }
+}
+
+/// A checkpoint a sync reached: inside a prefill pass, or, without device
+/// room for the checkpoint storage, the live session at the end of one
+/// (`PrefillCapture`'s view). Valid until the next forward.
+pub struct InPassCheckpoint<'a> {
+    /// The boundary's index among the sync's boundaries.
+    pub index: usize,
+    /// Its token count.
+    pub boundary: usize,
+    pub(crate) snapshots: &'a Snapshotter,
+    pub(crate) session: &'a Session,
+    pub(crate) view: Option<(&'a PrefillCheckpoint, &'a CheckpointStorage)>,
+}
+
+impl InPassCheckpoint<'_> {
+    /// Whether the live session is at the boundary.
+    pub fn is_live(&self) -> bool {
+        self.view.is_none()
+    }
+
+    /// A borrowed snapshot of the session at the boundary, as
+    /// [`Model::sync_through`] returns it.
+    pub fn snapshot(&self) -> Result<SessionSnapshot, String> {
+        match self.view {
+            Some((checkpoint, storage)) => {
+                self.snapshots
+                    .capture_checkpoint(self.session, checkpoint, storage)
+            }
+            None => self.snapshots.capture_frontier(self.session),
+        }
+    }
+}
+
+/// Receives each boundary of [`Model::sync_through_with`] and
+/// [`Model::begin_sync_with`] right after the pass that reached it.
+pub type InPassConsumer = Box<dyn FnMut(InPassCheckpoint<'_>) -> Result<(), String> + Send>;
+
+/// What a feed does at its boundaries.
+enum Captures {
+    None,
+    /// Keeps a snapshot of each (`SyncThrough`).
+    Collect(Vec<(SessionSnapshot, f64)>),
+    /// Hands each to a consumer (`SyncThroughComponents`).
+    Consume(InPassConsumer),
+    /// Pauses the feed after each pass that reached some, for the caller.
+    Pause,
+}
+
+/// The tokens a feed appends, how far it got and the pass in flight.
+struct Feed {
+    tokens: Vec<i32>,
+    off: usize,
+    prefill: bool,
+    /// Token counts to capture, ascending.
+    boundaries: Vec<usize>,
+    /// The first boundary no pass has captured yet.
+    next_boundary: usize,
+    after: Vec<i32>,
+    /// Layer groups of each prefill pass (one: unsplit).
+    groups: usize,
+    captures: Captures,
+    pass: Option<FeedPass>,
+    /// The boundaries the feed paused at ([`Captures::Pause`]).
+    reached: Vec<ReachedBoundary>,
+    /// The paused pass took checkpoint slots above 0.
+    release_pending: bool,
+}
+
+impl Feed {
+    fn new(
+        tokens: &[i32],
+        prefill: bool,
+        boundaries: Vec<usize>,
+        after: &[i32],
+        groups: usize,
+        captures: Captures,
+    ) -> Self {
+        Self {
+            tokens: tokens.to_vec(),
+            off: 0,
+            prefill,
+            boundaries,
+            next_boundary: 0,
+            after: after.to_vec(),
+            groups,
+            captures,
+            pass: None,
+            reached: Vec::new(),
+            release_pending: false,
+        }
+    }
+}
+
+/// A prefill pass of a feed split into layer groups, with the boundaries
+/// `first..last` it captures.
+struct FeedPass {
+    n: usize,
+    checkpoints: Vec<PrefillCheckpoint>,
+    first: usize,
+    last: usize,
+    live: bool,
+    layered: LayeredPass,
 }

@@ -42,9 +42,11 @@ void NarrowToHalf(const float* x, __half* out, std::size_t count,
 /// `out_half_stride` places the F16 rows that many elements apart. False,
 /// launching nothing, when only one first row is given, rows come without a
 /// first row, the rows cannot hold every proper prefix, or snapshots meet
-/// `convolved`. A prefill checkpoint (`checkpoint_state` with
-/// `checkpoint_history`, without rollback rows) receives the state and
-/// history after the first `checkpoint_tokens` (1 to n_tokens) rows.
+/// `convolved`. Each of the first `checkpoints` (at most kMaxPassCheckpoints,
+/// without rollback rows) in-pass checkpoints i (`checkpoint_state_i` with
+/// `checkpoint_history_i`) receives the state and history after the first
+/// `checkpoint_tokens_i` rows, ascending from 1 to n_tokens; the other slots
+/// are null and zero.
 [[nodiscard]] bool GatedDeltaNetRows(
     const float* qkv, std::uint32_t qkv_stride, const float* z,
     std::uint32_t z_stride, const float* alpha_beta, const float* conv_w,
@@ -55,8 +57,26 @@ void NarrowToHalf(const float* x, __half* out, std::size_t count,
     float* const* conv_rest, std::uint32_t rest, std::uint32_t n_tokens,
     std::uint32_t k_heads, std::uint32_t v_heads, std::uint32_t kernel,
     bool row_split, bool convolved, float eps, std::uint32_t out_half_stride,
-    float* checkpoint_state, float* checkpoint_history,
-    std::uint32_t checkpoint_tokens, hipEvent_t z_ready, hipStream_t stream);
+    float* checkpoint_state_0, float* checkpoint_state_1,
+    float* checkpoint_state_2, float* checkpoint_state_3,
+    float* checkpoint_history_0, float* checkpoint_history_1,
+    float* checkpoint_history_2, float* checkpoint_history_3,
+    std::uint32_t checkpoint_tokens_0, std::uint32_t checkpoint_tokens_1,
+    std::uint32_t checkpoint_tokens_2, std::uint32_t checkpoint_tokens_3,
+    std::uint32_t checkpoints, hipEvent_t z_ready, hipStream_t stream);
+
+/// DenseF16SsmGemm with the first `checkpoints` (at most
+/// kMaxPassCheckpoints) in-pass checkpoint prefixes `checkpoint_tokens_i`,
+/// ascending from 1 to n_tokens, the others zero. False, launching nothing,
+/// for other checkpoint lists or when DenseF16SsmGemm declines.
+[[nodiscard]] bool DenseF16SsmGemmRows(
+    const void* w, const __half* x, const float* conv_w, const float* history,
+    float* qkvz, float* convolved, std::uint32_t n_tokens, std::uint32_t m,
+    std::uint32_t k, std::uint32_t channels, std::uint32_t kernel,
+    std::uint32_t checkpoint_tokens_0, std::uint32_t checkpoint_tokens_1,
+    std::uint32_t checkpoint_tokens_2, std::uint32_t checkpoint_tokens_3,
+    std::uint32_t checkpoints, hipStream_t z_stream, hipEvent_t z_start,
+    hipStream_t stream);
 
 /// HcMixEpilogue that also writes `mixed` as the tier's Q8_1 rows; false,
 /// launching nothing, unless they are unpadded (hidden % 512 == 0).
@@ -74,6 +94,20 @@ void NarrowToHalf(const float* x, __half* out, std::size_t count,
     std::uint32_t inject_parts, const float* gamma, float* xn, void* xn_rows,
     std::uint32_t n_tokens, std::uint32_t hidden, std::uint32_t streams,
     float eps, hipStream_t stream);
+
+/// HcMixQ8Fused over flat operands, with one inject buffer: the combine
+/// reads its `inject_parts` partials per logit and, given `inject_w`, the
+/// mixer writes its HcInjectParts(hidden) partials over them (every combine
+/// row has finished reading by then). False, launching nothing, when `state`
+/// holds fewer than HcMixQ8FusedStateBytes() or HcMixQ8Fused declines.
+[[nodiscard]] bool HcMixQ8FusedRows(
+    const void* down, const void* up, float* res, const float* block_out,
+    float* inject, std::uint32_t inject_parts, const float* gamma, float* xn,
+    void* xn_q8, float* lo, void* lo_q8, std::uint32_t lo_q8_cols,
+    const float* inject_w, float* mixed, void* mixed_q8, std::uint32_t hidden,
+    std::uint32_t streams, std::uint32_t rank, float eps, float scale,
+    std::uint32_t* state, std::size_t state_words, std::uint32_t n_tokens,
+    hipStream_t stream);
 
 /// HcCombineF16 without deferral.
 void HcCombineF16Plain(float* res, const float* block_out, const float* inject,
@@ -310,6 +344,18 @@ void PoolIndexerBlocksYarn(
     std::uint32_t capacity, hipStream_t stream,
     const qwen::vision::DeviceRope* rope, std::uint32_t yarn_enabled,
     float yarn_low, float yarn_high, float yarn_inv_factor, float yarn_mscale);
+
+/// RerotateKeys with both scalings flattened (`YarnRope`: enabled, low, high,
+/// inv_factor, mscale).
+void RerotateKeysYarn(const __half* source, __half* destination,
+                      std::uint32_t first_row, std::uint32_t n_rows,
+                      std::uint32_t heads, std::uint32_t head_dim,
+                      std::uint32_t rotary, std::uint32_t pos_stride,
+                      float theta, const qwen::vision::DeviceRope* rope,
+                      std::uint32_t from_enabled, float from_low,
+                      float from_high, float from_inv_factor, float from_mscale,
+                      std::uint32_t to_enabled, float to_low, float to_high,
+                      float to_inv_factor, float to_mscale, hipStream_t stream);
 
 }  // namespace gufo::models::qwen38_flash_next::rocm
 

@@ -14,14 +14,16 @@ use gufo_qwen38_flash_next_kernels as k;
 use crate::checkpoint::CheckpointStorage;
 use crate::config::Config;
 use crate::device::{Attention, DraftHead, Linear, Matrix, Mixer, Moe, Ple};
-use crate::draft_vocab::DRAFT_EXTRA_ROWS;
 use crate::executor::PlePrefetch;
 use crate::ngram::NgramTable;
-use crate::routes::{Ctx, Error, Q8Input, Result, launch_error, launched, routed_tile_rows};
+use crate::routes::{
+    Ctx, Error, PendingCombine, Q8Input, Result, launch_error, launched, routed_tile_rows,
+};
 use crate::state::{
     ATTN_SPLITS, AttentionState, DraftTable, Host, LinearState, RollbackRow, SELECT_CHUNK, Scratch,
     VEC_BATCH,
 };
+use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
 mod attention;
 mod hyper;
@@ -128,11 +130,11 @@ pub(crate) struct Pass<'e> {
     pub inject_at: Option<usize>,
     pub mask_words: u32,
     pub wide_mixer: bool,
-    /// A prefill checkpoint the pass captures on its way.
-    pub checkpoint: Option<Checkpoint<'e>>,
+    /// The prefill checkpoints the pass captures on its way, ascending.
+    pub checkpoints: Vec<Checkpoint<'e>>,
 }
 
-/// The checkpoint after the first `tokens` rows of a prefill pass and the
+/// A checkpoint after the first `tokens` rows of a prefill pass and the
 /// storage its mutable state goes to (upstream `PrefillCheckpoint`).
 pub(crate) struct Checkpoint<'e> {
     pub tokens: u32,

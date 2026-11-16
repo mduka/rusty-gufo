@@ -239,6 +239,9 @@ impl LengthController {
         expected
     }
 
+    /// Folds one verified chain into the acceptance estimates.
+    /// `recover_backoff` (a jointly planned greedy batch) lets profitable
+    /// evidence end an AR interval the session entered earlier.
     pub fn observe(
         &mut self,
         accepted: usize,
@@ -246,6 +249,7 @@ impl LengthController {
         context: u32,
         concurrency: u32,
         sampled_subset: bool,
+        recover_backoff: bool,
     ) {
         if drafted == 0 {
             return;
@@ -277,6 +281,13 @@ impl LengthController {
         }
         if self.best_length(self.limit, context, concurrency, sampled_subset) == 0 {
             self.state.retry_tokens = 16;
+        } else if recover_backoff {
+            // A jointly planned greedy batch can keep observing neural
+            // proposals while the session's older AR backoff is active.
+            // Profitable new evidence supersedes that decision before the
+            // session decodes alone; ordinary and sampled callers keep their
+            // AR interval.
+            self.state.retry_tokens = 0;
         }
     }
 
@@ -724,10 +735,10 @@ mod tests {
         let mut c = LengthController::new(7, 1);
         let first = c.choose(7, 0, 0, false);
         assert!(first >= 1);
-        c.observe(first as usize, first as usize, 0, 0, false);
+        c.observe(first as usize, first as usize, 0, 0, false, false);
         assert!(c.choose(7, 0, 0, false) >= first);
         for _ in 0..8 {
-            c.observe(0, 3, 0, 0, false);
+            c.observe(0, 3, 0, 0, false, false);
         }
         assert_eq!(c.state().retry_tokens, 16);
         assert_eq!(c.choose(7, 0, 0, false), 0);
@@ -892,6 +903,87 @@ mod tests {
         }
     }
 
+    /// Profitable evidence from a jointly planned greedy batch ends a stale
+    /// AR backoff; other callers keep it, and unprofitable evidence still
+    /// backs off (`CheckBatchBackoffRecovery`).
+    #[test]
+    fn batch_evidence_recovers_a_stale_backoff() {
+        // Captured at the first solo decision after a greedy TP2 batch: its
+        // acceptance estimates favour drafting, but the old retry interval
+        // is 13.
+        let (mut ordinary, mut recovered) =
+            (LengthController::new(7, 2), LengthController::new(7, 2));
+        let mut state = ordinary.state();
+        let successes: [u32; 7] = [
+            1078325013, 1069007103, 1075288886, 1069547520, 1069547520, 1069547520, 1069547520,
+        ];
+        let failures: [u32; 7] = [
+            1063797667, 1076100766, 1069702916, 1056964608, 1056964608, 1056964608, 1056964608,
+        ];
+        for i in 0..7 {
+            state.successes[i] = f32::from_bits(successes[i]);
+            state.failures[i] = f32::from_bits(failures[i]);
+        }
+        state.retry_tokens = 13;
+        state.explored_depth = 3;
+        state.probe_delay = 10;
+        state.failed_depths = 7;
+        assert!(
+            ordinary.restore(&state) && recovered.restore(&state),
+            "captured acceptance/backoff state was rejected"
+        );
+        ordinary.observe(1, 1, 150, 0, false, false);
+        recovered.observe(1, 1, 150, 0, false, true);
+        let (a, b) = (ordinary.state(), recovered.state());
+        assert!(
+            a.retry_tokens == 13 && b.retry_tokens == 0,
+            "profitable batch evidence did not supersede stale backoff"
+        );
+        assert!(
+            a.successes == b.successes
+                && a.failures == b.failures
+                && a.probe_depth == b.probe_depth
+                && a.explored_depth == b.explored_depth
+                && a.probe_delay == b.probe_delay
+                && a.failed_depths == b.failed_depths,
+            "backoff recovery changed acceptance or exploration history"
+        );
+        assert!(
+            ordinary.choose(7, 150, 1, false) == 0 && recovered.choose(7, 150, 1, false) != 0,
+            "recovered session did not resume drafting alone"
+        );
+        let mut restored = LengthController::new(7, 2);
+        assert!(
+            restored.restore(&b),
+            "recovered state could not be restored"
+        );
+        for budget in 0..=7 {
+            assert_eq!(
+                restored.choose(budget, 150, 1, false),
+                recovered.choose(budget, 150, 1, false),
+                "recovery changed restored or budget-limited choices"
+            );
+        }
+        assert!(recovered.restore(&state), "backoff fixture restore failed");
+        recovered.observe(0, 0, 150, 0, false, true);
+        assert_eq!(
+            recovered.state().retry_tokens,
+            13,
+            "an empty observation cleared the AR interval"
+        );
+        state.successes = [0.001; 7];
+        state.failures = [1.0; 7];
+        assert!(
+            recovered.restore(&state),
+            "poor acceptance state was rejected"
+        );
+        recovered.observe(0, 1, 150, 0, false, true);
+        assert!(
+            recovered.state().retry_tokens == 16 && recovered.choose(7, 150, 1, false) == 0,
+            "unprofitable batch evidence incorrectly bypassed backoff"
+        );
+    }
+
     #[test]
     fn the_length_controller_grows_backs_off_and_replays() {
         let mut controller = LengthController::new(7, 1);
@@ -906,7 +998,7 @@ mod tests {
             1,
             "one-draft budget was ignored"
         );
-        controller.observe(0, 0, 0, 0, false);
+        controller.observe(0, 0, 0, 0, false, false);
         assert_eq!(
             controller.choose(7, 0, 0, false),
             initial,
@@ -914,7 +1006,7 @@ mod tests {
         );
         for _ in 0..12 {
             let length = controller.choose(7, 0, 0, false) as usize;
-            controller.observe(length, length, 0, 0, false);
+            controller.observe(length, length, 0, 0, false, false);
         }
         assert_eq!(
             controller.choose(7, 0, 0, false),
@@ -928,7 +1020,7 @@ mod tests {
         );
         for _ in 0..12 {
             let length = controller.choose(7, 0, 0, false) as usize;
-            controller.observe(0, length, 0, 0, false);
+            controller.observe(0, length, 0, 0, false, false);
         }
         assert_eq!(
             controller.choose(7, 0, 0, false),
@@ -958,7 +1050,7 @@ mod tests {
             initial,
             "reset retained old acceptance"
         );
-        controller.observe(5, 6, 0, 0, false);
+        controller.observe(5, 6, 0, 0, false, false);
         let mut restored = LengthController::new(7, 1);
         assert!(
             restored.restore(&controller.state()),
@@ -981,8 +1073,8 @@ mod tests {
         let (mut short_tail, mut long_tail) =
             (LengthController::new(7, 1), LengthController::new(7, 1));
         for accepted in [2usize, 0, 1, 2, 1, 0] {
-            short_tail.observe(accepted, accepted + 1, 0, 0, false);
-            long_tail.observe(accepted, 7, 0, 0, false);
+            short_tail.observe(accepted, accepted + 1, 0, 0, false, false);
+            long_tail.observe(accepted, 7, 0, 0, false, false);
             for budget in 0..=9 {
                 assert_eq!(
                     short_tail.choose(budget, 0, 0, false),
@@ -1004,8 +1096,8 @@ mod tests {
                     "controller violated a limit or changed on replay"
                 );
                 let accepted = if length == 0 { 0 } else { cycle % (length + 1) } as usize;
-                a.observe(accepted, length as usize, 0, 0, false);
-                b.observe(accepted, length as usize, 0, 0, false);
+                a.observe(accepted, length as usize, 0, 0, false, false);
+                b.observe(accepted, length as usize, 0, 0, false, false);
                 if length == 0 {
                     a.observe_ar_token();
                     b.observe_ar_token();
@@ -1014,8 +1106,8 @@ mod tests {
         }
         let (mut early, mut late) = (LengthController::new(7, 1), LengthController::new(7, 1));
         for _ in 0..12 {
-            early.observe(0, 7, 0, 0, false);
-            late.observe(4, 7, 0, 0, false);
+            early.observe(0, 7, 0, 0, false, false);
+            late.observe(4, 7, 0, 0, false, false);
         }
         assert!(
             early.choose(7, 0, 0, false) == 0 && late.choose(7, 0, 0, false) > 1,
@@ -1040,8 +1132,8 @@ mod tests {
             single.choose(7, 0, 0, false) > concurrent.choose(7, 0, 0, false),
             "concurrent verification cost did not shorten the draft chain"
         );
-        single.observe(0, 1, 0, 0, false);
-        concurrent.observe(0, 1, 0, 0, false);
+        single.observe(0, 1, 0, 0, false, false);
+        concurrent.observe(0, 1, 0, 0, false, false);
         assert!(
             single.choose(7, 0, 0, false) > 0 && concurrent.choose(7, 0, 0, false) == 0,
             "measured verification cost did not change the AR break-even point"
@@ -1050,7 +1142,7 @@ mod tests {
             let mut perfect = LengthController::new(7, c);
             for _ in 0..8 {
                 let length = perfect.choose(7, 0, 0, false) as usize;
-                perfect.observe(length, length, 0, 0, false);
+                perfect.observe(length, length, 0, 0, false, false);
             }
             assert_eq!(
                 perfect.choose(7, 0, 0, false),
@@ -1176,8 +1268,22 @@ mod tests {
                 "head fallback or snapshot restore changed bounded replay"
             );
             let accepted = if length == 0 { 0 } else { cycle % (length + 1) };
-            single.observe(accepted as usize, length as usize, context, 0, subset);
-            replay.observe(accepted as usize, length as usize, context, 0, subset);
+            single.observe(
+                accepted as usize,
+                length as usize,
+                context,
+                0,
+                subset,
+                false,
+            );
+            replay.observe(
+                accepted as usize,
+                length as usize,
+                context,
+                0,
+                subset,
+                false,
+            );
             if length == 0 {
                 single.observe_ar_token();
                 replay.observe_ar_token();
@@ -1194,8 +1300,8 @@ mod tests {
     fn the_batch_controller_follows_measured_cycles() {
         let (mut a, mut b) = (LengthController::new(7, 1), LengthController::new(7, 1));
         for _ in 0..12 {
-            a.observe(7, 7, 0, 0, false);
-            b.observe(7, 7, 0, 0, false);
+            a.observe(7, 7, 0, 0, false, false);
+            b.observe(7, 7, 0, 0, false, false);
         }
         let mut policy = BatchController::default();
         let rows = |budget: u32| {

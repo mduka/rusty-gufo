@@ -5,7 +5,7 @@ use crate::backend::{Backend, Result};
 use crate::generated;
 use crate::tensor::{Input, Output};
 
-use super::{F16, F32, Rope, Weight, launched, product, typed, typed_mut};
+use super::{F16, F32, Rope, Weight, launched, product, q8_act_mut, typed, typed_mut};
 
 impl Backend {
     /// The F16 embedding row of `token` into each of the `n_hc` streams.
@@ -230,6 +230,63 @@ impl Backend {
     }
 
     /// Per-head norm of `x` in place.
+    /// `ds4_gpu_dsv4_qkv_rms_norm_decode_tensor`: [`Self::qkv_rms_norm_rows`]
+    /// of one token that also writes the query row's Q8_0 form into `q_q8`
+    /// ([`super::q8_0_act_bytes`]) and finishes the KV row in place: the RoPE
+    /// tail at `rope.pos0`, FP8 rounding of the rest, and its F16-rounded
+    /// copy into row `raw_row` of `raw_cache`.
+    pub fn qkv_rms_norm_decode(
+        &self,
+        q_out: &mut impl Output,
+        q_q8: &mut impl Output,
+        q: &impl Input,
+        q_weight: Weight,
+        q_n: u32,
+        kv_out: &mut impl Output,
+        kv: &impl Input,
+        kv_weight: Weight,
+        kv_n: u32,
+        raw_cache: &mut impl Output,
+        raw_cap: u32,
+        raw_row: u32,
+        rope: Rope,
+        eps: f32,
+    ) -> Result<()> {
+        const OP: &str = "qkv rms norm decode";
+        let q_w = typed(OP, self.weight_bytes(q_weight, u64::from(q_n) * F32)?)?;
+        let kv_w = typed(OP, self.weight_bytes(kv_weight, u64::from(kv_n) * F32)?)?;
+        let (q_q8, q_q8_scale) = q8_act_mut(OP, q_q8.output(), u64::from(q_n / 32))?;
+        launched(
+            OP,
+            generated::qkv_rms_norm_decode(
+                self.stream(),
+                typed_mut(OP, q_out.output())?,
+                q_q8,
+                q_q8_scale,
+                typed(OP, q.input())?,
+                q_w,
+                q_n,
+                typed_mut(OP, kv_out.output())?,
+                typed(OP, kv.input())?,
+                kv_w,
+                kv_n,
+                typed_mut(OP, raw_cache.output())?,
+                raw_cap,
+                raw_row,
+                rope.n_rot,
+                rope.pos0,
+                rope.n_ctx_orig,
+                rope.freq_base,
+                rope.freq_scale,
+                rope.ext_factor,
+                rope.attn_factor,
+                rope.beta_fast,
+                rope.beta_slow,
+                eps,
+            ),
+        )
+    }
+
     pub fn head_rms_norm(
         &self,
         x: &mut impl Output,
@@ -291,6 +348,80 @@ impl Backend {
     }
 
     /// The rotation of each head's last `n_rot` values, in place.
+    /// `ds4_gpu_head_rms_norm_rope_tensor`: [`Self::head_rms_norm`], then the
+    /// RoPE tail of each head row at `rope.pos0 + token`, in place.
+    pub fn head_rms_norm_rope(
+        &self,
+        x: &mut impl Output,
+        n_tok: u32,
+        n_head: u32,
+        head_dim: u32,
+        inverse: bool,
+        rope: Rope,
+        eps: f32,
+    ) -> Result<()> {
+        const OP: &str = "head rms norm rope";
+        launched(
+            OP,
+            generated::head_rms_norm_rope(
+                self.stream(),
+                typed_mut(OP, x.output())?,
+                n_tok,
+                n_head,
+                head_dim,
+                rope.n_rot,
+                rope.pos0,
+                rope.n_ctx_orig,
+                inverse,
+                rope.freq_base,
+                rope.freq_scale,
+                rope.ext_factor,
+                rope.attn_factor,
+                rope.beta_fast,
+                rope.beta_slow,
+                eps,
+            ),
+        )
+    }
+
+    /// `ds4_gpu_rope_tail_quantize_q8_0_tensor`: the RoPE tail of every head
+    /// of one row at `rope.pos0`, in place, then the row's Q8_0 form into
+    /// `xq8` ([`super::q8_0_act_bytes`]).
+    pub fn rope_tail_quantize_q8_0(
+        &self,
+        x: &mut impl Output,
+        xq8: &mut impl Output,
+        n_head: u32,
+        head_dim: u32,
+        inverse: bool,
+        rope: Rope,
+    ) -> Result<()> {
+        const OP: &str = "rope tail quantize q8_0";
+        let blocks = u64::from(n_head) * u64::from(head_dim) / 32;
+        let (xq, xscale) = q8_act_mut(OP, xq8.output(), blocks)?;
+        launched(
+            OP,
+            generated::rope_tail_quantize_q8(
+                self.stream(),
+                typed_mut(OP, x.output())?,
+                xq,
+                xscale,
+                n_head,
+                head_dim,
+                rope.n_rot,
+                rope.pos0,
+                rope.n_ctx_orig,
+                inverse,
+                rope.freq_base,
+                rope.freq_scale,
+                rope.ext_factor,
+                rope.attn_factor,
+                rope.beta_fast,
+                rope.beta_slow,
+            ),
+        )
+    }
+
     pub fn rope_tail(
         &self,
         x: &mut impl Output,

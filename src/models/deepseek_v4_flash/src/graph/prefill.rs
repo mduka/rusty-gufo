@@ -446,16 +446,10 @@ impl Graph {
             let attn_ape = present(&layer.attn_compressor_ape)?;
             let attn_c = compressor(&layer.attn_compressor_ape, &layer.attn_compressor_norm)?;
             if !o.compressor_projection_ready {
-                b.matmul_f16(
+                b.matmul_f16_pair(
                     &mut s.comp_kv,
-                    w(attn_kv_w),
-                    embd,
-                    u64::from(comp_width),
-                    &s.attn_norm,
-                    n,
-                )?;
-                b.matmul_f16(
                     &mut s.comp_sc,
+                    w(attn_kv_w),
                     w(attn_gate_w),
                     embd,
                     u64::from(comp_width),
@@ -559,7 +553,7 @@ impl Graph {
                     };
                     if r == 4 {
                         // in place: the compressor state
-                        b.compressor_prefill_ratio4_replay(
+                        b.compressor_prefill_replay(
                             &mut target,
                             cached_mut(&mut cache.attn_state_kv)?,
                             cached_mut(&mut cache.attn_state_score)?,
@@ -567,6 +561,7 @@ impl Graph {
                             &s.comp_sc,
                             attn_c,
                             N_HEAD_DIM,
+                            r,
                             pos0,
                             n_tokens,
                             rope,
@@ -617,6 +612,69 @@ impl Graph {
                 } else {
                     let mut t_ = 0;
                     while t_ < n_tokens {
+                        // The whole windows of an unaligned resumed chunk
+                        // pool in one replay, which leaves the state as the
+                        // per-window updates below would.
+                        let whole = if self.spec_capture_prefixes || !(pos0 + t_).is_multiple_of(r)
+                        {
+                            0
+                        } else {
+                            (n_tokens - t_) / r * r
+                        };
+                        if whole != 0 {
+                            let cache = &mut self.layers[il as usize];
+                            let comp_row = cache.n_comp;
+                            let n_new = whole / r;
+                            if comp_row + n_new > cache.comp_cap {
+                                eprintln!(
+                                    "ds4: ROCm graph compressed KV cache capacity exceeded at layer {il}"
+                                );
+                                return Err(Error {
+                                    op: "compressed capacity",
+                                });
+                            }
+                            let kv_rows = span_view(&s.comp_kv, t_, whole, u64::from(comp_width))?;
+                            let sc_rows = span_view(&s.comp_sc, t_, whole, u64::from(comp_width))?;
+                            let mut target = cached_mut(&mut cache.attn_comp)?
+                                .view_mut(
+                                    u64::from(comp_row) * hd * F32,
+                                    u64::from(n_new) * hd * F32,
+                                )
+                                .ok_or(Error { op: "comp target" })?;
+                            let mut mirror = match &mut cache.attn_comp_f16 {
+                                Some(m) => Some(
+                                    m.view_mut(
+                                        u64::from(comp_row) * hd * 2,
+                                        u64::from(n_new) * hd * 2,
+                                    )
+                                    .ok_or(Error { op: "comp mirror" })?,
+                                ),
+                                None => None,
+                            };
+                            // in place: the compressor state
+                            b.compressor_prefill_replay(
+                                &mut target,
+                                cached_mut(&mut cache.attn_state_kv)?,
+                                cached_mut(&mut cache.attn_state_score)?,
+                                &kv_rows,
+                                &sc_rows,
+                                attn_c,
+                                N_HEAD_DIM,
+                                r,
+                                pos0 + t_,
+                                whole,
+                                rope,
+                                true,
+                                RMS_EPS,
+                                mirror.as_mut().map(|m| m as &mut dyn Output),
+                            )?;
+                            cache.n_comp = comp_row + n_new;
+                            for i in 0..whole {
+                                comp_counts[(t_ + i) as usize] = comp_row + (i + 1) / r;
+                            }
+                            t_ += whole;
+                            continue;
+                        }
                         // A store span never crosses a pool/shift boundary.
                         // Verification retains every intermediate state for
                         // rejected-prefix rollback.
@@ -699,16 +757,13 @@ impl Graph {
                 )?;
                 let idx_q_b = present(&layer.indexer_attn_q_b)?;
                 let idx_proj = present(&layer.indexer_proj)?;
-                b.matmul_f16(
+                // Verification projects each row as decode does; the
+                // indexer pair has the router's shape, whose single
+                // projections take the ordered batch kernel.
+                b.matmul_f16_pair(
                     &mut s.comp_kv,
-                    w(idx_kv_w),
-                    embd,
-                    u64::from(index_width),
-                    &s.attn_norm,
-                    n,
-                )?;
-                b.matmul_f16(
                     &mut s.comp_sc,
+                    w(idx_kv_w),
                     w(idx_gate_w),
                     embd,
                     u64::from(index_width),
@@ -825,7 +880,7 @@ impl Graph {
                             .view_mut(u64::from(before) * iw, u64::from(chunk) * iw)
                             .ok_or(Error { op: "index view" })?;
                         // in place: the compressor state
-                        b.compressor_prefill_ratio4_replay(
+                        b.compressor_prefill_replay(
                             &mut view,
                             cached_mut(&mut cache.index_state_kv)?,
                             cached_mut(&mut cache.index_state_score)?,
@@ -833,6 +888,7 @@ impl Graph {
                             &s.comp_sc,
                             idx_c,
                             N_INDEXER_HEAD_DIM,
+                            r,
                             pos0,
                             n_tokens,
                             rope,
@@ -866,6 +922,58 @@ impl Graph {
                     } else {
                         let mut t_ = 0;
                         while t_ < n_tokens {
+                            // Whole windows pool in one replay, as above.
+                            let whole =
+                                if self.spec_capture_prefixes || !(pos0 + t_).is_multiple_of(r) {
+                                    0
+                                } else {
+                                    (n_tokens - t_) / r * r
+                                };
+                            if whole != 0 {
+                                let cache = &mut self.layers[il as usize];
+                                let index_row = cache.n_index_comp;
+                                let n_new = whole / r;
+                                if index_row + n_new > cache.comp_cap {
+                                    eprintln!(
+                                        "ds4: ROCm graph indexer compressed KV cache capacity exceeded at layer {il}"
+                                    );
+                                    return Err(Error {
+                                        op: "indexer capacity",
+                                    });
+                                }
+                                let kv_rows =
+                                    span_view(&s.comp_kv, t_, whole, u64::from(index_width))?;
+                                let sc_rows =
+                                    span_view(&s.comp_sc, t_, whole, u64::from(index_width))?;
+                                let mut view = cached_mut(&mut cache.index_comp)?
+                                    .view_mut(u64::from(index_row) * iw, u64::from(n_new) * iw)
+                                    .ok_or(Error { op: "index view" })?;
+                                // in place: the compressor state
+                                b.compressor_prefill_replay(
+                                    &mut view,
+                                    cached_mut(&mut cache.index_state_kv)?,
+                                    cached_mut(&mut cache.index_state_score)?,
+                                    &kv_rows,
+                                    &sc_rows,
+                                    idx_c,
+                                    N_INDEXER_HEAD_DIM,
+                                    r,
+                                    pos0 + t_,
+                                    whole,
+                                    rope,
+                                    false,
+                                    RMS_EPS,
+                                    None,
+                                )?;
+                                // in place
+                                b.indexer_qat(&mut view, n_new, N_INDEXER_HEAD_DIM)?;
+                                cache.n_index_comp = index_row + n_new;
+                                for i in 0..whole {
+                                    index_counts[(t_ + i) as usize] = index_row + (i + 1) / r;
+                                }
+                                t_ += whole;
+                                continue;
+                            }
                             // A store span never crosses a pool/shift
                             // boundary. Verification retains every
                             // intermediate state for rejected-prefix
@@ -1219,6 +1327,8 @@ impl Graph {
                 u64::from(N_LORA_O),
                 N_OUT_GROUP,
                 &s.heads,
+                None,
+                None,
             )?;
             b.matmul_q8_0_hc_expand(
                 &mut after_attn_hc,
@@ -1227,6 +1337,7 @@ impl Graph {
                 LOW_DIM,
                 embd,
                 &self.d.attn_low,
+                None,
                 batch_cur_hc,
                 &hc_split,
                 N_EMBD,
@@ -1376,6 +1487,8 @@ impl Graph {
             b.hc_split_weighted_sum_norm(
                 &mut ffn_cur,
                 &mut ws.ffn_norm,
+                None,
+                None,
                 &mut hc_split,
                 &hc_mix,
                 &ws.after_attn_hc,
@@ -1485,11 +1598,13 @@ impl Graph {
                 &mut shared.gate,
                 &mut shared.up,
                 &mut shared.mid,
+                None,
                 w(&layer.ffn_gate_shexp),
                 w(&layer.ffn_up_shexp),
                 embd,
                 shared_dim,
                 &ws.ffn_norm,
+                None,
                 SWIGLU_CLAMP_EXP,
                 n_tokens,
             )?;
@@ -1573,20 +1688,21 @@ impl Graph {
         self.dspark_capture_batch_layer(t, ws, il, pos0, n_tokens)
     }
 
-    /// `rocm_graph_prefill_layer_major`: `prompt[start..start + n_tokens]`
-    /// through every layer, then the head of the last row into `logits`.
-    pub(crate) fn prefill_layer_major(
+    /// The opening of a layer-major pass (`rocm_graph_prefill_layer_major`) for
+    /// `prompt[start..start + n_tokens]`: the cache reservation, the tokens
+    /// and their embedding, inside a command bracket.
+    fn layer_major_begin(
         &mut self,
         t: &Target<'_>,
         ws: &mut BatchWorkspace,
         prompt: &[i32],
         start: u32,
         n_tokens: u32,
-        logits: Option<&mut [f32]>,
     ) -> Result<()> {
         let b = t.b;
         if n_tokens == 0
             || n_tokens > self.prefill_cap
+            || n_tokens > ws.prefill_cap
             || start as usize > prompt.len()
             || n_tokens as usize > prompt.len() - start as usize
         {
@@ -1607,7 +1723,7 @@ impl Graph {
             .flat_map(|t| t.to_le_bytes())
             .collect();
         b.write(&mut ws.prefill_tokens, 0, &tokens)?;
-        let result = (|| {
+        layer_major_guard(b, || {
             let embd = &t.weights.token_embd;
             b.embed_tokens_hc(
                 &mut ws.hc[self.batch_cur_index],
@@ -1618,74 +1734,71 @@ impl Graph {
                 N_EMBD,
                 N_HC,
             )?;
-            b.begin_commands()?;
-            for il in 0..N_LAYER {
-                self.encode_layer_batch(t, ws, il, start, n_tokens)?;
-            }
+            b.begin_commands()
+        })
+    }
+
+    /// The close of `rocm_graph_prefill_layer_major`: the head of the last
+    /// of `n_tokens` rows into `logits`.
+    fn layer_major_finish(
+        &mut self,
+        t: &Target<'_>,
+        ws: &mut BatchWorkspace,
+        n_tokens: u32,
+        logits: Option<&mut [f32]>,
+    ) -> Result<()> {
+        let b = t.b;
+        layer_major_guard(b, || {
             if logits.is_some() {
                 let last = row_view(&ws.hc[self.batch_cur_index], n_tokens - 1, HC_DIM)?;
                 self.encode_output_head(t, Some(last))?;
             }
             b.end_commands()
-        })();
-        if result.is_err() {
-            if b.synchronize().is_err() {
-                eprintln!("ds4: ROCm synchronize after prefill failure also failed");
-            }
-            return result;
-        }
+        })?;
         if let Some(logits) = logits {
             read_logits(b, &self.d.logits, 0, logits)?;
         }
         Ok(())
     }
 
-    /// `rocm_graph_prefill_raw_swa`: a prompt that fits one chunk.
-    fn prefill_raw_swa(
+    /// The first pass of a whole prompt from position 0 through the graph's
+    /// workspace `ws` (`ds4_rocm_graph_prefill`), stopping between `groups`
+    /// layer groups of each layer-major pass; one group runs it unsplit.
+    pub fn begin_prompt_pass(
         &mut self,
         t: &Target<'_>,
-        ws: &mut BatchWorkspace,
+        ws: &BatchWorkspace,
         prompt: &[i32],
-        logits: Option<&mut [f32]>,
-    ) -> Result<()> {
+        groups: usize,
+    ) -> Result<PromptPass> {
+        if prompt.is_empty() {
+            return Err(Error { op: "prefill" });
+        }
+        self.check_workspace(ws)?;
+        if (self.prefill_cap as usize) < prompt.len() {
+            return self.begin_range_pass(ws, prompt, 0, prompt.len() as u32, groups);
+        }
+        // `rocm_graph_prefill_raw_swa`: a prompt that fits one chunk.
         let rows = prompt.len() as u32;
         if rows == 0 || rows > self.prefill_cap {
             return Err(Error { op: "prefill" });
         }
         self.dspark_resize_capture(t.b, rows)?;
-        let mut result = self.prefill_layer_major(t, ws, prompt, 0, rows, logits);
-        if result.is_ok() && self.dspark_capturing() {
-            result = if self.dspark_capture_ready() {
-                self.dspark_inject_rows(t, ws, 0, rows)
-            } else {
-                Err(Error {
-                    op: "dspark capture",
-                })
-            };
-        }
-        // Back to one verification block once the prompt seeded the ring.
-        if self.dspark_capturing() {
-            let block = self.dspark_block_size();
-            if let Err(error) = self.dspark_resize_capture(t.b, block + 1) {
-                result = Err(error);
-            }
-        }
-        result
+        Ok(PromptPass::new(prompt, 0, rows, rows, true, groups))
     }
 
-    /// `rocm_graph_prefill_chunked_range`: `prompt[start..start + n_tokens]`
-    /// in chunks aligned to the absolute prefill-cap boundaries of a cold
-    /// prompt, so compression windows finalize on the same schedule; `ws` is
-    /// the graph's workspace.
-    pub fn prefill_range(
+    /// A pass of `prompt[start..start + n_tokens]` in chunks aligned to the
+    /// absolute prefill-cap boundaries of a cold prompt
+    /// (`rocm_graph_prefill_chunked_range`), stopping between `groups` layer
+    /// groups of each chunk; `ws` is the graph's workspace.
+    pub fn begin_range_pass(
         &mut self,
-        t: &Target<'_>,
-        ws: &mut BatchWorkspace,
+        ws: &BatchWorkspace,
         prompt: &[i32],
         start: u32,
         n_tokens: u32,
-        mut logits: Option<&mut [f32]>,
-    ) -> Result<()> {
+        groups: usize,
+    ) -> Result<PromptPass> {
         if n_tokens == 0
             || self.prefill_cap == 0
             || start as usize > prompt.len()
@@ -1700,53 +1813,142 @@ impl Graph {
         if start != 0 && chunk_cap > self.raw_cap {
             chunk_cap = self.raw_cap;
         }
-        let end = start + n_tokens;
-        let mut pos0 = start;
-        while pos0 < end {
-            let remaining = end - pos0;
-            let mut local_cap = chunk_cap;
-            if start != 0 {
-                let rem = pos0 % self.prefill_cap;
-                if rem != 0 {
-                    local_cap = local_cap.min(self.prefill_cap - rem);
+        Ok(PromptPass::new(
+            prompt,
+            start,
+            start + n_tokens,
+            chunk_cap,
+            false,
+            groups,
+        ))
+    }
+
+    /// Runs `pass` to its next stop between two layer groups, which leaves
+    /// the queued layers finished and the command bracket closed, or to its
+    /// end, with the head of the last row into `logits`.
+    pub fn run_prompt_pass(
+        &mut self,
+        t: &Target<'_>,
+        ws: &mut BatchWorkspace,
+        pass: &mut PromptPass,
+        logits: Option<&mut [f32]>,
+    ) -> Result<PassProgress> {
+        self.check_workspace(ws)?;
+        let progress = self.advance_prompt_pass(t, ws, pass, logits);
+        if let Ok(PassProgress::Stopped) = progress {
+            return progress;
+        }
+        let b = t.b;
+        if pass.raw {
+            // `rocm_graph_prefill_raw_swa`: back to one verification block
+            // once the prompt seeded the ring.
+            let mut result = progress;
+            if self.dspark_capturing() {
+                let block = self.dspark_block_size();
+                if let Err(error) = self.dspark_resize_capture(b, block + 1) {
+                    result = Err(error);
                 }
             }
-            let chunk = remaining.min(local_cap);
-            let chunk_end = pos0 + chunk;
-            let chunk_logits = if chunk_end == end {
+            return result;
+        }
+        match progress {
+            Ok(done) => {
+                if self.dspark_capturing() {
+                    let block = self.dspark_block_size();
+                    self.dspark_resize_capture(b, block + 1)?;
+                }
+                Ok(done)
+            }
+            Err(error) => {
+                if self.dspark_capturing() {
+                    let block = self.dspark_block_size();
+                    let _ = self.dspark_resize_capture(b, block + 1);
+                }
+                if b.synchronize().is_err() {
+                    eprintln!("ds4: ROCm synchronize after chunked prefill failure also failed");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The chunks and layers of `pass` up to its next stop or its end.
+    fn advance_prompt_pass(
+        &mut self,
+        t: &Target<'_>,
+        ws: &mut BatchWorkspace,
+        pass: &mut PromptPass,
+        mut logits: Option<&mut [f32]>,
+    ) -> Result<PassProgress> {
+        let b = t.b;
+        if pass.stopped {
+            pass.stopped = false;
+            b.begin_commands()?;
+        }
+        loop {
+            if pass.chunk == 0 {
+                if pass.pos0 >= pass.end {
+                    return Ok(PassProgress::Done);
+                }
+                let chunk = pass.next_chunk(self.prefill_cap);
+                if !pass.raw {
+                    self.dspark_resize_capture(b, chunk)?;
+                }
+                self.layer_major_begin(t, ws, &pass.prompt, pass.pos0, chunk)?;
+                pass.chunk = chunk;
+                pass.layer = 0;
+            }
+            while pass.layer < N_LAYER {
+                let il = pass.layer;
+                layer_major_guard(b, || {
+                    self.encode_layer_batch(t, ws, il, pass.pos0, pass.chunk)
+                })?;
+                pass.layer += 1;
+                // The pass carries its rows across layers in its workspace;
+                // the decodes between groups use another (see
+                // `Engine::park_workspace`).
+                if pass.stops_after(il) {
+                    layer_major_guard(b, || b.end_commands())?;
+                    pass.stopped = true;
+                    return Ok(PassProgress::Stopped);
+                }
+            }
+            let chunk_end = pass.pos0 + pass.chunk;
+            let chunk_logits = if chunk_end == pass.end {
                 logits.take()
             } else {
                 None
             };
-            let mut result = self
-                .dspark_resize_capture(t.b, chunk)
-                .and_then(|()| self.prefill_layer_major(t, ws, prompt, pos0, chunk, chunk_logits));
-            if result.is_ok() && self.dspark_capturing() {
-                result = if self.dspark_capture_ready() {
-                    self.dspark_inject_rows(t, ws, pos0, chunk)
+            self.layer_major_finish(t, ws, pass.chunk, chunk_logits)?;
+            if self.dspark_capturing() {
+                if self.dspark_capture_ready() {
+                    self.dspark_inject_rows(t, ws, pass.pos0, pass.chunk)?;
                 } else {
-                    Err(Error {
+                    return Err(Error {
                         op: "dspark capture",
-                    })
-                };
-            }
-            if let Err(error) = result {
-                if self.dspark_capturing() {
-                    let block = self.dspark_block_size();
-                    let _ = self.dspark_resize_capture(t.b, block + 1);
+                    });
                 }
-                if t.b.synchronize().is_err() {
-                    eprintln!("ds4: ROCm synchronize after chunked prefill failure also failed");
-                }
-                return Err(error);
             }
-            pos0 = chunk_end;
+            pass.pos0 = chunk_end;
+            pass.chunk = 0;
         }
-        if self.dspark_capturing() {
-            let block = self.dspark_block_size();
-            self.dspark_resize_capture(t.b, block + 1)?;
-        }
-        Ok(())
+    }
+
+    /// `rocm_graph_prefill_chunked_range`: `prompt[start..start + n_tokens]`
+    /// in chunks aligned to the absolute prefill-cap boundaries of a cold
+    /// prompt, so compression windows finalize on the same schedule; `ws` is
+    /// the graph's workspace.
+    pub fn prefill_range(
+        &mut self,
+        t: &Target<'_>,
+        ws: &mut BatchWorkspace,
+        prompt: &[i32],
+        start: u32,
+        n_tokens: u32,
+        logits: Option<&mut [f32]>,
+    ) -> Result<()> {
+        let mut pass = self.begin_range_pass(ws, prompt, start, n_tokens, 1)?;
+        self.run_prompt_pass(t, ws, &mut pass, logits).map(|_| ())
     }
 
     /// `ds4_rocm_graph_prefill`: a whole prompt from position 0 through the
@@ -1758,14 +1960,112 @@ impl Graph {
         prompt: &[i32],
         logits: Option<&mut [f32]>,
     ) -> Result<()> {
-        if prompt.is_empty() {
-            return Err(Error { op: "prefill" });
-        }
-        self.check_workspace(ws)?;
-        if (self.prefill_cap as usize) < prompt.len() {
-            self.prefill_range(t, ws, prompt, 0, prompt.len() as u32, logits)
-        } else {
-            self.prefill_raw_swa(t, ws, prompt, logits)
+        let mut pass = self.begin_prompt_pass(t, ws, prompt, 1)?;
+        self.run_prompt_pass(t, ws, &mut pass, logits).map(|_| ())
+    }
+}
+
+/// Runs `work`, a part of a layer-major pass, waiting for the device when
+/// it fails (`rocm_graph_prefill_layer_major`).
+fn layer_major_guard<T>(
+    b: &gufo_deepseek_v4_flash_kernels::Backend,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let result = work();
+    if result.is_err() && b.synchronize().is_err() {
+        eprintln!("ds4: ROCm synchronize after prefill failure also failed");
+    }
+    result
+}
+
+/// Where a `prefill` or `prefill_range` call stands: its chunks, each a
+/// layer-major pass, and the layer groups the passes stop between
+/// (`prefill_yield_layers`). A stopped pass has finished its queued layers
+/// and closed its command bracket; its rows wait in the graph and its
+/// workspace.
+pub struct PromptPass {
+    prompt: Vec<i32>,
+    /// The range's first position, which aligns resumed chunks.
+    start: u32,
+    end: u32,
+    chunk_cap: u32,
+    /// `rocm_graph_prefill_raw_swa`: one chunk from position 0.
+    raw: bool,
+    /// The current chunk's first position and length (0 before it starts).
+    pos0: u32,
+    chunk: u32,
+    /// The current chunk's next layer.
+    layer: u32,
+    /// Stops after each layer whose bit is set.
+    stop_layers: u64,
+    stopped: bool,
+}
+
+/// Where [`Graph::run_prompt_pass`] left a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassProgress {
+    /// Between two layer groups.
+    Stopped,
+    Done,
+}
+
+impl PromptPass {
+    fn new(prompt: &[i32], start: u32, end: u32, chunk_cap: u32, raw: bool, groups: usize) -> Self {
+        Self {
+            prompt: prompt.to_vec(),
+            start,
+            end,
+            chunk_cap,
+            raw,
+            pos0: start,
+            chunk: 0,
+            layer: 0,
+            stop_layers: stop_layers(groups),
+            stopped: false,
         }
     }
+
+    /// The length of the chunk from `pos0` (`rocm_graph_prefill_chunked_range`).
+    fn next_chunk(&self, prefill_cap: u32) -> u32 {
+        let remaining = self.end - self.pos0;
+        if self.raw {
+            return remaining;
+        }
+        let mut local_cap = self.chunk_cap;
+        if self.start != 0 {
+            let rem = self.pos0 % prefill_cap;
+            if rem != 0 {
+                local_cap = local_cap.min(prefill_cap - rem);
+            }
+        }
+        remaining.min(local_cap)
+    }
+
+    /// The pass stops after layer `il`: never after the last.
+    fn stops_after(&self, il: u32) -> bool {
+        il + 1 < N_LAYER && self.stop_layers >> il & 1 != 0
+    }
+
+    /// The prompt the pass prefills.
+    pub fn prompt(&self) -> &[i32] {
+        &self.prompt
+    }
+
+    /// Stopped between two layer groups.
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+}
+
+/// The layers `groups` layer groups of about equal depth stop after
+/// (`ds4_rocm_graph_set_prefill_yield`): layer `k * N_LAYER / groups - 1`
+/// for `k` in `1..groups`, at most one group per layer.
+fn stop_layers(groups: usize) -> u64 {
+    const _: () = assert!(N_LAYER <= 64, "stop layers are a 64-bit mask");
+    let groups = groups.min(N_LAYER as usize) as u32;
+    let mut mask = 0u64;
+    for k in 1..groups.max(1) {
+        mask |= 1u64 << (k * N_LAYER / groups - 1);
+    }
+    mask
 }

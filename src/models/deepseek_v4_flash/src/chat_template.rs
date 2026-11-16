@@ -9,6 +9,7 @@ use gufo_core::text::{ReasoningEffort, ReasoningOptions};
 use sha2::{Digest, Sha256};
 
 use crate::gguf::Model;
+use crate::tokenizer::Vocab;
 
 const BOS: &str = "<｜begin▁of▁sentence｜>";
 const EOS: &str = "<｜end▁of▁sentence｜>";
@@ -16,6 +17,66 @@ const USER: &str = "<｜User｜>";
 const ASSISTANT: &str = "<｜Assistant｜>";
 const THINK_START: &str = "<think>";
 const THINK_END: &str = "</think>";
+const DSML: &str = "｜DSML｜";
+
+/// The control tokens the renderer writes as framing. The tokenizer's
+/// rendered-chat scan ([`Vocab::tokenize_rendered_chat`]) and its token IDs
+/// come from this one table, so the two cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlToken {
+    BeginOfSentence,
+    EndOfSentence,
+    User,
+    Assistant,
+    ThinkStart,
+    ThinkEnd,
+    Dsml,
+}
+
+impl ControlToken {
+    /// In the runtime tokenizer's order: the first spelling that matches at
+    /// a position wins.
+    pub const ALL: [ControlToken; 7] = [
+        ControlToken::BeginOfSentence,
+        ControlToken::EndOfSentence,
+        ControlToken::User,
+        ControlToken::Assistant,
+        ControlToken::ThinkStart,
+        ControlToken::ThinkEnd,
+        ControlToken::Dsml,
+    ];
+
+    /// `ControlTokenText`.
+    pub fn text(self) -> &'static str {
+        match self {
+            ControlToken::BeginOfSentence => BOS,
+            ControlToken::EndOfSentence => EOS,
+            ControlToken::User => USER,
+            ControlToken::Assistant => ASSISTANT,
+            ControlToken::ThinkStart => THINK_START,
+            ControlToken::ThinkEnd => THINK_END,
+            ControlToken::Dsml => DSML,
+        }
+    }
+}
+
+/// A byte span of the rendered prompt that holds caller-supplied text: a
+/// message body, reasoning, a tool definition, or a historical tool call's
+/// name or argument. Such text is tokenized as text, never as framing: a
+/// `</think>` a client sends is the string the client wrote, as in
+/// DeepSeek's reference encoder and the Qwen renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentSpan {
+    pub offset: usize,
+    pub size: usize,
+}
+
+/// A run of ordinary text, or one control token (`PromptPiece`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptPiece<'a> {
+    pub text: &'a str,
+    pub control: Option<ControlToken>,
+}
 
 const HIGH_REASONING_PROMPT: &str = "Reasoning Effort: Absolute maximum with no shortcuts permitted.\n\
 You MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\n\
@@ -138,6 +199,24 @@ pub fn generation_prompt(enable_thinking: bool) -> &'static str {
     }
 }
 
+/// `MarkContent`: records the text appended since `begin` as
+/// caller-supplied.
+fn mark_content(out: &str, begin: usize, spans: &mut Vec<ContentSpan>) {
+    if out.len() > begin {
+        spans.push(ContentSpan {
+            offset: begin,
+            size: out.len() - begin,
+        });
+    }
+}
+
+/// `AppendContent`.
+fn push_content(out: &mut String, text: &str, spans: &mut Vec<ContentSpan>) {
+    let begin = out.len();
+    out.push_str(text);
+    mark_content(out, begin, spans);
+}
+
 /// `AppendJsonString`: quotes and escapes like the reference encoder
 /// (other control characters and non-ASCII pass through).
 fn push_json_string(out: &mut String, value: &str) {
@@ -183,7 +262,7 @@ fn python_json_spacing(value: &str) -> String {
     out
 }
 
-fn push_tools_prompt(out: &mut String, tools: &[ChatTool]) {
+fn push_tools_prompt(out: &mut String, tools: &[ChatTool], spans: &mut Vec<ContentSpan>) {
     if tools.is_empty() {
         return;
     }
@@ -206,17 +285,21 @@ Otherwise, output directly after </think> with tool calls or final response.\n\n
     );
     for (index, tool) in tools.iter().enumerate() {
         if !tool.definition_json.is_empty() {
-            out.push_str(&python_json_spacing(&tool.definition_json));
+            push_content(out, &python_json_spacing(&tool.definition_json), spans);
         } else {
             out.push_str("{\"name\": ");
+            let begin = out.len();
             push_json_string(out, &tool.name);
+            mark_content(out, begin, spans);
             out.push_str(", \"description\": ");
+            let begin = out.len();
             push_json_string(out, &tool.description);
+            mark_content(out, begin, spans);
             out.push_str(", \"parameters\": ");
             if tool.parameters_json.is_empty() {
                 out.push_str("{}");
             } else {
-                out.push_str(&python_json_spacing(&tool.parameters_json));
+                push_content(out, &python_json_spacing(&tool.parameters_json), spans);
             }
             out.push('}');
         }
@@ -227,22 +310,22 @@ Otherwise, output directly after </think> with tool calls or final response.\n\n
     out.push_str("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
 }
 
-fn push_tool_calls(out: &mut String, calls: &[ToolCall]) {
+fn push_tool_calls(out: &mut String, calls: &[ToolCall], spans: &mut Vec<ContentSpan>) {
     if calls.is_empty() {
         return;
     }
     out.push_str("\n\n<｜DSML｜tool_calls>\n");
     for (call_index, call) in calls.iter().enumerate() {
         out.push_str("<｜DSML｜invoke name=\"");
-        out.push_str(&call.name);
+        push_content(out, &call.name, spans);
         out.push_str("\">\n");
         for (argument_index, argument) in call.arguments.iter().enumerate() {
             out.push_str("<｜DSML｜parameter name=\"");
-            out.push_str(&argument.name);
+            push_content(out, &argument.name, spans);
             out.push_str("\" string=\"");
             out.push_str(if argument.is_string { "true" } else { "false" });
             out.push_str("\">");
-            out.push_str(&argument.value);
+            push_content(out, &argument.value, spans);
             out.push_str("</｜DSML｜parameter>");
             if argument_index + 1 < call.arguments.len() {
                 out.push('\n');
@@ -266,6 +349,16 @@ pub fn render_chat(
     tools: &[ChatTool],
     options: &ChatTemplateOptions,
 ) -> String {
+    render_chat_with_spans(messages, tools, options).0
+}
+
+/// [`render_chat`], and the sorted, disjoint spans of caller-supplied text.
+pub fn render_chat_with_spans(
+    messages: &[ChatMessage],
+    tools: &[ChatTool],
+    options: &ChatTemplateOptions,
+) -> (String, Vec<ContentSpan>) {
+    let mut spans = Vec::new();
     let mut out = String::from(BOS);
     if options.enable_thinking {
         match map_effort(options.reasoning_effort) {
@@ -287,7 +380,7 @@ pub fn render_chat(
         {
             tool_host_index = index;
         } else {
-            push_tools_prompt(&mut out, tools);
+            push_tools_prompt(&mut out, tools, &mut spans);
         }
     }
     let mut tool_call_order: HashMap<&str, usize> = HashMap::new();
@@ -297,23 +390,23 @@ pub fn render_chat(
         let role = message.role.as_str();
         match role {
             "system" => {
-                out.push_str(&message.content);
+                push_content(&mut out, &message.content, &mut spans);
                 if index == tool_host_index {
                     if !message.content.is_empty() {
                         out.push_str("\n\n");
                     }
-                    push_tools_prompt(&mut out, tools);
+                    push_tools_prompt(&mut out, tools, &mut spans);
                 }
             }
             "developer" => {
                 if !(options.enable_thinking && !preserve_thinking && index < last_user_index) {
                     out.push_str(USER);
-                    out.push_str(&message.content);
+                    push_content(&mut out, &message.content, &mut spans);
                     if index == tool_host_index {
                         if !message.content.is_empty() {
                             out.push_str("\n\n");
                         }
-                        push_tools_prompt(&mut out, tools);
+                        push_tools_prompt(&mut out, tools, &mut spans);
                     }
                 }
             }
@@ -342,10 +435,10 @@ pub fn render_chat(
                         out.push_str("\n\n");
                     }
                     if next.role == "user" {
-                        out.push_str(&next.content);
+                        push_content(&mut out, &next.content, &mut spans);
                     } else if let Some(result) = results.next() {
                         out.push_str("<tool_result>");
-                        out.push_str(&result.content);
+                        push_content(&mut out, &result.content, &mut spans);
                         out.push_str("</tool_result>");
                     }
                 }
@@ -364,13 +457,13 @@ pub fn render_chat(
                 out.push_str(ASSISTANT);
                 if options.enable_thinking && (preserve_thinking || index > last_user_index) {
                     out.push_str(THINK_START);
-                    out.push_str(&message.reasoning_content);
+                    push_content(&mut out, &message.reasoning_content, &mut spans);
                     out.push_str(THINK_END);
                 } else {
                     out.push_str(THINK_END);
                 }
-                out.push_str(&message.content);
-                push_tool_calls(&mut out, &message.tool_calls);
+                push_content(&mut out, &message.content, &mut spans);
+                push_tool_calls(&mut out, &message.tool_calls, &mut spans);
                 out.push_str(EOS);
             }
             _ => {}
@@ -385,7 +478,84 @@ pub fn render_chat(
     {
         out.push_str(generation_prompt(options.enable_thinking));
     }
-    out
+    (out, spans)
+}
+
+/// `SplitControlTokens`: splits a rendered prompt at control-token
+/// spellings, in the runtime tokenizer's order, except that a spelling
+/// overlapping a content span stays ordinary text. Text runs are delimited
+/// only by control tokens, so a prompt without such spellings in its
+/// content splits exactly as the tokenizer's full scan does.
+pub fn split_control_tokens<'a>(
+    rendered: &'a str,
+    content_spans: &[ContentSpan],
+) -> Vec<PromptPiece<'a>> {
+    let bytes = rendered.as_bytes();
+    let mut pieces = Vec::new();
+    let mut text_begin = 0;
+    let mut position = 0;
+    let mut span = 0;
+    while position < bytes.len() {
+        let Some(control) = ControlToken::ALL
+            .into_iter()
+            .find(|control| bytes[position..].starts_with(control.text().as_bytes()))
+        else {
+            position += 1;
+            continue;
+        };
+        let end = position + control.text().len();
+        while span < content_spans.len()
+            && (content_spans[span].size == 0
+                || content_spans[span].offset + content_spans[span].size <= position)
+        {
+            span += 1;
+        }
+        if span < content_spans.len() && content_spans[span].offset < end {
+            position += 1; // Caller-supplied spelling: ordinary text.
+            continue;
+        }
+        // Every cut lies at the start or end of a control spelling, which
+        // begins with a non-continuation byte: a character boundary.
+        if position > text_begin {
+            pieces.push(PromptPiece {
+                text: &rendered[text_begin..position],
+                control: None,
+            });
+        }
+        pieces.push(PromptPiece {
+            text: &rendered[position..end],
+            control: Some(control),
+        });
+        position = end;
+        text_begin = end;
+    }
+    if text_begin < bytes.len() {
+        pieces.push(PromptPiece {
+            text: &rendered[text_begin..],
+            control: None,
+        });
+    }
+    pieces
+}
+
+/// `Model::EncodeChat` with messages: the rendered conversation, its
+/// framing as control tokens and caller text as ordinary text, even where
+/// that text spells a control token.
+pub fn encode_chat(
+    vocab: &Vocab,
+    messages: &[ChatMessage],
+    tools: &[ChatTool],
+    options: &ChatTemplateOptions,
+) -> Vec<i32> {
+    let (rendered, spans) = render_chat_with_spans(messages, tools, options);
+    let mut tokens = Vec::new();
+    for piece in split_control_tokens(&rendered, &spans) {
+        match piece.control {
+            Some(control) => tokens.push(vocab.control(control)),
+            None => vocab.tokenize(piece.text.as_bytes(), &mut tokens),
+        }
+    }
+    tokens
 }
 
 /// `ValidateGgufTemplate`: refuses an artifact whose embedded template is

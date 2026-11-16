@@ -1,14 +1,15 @@
-//! Static YaRN on the NEOX rotary: with the YaRN
-//! constants each pair's frequency takes its ramp multiplier and cos/sin the
-//! attention factor, as a CPU oracle computes them. Disabled constants keep
-//! the original instruction sequence, which the Flash-Next forward fixtures
-//! check bit for bit:
+//! YaRN on the NEOX rotary: with the YaRN constants each pair's frequency
+//! takes its ramp multiplier and cos/sin the attention factor, as a CPU
+//! oracle computes them. Disabled constants keep the original instruction
+//! sequence, which the Flash-Next forward fixtures check bit for bit.
+//! Dynamic YaRN re-rotates cached keys from one factor to another
+//! (`CheckRerotation` of `attention_ops_test.cpp`):
 //! cargo test --profile gpu-test -p gufo-qwen38-flash-next-kernels --features gpu --test rope_yarn
 
 #![cfg(feature = "gpu")]
 #![allow(clippy::unwrap_used)]
 
-use gufo_hip::{IndexSpec, Stream};
+use gufo_hip::{F16, IndexSpec, Stream};
 use gufo_qwen38_flash_next_kernels as k;
 
 const TOKENS: u32 = 5;
@@ -154,4 +155,178 @@ fn yarn_rotation_follows_the_oracle() {
             rope(&stream, &x, start + 1, &off)
         );
     }
+}
+
+const KV_HEADS: u32 = 2;
+const KV_WIDTH: u32 = KV_HEADS * D;
+
+/// The constants of `factor`, disabled at 1.
+fn yarn_or_off(factor: f32) -> Yarn {
+    if factor == 1.0 {
+        Yarn {
+            enabled: 0,
+            low: 0.0,
+            high: 0.0,
+            inv_factor: 1.0,
+            mscale: 1.0,
+        }
+    } else {
+        yarn(factor)
+    }
+}
+
+/// `CheckRerotation`: keys written under `path[0]` and re-rotated through
+/// every later factor must match keys written directly under the last one at
+/// every position, past the native context too. The cache holds F16 keys, so
+/// each re-rotation rounds once more than a direct write: a value may differ
+/// by one F16 ulp of its pair's magnitude per hop. Dimensions past the
+/// rotary ones keep their bits. From row `first` on, the last hop runs out of
+/// place into a buffer of only those rows, as a cache copy does.
+fn check_rerotation(stream: &Stream, path: &[f32], rows: u32, first: u32) {
+    let count = (rows * KV_WIDTH) as usize;
+    let mut seed = 0xC0FFEE;
+    let values: Vec<f32> = (0..count).map(|_| uniform(&mut seed, 1.0)).collect();
+    let mut source = stream.alloc::<f32>(count).unwrap();
+    stream.upload(&values, source.as_mut_slice()).unwrap();
+    let mut position = stream.alloc_indices_with(1, IndexSpec::below(1)).unwrap();
+    stream.upload_indices(&[0], &mut position).unwrap();
+    let mut work = stream.alloc::<f32>(count).unwrap();
+    let mut write = |factor: f32| {
+        let y = yarn_or_off(factor);
+        stream.copy(source.as_slice(), work.as_mut_slice()).unwrap();
+        k::rope(
+            stream,
+            work.as_mut_slice(),
+            rows,
+            KV_HEADS,
+            D,
+            ROTARY,
+            position.view(),
+            THETA,
+            None,
+            y.enabled,
+            y.low,
+            y.high,
+            y.inv_factor,
+            y.mscale,
+            rows,
+        )
+        .unwrap();
+        let mut cache = stream.alloc::<F16>(count).unwrap();
+        k::store_kv(
+            stream,
+            work.as_slice(),
+            cache.as_mut_slice(),
+            rows,
+            KV_WIDTH,
+            position.view(),
+            rows,
+        )
+        .unwrap();
+        cache
+    };
+    let mut rotated = write(path[0]);
+    let expected = write(path[path.len() - 1]);
+    let rerotate = |keys: gufo_hip::DeviceSliceMut<'_, F16>, from: f32, to: f32| {
+        let (a, b) = (yarn_or_off(from), yarn_or_off(to));
+        k::rerotate_keys_in_place(
+            stream,
+            keys,
+            0,
+            rows,
+            KV_HEADS,
+            D,
+            ROTARY,
+            1,
+            THETA,
+            None,
+            a.enabled,
+            a.low,
+            a.high,
+            a.inv_factor,
+            a.mscale,
+            b.enabled,
+            b.low,
+            b.high,
+            b.inv_factor,
+            b.mscale,
+        )
+        .unwrap();
+    };
+    for hop in 1..path.len() - 1 {
+        rerotate(rotated.as_mut_slice(), path[hop - 1], path[hop]);
+    }
+    let skipped = (first * KV_WIDTH) as usize;
+    let mut last = stream.alloc::<F16>(count - skipped).unwrap();
+    let (a, b) = (
+        yarn_or_off(path[path.len() - 2]),
+        yarn_or_off(path[path.len() - 1]),
+    );
+    k::rerotate_keys(
+        stream,
+        rotated.slice(skipped..count),
+        last.as_mut_slice(),
+        first,
+        rows - first,
+        KV_HEADS,
+        D,
+        ROTARY,
+        1,
+        THETA,
+        None,
+        a.enabled,
+        a.low,
+        a.high,
+        a.inv_factor,
+        a.mscale,
+        b.enabled,
+        b.low,
+        b.high,
+        b.inv_factor,
+        b.mscale,
+    )
+    .unwrap();
+    let mut got = vec![F16(0); count - skipped];
+    stream.download(last.as_slice(), &mut got).unwrap();
+    let mut want = vec![F16(0); count];
+    stream.download(expected.as_slice(), &mut want).unwrap();
+    let bound = (path.len() - 1) as f64;
+    let mut worst = 0f64;
+    for i in skipped..count {
+        let dim = i % D as usize;
+        let g = got[i - skipped];
+        if dim >= ROTARY as usize {
+            assert_eq!(g.0, want[i].0, "re-rotation changed a non-rotary dimension");
+            continue;
+        }
+        let half = (ROTARY / 2) as usize;
+        let lo = if dim < half { i } else { i - half };
+        let magnitude = want[lo].to_f32().hypot(want[lo + half].to_f32());
+        let exponent = magnitude.max(6.103_515_6e-5).log2().floor() as i32;
+        let ulp = 2f32.powi((exponent - 10).max(-24));
+        let error = f64::from((g.to_f32() - want[i].to_f32()).abs() / ulp);
+        worst = worst.max(error);
+        assert!(
+            error <= bound,
+            "re-rotated key differs from a direct write: position {} dim {dim}, {error} ulp",
+            i / KV_WIDTH as usize
+        );
+    }
+    println!(
+        "dynamic YaRN re-rotation {} -> {} in {} hops over {rows} positions: within {worst} F16 ulp of each pair",
+        path[0],
+        path[path.len() - 1],
+        path.len() - 1
+    );
+}
+
+#[test]
+fn rerotated_keys_match_keys_written_at_the_target_factor() {
+    let stream = Stream::new().unwrap();
+    check_rerotation(&stream, &[1.0, 2.0], 300_000, 0);
+    check_rerotation(&stream, &[2.0, 4.0], 300_000, 0);
+    check_rerotation(&stream, &[2.0, 1.0], 300_000, 0);
+    check_rerotation(&stream, &[1.0, 2.0, 3.0, 3.875], 300_000, 0);
+    check_rerotation(&stream, &[1.5625, 1.0], 300_000, 262_144);
+    check_rerotation(&stream, &[1.0, 1.5625, 1.0, 1.5625], 300_000, 0);
 }

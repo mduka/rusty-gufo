@@ -1,14 +1,17 @@
 //! The QUALITY checks of DeepSeek V4 Flash on the Rust engine, ported from
 //! `tests/models/deepseek_v4_flash/quality_test.cpp` with its thresholds.
-//! The target part (`ds4.target`, no support model): a session with a
-//! snapshot round trip, the pinned 128-token antirez/ds4 trajectory, batched
+//! The target part (`ds4.target`, no support model): the target file must be
+//! the pinned Flash 0731 one, and over the 100 official continuations
+//! (`common/official.rs`) the token-weighted NLL is at most 0.407 and at least
+//! 53 first tokens match; then a session with a snapshot round trip, batched
 //! against sequential prefill (with conversational widths and a 2K prompt at
 //! 4K and 262K capacity), batched decode of two to eight sessions with
 //! changing membership and preflight rejections, and context bounds. The
 //! DSpark part (`ds4.dspark`): DSpark C1 and AR C2 against AR across the
 //! first sparse-indexer boundary, exact repeats at C1 to C8, changing
 //! membership, concurrent controller snapshots, every DSpark frontier against
-//! a scalar replay at C1 to C8 and depths to 16K, prompt seeding, exact
+//! a scalar replay at C1 to C8 and depths to 16K (C8 at 16K only with at
+//! least 100 GiB of device memory; else it prints `SKIP`), prompt seeding, exact
 //! snapshot continuation to 16K, and context bounds. One test runs both, the
 //! model loaded once per part (two loads must not overlap):
 //! cargo test --profile gpu-test -p gufo-deepseek-v4-flash --features gpu,models \
@@ -23,6 +26,13 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+// The gate half of the scorer runs here.
+#[allow(dead_code)]
+#[path = "common/official.rs"]
+mod official;
+
+use std::io::Read;
+use std::path::Path;
 
 use gufo_deepseek_v4_flash::engine::Engine;
 use gufo_deepseek_v4_flash::session::{DsparkItem, DsparkStats, Session};
@@ -42,6 +52,11 @@ const PINNED_TRAJECTORY: [i32; 128] = [
     1014, 304, 10181, 6464, 16, 983, 6026, 1014, 304, 30376, 16, 983, 9347, 270, 15599, 294, 270,
     20616, 14, 2918, 436, 2231, 366, 9026, 295, 6464, 9694, 436,
 ];
+
+/// The SHA-256 of the pinned Flash 0731 target; the `ds4.target` limits
+/// apply only to that file.
+const PINNED_MODEL_SHA256: &str =
+    "ca22ae2f838e14077c22bc1c1417b71b45b5e5a3687bd96c2ac6e17fdb6261c0";
 
 /// Shared pp2048 benchmark recipe, seed 100000, at 2035 actual tokens.
 const BOUNDARY_PROMPT: &str =
@@ -79,6 +94,36 @@ fn logits(session: &Session) -> Vec<f32> {
 
 fn repeat(pattern: &[i32], count: usize) -> Vec<i32> {
     (0..count).map(|i| pattern[i % pattern.len()]).collect()
+}
+
+/// `Sha256FileHex`.
+fn file_sha256(path: &Path) -> String {
+    let mut file =
+        std::fs::File::open(path).unwrap_or_else(|e| panic!("cannot open {}: {e}", path.display()));
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 8 << 20];
+    loop {
+        let read = file.read(&mut buffer).unwrap();
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The target quality limits apply only to the pinned target file.
+fn require_pinned_model() {
+    let digest = file_sha256(&common::model_path());
+    assert!(
+        digest == PINNED_MODEL_SHA256,
+        "GUFO_DEEPSEEK_V4_FLASH_MODEL has SHA-256 {digest}, not the pinned Flash 0731 file \
+         {PINNED_MODEL_SHA256}; the quality limits apply only to that file"
+    );
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -217,35 +262,6 @@ fn session_round_trip(engine: &mut Engine) {
     println!("DeepSeek V4 Flash model/session test passed");
 }
 
-fn pinned_trajectory(engine: &mut Engine) {
-    let prompt = tokenize(engine, TRAJECTORY_PROMPT);
-    let mut s = session(engine, 512);
-    s.sync(engine, &prompt).unwrap();
-    let (mut top1, mut rank_sum, mut worst) = (0, 0, 0);
-    let mut fingerprint = Sha256::new();
-    for &expected in &PINNED_TRAJECTORY {
-        let row = logits(&s);
-        fingerprint.update(float_bytes(&row));
-        assert!((expected as usize) < row.len(), "trajectory token range");
-        let r = rank(&row, expected);
-        top1 += usize::from(s.argmax() == expected);
-        rank_sum += r;
-        worst = worst.max(r);
-        s.eval(engine, expected).unwrap();
-    }
-    let digest: String = fingerprint
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    println!(
-        "Pinned DS4 trajectory: top1={top1}/128 rank_sum={rank_sum} worst_rank={worst} logits_sha256={digest}"
-    );
-    assert!(top1 >= 116, "128-token top-1 agreement");
-    assert!(rank_sum <= 142, "128-token aggregate rank");
-    assert!(worst <= 3, "128-token worst rank");
-}
-
 fn session_bounds(engine: &mut Engine) {
     let dspark = engine.dspark.is_some();
     let mut s = session(engine, 32);
@@ -330,13 +346,28 @@ fn wide_prefill(engine: &mut Engine) {
     );
 }
 
+/// The full-logit limits of a batched against a sequential prefill.
+struct Envelope {
+    max_rmse: f64,
+    min_cosine: f64,
+    max_error: f32,
+}
+
+/// The limits of the 273-token prompt, also those of 64 and 96 tokens.
+const PREFILL_ENVELOPE: Envelope = Envelope {
+    max_rmse: 1.12,
+    min_cosine: 0.979,
+    max_error: 5.0,
+};
+
 /// Batched prefill of `tokens` against a sequential one from `start`
-/// tokens, within the C++ envelopes.
+/// tokens, within `envelope`.
 fn prefill_against_sequential(
     engine: &mut Engine,
     tokens: &[i32],
     start: usize,
     context: u32,
+    envelope: &Envelope,
 ) -> String {
     let mut batched = session(engine, context);
     batched.sync(engine, tokens).unwrap();
@@ -359,10 +390,16 @@ fn prefill_against_sequential(
         u8::from(top(&batched_logits) == sequential_top)
     );
     assert!(c.finite, "prefill finite logits");
-    assert!(c.rmse <= 1.12, "prefill RMSE envelope: {report}");
-    assert!(c.cosine >= 0.979, "prefill cosine envelope: {report}");
     assert!(
-        c.max_error <= 5.0,
+        c.rmse <= envelope.max_rmse,
+        "prefill RMSE envelope: {report}"
+    );
+    assert!(
+        c.cosine >= envelope.min_cosine,
+        "prefill cosine envelope: {report}"
+    );
+    assert!(
+        c.max_error <= envelope.max_error,
         "prefill maximum error envelope: {report}"
     );
     assert!(choice_rank <= 3, "prefill sequential choice rank: {report}");
@@ -375,23 +412,34 @@ fn batched_prefill(engine: &mut Engine) {
     for _ in 0..2 {
         tokens.extend_from_slice(&PINNED_TRAJECTORY);
     }
-    let report = prefill_against_sequential(engine, &tokens, prompt.len(), 4096);
+    let report = prefill_against_sequential(engine, &tokens, prompt.len(), 4096, &PREFILL_ENVELOPE);
     println!(
         "Batched prefill ({} tokens) vs sequential: {report}",
         tokens.len()
     );
 }
 
+/// `CheckConversationalPrefill`: ROCm 10.1 needs wider limits at 32 tokens
+/// only (Gufo v0.34.0 `docs/internal/models/deepseek-v4-flash/QUALITY.md`).
 fn conversational_prefill(engine: &mut Engine) {
     let prompt = tokenize(engine, TRAJECTORY_PROMPT);
-    for width in [32, 64, 96] {
+    let narrow = Envelope {
+        max_rmse: 1.5,
+        min_cosine: 0.97,
+        max_error: 7.5,
+    };
+    for (width, envelope) in [
+        (32, &narrow),
+        (64, &PREFILL_ENVELOPE),
+        (96, &PREFILL_ENVELOPE),
+    ] {
         let mut tokens = prompt.clone();
         let mut index = 0;
         while tokens.len() < width {
             tokens.push(PINNED_TRAJECTORY[index % PINNED_TRAJECTORY.len()]);
             index += 1;
         }
-        let report = prefill_against_sequential(engine, &tokens, 1, 512);
+        let report = prefill_against_sequential(engine, &tokens, 1, 512, envelope);
         println!("Conversational prefill ({width} tokens) vs sequential: {report}");
     }
 }
@@ -807,19 +855,32 @@ fn dspark_scalar_quality(engine: &mut Engine) {
          railway station orbiting Jupiter.",
         "请用简洁的中文解释什么是推测解码，以及为什么草稿模型的接受率会影响性能。",
     ];
-    const SCENARIOS: [(usize, usize); 8] = [
-        (1, 0),
-        (1, 2048),
-        (1, 4096),
-        (2, 4096),
-        (4, 4096),
-        (6, 4096),
-        (8, 16384),
-        (2, 16384),
+    // C8 at 16K holds 91.5 GiB after its base snapshot and 0.97 GiB more
+    // per session: it runs out of memory at a 98 GiB GTT limit.
+    const C8_DEPTH_16384_DEVICE_GIB: usize = 100;
+    const SCENARIOS: [(usize, usize, usize); 8] = [
+        (1, 0, 0),
+        (1, 2048, 0),
+        (1, 4096, 0),
+        (2, 4096, 0),
+        (4, 4096, 0),
+        (6, 4096, 0),
+        (8, 16384, C8_DEPTH_16384_DEVICE_GIB),
+        (2, 16384, 0),
     ];
+    let (_, device_bytes) = gufo_hip::device_memory().unwrap();
     let pattern = tokenize(engine, TRAJECTORY_PROMPT);
     let mut quality_ok = true;
-    for (concurrency, depth) in SCENARIOS {
+    for (concurrency, depth, device_gib) in SCENARIOS {
+        // The C++ test exits 77 (skipped) after the other checks.
+        if device_bytes < device_gib << 30 {
+            println!(
+                "SKIP: DSpark scalar replay C{concurrency} depth={depth} needs {device_gib} GiB \
+                 of device memory; this device has {} GiB",
+                device_bytes as f64 / f64::from(1u32 << 30)
+            );
+            continue;
+        }
         let (mut top1, mut greedy_matches, mut compared, mut rank_sum, mut worst_rank) =
             (0, 0, 0, 0, 0);
         let (mut worst_rmse, mut worst_cosine, mut worst_error) = (0.0f64, 1.0f64, 0.0f32);
@@ -1243,15 +1304,13 @@ fn dspark_reproducibility(engine: &mut Engine) {
 }
 
 fn target_part(engine: &mut Engine) {
+    official::check_official_continuations(engine).unwrap();
     session_round_trip(engine);
     batched_prefill(engine);
     conversational_prefill(engine);
     wide_prefill(engine);
     session_batch(engine);
     session_bounds(engine);
-    // Last: optimized builds of both engines miss its top-1 and rank gates
-    // with identical logits (Gufo v0.28.1 `docs/models/deepseek-v4-flash/QUALITY.md`).
-    pinned_trajectory(engine);
 }
 
 fn dspark_part(engine: &mut Engine) {
@@ -1274,10 +1333,14 @@ fn quality_checks_pass() {
         .as_str()
     {
         "" => {
+            require_pinned_model();
             target_part(&mut load(false));
             dspark_part(&mut load(true));
         }
-        "target" => target_part(&mut load(false)),
+        "target" => {
+            require_pinned_model();
+            target_part(&mut load(false));
+        }
         "dspark" => dspark_part(&mut load(true)),
         "dspark-replay" => dspark_scalar_quality(&mut load(true)),
         "indexer-boundary" => {

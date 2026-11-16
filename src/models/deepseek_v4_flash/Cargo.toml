@@ -18,8 +18,10 @@ gpu = []
 models = []
 
 [dependencies]
+gufo-cache.workspace = true
 gufo-core.workspace = true
-gufo-hip.workspace = true
+# Transfers and backing of the component cache.
+gufo-hip = { workspace = true, features = ["cache"] }
 gufo-deepseek-v4-flash-kernels.workspace = true
 # The engine's process lock (flock).
 rustix.workspace = true

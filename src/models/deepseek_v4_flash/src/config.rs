@@ -38,14 +38,16 @@ fn expect_u32(name: &str, got: u32, expected: u32) -> Result<(), String> {
     )))
 }
 
-/// `config_expect_f32`: within a relative 1e-6.
+/// `ds4_config_f32_matches`: within a relative 1e-6 of `expected`, so a
+/// small constant such as an epsilon of 1e-6 refuses 1e-5 or 1e-20, and
+/// NaN or infinity never match.
+fn f32_matches(got: f32, expected: f32) -> bool {
+    (got - expected).abs() <= expected.abs() * 1.0e-6
+}
+
+/// `config_expect_f32`.
 fn expect_f32(name: &str, got: f32, expected: f32) -> Result<(), String> {
-    let scale = if expected.abs() > 1.0 {
-        expected.abs()
-    } else {
-        1.0
-    };
-    if (got - expected).abs() <= scale * 1.0e-6 {
+    if f32_matches(got, expected) {
         return Ok(());
     }
     Err(invalid(format!(
@@ -272,7 +274,51 @@ pub fn validate(m: &Model) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::g9;
+    use super::{f32_matches, g9};
+    use crate::shape::*;
+
+    /// `config_f32_test.cpp`: each float constant against the value the
+    /// 0731 artifact stores, and refusals of nearby, scaled and non-finite
+    /// values.
+    #[test]
+    fn float_metadata_matches_relative_to_the_constant() {
+        let constants = [
+            ("rope.freq_base", ROPE_FREQ_BASE, 10000.0),
+            ("rope.scaling.factor", ROPE_SCALE_FACTOR, 16.0),
+            ("rope.scaling.yarn_beta_fast", ROPE_YARN_BETA_FAST, 32.0),
+            ("rope.scaling.yarn_beta_slow", ROPE_YARN_BETA_SLOW, 1.0),
+            (
+                "attention.compress_rope_freq_base",
+                COMPRESS_ROPE_FREQ_BASE,
+                160000.0,
+            ),
+            ("expert_weights_scale", EXPERT_WEIGHT_SCALE, 1.5),
+            (
+                "attention.layer_norm_rms_epsilon",
+                RMS_EPS,
+                9.999999974752427e-07_f64 as f32,
+            ),
+            (
+                "hyper_connection.epsilon",
+                HC_EPS,
+                9.999999974752427e-07_f64 as f32,
+            ),
+            ("swiglu_clamp_exp", SWIGLU_CLAMP_EXP, 10.0),
+        ];
+        for (key, expected, stored_by_0731) in constants {
+            assert!(f32_matches(stored_by_0731, expected), "{key}");
+            assert!(!f32_matches(expected * 1.001, expected), "{key}");
+            assert!(!f32_matches(expected * 0.999, expected), "{key}");
+            assert!(!f32_matches(expected * 1.0e-6, expected), "{key}");
+            assert!(!f32_matches(f32::NAN, expected), "{key}");
+            assert!(!f32_matches(f32::INFINITY, expected), "{key}");
+        }
+        // The Vision-Exp GGUF stores an epsilon of 1e-20.
+        let vision_exp_epsilon = 9.999999682655225e-21_f64 as f32;
+        assert!(!f32_matches(vision_exp_epsilon, RMS_EPS));
+        assert!(!f32_matches(vision_exp_epsilon, HC_EPS));
+        assert!(!f32_matches(1.0e-5, RMS_EPS));
+    }
 
     #[test]
     fn floats_print_like_percent_9g() {

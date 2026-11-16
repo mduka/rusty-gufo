@@ -112,11 +112,9 @@ pub(crate) struct Hints {
     pub max_rows: u32,
     /// `tile_rows` tiles (narrow batches).
     pub n_tiles: u32,
-    /// Wide batches' 64-token down tiles, first in the map.
-    pub tiles_64: u32,
-    /// Wide batches' 128-token gate/up tiles after them.
-    pub pair_offset: u32,
-    pub pair_tiles: u32,
+    /// Wide batches' 128-token tiles, which serve the paired gate/up and
+    /// the down projections.
+    pub wide_tiles: u32,
     pub tile_rows: u32,
     pub tile_cols: u32,
 }
@@ -151,6 +149,28 @@ pub(crate) struct Route {
     /// `shexp_half` holds the shared expert's F16 SwiGLU rows.
     pub shexp_half_ready: bool,
     pub hints: Hints,
+    /// A decode combine left to the next mixer's single launch.
+    pub pending_combine: Option<PendingCombine>,
+}
+
+/// A decode combine left to the next mixer's one-launch `hc_mix_q8_fused`
+/// (`PendingCombine`): which mixer it norms for and the rows it updates.
+/// Nothing may read `res` or `xn` before that mixer runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct PendingCombine {
+    /// Device addresses of the next mixer's norm (the combine's gamma) and
+    /// down projection.
+    pub norm: usize,
+    pub down: usize,
+    /// The pass row, the residual's element offset and the inject partials
+    /// the combine reads.
+    pub row: usize,
+    pub res_at: usize,
+    pub inject_at: usize,
+    pub inject_parts: u32,
+    pub n: u32,
+    /// The `x_q8` slot claimed for the norm's Q8_1 rows.
+    pub xn_slot: usize,
 }
 
 impl Route {
@@ -192,6 +212,9 @@ pub(crate) struct Ctx<'e> {
     pub max_batch: u32,
     /// The YaRN constants of every rope launch.
     pub yarn: crate::rope_scaling::YarnRope,
+    /// Decode passes overlap the shared expert with the routed experts
+    /// (`decode_overlap_`).
+    pub decode_overlap: bool,
 }
 
 fn cols(w: &Matrix) -> usize {

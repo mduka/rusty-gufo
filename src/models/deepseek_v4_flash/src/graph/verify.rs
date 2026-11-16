@@ -336,6 +336,7 @@ impl Graph {
         let rows_cap = self.spec.as_ref().map_or(0, |s| s.rows_cap);
         if n_tokens == 0
             || n_tokens > self.prefill_cap
+            || n_tokens > ws.prefill_cap
             || n_tokens > rows_cap
             || start as usize > tokens.len()
             || n_tokens as usize > tokens.len() - start as usize
@@ -537,7 +538,10 @@ pub fn verify_sessions_batch(
         saved_capture.push(item.graph.spec_capture_prefixes);
     }
     let total = offsets[count];
-    if total > items[0].graph.prefill_cap || total > verify_rows_cap {
+    if total > items[0].graph.prefill_cap
+        || total > verify_rows_cap
+        || total > workspaces[coordinator_ws].prefill_cap
+    {
         return Err(refuse);
     }
     let mut flat_tokens = Vec::with_capacity(total as usize);

@@ -37,6 +37,15 @@ pub const fn inject_parts_vec4(hidden: u32) -> u32 {
     hidden.div_ceil(4).div_ceil(256)
 }
 
+/// `u32` words of `hc_mix_q8_fused`'s state: its counters, the down
+/// projection's outputs and the epilogue's inject sums for up to eight rows
+/// of the 4 x 2560-stream, rank-320 mixer (`HcMixQ8FusedStateBytes() / 4`).
+pub const HC_MIX_Q8_FUSED_STATE_WORDS: usize = 6 + 2560 / 256 + 8 * 320 + 8 * 4 * (2560 / 32);
+
+/// Most checkpoints one prefill pass captures in place: the checkpoint slots
+/// of `gated_delta_net*` and `dense_f16_ssm_gemm` (`kMaxPassCheckpoints`).
+pub const MAX_PASS_CHECKPOINTS: usize = 4;
+
 /// Compact routed rows of `slots` assignments with every expert's bucket
 /// padded to 16 rows (`RoutedCompactRows`).
 pub const fn routed_compact_rows(slots: usize, experts: usize) -> usize {
@@ -118,6 +127,7 @@ mod tests {
         assert_eq!(q8_1_bytes(1, 640), 32 * 36);
         assert_eq!(inject_parts(2560), 10);
         assert_eq!(inject_parts_vec4(2560), 3);
+        assert_eq!(HC_MIX_Q8_FUSED_STATE_WORDS * 4, 20_544);
         assert_eq!(inject_parts_vec4(10), 1);
         assert_eq!(routed_compact_rows(20480, 512), 20480 + 7680);
         assert_eq!(mtp_candidate_workspace(248_320), 243 * 64);

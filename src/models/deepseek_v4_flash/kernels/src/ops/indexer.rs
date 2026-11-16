@@ -10,7 +10,7 @@ use crate::backend::{Backend, BatchMode, Error, Result};
 use crate::generated;
 use crate::tensor::{Input, Output};
 
-use super::{F16, I32, ensure, launched, product, typed, typed_mut};
+use super::{F16, I32, Rope, ensure, launched, product, typed, typed_mut};
 
 /// The indexer shape of DS4 Flash, which the specialized score kernels
 /// serve.
@@ -214,9 +214,43 @@ impl Backend {
         let mut selected = typed_mut::<i32>(OP, selected.output())?;
         let scores = typed::<f32>(OP, scores.input())?;
         let stream = self.stream();
+        // `indexer_seeded_topk_fits`: a histogram pass over many workgroups
+        // resolves the top 12 key bits before the single selection workgroup
+        // starts, for long decode rows and very long batch rows.
+        let seeded = top_k == 512
+            && n_comp <= 65536
+            && if n_tokens <= 8 {
+                n_comp > 9216
+            } else {
+                n_comp > 32768
+            };
+        if seeded {
+            let words = u64::from(n_tokens) * 4096;
+            let Some(mut scratch) = self.scratch(words * 4, "indexer topk histogram") else {
+                return Err(Error { op: OP });
+            };
+            let histogram =
+                typed_mut::<u32>(OP, scratch.as_mut_slice().range(0..words as usize * 4))?;
+            let launch = launched(
+                OP,
+                generated::indexer_topk_seeded(
+                    stream,
+                    selected.reborrow(),
+                    scores,
+                    histogram,
+                    n_comp,
+                    n_tokens,
+                ),
+            )?;
+            if launch == gufo_hip::Launch::Launched {
+                return Ok(());
+            }
+            eprintln!("ds4: ROCm indexer topk histogram clear failed");
+            return Err(Error { op: OP });
+        }
         // Partial selection also avoids sorting most scores in wide prefill
         // batches.
-        if top_k == 512 && n_comp > 1024 && n_comp <= 32768 {
+        if top_k == 512 && n_comp > 1024 && n_comp <= 65536 {
             return launched(
                 OP,
                 generated::indexer_topk_partial(stream, selected, scores, n_comp, n_tokens),
@@ -338,6 +372,36 @@ impl Backend {
         launched(
             OP,
             generated::indexer_qat(self.stream(), typed_mut(OP, x.output())?, n_rows, head_dim),
+        )
+    }
+
+    /// `ds4_gpu_dsv4_indexer_rope_qat_tensor`: the RoPE tail of every row at
+    /// `rope.pos0`, then [`Self::indexer_qat`], in one launch.
+    pub fn indexer_rope_qat(
+        &self,
+        x: &mut impl Output,
+        n_rows: u32,
+        head_dim: u32,
+        rope: Rope,
+    ) -> Result<()> {
+        const OP: &str = "indexer rope qat";
+        launched(
+            OP,
+            generated::indexer_rope_qat(
+                self.stream(),
+                typed_mut(OP, x.output())?,
+                n_rows,
+                head_dim,
+                rope.n_rot,
+                rope.pos0,
+                rope.n_ctx_orig,
+                rope.freq_base,
+                rope.freq_scale,
+                rope.ext_factor,
+                rope.attn_factor,
+                rope.beta_fast,
+                rope.beta_slow,
+            ),
         )
     }
 }

@@ -9,18 +9,21 @@ use gufo_hip::{DeviceCopy, DeviceSlice, DeviceSliceMut, DeviceTensor, Stream};
 use gufo_qwen38_flash_next_kernels as k;
 
 use crate::device::{Block, Linear, Matrix, Mixer, Moe};
-use crate::draft_vocab::DRAFT_EXTRA_ROWS;
 use crate::executor::{Core, Executor, download_logits, verification_logits};
 use crate::forward::{AttentionControl, Pass, at, at_mut};
 use crate::mtp::{MTP_CANDIDATES, MtpOutput};
-use crate::ngram::hash_ngram_rows;
+use crate::ngram::{NgramGatherOwner, hash_ngram_rows};
 use crate::routes::{Ctx, Result, launch_error, launched};
 use crate::state::{ROLLBACK_ROWS, Session};
+use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
 /// Sessions a batch holds.
 pub const BATCH_SESSIONS: usize = 8;
 /// Rows each session brings at most; also the vector kernels' width.
 const DECODE_ROWS: u32 = 8;
+// A batched decode between a prefill pass's layer groups stays below the
+// rows the pass parks.
+const _: () = assert!(BATCH_SESSIONS * DECODE_ROWS as usize <= crate::executor::PARKED_ROWS);
 
 /// One session's chain in a trunk batch (`BatchItem`).
 pub struct BatchItem<'a> {
@@ -250,24 +253,40 @@ impl Pass<'_> {
         self.ctx.stage.half_src = None;
         self.ctx.route.mixed_q8 = None;
         // Every request holds at most eight rows: keep its scalar epilogue
-        // even when the whole batch is wider.
-        let (xn, gate) = (at(&self.s.xn, 0), self.s.phase.slice(self.s.hc_gate.at(0)));
-        let mixed = at_mut(&mut self.s.mixed, 0);
-        match fused {
-            Some(iw) => k::hc_mix_epilogue_inject(
-                stream,
-                xn,
-                gate,
-                iw,
-                mixed,
-                at_mut(&mut self.s.inject, 0),
-                rows,
-                c.hidden_size,
-                c.hc_count,
-            ),
-            None => k::hc_mix_epilogue(stream, xn, gate, mixed, rows, c.hidden_size, c.hc_count),
+        // even when the whole batch is wider. Decode-sized projections read
+        // the epilogue's exact Q8_1 rows; wider batches keep their tiled or
+        // padded quantization.
+        let q8 = rows <= DECODE_ROWS
+            && c.hidden_size.is_multiple_of(32)
+            && k::q8_1_bytes(1, c.hidden_size as usize) == c.hidden_size as usize / 32 * 36;
+        let rows_slot = if q8 {
+            self.mix_rows(fused, 0, rows, c.hidden_size, c.hc_count)?
+        } else {
+            None
+        };
+        if rows_slot.is_some() {
+            self.ctx.route.mixed_q8 = rows_slot;
+        } else {
+            let (xn, gate) = (at(&self.s.xn, 0), self.s.phase.slice(self.s.hc_gate.at(0)));
+            let mixed = at_mut(&mut self.s.mixed, 0);
+            match fused {
+                Some(iw) => k::hc_mix_epilogue_inject(
+                    stream,
+                    xn,
+                    gate,
+                    iw,
+                    mixed,
+                    at_mut(&mut self.s.inject, 0),
+                    rows,
+                    c.hidden_size,
+                    c.hc_count,
+                ),
+                None => {
+                    k::hc_mix_epilogue(stream, xn, gate, mixed, rows, c.hidden_size, c.hc_count)
+                }
+            }
+            .map_err(launch_error("mixer epilogue"))?;
         }
-        .map_err(launch_error("mixer epilogue"))?;
         self.ctx.route.inject_parts = if fused.is_some() {
             k::inject_parts(c.hidden_size)
         } else {
@@ -589,6 +608,8 @@ impl Executor {
         }
         self.core.batch_rows = 0;
         let heads = c.ple_heads as usize;
+        // Each session's rows, in batch order, count for it.
+        let mut owners = Vec::with_capacity(items.len());
         {
             let host = self
                 .core
@@ -598,6 +619,10 @@ impl Executor {
                 .map_err(|e| e.to_string())?;
             for (i, item) in items.iter_mut().enumerate() {
                 let s = &mut *item.session;
+                owners.push(NgramGatherOwner {
+                    rows: item.tokens.len() * heads,
+                    counters: std::sync::Arc::clone(&s.ngram_counters),
+                });
                 s.mutation_epoch += 1;
                 s.spec_base = s.position;
                 s.spec_tokens = if item.speculative {
@@ -627,7 +652,7 @@ impl Executor {
         }
         if c.ple_layer.is_some() {
             let ngram = self.core.ngram.as_ref().ok_or("n-gram table is not open")?;
-            if !ngram.start_read(&self.core.host.ple_rows[..rows as usize * heads]) {
+            if !ngram.start_read(&self.core.host.ple_rows[..rows as usize * heads], &owners) {
                 return Err("batched n-gram read could not start".into());
             }
             self.core.ple_pending = true;
@@ -848,7 +873,7 @@ impl Executor {
         // table rows from its own full logits.
         let draft = model.draft.as_ref();
         let prefix = draft.map_or(0, |d| d.prefix.rows as usize);
-        let small = prefix + DRAFT_EXTRA_ROWS as usize;
+        let small = prefix + DRAFT_VOCAB_EXTRA_ROWS as usize;
         let mut uses = [false; BATCH_SESSIONS];
         for (i, item) in items.iter().enumerate() {
             uses[i] = item.output.draft_subset && self.core.uses_draft_subset(item.session);
@@ -947,7 +972,7 @@ impl Executor {
                                 logits.slice_mut(at_row..at_row + vocab),
                                 tables(i)?.ids.view(),
                                 prefix as u32,
-                                DRAFT_EXTRA_ROWS,
+                                DRAFT_VOCAB_EXTRA_ROWS,
                                 vocab as u32,
                             )
                             .map_err(launch_error("draft logit gather"))?;
@@ -979,7 +1004,7 @@ impl Executor {
                             tables(i)?,
                             &q,
                             vocab as u32,
-                            logits.slice_mut(at_row..at_row + DRAFT_EXTRA_ROWS as usize),
+                            logits.slice_mut(at_row..at_row + DRAFT_VOCAB_EXTRA_ROWS as usize),
                         )?;
                     }
                     Ok(())
@@ -1015,7 +1040,7 @@ impl Executor {
                             n,
                             prefix as u32,
                             table.ids.view(),
-                            DRAFT_EXTRA_ROWS,
+                            DRAFT_VOCAB_EXTRA_ROWS,
                             c.vocab_size,
                         )
                         .map_err(launch_error("draft ID remap")),
@@ -1290,6 +1315,7 @@ impl Core {
                         } else {
                             0
                         };
+                        self.use_yarn(s);
                         let (max_context, index_capacity, start_pos) =
                             (s.max_context, s.index_capacity, s.position);
                         let Session {
@@ -1334,8 +1360,31 @@ impl Core {
                     rows,
                 )?,
             }
-            pass.combine_batch(Some(&layer.hc_ffn.norm), rows)?;
-            pass.hc_mix_batch(&layer.hc_ffn, true, true, rows)?;
+            // This combine/mix pair has no residual reader in between:
+            // decode-sized rows take the session route's single launch;
+            // wider rows and deferred or other-format states keep the
+            // batched path.
+            if rows != 0
+                && pass.fused_mixer(&layer.hc_ffn, rows)
+                && pass.ctx.route.pending_combine.is_none()
+                && !pass.ctx.route.res_deferred
+                && !pass.ctx.route.defer_residual
+                && !pass.ctx.route.moe_pending
+            {
+                pass.ctx.route.xn_q8 = None;
+                pass.ctx.route.mixed_q8 = None;
+                pass.combine(
+                    Some(&layer.hc_ffn.norm),
+                    Some(&layer.hc_ffn),
+                    rows,
+                    None,
+                    true,
+                )?;
+                pass.hc_mix(&layer.hc_ffn, 0, true, true, rows, false, false)?;
+            } else {
+                pass.combine_batch(Some(&layer.hc_ffn.norm), rows)?;
+                pass.hc_mix_batch(&layer.hc_ffn, true, true, rows)?;
+            }
             pass.moe_batch(&layer.moe, rows)?;
             let next_norm = if il + 1 < c.num_layers as usize {
                 if c.is_ple_layer(il as u32 + 1) {
@@ -1732,6 +1781,7 @@ impl Core {
                     continue;
                 }
                 s.mutation_epoch += 1;
+                self.use_yarn(s);
                 let (max_context, index_capacity) = (s.max_context, s.index_capacity);
                 let Session {
                     mtp,
@@ -1836,6 +1886,7 @@ impl Core {
                 continue;
             }
             s.mutation_epoch += 1;
+            self.use_yarn(s);
             let (max_context, index_capacity) = (s.max_context, s.index_capacity);
             let Session {
                 mtp,

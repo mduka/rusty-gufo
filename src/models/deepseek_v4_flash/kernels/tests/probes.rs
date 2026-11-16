@@ -12,8 +12,8 @@ use std::fs::File;
 use std::sync::Arc;
 
 use gufo_deepseek_v4_flash_kernels::{
-    Backend, BatchMode, CANDIDATES_BYTES, CompressorWeights, DeviceTensor, Input, Output, Rope,
-    RoutedExperts, RoutedMoe, Tensor, TensorView, TensorViewMut, Weight,
+    Backend, BatchMode, CANDIDATES_BYTES, CompressorWeights, DeviceTensor, F16WeightCopy, Input,
+    Model, Output, Rope, RoutedExperts, RoutedMoe, Tensor, TensorView, TensorViewMut, Weight,
 };
 use gufo_hip::MappedFile;
 
@@ -114,7 +114,29 @@ fn backend() -> (Backend, tempfile::NamedTempFile, tempfile::NamedTempFile) {
     let map: Arc<MappedFile> = MappedFile::open(target.path()).unwrap();
     b.set_model(map).unwrap();
     // The sparse file uploads as zeros.
-    b.load_target_spans(&[(0, MODEL_BYTES)]).unwrap();
+    b.load_target_spans(&[(0, MODEL_BYTES)], &[]).unwrap();
+    // The F16 copies the prompt-width attention output reads, as the engine
+    // registers them for every layer.
+    let group_dim = u64::from(HD) * u64::from(HEAD / GROUPS);
+    let low_dim = u64::from(GROUPS) * u64::from(LORA_O);
+    b.register_q8_f16_weights(
+        Model::Target,
+        &[
+            F16WeightCopy {
+                offset: W.offset,
+                in_dim: group_dim,
+                out_dim: low_dim,
+                transposed: false,
+            },
+            F16WeightCopy {
+                offset: W.offset,
+                in_dim: low_dim,
+                out_dim: u64::from(EMBD),
+                transposed: true,
+            },
+        ],
+    )
+    .unwrap();
     let support = tempfile::NamedTempFile::new().unwrap();
     let support_bytes: u64 = 64 << 20;
     File::options()
@@ -306,6 +328,8 @@ fn attention(b: &Backend) {
                 u64::from(LORA_O),
                 GROUPS,
                 &heads_in,
+                None,
+                None,
             )
             .unwrap();
             low.check(b, "attention output low");
@@ -448,11 +472,13 @@ fn matmul(b: &Backend) {
             &mut gate.t_mut(),
             &mut up.t_mut(),
             &mut mid.t_mut(),
+            None,
             W,
             W,
             u64::from(EMBD),
             u64::from(FF),
             &x,
+            None,
             10.0,
             n,
         )
@@ -551,6 +577,7 @@ fn matmul(b: &Backend) {
         u64::from(FF),
         u64::from(EMBD),
         &x1,
+        None,
         &residual,
         &split,
         EMBD,
@@ -567,6 +594,7 @@ fn matmul(b: &Backend) {
         u64::from(FF),
         u64::from(EMBD),
         &x1,
+        None,
         &routed,
         &residual,
         &split,
@@ -608,6 +636,8 @@ fn hc(b: &Backend) {
         b.hc_split_weighted_sum_norm(
             &mut out.t_mut(),
             &mut norm.t_mut(),
+            None,
+            None,
             &mut split.t_mut(),
             &mix,
             &residual,
@@ -926,7 +956,7 @@ fn compressor(b: &Backend) {
     let mut state_score = Out::f32(b, 8 * width);
     let kv = input_f32(b, 16 * width);
     let mut comp = Out::f32(b, 4 * hd);
-    b.compressor_prefill_ratio4_replay(
+    b.compressor_prefill_replay(
         &mut comp.t_mut(),
         &mut state_kv.t_mut(),
         &mut state_score.t_mut(),
@@ -934,6 +964,7 @@ fn compressor(b: &Backend) {
         &kv,
         w,
         HD,
+        4,
         8,
         16,
         rope(8),
@@ -943,6 +974,7 @@ fn compressor(b: &Backend) {
     )
     .unwrap();
     comp.check(b, "compressor replay");
+    state_kv.check(b, "compressor replay state");
     let tail = input_f32(b, 4 * width);
     b.compressor_prefill_state_ratio4(
         &mut state_kv.t_mut(),
@@ -1046,7 +1078,7 @@ fn moe(b: &Backend) {
             };
             b.set_routed_defer_sum(n >= 128);
             if n == 1 {
-                b.routed_moe_one(scratch, &experts, &mut selection, 10.0, &x)
+                b.routed_moe_one(scratch, &experts, &mut selection, 10.0, &x, None)
                     .unwrap();
             } else {
                 b.routed_moe_batch(scratch, &experts, &mut selection, 10.0, &x, n)

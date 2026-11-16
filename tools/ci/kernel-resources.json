@@ -6,6 +6,9 @@
   "_ZL18quantize_mmq_nvfp4PKfPKiPvlllllll": {
    "max_scratch": 16
   },
+  "_ZL24compressor_decode_kernel25ds4_compressor_decode_jobS_jjj18ds4_rope_tail_argsf": {
+   "max_scratch": 1040
+  },
   "_ZL27indexer_partial_topk_kernelILj16384ELj256EEvPjPKfjj": {
    "max_scratch": 528
   },

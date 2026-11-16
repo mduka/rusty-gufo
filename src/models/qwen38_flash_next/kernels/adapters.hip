@@ -67,6 +67,27 @@ public:
   const bool valid;
 };
 
+/// The in-pass checkpoint prefixes of a pass of `n_tokens` rows: the first
+/// `count` (at most kMaxPassCheckpoints) ascend from 1 to n_tokens, the rest
+/// are zero.
+bool CheckpointRows(const std::uint32_t (&tokens)[kMaxPassCheckpoints],
+                    std::uint32_t count, std::uint32_t n_tokens,
+                    PassCheckpoints* rows) {
+  if (count > kMaxPassCheckpoints) {
+    return false;
+  }
+  for (std::uint32_t i = 0; i < kMaxPassCheckpoints; ++i) {
+    if (i < count ? tokens[i] == 0 || tokens[i] > n_tokens ||
+                        (i != 0 && tokens[i] <= tokens[i - 1])
+                  : tokens[i] != 0) {
+      return false;
+    }
+    rows->tokens[i] = tokens[i];
+  }
+  rows->count = count;
+  return true;
+}
+
 }  // namespace
 
 void NarrowToHalf(const float* x, __half* out, std::size_t count,
@@ -103,15 +124,36 @@ bool GatedDeltaNetRows(
     float* const* conv_rest, std::uint32_t rest, std::uint32_t n_tokens,
     std::uint32_t k_heads, std::uint32_t v_heads, std::uint32_t kernel,
     bool row_split, bool convolved, float eps, std::uint32_t out_half_stride,
-    float* checkpoint_state, float* checkpoint_history,
-    std::uint32_t checkpoint_tokens, hipEvent_t z_ready, hipStream_t stream) {
+    float* checkpoint_state_0, float* checkpoint_state_1,
+    float* checkpoint_state_2, float* checkpoint_state_3,
+    float* checkpoint_history_0, float* checkpoint_history_1,
+    float* checkpoint_history_2, float* checkpoint_history_3,
+    std::uint32_t checkpoint_tokens_0, std::uint32_t checkpoint_tokens_1,
+    std::uint32_t checkpoint_tokens_2, std::uint32_t checkpoint_tokens_3,
+    std::uint32_t checkpoints, hipEvent_t z_ready, hipStream_t stream) {
   const bool snapshots = state_first != nullptr;
-  const bool checkpoint = checkpoint_state != nullptr;
-  if (checkpoint != (checkpoint_history != nullptr) ||
-      checkpoint != (checkpoint_tokens != 0) ||
-      (checkpoint && (snapshots || checkpoint_tokens > n_tokens))) {
+  float* const states[] = {checkpoint_state_0, checkpoint_state_1,
+                           checkpoint_state_2, checkpoint_state_3};
+  float* const histories[] = {checkpoint_history_0, checkpoint_history_1,
+                              checkpoint_history_2, checkpoint_history_3};
+  const std::uint32_t tokens[] = {checkpoint_tokens_0, checkpoint_tokens_1,
+                                  checkpoint_tokens_2, checkpoint_tokens_3};
+  PassCheckpoints rows;
+  if (!CheckpointRows(tokens, checkpoints, n_tokens, &rows) ||
+      (checkpoints != 0 && snapshots)) {
     return false;
   }
+  GdnCheckpoint capture;
+  for (std::uint32_t i = 0; i < kMaxPassCheckpoints; ++i) {
+    if ((i < checkpoints) != (states[i] != nullptr) ||
+        (i < checkpoints) != (histories[i] != nullptr)) {
+      return false;
+    }
+    capture.state[i] = states[i];
+    capture.history[i] = histories[i];
+    capture.tokens[i] = tokens[i];
+  }
+  capture.count = checkpoints;
   if (snapshots != (conv_first != nullptr) || (!snapshots && rest != 0) ||
       rest + 1 > kRollbackCapacity ||
       (snapshots && (convolved || rest + 2 < n_tokens))) {
@@ -144,10 +186,25 @@ bool GatedDeltaNetRows(
                        norm_w, conv_state, conv_scratch, qn, kn, raw, state,
                        out, out_q8, state_rows, conv_rows, n_tokens, k_heads,
                        v_heads, 128, kernel, row_split, convolved, eps, stream,
-                       out_half,
-                       GdnCheckpoint{checkpoint_state, checkpoint_history,
-                                     checkpoint_tokens},
-                       out_half_stride, out_rows, z_ready);
+                       out_half, capture, out_half_stride, out_rows, z_ready);
+}
+
+bool DenseF16SsmGemmRows(
+    const void* w, const __half* x, const float* conv_w, const float* history,
+    float* qkvz, float* convolved, std::uint32_t n_tokens, std::uint32_t m,
+    std::uint32_t k, std::uint32_t channels, std::uint32_t kernel,
+    std::uint32_t checkpoint_tokens_0, std::uint32_t checkpoint_tokens_1,
+    std::uint32_t checkpoint_tokens_2, std::uint32_t checkpoint_tokens_3,
+    std::uint32_t checkpoints, hipStream_t z_stream, hipEvent_t z_start,
+    hipStream_t stream) {
+  const std::uint32_t tokens[] = {checkpoint_tokens_0, checkpoint_tokens_1,
+                                  checkpoint_tokens_2, checkpoint_tokens_3};
+  PassCheckpoints rows;
+  if (!CheckpointRows(tokens, checkpoints, n_tokens, &rows)) {
+    return false;
+  }
+  return DenseF16SsmGemm(w, x, conv_w, history, qkvz, convolved, n_tokens, m, k,
+                         channels, kernel, stream, rows, z_stream, z_start);
 }
 
 bool HcMixEpilogueQ8_1(const float* xn, const float* gate,
@@ -163,15 +220,38 @@ bool HcMixEpilogueQ8_1(const float* xn, const float* gate,
 }
 
 bool HcCombineQ8_1Rows(float* res, const float* block_out, const float* inject,
-                       std::uint32_t inject_parts, const float* gamma, float* xn,
-                       void* xn_rows, std::uint32_t n_tokens,
+                       std::uint32_t inject_parts, const float* gamma,
+                       float* xn, void* xn_rows, std::uint32_t n_tokens,
                        std::uint32_t hidden, std::uint32_t streams, float eps,
                        hipStream_t stream) {
   if (!UnpaddedQ8(hidden * streams)) {
     return false;
   }
-  return HcCombineQ8_1(res, block_out, inject, inject_parts, gamma, xn,
-                       xn_rows, n_tokens, hidden, streams, eps, stream);
+  return HcCombineQ8_1(res, block_out, inject, inject_parts, gamma, xn, xn_rows,
+                       n_tokens, hidden, streams, eps, stream);
+}
+
+bool HcMixQ8FusedRows(const void* down, const void* up, float* res,
+                      const float* block_out, float* inject,
+                      std::uint32_t inject_parts, const float* gamma, float* xn,
+                      void* xn_q8, float* lo, void* lo_q8,
+                      std::uint32_t lo_q8_cols, const float* inject_w,
+                      float* mixed, void* mixed_q8, std::uint32_t hidden,
+                      std::uint32_t streams, std::uint32_t rank, float eps,
+                      float scale, std::uint32_t* state,
+                      std::size_t state_words, std::uint32_t n_tokens,
+                      hipStream_t stream) {
+  if (state_words * sizeof(std::uint32_t) < HcMixQ8FusedStateBytes()) {
+    return false;
+  }
+  const HcFusedMix mix{
+      down,     up,           res,      block_out,
+      inject,   inject_parts, gamma,    xn,
+      xn_q8,    lo,           lo_q8,    lo_q8_cols,
+      inject_w, mixed,        mixed_q8, inject_w != nullptr ? inject : nullptr,
+      hidden,   streams,      rank,     eps,
+      scale};
+  return HcMixQ8Fused(state, mix, n_tokens, stream);
 }
 
 void HcCombineF16Plain(float* res, const float* block_out, const float* inject,
@@ -243,11 +323,10 @@ bool HcCombineMoeF16Prior(float* res, const __half* expert_out,
                           float eps, const float* prior_out,
                           const float* prior_w, const float* inject_w,
                           hipStream_t stream) {
-  return HcCombineMoeF16(res, expert_out, weights, shared_out, gate,
-                         gate_stride, used, inject, inject_parts, gamma, xn,
-                         xn_q8, n_tokens, hidden, streams, eps, stream,
-                         prior_out, prior_w,
-                         inject_w != nullptr ? inject : nullptr, inject_w);
+  return HcCombineMoeF16(
+      res, expert_out, weights, shared_out, gate, gate_stride, used, inject,
+      inject_parts, gamma, xn, xn_q8, n_tokens, hidden, streams, eps, stream,
+      prior_out, prior_w, inject_w != nullptr ? inject : nullptr, inject_w);
 }
 
 bool DenseF16GemmStrided(const void* w, const __half* x, float* out,
@@ -257,11 +336,12 @@ bool DenseF16GemmStrided(const void* w, const __half* x, float* out,
 }
 
 bool GatedDeltaNetBatchRows(
-    void* items_slot, const float* const* qkv, std::uint32_t qkv_stride, const float* const* z,
-    std::uint32_t z_stride, const float* const* alpha_beta, const float* conv_w,
-    const float* a, const float* dt, const float* norm_w,
-    float* const* conv_state, float* const* conv_scratch, float* const* qn,
-    float* const* kn, float* const* raw, float* const* state, float* const* out,
+    void* items_slot, const float* const* qkv, std::uint32_t qkv_stride,
+    const float* const* z, std::uint32_t z_stride,
+    const float* const* alpha_beta, const float* conv_w, const float* a,
+    const float* dt, const float* norm_w, float* const* conv_state,
+    float* const* conv_scratch, float* const* qn, float* const* kn,
+    float* const* raw, float* const* state, float* const* out,
     float* const* state_0, float* const* state_1, float* const* state_2,
     float* const* state_3, float* const* state_4, float* const* state_5,
     float* const* state_6, float* const* conv_0, float* const* conv_1,
@@ -356,8 +436,7 @@ void ArgmaxFlat(const float* logits, void* scratch, std::int32_t* out,
 
 void ArgmaxConfidenceFlat(const float* logits, std::uint32_t* row,
                           std::uint32_t vocab, hipStream_t stream) {
-  ArgmaxConfidence(logits, reinterpret_cast<std::int32_t*>(row), vocab,
-                   stream);
+  ArgmaxConfidence(logits, reinterpret_cast<std::int32_t*>(row), vocab, stream);
 }
 
 namespace {
@@ -412,8 +491,7 @@ bool VerificationCandidatesFlat(
   }
   const std::uint32_t ends[7] = {end_0, end_1, end_2, end_3,
                                  end_4, end_5, end_6};
-  VerificationCandidates(logits, PenaltyRows(penalties, ends), ids,
-                         scratch_ids,
+  VerificationCandidates(logits, PenaltyRows(penalties, ends), ids, scratch_ids,
                          static_cast<sampling::LogitCandidate*>(out), rows,
                          vocab, stream);
   return true;
@@ -510,8 +588,8 @@ bool MmqQ8MoeGatedVec(WeightType type, const void* gate, const void* up,
   const Shape shape(m, k, n_tokens, n_experts, n_used);
   const Scratch scope(scratch, scratch_bytes);
   return shape.valid && scope.valid &&
-         qfn_mmq_moe_gated_vec_preq(static_cast<int>(type), gate, up, x_q8,
-                                    ids, out, shape.m, shape.k, shape.tokens,
+         qfn_mmq_moe_gated_vec_preq(static_cast<int>(type), gate, up, x_q8, ids,
+                                    out, shape.m, shape.k, shape.tokens,
                                     shape.experts, shape.used, stream) == 0;
 }
 
@@ -590,16 +668,13 @@ YarnRope Yarn(std::uint32_t enabled, float low, float high, float inv_factor,
 
 }  // namespace
 
-bool AttentionF16GemmYarn(const void* weights, const __half* input,
-                          const float* q_gamma, const float* k_gamma,
-                          float* query, float* gate, __half* keys,
-                          __half* values, std::uint32_t n_tokens,
-                          const std::uint32_t* position, float theta,
-                          float eps, hipStream_t stream,
-                          const qwen::vision::DeviceRope* rope,
-                          std::uint32_t yarn_enabled, float yarn_low,
-                          float yarn_high, float yarn_inv_factor,
-                          float yarn_mscale) {
+bool AttentionF16GemmYarn(
+    const void* weights, const __half* input, const float* q_gamma,
+    const float* k_gamma, float* query, float* gate, __half* keys,
+    __half* values, std::uint32_t n_tokens, const std::uint32_t* position,
+    float theta, float eps, hipStream_t stream,
+    const qwen::vision::DeviceRope* rope, std::uint32_t yarn_enabled,
+    float yarn_low, float yarn_high, float yarn_inv_factor, float yarn_mscale) {
   return AttentionF16Gemm(
       weights, input, q_gamma, k_gamma, query, gate, keys, values, n_tokens,
       position, theta, eps, stream, rope,
@@ -639,12 +714,28 @@ void PoolIndexerBlocksYarn(
     std::uint32_t dim, std::uint32_t rotary_dim, float theta, float eps,
     std::uint32_t capacity, hipStream_t stream,
     const qwen::vision::DeviceRope* rope, std::uint32_t yarn_enabled,
-    float yarn_low, float yarn_high, float yarn_inv_factor,
-    float yarn_mscale) {
+    float yarn_low, float yarn_high, float yarn_inv_factor, float yarn_mscale) {
   PoolIndexerBlocks(
       raw_keys, gamma, blocks, first_block, start_pos, n_tokens, grid_blocks,
       ratio, dim, rotary_dim, theta, eps, capacity, stream, rope,
       Yarn(yarn_enabled, yarn_low, yarn_high, yarn_inv_factor, yarn_mscale));
+}
+
+void RerotateKeysYarn(const __half* source, __half* destination,
+                      std::uint32_t first_row, std::uint32_t n_rows,
+                      std::uint32_t heads, std::uint32_t head_dim,
+                      std::uint32_t rotary, std::uint32_t pos_stride,
+                      float theta, const qwen::vision::DeviceRope* rope,
+                      std::uint32_t from_enabled, float from_low,
+                      float from_high, float from_inv_factor, float from_mscale,
+                      std::uint32_t to_enabled, float to_low, float to_high,
+                      float to_inv_factor, float to_mscale,
+                      hipStream_t stream) {
+  RerotateKeys(
+      source, destination, first_row, n_rows, heads, head_dim, rotary,
+      pos_stride, theta, rope,
+      Yarn(from_enabled, from_low, from_high, from_inv_factor, from_mscale),
+      Yarn(to_enabled, to_low, to_high, to_inv_factor, to_mscale), stream);
 }
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

@@ -22,6 +22,22 @@ pub struct CompressorWeights {
     pub norm: Weight,
 }
 
+/// One compressor of a single-token decode step
+/// (`ds4_gpu_compressor_step`): this token's `coff * head_dim` projections,
+/// the state, and the compressed cache whose row `comp_row` the window's
+/// last token fills (with its F16 `comp_mirror` row, when given).
+pub struct CompressorStep<'a> {
+    pub kv: &'a dyn Input,
+    pub sc: &'a dyn Input,
+    pub state_kv: &'a mut dyn Output,
+    pub state_score: &'a mut dyn Output,
+    pub comp_cache: &'a mut dyn Output,
+    pub comp_mirror: Option<&'a mut dyn Output>,
+    pub comp_row: u32,
+    pub weights: CompressorWeights,
+    pub head_dim: u32,
+}
+
 /// `coff` after the checks every compressor op makes before its first
 /// launch: a ratio the kernels' candidate arrays hold, a state width in 32
 /// bits and an even rotated tail inside the head.
@@ -189,6 +205,109 @@ impl Backend {
                 ),
             ),
         }
+    }
+
+    /// `ds4_gpu_compressor_decode_tensor`: one launch for the compressors of
+    /// a layer at decode position `pos`: the state store and, on the
+    /// window's last token, the pooled, normalized, rotated and rounded row
+    /// plus the ratio-4 state shift; bit-identical to
+    /// [`Self::compressor_update`] followed by the row's FP8 (with mirror)
+    /// or indexer QAT pass. `attn` rounds through FP8; `index`, the ratio-4
+    /// layer's 128-wide indexer compressor, through the Hadamard FP4 QAT.
+    pub fn compressor_decode(
+        &self,
+        attn: CompressorStep<'_>,
+        index: Option<CompressorStep<'_>>,
+        ratio: u32,
+        pos: u32,
+        rope: Rope,
+        rms_eps: f32,
+    ) -> Result<()> {
+        const OP: &str = "compressor decode";
+        let coff = shape(OP, attn.head_dim, ratio, &rope)?;
+        let width = coff * attn.head_dim;
+        let ape = self.ape(OP, attn.weights.ape, ratio, width)?;
+        let norm = typed(
+            OP,
+            self.weight_bytes(attn.weights.norm, u64::from(attn.head_dim) * F32)?,
+        )?;
+        let mirror = match attn.comp_mirror {
+            Some(m) => Some(typed_mut(OP, m.output())?),
+            None => None,
+        };
+        let Some(index) = index else {
+            return launched(
+                OP,
+                generated::compressor_decode(
+                    self.stream(),
+                    typed(OP, attn.kv.input())?,
+                    typed(OP, attn.sc.input())?,
+                    typed_mut(OP, attn.state_kv.output())?,
+                    typed_mut(OP, attn.state_score.output())?,
+                    typed_mut(OP, attn.comp_cache.output())?,
+                    mirror,
+                    ape,
+                    norm,
+                    coff,
+                    attn.head_dim,
+                    ratio,
+                    attn.comp_row,
+                    pos,
+                    rope.n_rot,
+                    rope.n_ctx_orig,
+                    rope.freq_base,
+                    rope.freq_scale,
+                    rope.ext_factor,
+                    rope.attn_factor,
+                    rope.beta_fast,
+                    rope.beta_slow,
+                    rms_eps,
+                ),
+            );
+        };
+        ensure(
+            OP,
+            ratio == 4 && index.head_dim == 128 && index.comp_mirror.is_none(),
+        )?;
+        let index_ape = self.ape(OP, index.weights.ape, ratio, coff * index.head_dim)?;
+        let index_norm = typed(
+            OP,
+            self.weight_bytes(index.weights.norm, u64::from(index.head_dim) * F32)?,
+        )?;
+        launched(
+            OP,
+            generated::compressor_decode_indexed(
+                self.stream(),
+                typed(OP, attn.kv.input())?,
+                typed(OP, attn.sc.input())?,
+                typed_mut(OP, attn.state_kv.output())?,
+                typed_mut(OP, attn.state_score.output())?,
+                typed_mut(OP, attn.comp_cache.output())?,
+                mirror,
+                ape,
+                norm,
+                attn.head_dim,
+                attn.comp_row,
+                typed(OP, index.kv.input())?,
+                typed(OP, index.sc.input())?,
+                typed_mut(OP, index.state_kv.output())?,
+                typed_mut(OP, index.state_score.output())?,
+                typed_mut(OP, index.comp_cache.output())?,
+                index_ape,
+                index_norm,
+                index.comp_row,
+                pos,
+                rope.n_rot,
+                rope.n_ctx_orig,
+                rope.freq_base,
+                rope.freq_scale,
+                rope.ext_factor,
+                rope.attn_factor,
+                rope.beta_fast,
+                rope.beta_slow,
+                rms_eps,
+            ),
+        )
     }
 
     /// `n_tokens` positions from `pos0` into the state
@@ -428,10 +547,12 @@ impl Backend {
         )
     }
 
-    /// The ratio-4 prefill of whole windows from an aligned `pos0`, whose
-    /// first row overlaps the window in the state; the state then holds the
-    /// chunk's last window.
-    pub fn compressor_prefill_ratio4_replay(
+    /// `ds4_gpu_compressor_prefill_replay_tensor`: pools the whole windows
+    /// that start at an aligned `pos0` in `kv` and `sc`, continuing from the
+    /// state's previous window (for ratio 4 the first row overlaps it), and
+    /// leaves the state as per-window updates would: the last window stored,
+    /// for ratio 4 shifted into the previous-window rows.
+    pub fn compressor_prefill_replay(
         &self,
         comp_cache: &mut impl Output,
         state_kv: &mut (impl Output + Input),
@@ -440,6 +561,7 @@ impl Backend {
         sc: &impl Input,
         w: CompressorWeights,
         head_dim: u32,
+        ratio: u32,
         pos0: u32,
         n_tokens: u32,
         rope: Rope,
@@ -447,16 +569,16 @@ impl Backend {
         rms_eps: f32,
         comp_mirror_f16: Option<&mut dyn Output>,
     ) -> Result<()> {
-        const OP: &str = "compressor prefill ratio4 replay";
-        let coff = shape(OP, head_dim, 4, &rope)?;
+        const OP: &str = "compressor prefill replay";
+        let coff = shape(OP, head_dim, ratio, &rope)?;
         ensure(
             OP,
-            n_tokens != 0 && n_tokens.is_multiple_of(4) && pos0.is_multiple_of(4),
+            n_tokens != 0 && n_tokens.is_multiple_of(ratio) && pos0.is_multiple_of(ratio),
         )?;
         ensure(OP, quantize_fp8 || comp_mirror_f16.is_none())?;
         let width = coff * head_dim;
-        let ape = self.ape(OP, w.ape, 4, width)?;
-        let n_comp = n_tokens / 4;
+        let ape = self.ape(OP, w.ape, ratio, width)?;
+        let n_comp = n_tokens / ratio;
         launched(
             OP,
             generated::compressor_prefill_pool(
@@ -469,7 +591,7 @@ impl Backend {
                 ape,
                 coff,
                 head_dim,
-                4,
+                ratio,
                 pos0,
                 n_comp,
                 true,
@@ -486,25 +608,47 @@ impl Backend {
             head_dim,
             n_comp,
             pos0,
-            4,
+            ratio,
             &rope,
             quantize_fp8,
             rms_eps,
         )?;
-        self.reset_state(OP, state_kv, state_score, 8 * u64::from(width))?;
-        self.set_state_rows(
+        let row = u64::from(width) * F32;
+        let last = product(OP, &[u64::from(n_tokens - ratio), row])?;
+        let window = product(OP, &[u64::from(ratio), row])?;
+        let (kv, sc) = (kv.input(), sc.input());
+        ensure(
             OP,
-            state_kv,
-            state_score,
-            kv,
-            sc,
-            ape,
-            width,
-            4,
-            pos0,
-            n_tokens - 4,
-            0,
-            4,
+            last + window <= kv.len() as u64 && last + window <= sc.len() as u64,
+        )?;
+        let window_rows = last as usize..(last + window) as usize;
+        launched(
+            OP,
+            generated::compressor_store(
+                self.stream(),
+                typed(OP, kv.range(window_rows.clone()))?,
+                typed(OP, sc.range(window_rows))?,
+                typed_mut(OP, state_kv.output())?,
+                typed_mut(OP, state_score.output())?,
+                ape,
+                coff,
+                head_dim,
+                ratio,
+                pos0.checked_add(n_tokens - ratio).ok_or(Error { op: OP })?,
+                ratio,
+            ),
+        )?;
+        if ratio != 4 {
+            return Ok(());
+        }
+        launched(
+            OP,
+            generated::compressor_shift_ratio4(
+                self.stream(),
+                typed_mut(OP, state_kv.output())?,
+                typed_mut(OP, state_score.output())?,
+                width,
+            ),
         )
     }
 

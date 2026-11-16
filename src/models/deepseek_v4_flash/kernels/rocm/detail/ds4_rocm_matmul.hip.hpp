@@ -242,6 +242,7 @@ ds4_gemm_f16_wmma_kernel(OutT *__restrict__ out,
 __global__ static void matmul_f16_tiny_batch_wave_kernel(
         float *out,
         const __half *w,
+        uint32_t w_stride,
         const float *x,
         uint32_t in_dim,
         uint32_t out_dim,
@@ -251,7 +252,7 @@ __global__ static void matmul_f16_tiny_batch_wave_kernel(
     const uint32_t lane = threadIdx.x;
     if (row >= out_dim || tok >= n_tok) return;
 
-    const __half *wr = w + (uint64_t)row * in_dim;
+    const __half *wr = w + (uint64_t)row * w_stride;
     const float *xr = x + (uint64_t)tok * in_dim;
     float sum = 0.0f;
     for (uint32_t i = lane; i < in_dim; i += 32u) {

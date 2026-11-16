@@ -28,6 +28,43 @@ impl Pass<'_> {
         let c = self.c().clone();
         let (r, w) = (self.row, self.w);
         let eps = c.rms_eps;
+        if let Some(p) = self.ctx.route.pending_combine.take() {
+            if p.norm != m.norm.view().address()
+                || p.down != m.down.view().bytes().address()
+                || p.row != r
+            {
+                return Err("a decode combine was left to another mixer".into());
+            }
+            let xn_rows = (at(&self.s.xn, r * w.hc).address(), p.n, c.hc_dim());
+            if self.ctx.stage.q8_src[p.xn_slot] != Some(xn_rows) {
+                return Err("the norm's Q8_1 rows of a pending combine were replaced".into());
+            }
+            if normed && p.res_at == res_at && p.n == n && !half_only && !no_f32 {
+                // The combine, both projections, SiLU and the epilogue in one
+                // launch.
+                self.ctx.route.xn_q8 = None;
+                return self.hc_mix_fused(m, p, with_inject);
+            }
+            // Another use of the mixer after all: run the combine that was
+            // left.
+            launched(
+                k::hc_combine_q8_1(
+                    self.ctx.stream,
+                    at_mut(&mut self.s.res, p.res_at),
+                    at(&self.s.block_out, r * w.hidden),
+                    at(&self.s.inject, p.inject_at),
+                    p.inject_parts,
+                    m.norm.view(),
+                    at_mut(&mut self.s.xn, r * w.hc),
+                    self.ctx.stage.x_q8[p.xn_slot].slice_mut(0..k::q8_1_bytes(p.n as usize, w.hc)),
+                    p.n,
+                    c.hidden_size,
+                    c.hc_count,
+                    eps,
+                ),
+                "combine failed",
+            )?;
+        }
         let xn_q8 = self.ctx.route.xn_q8.take();
         if !normed {
             self.ctx.route.xn_half = false;
@@ -146,12 +183,12 @@ impl Pass<'_> {
         let inject_fused = self.ctx.route.inject_fused.take();
         let inject_done = self.inject_at.is_none()
             && fused_inject.is_some_and(|w| inject_fused == Some(w.address()));
-        // A separate inject projection can overwrite the cached half input:
-        // keep the full mixed row for the following projection then.
-        let half_only = half_only
-            && fused_projection
-            && extras
-            && (inject_w.is_none() || fused_inject.is_some());
+        // A separate inject projection (BF16 or F16 rows) narrows its own
+        // input into the cached half buffer: keep the full mixed row for the
+        // projections that follow then, which narrow it again.
+        let separate_inject = inject_w.is_some() && fused_inject.is_none();
+        let half_only = half_only && fused_projection && extras && !separate_inject;
+        let no_f32 = no_f32 && !separate_inject;
         let vectorized = xn_half
             || (self.ctx.matrix_rows(n) && c.hc_count == 4 && c.hidden_size.is_multiple_of(4));
         // `mixed` is rewritten: the input caches of it are stale.
@@ -266,9 +303,7 @@ impl Pass<'_> {
             (true, false) => k::inject_parts(hidden),
             (false, _) => 1,
         };
-        if let Some(inject_w) = inject_w
-            && fused_inject.is_none()
-        {
+        if let Some(inject_w) = inject_w.filter(|_| separate_inject) {
             // A quantized inject projection (the draft block's) reads an F32
             // norm; on the wide route the combine only produced F16.
             if xn_half {
@@ -294,9 +329,107 @@ impl Pass<'_> {
         Ok(())
     }
 
+    /// Whether `hc_mix` runs a decode batch of `m` as one `hc_mix_q8_fused`
+    /// launch: the model's geometry with Q8_0 projections only; a mixer in
+    /// another format keeps the separate kernels (`FusedMixer`).
+    pub(crate) fn fused_mixer(&self, m: &Mixer, n: u32) -> bool {
+        let c = self.c();
+        !self.ctx.matrix_rows(n)
+            && n <= VEC_BATCH
+            && c.hc_count == 4
+            && c.hidden_size == 2560
+            && c.hc_low_rank == 320
+            && m.down.format() == GgmlType::Q8_0
+            && m.down.rows == c.hc_low_rank
+            && m.down.cols == c.hc_dim()
+            && m.up.format() == GgmlType::Q8_0
+            && m.up.rows == c.hc_dim()
+            && m.up.cols == c.hc_low_rank
+    }
+
+    /// The combine `p` left and the mixer `m` in one launch, with the
+    /// outputs and Q8_1 rows of the separate kernels: `xn` and its rows in
+    /// the slot the combine claimed, `lo`, and `mixed` with its rows in the
+    /// next slot.
+    fn hc_mix_fused(&mut self, m: &Mixer, p: PendingCombine, with_inject: bool) -> Result<()> {
+        let c = self.c().clone();
+        let w = self.w;
+        let r = p.row;
+        let hidden = c.hidden_size;
+        let inject_w = if with_inject { m.inject.as_ref() } else { None };
+        let fused_inject = inject_w.and_then(|i| i.floats());
+        // The combine claimed the norm's slot last: mixed takes the other.
+        let mixed_slot = self.ctx.stage.q8_slot;
+        if mixed_slot == p.xn_slot {
+            return Err("the norm's Q8_1 rows of a pending combine were replaced".into());
+        }
+        self.ctx.stage.q8_slot ^= 1;
+        self.ctx.stage.q8_src[mixed_slot] = None;
+        let [first, second] = &mut self.ctx.stage.x_q8;
+        let (xn_q8, mixed_q8) = if p.xn_slot == 0 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let lo_q8_cols = (k::q8_1_bytes(1, c.hc_low_rank as usize) / 36 * 32) as u32;
+        let inject_len = p.n as usize
+            * c.hc_count as usize
+            * (p.inject_parts.max(k::inject_parts(hidden)) as usize);
+        launched(
+            k::hc_mix_q8_fused(
+                self.ctx.stream,
+                m.down.view(),
+                m.up.view(),
+                at_mut(&mut self.s.res, p.res_at),
+                at(&self.s.block_out, r * w.hidden),
+                at_mut(&mut self.s.inject, p.inject_at),
+                p.inject_parts,
+                m.norm.view(),
+                at_mut(&mut self.s.xn, r * w.hc),
+                xn_q8.slice_mut(0..k::q8_1_bytes(p.n as usize, w.hc)),
+                at_mut(&mut self.s.lo, r * w.lo),
+                self.s.lo_q8.as_mut_slice(),
+                lo_q8_cols,
+                fused_inject,
+                at_mut(&mut self.s.mixed, r * w.hidden),
+                Some(mixed_q8.slice_mut(0..k::q8_1_bytes(p.n as usize, w.hidden))),
+                hidden,
+                c.hc_count,
+                c.hc_low_rank,
+                c.rms_eps,
+                1.0 / c.hc_count as f32,
+                self.s.hc_fused_state.as_mut_slice(),
+                k::HC_MIX_Q8_FUSED_STATE_WORDS,
+                p.n,
+                inject_len,
+            ),
+            "fused HC mixer failed",
+        )?;
+        self.ctx.route.inject_fused = None;
+        self.ctx.stage.q8t_src = None;
+        self.ctx.stage.half_src = None;
+        self.ctx
+            .record_q8(mixed_slot, at(&self.s.mixed, r * w.hidden), p.n, hidden);
+        self.ctx.route.mixed_q8 = Some(mixed_slot);
+        self.ctx.route.inject_parts = if fused_inject.is_some() {
+            k::inject_parts(hidden)
+        } else {
+            1
+        };
+        if let Some(inject_w) = inject_w.filter(|_| fused_inject.is_none()) {
+            self.ctx.dense(
+                inject_w,
+                at(&self.s.xn, r * w.hc),
+                at_mut(&mut self.s.inject, p.inject_at),
+                p.n,
+            )?;
+        }
+        Ok(())
+    }
+
     /// The decode mixer epilogue that also writes `mixed` as Q8_1 rows: their
     /// `x_q8` slot, or None (nothing launched) where the rows would be padded.
-    pub(super) fn mix_rows(
+    pub(crate) fn mix_rows(
         &mut self,
         inject_w: Option<DeviceSlice<'_, f32>>,
         inject_at: usize,
@@ -336,17 +469,21 @@ impl Pass<'_> {
 
     /// Residual update by the block output, plus the next mixer's grouped
     /// norm (`gamma`); wide batches write it as F16 and tiled Q8
-    /// (`Combine`). A pending MoE epilogue folds in here. `down` is the next
-    /// mixer's down projection when it reads this norm: its decode GEMV then
-    /// gets the norm's Q8_1 rows from the combine. With the next mixer's F32
-    /// `inject_w`, a wide combine that defers or applies a deferred update
-    /// also writes that mixer's inject partials (`route.inject_fused`).
+    /// (`Combine`). A pending MoE epilogue folds in here. `next` is the
+    /// mixer that reads this norm: its decode GEMV then gets the norm's Q8_1
+    /// rows from the combine. With `fuse`, that mixer's `hc_mix` follows
+    /// with nothing reading `res` or `xn` in between, and a decode combine
+    /// is left to its single launch (`route.pending_combine`). With the
+    /// next mixer's F32 `inject_w`, a wide combine that defers or applies a
+    /// deferred update also writes that mixer's inject partials
+    /// (`route.inject_fused`).
     pub fn combine(
         &mut self,
         gamma: Option<&DeviceTensor<f32>>,
-        down: Option<&Matrix>,
+        next: Option<&Mixer>,
         n: u32,
         inject_w: Option<DeviceSlice<'_, f32>>,
+        fuse: bool,
     ) -> Result<()> {
         let c = self.c().clone();
         let (r, w) = (self.row, self.w);
@@ -527,7 +664,31 @@ impl Pass<'_> {
             )
             .map_err(launch_error("combine"));
         }
-        if let (Some(gamma), Some(down)) = (gamma, down)
+        // A decode batch's next mixer quantizes xn for its down projection:
+        // the combine writes those rows as well, or joins that mixer's
+        // single launch.
+        if fuse
+            && let (Some(gamma), Some(next)) = (gamma, next)
+            && gamma.view().address() == next.norm.view().address()
+            && self.fused_mixer(next, n)
+        {
+            let (slot, _) = self.ctx.claim_q8(n, next.down.cols);
+            self.ctx
+                .record_q8(slot, at(&self.s.xn, r * w.hc), n, next.down.cols);
+            self.ctx.route.xn_q8 = Some(slot);
+            self.ctx.route.pending_combine = Some(PendingCombine {
+                norm: gamma.view().address(),
+                down: next.down.view().bytes().address(),
+                row: r,
+                res_at: r * w.hc,
+                inject_at,
+                inject_parts: parts,
+                n,
+                xn_slot: slot,
+            });
+            return Ok(());
+        }
+        if let (Some(gamma), Some(down)) = (gamma, next.map(|m| &m.down))
             && self.ctx.q8_vector(down, n)
             && down.cols == streams * hidden
         {

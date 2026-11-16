@@ -1,4 +1,4 @@
-//! Static YaRN context extension (`rope_scaling.{hpp,cpp}`), as Hugging Face's `rope_type: yarn`: a truncated correction
+//! YaRN context extension (`rope_scaling.{hpp,cpp}`), as Hugging Face's `rope_type: yarn`: a truncated correction
 //! range, a linear ramp between the beta bounds, and the attention factor
 //! 0.1 ln(factor) + 1 on cos and sin. Factor 1 is off and leaves every rope
 //! site on its original instruction sequence.
@@ -6,7 +6,7 @@
 /// Rope angles use float positions, which are exact below 2^24.
 pub const MAX_ROPE_POSITIONS: u32 = 1 << 24;
 
-/// A static YaRN scaling (`RopeScaling`).
+/// A YaRN scaling (`RopeScaling`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RopeScaling {
     pub factor: f32,
@@ -119,9 +119,9 @@ pub fn scaled_context_length(scaling: &RopeScaling, native_context: u32) -> u32 
     native_context.max(bounded)
 }
 
-/// The static YaRN a requested serving context needs (factor = requested /
-/// native, Qwen's own advice); `None` without a native context or within it
-/// (`RopeScalingForContext`). The float factor is nudged up when it would
+/// The YaRN a requested serving context needs (factor = requested / native,
+/// Qwen's own advice; the largest factor a session takes); `None` without a
+/// native context or within it (`RopeScalingForContext`). The float factor is nudged up when it would
 /// round the scaled context below `requested`.
 pub fn rope_scaling_for_context(requested: u32, native: u32) -> Option<RopeScaling> {
     if native == 0 || requested <= native {
@@ -163,8 +163,8 @@ pub fn resolve_rope_scaling(
     }
     if requested > native && !enable_yarn {
         return Err(format!(
-            "context above the native {native} tokens needs static YaRN, which applies to \
-             every request; pass --enable-yarn (requested {requested})"
+            "context above the native {native} tokens needs YaRN, which scales each session \
+             that grows past it; pass --enable-yarn (requested {requested})"
         ));
     }
     if requested <= native && enable_yarn {
@@ -268,10 +268,10 @@ mod tests {
                 .unwrap_err()
                 .contains("no effect")
         );
-        assert!(
-            resolve_rope_scaling(409_600, NATIVE, false)
-                .unwrap_err()
-                .contains("pass --enable-yarn")
+        assert_eq!(
+            resolve_rope_scaling(409_600, NATIVE, false).unwrap_err(),
+            "context above the native 262144 tokens needs YaRN, which scales each session \
+             that grows past it; pass --enable-yarn (requested 409600)"
         );
         let scaling = resolve_rope_scaling(409_600, NATIVE, true)
             .unwrap()

@@ -58,12 +58,17 @@ impl Model {
         let max_speculative = self.executor.options().max_speculative as usize;
         let room = s.context_size() as usize - s.tokens.len();
         let cap = max_tokens.min(room).min(max_speculative);
+        if self.executor.dynamic_yarn() {
+            let level = self.executor.yarn_level_for(s.tokens.len() + cap + 1);
+            self.executor.set_yarn_factor(&mut s.native, level)?;
+        }
         pending.policy_concurrency = policy::policy_concurrency(
             sampler.config().uses_random_sampling(),
             sampler.config().seed >= 0,
             batch_drafts.is_some(),
             occupancy,
         );
+        pending.planned_greedy = batch_drafts.is_some() && !sampler.config().uses_random_sampling();
         // Every chain ends after its first proposal below the gate (greedy:
         // the head's confidence, read back with each draft token in every
         // path; sampled: host-side q). An unplanned cycle drafts to its
@@ -539,6 +544,7 @@ impl Model {
             pending.base,
             pending.policy_concurrency,
             pending.sampled_subset_cost,
+            pending.planned_greedy,
         );
         // The next call knows the next anchor: catch-up waits until then.
         self.executor.mtp_rewind(&mut s.native, pending.base);

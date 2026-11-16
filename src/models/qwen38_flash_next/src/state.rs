@@ -17,8 +17,8 @@ use gufo_qwen38_flash_next_kernels as k;
 use crate::borrowed::{Keep, Registry};
 use crate::config::Config;
 use crate::device::{DeviceModel, TAIL};
-use crate::draft_vocab::DRAFT_EXTRA_ROWS;
-use crate::ngram::NgramHistory;
+use crate::ngram::{NgramCounters, NgramHistory};
+use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
 /// Rows the vector kernels take at most; wider batches take the tiled GEMMs.
 pub(crate) const VEC_BATCH: u32 = 8;
@@ -185,6 +185,13 @@ pub(crate) struct Scratch {
     pub block_out: DeviceBuffer<f32>,
     /// [t][streams] stream weights of a deferred combine.
     pub hc_defer_w: DeviceBuffer<f32>,
+    /// The fused decode mixer's counters and intermediates, zeroed once:
+    /// every launch leaves its counters zero again (`hc_fused_state_`).
+    pub hc_fused_state: DeviceBuffer<u32>,
+    /// The fused decode mixer's Q8_1 rows of `lo`, which nothing reads
+    /// back: the separate route's up projection reads them from an `x_q8`
+    /// slot.
+    pub lo_q8: DeviceBuffer<u8>,
     /// [t][qkv | z] of the stacked projection; the separate projections use
     /// qkv at 0 and z at `T * channels`.
     pub qkvz: Region,
@@ -326,6 +333,11 @@ impl Scratch {
             inject: f32s(t * c.hc_count as usize * k::inject_parts(c.hidden_size) as usize)?,
             block_out: f32s(t * hidden)?,
             hc_defer_w: f32s(t * c.hc_count as usize)?,
+            hc_fused_state: alloc::<u32>(stream, k::HC_MIX_Q8_FUSED_STATE_WORDS)?,
+            lo_q8: alloc::<u8>(
+                stream,
+                k::q8_1_bytes(VEC_BATCH as usize, c.hc_low_rank as usize),
+            )?,
             qkvz,
             alpha_beta,
             conv_scratch,
@@ -482,7 +494,7 @@ pub(crate) struct MtpState {
     pub draft: Option<DraftTable>,
 }
 
-/// A session's MTP draft table: [`DRAFT_EXTRA_ROWS`]
+/// A session's MTP draft table: [`DRAFT_VOCAB_EXTRA_ROWS`]
 /// output rows and their token IDs, padding for an empty slot. Not part of
 /// snapshots: it rebuilds from the committed tokens.
 pub(crate) struct DraftTable {
@@ -656,6 +668,9 @@ pub struct Session {
     pub(crate) ple_history: Option<DeviceBuffer<f32>>,
     pub(crate) ngram: NgramHistory,
     pub(crate) ngram_snapshots: Vec<NgramHistory>,
+    /// The n-gram rows this session gathered since creation, prefetches
+    /// included (`ngram_counters_`).
+    pub(crate) ngram_counters: Arc<NgramCounters>,
     pub(crate) spec_base: u32,
     pub(crate) spec_tokens: u32,
     pub(crate) mtp: Option<MtpState>,
@@ -673,6 +688,10 @@ pub struct Session {
     pub(crate) compress_ratio: u32,
     /// The snapshots that borrow this session's rows, from the first on.
     pub(crate) snapshots: OnceLock<Arc<Registry>>,
+    /// Dynamic YaRN: the factor the session's cached keys are rotated with
+    /// (1: native), and the rope constants its launches use for it.
+    pub(crate) yarn_factor: f32,
+    pub(crate) yarn_rope: crate::rope_scaling::YarnRope,
 }
 
 /// Whether a session's request was cancelled; asked at forward, layer and
@@ -749,7 +768,7 @@ impl Session {
             count(hc_dim, 4);
             let draft = match draft_row_bytes {
                 Some(row_bytes) => {
-                    let rows = DRAFT_EXTRA_ROWS as usize;
+                    let rows = DRAFT_VOCAB_EXTRA_ROWS as usize;
                     count(rows * row_bytes + TAIL, 1);
                     count(rows, 4);
                     let ids = zeroed_indices(
@@ -791,6 +810,7 @@ impl Session {
             ple_history,
             ngram: NgramHistory::default(),
             ngram_snapshots: Vec::new(),
+            ngram_counters: Arc::default(),
             spec_base: 0,
             spec_tokens: 0,
             mtp,
@@ -805,6 +825,8 @@ impl Session {
             vision: VisionInput::default(),
             compress_ratio: c.compress_ratio,
             snapshots: OnceLock::new(),
+            yarn_factor: 1.0,
+            yarn_rope: crate::rope_scaling::YarnRope::default(),
         })
     }
 

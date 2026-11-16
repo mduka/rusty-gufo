@@ -85,8 +85,14 @@ from load, which this engine does not reserve.
   This engine's own versions had gained AR −1.7% and MTP −1.6% (F8), AR −5.5%
   and MTP −3.1% (F9) in October 2026; the bit-exact pitfalls they met are
   under transferable techniques in [optimizations](../../OPTIMIZATIONS.md).
-  Gufo's #894 (the HC mixer as one kernel) is not in this tree (F11). F12,
-  their serving measurement, is moot.
+  Gufo's #894 runs a decode batch's HC combine and Q8_0 mixer as one kernel
+  (`hc_mix_q8_fused`, part of F11; with #969 also in jointly planned
+  batches). F12, their serving measurement, is moot.
+- **Decode shared-expert overlap** (Gufo's #1048 and #1112): decode passes
+  of 1 to 8 rows run the shared expert on the side stream, inside the graph
+  capture, where the executor measured it to pay for its fork and join at
+  load (`calibrate_decode_overlap`, about 120 ms); upstream measured decode
+  about 1.5% faster on Linux/ROCm 10.1.
 - **Settled snapshots:** after 10 generated tokens a request's frozen
   snapshot state moves into pageable huge-page host memory on a thread, in
   16 MiB pieces (`SETTLE_AFTER_TOKENS` in `src/runner.rs`), and a serving
@@ -147,6 +153,6 @@ F8's rate ~0.2 ms per token (~0.5%).
 Per decode step: `SsmConv4` → `GdnPrep` (35 each, ~2.9 and ~1.4 µs) could
 be one kernel; so could the small attention steps (`PrepareAttention`,
 `StoreRows`, 12 each). `RouterTopK` (47 × 6.1 µs) runs one block per token
-after the router GEMM, and the register HC combine still runs four blocks
-per token (93 × 5.2 µs; Gufo's #894 runs it inside one mixer kernel).
-Together at most ~0.5 ms per token.
+after the router GEMM. The register HC combine that ran four blocks per
+token (93 × 5.2 µs) now runs inside the fused mixer kernel (Gufo's #894).
+Together at most ~0.5 ms per token, measured before #894.

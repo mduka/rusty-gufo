@@ -13,31 +13,68 @@
 #include "src/models/deepseek_v4_flash/kernels/rocm/detail/ds4_dspark_sampling.hip.hpp"
 #include "src/models/deepseek_v4_flash/kernels/rocm/detail/ds4_rocm_indexer_topk.hip.hpp"
 
+// The dispatch of the indexer_topk_partial and indexer_topk_seeded
+// launchers (kernels/rocm/launch.hip.hpp), whose Rust caller takes them for
+// 512 of 1,025 to 65,536 scores; the histogram clear runs on the null stream.
+bool indexer_partial_topk_launch(uint32_t* selected, const float* scores,
+                                 uint32_t n_comp, uint32_t n_tokens,
+                                 uint32_t top_k) {
+  if (top_k != 512u || n_comp <= 1024u || n_comp > 65536u || n_tokens == 0u)
+    return false;
+  if (n_comp <= 8192u && n_tokens <= 8u)
+    indexer_partial_topk_kernel<8192, 512>
+        <<<n_tokens, 512>>>(selected, scores, n_comp, n_tokens);
+  else if (n_comp <= 8192u)
+    indexer_partial_topk_kernel<8192>
+        <<<n_tokens, 256>>>(selected, scores, n_comp, n_tokens);
+  else if (n_comp <= 16384u)
+    indexer_partial_topk_kernel<16384, 512>
+        <<<n_tokens, 512>>>(selected, scores, n_comp, n_tokens);
+  else if (n_comp <= 32768u)
+    indexer_partial_topk_kernel<32768, 512>
+        <<<n_tokens, 512>>>(selected, scores, n_comp, n_tokens);
+  else
+    indexer_partial_topk_kernel<65536, 1024>
+        <<<n_tokens, 1024>>>(selected, scores, n_comp, n_tokens);
+  return true;
+}
+
+bool indexer_seeded_topk_fits(uint32_t n_comp, uint32_t n_tokens,
+                              uint32_t top_k) {
+  return top_k == 512u && n_comp <= 65536u && n_tokens != 0u &&
+         (n_tokens <= 8u ? n_comp > 9216u : n_comp > 32768u);
+}
+
+hipError_t indexer_seeded_topk_launch(uint32_t* selected, const float* scores,
+                                      uint32_t n_comp, uint32_t n_tokens,
+                                      uint32_t* histogram) {
+  const hipError_t err = hipMemsetAsync(
+      histogram, 0,
+      size_t(n_tokens) * indexer_topk_histogram_bins * sizeof(uint32_t), 0);
+  if (err != hipSuccess)
+    return err;
+  const uint32_t blocks =
+      (n_comp + indexer_topk_histogram_keys - 1u) / indexer_topk_histogram_keys;
+  indexer_topk_histogram_kernel<<<dim3(blocks, n_tokens), 256>>>(
+      histogram, scores, n_comp);
+  if (n_comp <= 16384u)
+    indexer_partial_topk_kernel<16384, 512, true><<<n_tokens, 512>>>(
+        selected, scores, n_comp, n_tokens, histogram);
+  else if (n_comp <= 32768u)
+    indexer_partial_topk_kernel<32768, 512, true><<<n_tokens, 512>>>(
+        selected, scores, n_comp, n_tokens, histogram);
+  else
+    indexer_partial_topk_kernel<65536, 1024, true><<<n_tokens, 1024>>>(
+        selected, scores, n_comp, n_tokens, histogram);
+  return hipGetLastError();
+}
+
 namespace {
 void check(hipError_t status) {
   if (status != hipSuccess) {
     std::fprintf(stderr, "HIP: %s\n", hipGetErrorString(status));
     std::exit(1);
   }
-}
-
-// The dispatch of the indexer_topk_partial launcher, whose Rust caller
-// takes it for 512 of 1,025 to 32,768 scores.
-bool indexer_partial_topk_launch(uint32_t* selected, const float* scores,
-                                 uint32_t n_comp, uint32_t n_tokens,
-                                 uint32_t top_k) {
-  if (top_k != 512u || n_comp <= 1024u || n_comp > 32768u || n_tokens == 0u)
-    return false;
-  if (n_comp <= 8192u)
-    indexer_partial_topk_kernel<8192>
-        <<<n_tokens, 256>>>(selected, scores, n_comp, n_tokens);
-  else if (n_comp <= 16384u)
-    indexer_partial_topk_kernel<16384>
-        <<<n_tokens, 256>>>(selected, scores, n_comp, n_tokens);
-  else
-    indexer_partial_topk_kernel<32768, 512>
-        <<<n_tokens, 512>>>(selected, scores, n_comp, n_tokens);
-  return true;
 }
 
 // Previous dispatch for the measured range. These production fallback kernels
@@ -68,6 +105,8 @@ void reference_topk(uint32_t* out, const float* scores, uint32_t* scratch,
         out, scratch, scores, n, tokens, 512, stride, stride);
   }
 }
+
+constexpr uint32_t reference_topk_max_keys = 32768;
 }  // namespace
 
 void check_dspark_candidates() {
@@ -188,8 +227,8 @@ void check_indexer_selection(bool benchmark) {
   std::uniform_real_distribution<float> values(-4.F, 4.F);
   unsigned cases_passed = 0;
   for (uint32_t tokens : {1u, 6u, 33u, 2048u}) {
-    for (uint32_t n :
-         {1025u, 2048u, 2049u, 4096u, 8192u, 8704u, 16384u, 16385u, 32768u}) {
+    for (uint32_t n : {1025u, 2048u, 2049u, 4096u, 8192u, 8704u, 9217u, 16384u,
+                       16385u, 32768u, 32769u, 47104u, 65536u}) {
       if ((tokens == 33 && n < 4096) ||
           (tokens == 2048 && n != 8704 && n != 16385))
         continue;
@@ -230,11 +269,15 @@ void check_indexer_selection(bool benchmark) {
         }
         check(hipMemcpy(scores, input.data(), input.size() * sizeof(float),
                         hipMemcpyHostToDevice));
-        reference_topk(ref, scores, scratch, n, tokens, radix_bytes);
-        check(hipGetLastError());
-        check(hipMemcpy(reference.data(), ref,
-                        reference.size() * sizeof(uint32_t),
-                        hipMemcpyDeviceToHost));
+        if (n <= reference_topk_max_keys) {
+          reference_topk(ref, scores, scratch, n, tokens, radix_bytes);
+          check(hipGetLastError());
+          check(hipMemcpy(reference.data(), ref,
+                          reference.size() * sizeof(uint32_t),
+                          hipMemcpyDeviceToHost));
+        } else {
+          reference = expected;
+        }
         for (int repeat = 0; repeat < 2; ++repeat) {
           check(hipMemset(out, 0xff, actual.size() * sizeof(uint32_t)));
           if (!indexer_partial_topk_launch(out, scores, n, tokens, 512)) {
@@ -251,9 +294,24 @@ void check_indexer_selection(bool benchmark) {
                 n, tokens, mode, repeat);
             std::exit(8);
           }
+          if (indexer_seeded_topk_fits(n, tokens, 512)) {
+            check(hipMemset(out, 0xff, actual.size() * sizeof(uint32_t)));
+            check(indexer_seeded_topk_launch(out, scores, n, tokens, scratch));
+            check(hipMemcpy(actual.data(), out,
+                            actual.size() * sizeof(uint32_t),
+                            hipMemcpyDeviceToHost));
+            if (actual != expected) {
+              std::fprintf(stderr,
+                           "Seeded top-k ordering mismatch: n=%u tokens=%u "
+                           "mode=%u repeat=%d\n",
+                           n, tokens, mode, repeat);
+              std::exit(8);
+            }
+          }
         }
         ++cases_passed;
-        if (benchmark && (mode == 0 || mode == 2 || mode == 4)) {
+        if (benchmark && n <= reference_topk_max_keys &&
+            (mode == 0 || mode == 2 || mode == 4)) {
           const int repetitions = tokens > 6 ? 3 : 50;
           hipEvent_t start, end;
           check(hipEventCreate(&start));

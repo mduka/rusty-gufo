@@ -84,8 +84,21 @@ impl Snapshotter {
         s: &Session,
         borrow: bool,
     ) -> Result<SessionSnapshot, String> {
-        if !s.valid
-            || s.tokens.is_empty()
+        if !s.valid {
+            return Err("snapshot needs a synced, non-empty context".into());
+        }
+        self.capture_session(s, borrow)
+    }
+
+    /// [`capture`](Self::capture) of a session a sync is still feeding, at
+    /// a pass end it needs a checkpoint of (`SaveSnapshotImpl` of the live
+    /// session).
+    pub(crate) fn capture_frontier(&self, s: &Session) -> Result<SessionSnapshot, String> {
+        self.capture_session(s, true)
+    }
+
+    fn capture_session(&self, s: &Session, borrow: bool) -> Result<SessionSnapshot, String> {
+        if s.tokens.is_empty()
             || s.tokens.len() != s.native.position() as usize
             || s.tokens.len() > u32::MAX as usize
         {
@@ -239,6 +252,9 @@ impl Snapshotter {
             .write(&mut h[32..32 + LengthState::BYTES]);
         h[108..112].copy_from_slice(&(identity.len() as u32).to_le_bytes());
         h[112..116].copy_from_slice(&self.concurrency.to_le_bytes());
+        // The dynamic YaRN factor the saved keys are rotated with (1:
+        // native).
+        h[116..120].copy_from_slice(&s.native.yarn_factor.to_le_bytes());
         s.lookup.save().write(&mut h[120..120 + LookupState::BYTES]);
         let mut at = SESSION_HEADER_BYTES;
         out[at..at + identity.len()].copy_from_slice(identity);
@@ -504,6 +520,8 @@ impl Model {
         let executor_bytes = u64::from_le_bytes(payload[24..32].try_into().unwrap_or_default());
         let policy = LengthState::read(&payload[32..32 + LengthState::BYTES]);
         let (identity_bytes, concurrency) = (word(108), word(112));
+        let yarn_factor = f32::from_bits(word(116));
+        self.executor.check_yarn_factor(yarn_factor)?;
         let lookup = LookupState::read(&payload[120..120 + LookupState::BYTES]);
         if !lookup.valid(token_count as usize) {
             return Err("session snapshot prompt-lookup state is invalid".into());
@@ -584,6 +602,9 @@ impl Model {
         s.draft_length = restored_policy;
         s.stats = SpeculativeStats::default();
         s.valid = true;
+        // The restored keys keep the factor they were saved with; the next
+        // feed or decode moves the session to the factor its positions need.
+        self.executor.adopt_yarn_factor(&mut s.native, yarn_factor);
         Ok(())
     }
 }

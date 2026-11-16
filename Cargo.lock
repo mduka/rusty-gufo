@@ -351,6 +351,7 @@ dependencies = [
 name = "gufo-deepseek-v4-flash"
 version = "0.1.0"
 dependencies = [
+ "gufo-cache",
  "gufo-core",
  "gufo-deepseek-v4-flash-kernels",
  "gufo-hip",
@@ -649,6 +650,7 @@ dependencies = [
 name = "gufo-qwen38-flash-next"
 version = "0.1.0"
 dependencies = [
+ "gufo-cache",
  "gufo-core",
  "gufo-formats",
  "gufo-hip",

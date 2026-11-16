@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use gufo_deepseek_v4_flash_kernels::{
-    Backend, DeviceTensor, Error, ExpertSelection, Result, TensorViewMut,
+    Backend, DeviceTensor, Error, ExpertSelection, Result, TensorViewMut, q8_0_act_bytes,
+    q8_k_act_bytes,
 };
 
 use super::*;
@@ -293,6 +294,47 @@ impl BatchWorkspace {
         })
     }
 
+    /// A workspace of `prefill_cap` rows, with the DSpark verification
+    /// streams of eight blocks when the engine has a support model of
+    /// `dspark_block` drafts.
+    fn alloc_with_verify(
+        b: &Backend,
+        weights: &Weights,
+        prefill_cap: u32,
+        dspark_block: Option<u32>,
+    ) -> Result<Self> {
+        let mut ws = Self::alloc(b, weights, prefill_cap)?;
+        if let Some(block) = dspark_block {
+            let rows = 8 * (block + 1);
+            let elems = u64::from(rows) * HC_DIM;
+            ws.dspark_verify = Some((b.alloc(elems * F32)?, b.alloc(elems * F32)?, rows));
+        }
+        Ok(ws)
+    }
+
+    /// The workspace the decodes between a stopped prompt pass's layer
+    /// groups use (`engine->decode_workspace`): sized for the largest
+    /// decode a round runs, eight sessions each with a DSpark block and its
+    /// anchor, so a larger batch fails its capacity checks.
+    pub(crate) fn alloc_decode(
+        b: &Backend,
+        weights: &Weights,
+        dspark_block: Option<u32>,
+    ) -> Result<Self> {
+        let rows = dspark_block.map_or(8, |block| 8 * (block + 1));
+        Self::alloc_with_verify(b, weights, rows, dspark_block)
+    }
+
+    /// Answers to the leases of `other`, whose place it takes.
+    pub(crate) fn adopt_lease(&mut self, other: &Self) {
+        self.lease = WorkspaceLease(Arc::clone(&other.lease.0));
+    }
+
+    /// Answers to no session's lease.
+    pub(crate) fn drop_lease(&mut self) {
+        self.lease = WorkspaceLease(Arc::new(()));
+    }
+
     /// Stream buffer `cur` and the other one.
     pub(crate) fn hc_pair(&mut self, cur: usize) -> (&mut DeviceTensor, &mut DeviceTensor) {
         let [first, second] = &mut self.hc;
@@ -354,31 +396,43 @@ pub(crate) fn lent_pair(
 /// The decode tensors of one session (the per-token set of C++).
 pub struct DecodeTensors {
     pub cur_hc: DeviceTensor,
-    pub flat_hc: DeviceTensor,
     pub hc_mix: DeviceTensor,
     pub hc_split: DeviceTensor,
     pub attn_cur: DeviceTensor,
     pub attn_norm: DeviceTensor,
+    /// Q8 forms of rows, written by their producer for the quantized
+    /// projections that read them (`*_q8`: Q8_0, `*_q8k`: Q8_K).
+    pub attn_norm_q8: DeviceTensor,
     pub qr: DeviceTensor,
     pub qr_norm: DeviceTensor,
+    pub qr_norm_q8: DeviceTensor,
     pub q: DeviceTensor,
     pub kv_raw: DeviceTensor,
     pub kv: DeviceTensor,
     pub comp_kv_cur: DeviceTensor,
     pub comp_sc_cur: DeviceTensor,
+    /// The indexer compressor's projections, apart from `comp_*_cur` so both
+    /// compressors of a layer update in one launch.
+    pub index_kv_cur: DeviceTensor,
+    pub index_sc_cur: DeviceTensor,
     pub indexer_q: DeviceTensor,
     pub indexer_weights: DeviceTensor,
     pub indexer_scores: DeviceTensor,
     pub comp_selected: DeviceTensor,
     pub heads: DeviceTensor,
+    pub heads_q8: DeviceTensor,
     pub attn_low: DeviceTensor,
+    pub attn_low_q8: DeviceTensor,
     pub attn_out: DeviceTensor,
     pub after_attn_hc: DeviceTensor,
     pub ffn_cur: DeviceTensor,
     pub ffn_norm: DeviceTensor,
+    pub ffn_norm_q8: DeviceTensor,
+    pub ffn_norm_q8k: DeviceTensor,
     pub shared_gate: DeviceTensor,
     pub shared_up: DeviceTensor,
     pub shared_mid: DeviceTensor,
+    pub shared_mid_q8: DeviceTensor,
     pub shared_out: DeviceTensor,
     pub router_logits: DeviceTensor,
     pub router_probs: DeviceTensor,
@@ -491,12 +545,7 @@ impl Graph {
         let index = match existing {
             Some(index) => index,
             None => {
-                let mut ws = BatchWorkspace::alloc(b, weights, prefill_cap)?;
-                if let Some(block) = dspark_block {
-                    let rows = 8 * (block + 1);
-                    let elems = u64::from(rows) * HC_DIM;
-                    ws.dspark_verify = Some((b.alloc(elems * F32)?, b.alloc(elems * F32)?, rows));
-                }
+                let ws = BatchWorkspace::alloc_with_verify(b, weights, prefill_cap, dspark_block)?;
                 eprintln!("ds4: sessions share one {prefill_cap}-row batch workspace");
                 workspaces.insert(0, ws);
                 0
@@ -558,7 +607,6 @@ impl Graph {
         };
 
         let d_cur_hc = b.alloc(HC_DIM * F32)?;
-        let d_flat_hc = b.alloc(HC_DIM * F32)?;
         let d_hc_mix = b.alloc(MIX_HC * F32)?;
         let d_hc_split = b.alloc(MIX_HC * F32)?;
         let d_attn_cur = b.alloc(embd * F32)?;
@@ -625,31 +673,39 @@ impl Graph {
             u64::from(comp_cap).max(u64::from(comp_cap).min(pc / u64::from(min_ratio) + 2) * pc);
         let d = DecodeTensors {
             cur_hc: d_cur_hc,
-            flat_hc: d_flat_hc,
             hc_mix: d_hc_mix,
             hc_split: d_hc_split,
             attn_cur: d_attn_cur,
             attn_norm: d_attn_norm,
+            attn_norm_q8: b.alloc(q8_0_act_bytes(1, embd))?,
             qr: d_qr,
             qr_norm: d_qr_norm,
+            qr_norm_q8: b.alloc(q8_0_act_bytes(1, q_rank))?,
             q: d_q,
             kv_raw: d_kv_raw,
             kv: d_kv,
             comp_kv_cur: b.alloc(comp_width_max * F32)?,
             comp_sc_cur: b.alloc(comp_width_max * F32)?,
+            index_kv_cur: b.alloc(2 * u64::from(N_INDEXER_HEAD_DIM) * F32)?,
+            index_sc_cur: b.alloc(2 * u64::from(N_INDEXER_HEAD_DIM) * F32)?,
             indexer_q: b.alloc(INDEXER_Q_DIM * F32)?,
             indexer_weights: b.alloc(u64::from(N_INDEXER_HEAD) * F32)?,
             indexer_scores: b.alloc(initial_scores * F32)?,
             comp_selected: b.alloc(u64::from(N_INDEXER_TOP_K) * pc * 4)?,
             heads: b.alloc(Q_DIM * F32)?,
+            heads_q8: b.alloc(q8_0_act_bytes(1, Q_DIM))?,
             attn_low: b.alloc(LOW_DIM * F32)?,
+            attn_low_q8: b.alloc(q8_0_act_bytes(1, LOW_DIM))?,
             attn_out: b.alloc(embd * F32)?,
             after_attn_hc: b.alloc(HC_DIM * F32)?,
             ffn_cur: b.alloc(embd * F32)?,
             ffn_norm: b.alloc(embd * F32)?,
+            ffn_norm_q8: b.alloc(q8_0_act_bytes(1, embd))?,
+            ffn_norm_q8k: b.alloc(q8_k_act_bytes(embd))?,
             shared_gate: b.alloc(shared_dim * F32)?,
             shared_up: b.alloc(shared_dim * F32)?,
             shared_mid: b.alloc(shared_dim * F32)?,
+            shared_mid_q8: b.alloc(q8_0_act_bytes(1, shared_dim))?,
             shared_out: b.alloc(embd * F32)?,
             router_logits: b.alloc(u64::from(N_EXPERT) * F32)?,
             router_probs: b.alloc(u64::from(N_EXPERT) * F32)?,

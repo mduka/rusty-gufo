@@ -19,8 +19,22 @@ void QkvRmsNormRows(float* q_out, const float* q, const float* q_w,
                     uint32_t q_n, float* kv_out, const float* kv,
                     const float* kv_w, uint32_t kv_n, uint32_t rows, float eps,
                     hipStream_t stream);
+void QkvRmsNormDecode(float* q_out, void* q_q8, float* q_q8_scale,
+                      const float* q, const float* q_w, uint32_t q_n,
+                      float* kv_out, const float* kv, const float* kv_w,
+                      uint32_t kv_n, float* raw_cache, uint32_t raw_cap,
+                      uint32_t raw_row, uint32_t n_rot, uint32_t pos,
+                      uint32_t n_ctx_orig, float freq_base, float freq_scale,
+                      float ext_factor, float attn_factor, float beta_fast,
+                      float beta_slow, float eps, hipStream_t stream);
 void HeadRmsNorm(float* x, uint32_t n_tok, uint32_t n_head, uint32_t head_dim,
                  float eps, hipStream_t stream);
+void HeadRmsNormRope(float* x, uint32_t n_tok, uint32_t n_head,
+                     uint32_t head_dim, uint32_t n_rot, uint32_t pos0,
+                     uint32_t n_ctx_orig, bool inverse, float freq_base,
+                     float freq_scale, float ext_factor, float attn_factor,
+                     float beta_fast, float beta_slow, float eps,
+                     hipStream_t stream);
 bool HeadRmsNormRopeTail(float* x, uint32_t n_tok, uint32_t n_head,
                          uint32_t head_dim, uint32_t n_rot, uint32_t pos0,
                          uint32_t n_ctx_orig, bool inverse, float freq_base,
@@ -43,11 +57,19 @@ void HcSplitWeightedSum(float* out, float* split, const float* mix,
                         uint32_t n_rows, uint32_t sinkhorn_iters, float eps,
                         hipStream_t stream);
 bool HcNormMixSplitWeightedSum(float* out, float* mix, float* split,
-                               const float* residual_hc, const __half* mix_w,
+                               const float* residual_hc, const __half* mix_w, uint32_t w_stride,
                                const float* scale, const float* base,
                                uint32_t n_embd, uint32_t n_rows,
                                uint32_t sinkhorn_iters, float eps,
                                float norm_eps, hipStream_t stream);
+void HcSplitWeightedSumNormQ8(float* out, float* norm_out, void* norm_q8,
+                              float* norm_q8_scale, void* norm_q8k,
+                              float* split, const float* mix,
+                              const float* residual_hc, const float* scale,
+                              const float* base, const float* norm_w,
+                              uint32_t n_embd, uint32_t n_hc, uint32_t n_rows,
+                              uint32_t sinkhorn_iters, float eps,
+                              float norm_eps, hipStream_t stream);
 void HcSplitWeightedSumNorm(float* out, float* norm_out, float* split,
                             const float* mix, const float* residual_hc,
                             const float* scale, const float* base,
@@ -55,6 +77,9 @@ void HcSplitWeightedSumNorm(float* out, float* norm_out, float* split,
                             uint32_t n_hc, uint32_t n_rows,
                             uint32_t sinkhorn_iters, float eps, float norm_eps,
                             hipStream_t stream);
+bool HcMixDecode(float* mix, const float* residual_hc, const __half* w,
+                 uint32_t w_stride, uint32_t n_embd, uint32_t mix_rows,
+                 float norm_eps, hipStream_t stream);
 void OutputHcWeights(float* out, const float* pre, const float* scale,
                      const float* base, uint32_t n_hc, uint32_t n_tokens,
                      float eps, hipStream_t stream);
@@ -92,11 +117,24 @@ void Fp8KvQuantizeMirrorF16(float* x, __half* mirror_f16, uint32_t n_tok,
 void ConvertF32ToF16(__half* dst, const float* src, std::size_t count,
                      hipStream_t stream);
 void FillF32(float* x, float value, std::size_t count, hipStream_t stream);
+void SwigluQuantizeQ8(float* out, void* out_q8, float* out_q8_scale,
+                      const float* gate, const float* up, uint32_t n,
+                      float clamp, float weight, hipStream_t stream);
 void Swiglu(float* out, const float* gate, const float* up, uint32_t n,
             float clamp, float weight, hipStream_t stream);
 void StoreRawKvBatch(float* raw_cache, const float* kv, uint32_t raw_cap,
                      uint32_t pos0, uint32_t n_tokens, uint32_t head_dim,
                      hipStream_t stream);
+void IndexerRopeQat(float* x, uint32_t n_rows, uint32_t head_dim,
+                    uint32_t n_rot, uint32_t pos, uint32_t n_ctx_orig,
+                    float freq_base, float freq_scale, float ext_factor,
+                    float attn_factor, float beta_fast, float beta_slow,
+                    hipStream_t stream);
+void RopeTailQuantizeQ8(float* x, void* xq, float* xscale, uint32_t n_head,
+                        uint32_t head_dim, uint32_t n_rot, uint32_t pos,
+                        uint32_t n_ctx_orig, bool inverse, float freq_base,
+                        float freq_scale, float ext_factor, float attn_factor,
+                        float beta_fast, float beta_slow, hipStream_t stream);
 void IndexerQat(float* x, uint32_t n_rows, uint32_t head_dim,
                 hipStream_t stream);
 
@@ -119,8 +157,8 @@ bool DsparkMarkovArgmaxBatch(int32_t* out_index, uint64_t* scratch_key,
                              uint32_t markov_rank, uint32_t n_rows,
                              hipStream_t stream);
 
-void AttentionDecodeHeads(float* heads, const float* sinks, const float* q,
-                          const float* raw_kv, uint32_t n_raw,
+void AttentionDecodeHeads(float* heads, float* scores, const float* sinks,
+                          const float* q, const float* raw_kv, uint32_t n_raw,
                           uint32_t raw_cap, uint32_t raw_start,
                           const float* comp_kv, uint32_t n_comp,
                           const float* comp_mask, uint32_t n_head,
@@ -147,6 +185,23 @@ void CompressorPrefillPool(float* comp, const float* kv, const float* sc,
                            const __half* ape, uint32_t coff, uint32_t head_dim,
                            uint32_t ratio, uint32_t pos0, uint32_t n_comp,
                            bool replay, hipStream_t stream);
+void CompressorDecode(const float* kv, const float* sc, float* state_kv,
+                      float* state_score, float* comp, __half* mirror,
+                      const __half* ape, const float* norm, uint32_t coff,
+                      uint32_t head_dim, uint32_t ratio, uint32_t row,
+                      uint32_t pos, uint32_t n_rot, uint32_t n_ctx_orig,
+                      float freq_base, float freq_scale, float ext_factor,
+                      float attn_factor, float beta_fast, float beta_slow,
+                      float rms_eps, hipStream_t stream);
+void CompressorDecodeIndexed(
+    const float* kv, const float* sc, float* state_kv, float* state_score,
+    float* comp, __half* mirror, const __half* ape, const float* norm,
+    uint32_t head_dim, uint32_t row, const float* index_kv,
+    const float* index_sc, float* index_state_kv, float* index_state_score,
+    float* index_comp, const __half* index_ape, const float* index_norm,
+    uint32_t index_row, uint32_t pos, uint32_t n_rot, uint32_t n_ctx_orig,
+    float freq_base, float freq_scale, float ext_factor, float attn_factor,
+    float beta_fast, float beta_slow, float rms_eps, hipStream_t stream);
 void CompressorUpdatePool(float* row, const float* state_kv,
                           const float* state_score, uint32_t coff,
                           uint32_t head_dim, uint32_t ratio,
@@ -154,16 +209,16 @@ void CompressorUpdatePool(float* row, const float* state_kv,
 void CompressorShiftRatio4(float* state_kv, float* state_score, uint32_t width,
                            hipStream_t stream);
 
-void MatmulF16EqualGroupPairs(float* out, const __half* w, const float* x,
+void MatmulF16EqualGroupPairs(float* out, const __half* w, uint32_t w_stride, const float* x,
                               uint32_t in_dim, uint32_t out_dim,
                               uint32_t rows_per_group, uint32_t pairs,
                               hipStream_t stream);
-void MatmulF16RaggedGroupPair(float* out, const __half* w, const float* x,
+void MatmulF16RaggedGroupPair(float* out, const __half* w, uint32_t w_stride, const float* x,
                               uint32_t in_dim, uint32_t out_dim, uint32_t row0,
                               uint32_t rows0, uint32_t rows1,
                               hipStream_t stream);
 void MatmulF16PairNarrow(float* out0, float* out1, const __half* w0,
-                         const __half* w1, const float* x, uint32_t in_dim,
+                         const __half* w1, uint32_t w_stride, const float* x, uint32_t in_dim,
                          uint32_t out_dim, uint32_t n_tok, hipStream_t stream);
 
 void QuantizeQ8Rows(void* xq, float* xscale, const float* x, uint32_t in_dim,
@@ -211,23 +266,23 @@ void DequantQ8ToF16(__half* out, const void* w, uint32_t in_dim,
                     uint32_t out_dim, hipStream_t stream);
 bool MmqQ8Dense(float* out, const void* w, const float* x, uint32_t in_dim,
                 uint32_t out_dim, uint32_t n_tok, hipStream_t stream);
-void MatmulF16TinyBatch(float* out, const __half* w, const float* x,
+void MatmulF16TinyBatch(float* out, const __half* w, uint32_t w_stride, const float* x,
                         uint32_t in_dim, uint32_t out_dim, uint32_t n_tok,
                         hipStream_t stream);
-void MatmulF16OrderedReuse(float* out, const __half* w, const float* x,
+void MatmulF16OrderedReuse(float* out, const __half* w, uint32_t w_stride, const float* x,
                            uint32_t in_dim, uint32_t out_dim, uint32_t n_tok,
                            hipStream_t stream);
-void MatmulF16SharedxRows(float* out, const __half* w, const float* x,
+void MatmulF16WarpRows(float* out, const __half* w, uint32_t w_stride, const float* x,
                           uint32_t in_dim, uint32_t out_dim,
                           hipStream_t stream);
-void MatmulF16OrderedChunks(float* out, const __half* w, const float* x,
+void MatmulF16OrderedChunks(float* out, const __half* w, uint32_t w_stride, const float* x,
                             uint32_t in_dim, uint32_t out_dim, uint32_t n_tok,
                             hipStream_t stream);
-void MatmulF16PairSharedxRows(float* out0, float* out1, const __half* w0,
-                              const __half* w1, const float* x, uint32_t in_dim,
+void MatmulF16PairWarpRows(float* out0, float* out1, const __half* w0,
+                              const __half* w1, uint32_t w_stride, const float* x, uint32_t in_dim,
                               uint32_t out_dim, hipStream_t stream);
 void MatmulF16PairOrderedChunks(float* out0, float* out1, const __half* w0,
-                                const __half* w1, const float* x,
+                                const __half* w1, uint32_t w_stride, const float* x,
                                 uint32_t in_dim, uint32_t out_dim,
                                 hipStream_t stream);
 void MatmulF32Plain(float* out, const float* w, const float* x, uint32_t in_dim,
@@ -268,7 +323,7 @@ void AttentionDecodeMixed(float* heads, const float* sinks, const float* q,
                           uint32_t raw_start, uint32_t n_comp, uint32_t window,
                           uint32_t ratio, uint32_t n_head, uint32_t head_dim,
                           hipStream_t stream);
-void AttentionDecodeIndexedOne(float* heads, const float* q,
+void AttentionDecodeIndexedOne(float* heads, float* scores, const float* q,
                                const float* raw_kv, const float* comp_kv,
                                const int32_t* topk, const float* sinks,
                                uint32_t n_raw, uint32_t raw_cap,
@@ -342,6 +397,10 @@ void AttnOutASharedx(float* low, const void* w, const float* heads,
 void AttnOutAWarp8(float* low, const void* w, const float* heads,
                    uint32_t group_dim, uint32_t rank, uint32_t n_groups,
                    uint32_t n_tokens, hipStream_t stream);
+void AttnOutAPreqLowQ8(float* low, void* low_q8, float* low_q8_scale,
+                       const void* w, const void* xq, const float* xscale,
+                       uint32_t group_dim, uint32_t rank, uint32_t n_groups,
+                       hipStream_t stream);
 void AttnOutAPreqWarp8(float* low, const void* w, const void* xq,
                        const float* xscale, uint32_t group_dim, uint32_t rank,
                        uint32_t n_groups, uint32_t n_tokens,
@@ -389,6 +448,9 @@ void IndexerScores(float* scores, const float* q, const float* weights,
                    uint32_t pos0, uint32_t n_head, uint32_t head_dim,
                    uint32_t ratio, float scale, bool causal,
                    hipStream_t stream);
+bool IndexerTopkSeeded(int32_t* selected, const float* scores,
+                       uint32_t* histogram, uint32_t n_comp, uint32_t n_tokens,
+                       hipStream_t stream);
 void IndexerTopkPartial(int32_t* selected, const float* scores,
                         uint32_t n_comp, uint32_t n_tokens, hipStream_t stream);
 void IndexerTopk1024(int32_t* selected, const float* scores, uint32_t n_comp,

@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use crate::chat_template::ControlToken;
 use crate::gguf::Model;
 
 /// FNV-1a, the hash of the C++ tables.
@@ -36,14 +37,6 @@ impl Hasher for Fnv {
 }
 
 type Table = HashMap<Vec<u8>, i32, BuildHasherDefault<Fnv>>;
-
-const BOS: &str = "<｜begin▁of▁sentence｜>";
-const EOS: &str = "<｜end▁of▁sentence｜>";
-const USER: &str = "<｜User｜>";
-const ASSISTANT: &str = "<｜Assistant｜>";
-const THINK_START: &str = "<think>";
-const THINK_END: &str = "</think>";
-const DSML: &str = "｜DSML｜";
 
 /// The tokenizer of a loaded model (`ds4_vocab`).
 pub struct Vocab {
@@ -92,13 +85,13 @@ impl Vocab {
             })
         };
         Ok(Self {
-            bos: lookup(BOS)?,
-            eos: lookup(EOS)?,
-            user: lookup(USER)?,
-            assistant: lookup(ASSISTANT)?,
-            think_start: lookup(THINK_START)?,
-            think_end: lookup(THINK_END)?,
-            dsml: lookup(DSML)?,
+            bos: lookup(ControlToken::BeginOfSentence.text())?,
+            eos: lookup(ControlToken::EndOfSentence.text())?,
+            user: lookup(ControlToken::User.text())?,
+            assistant: lookup(ControlToken::Assistant.text())?,
+            think_start: lookup(ControlToken::ThinkStart.text())?,
+            think_end: lookup(ControlToken::ThinkEnd.text())?,
+            dsml: lookup(ControlToken::Dsml.text())?,
             tokens: strings,
             token_to_id,
             merge_rank,
@@ -239,29 +232,35 @@ impl Vocab {
         }
     }
 
+    /// The ID of a control token, resolved at load.
+    pub fn control(&self, token: ControlToken) -> i32 {
+        match token {
+            ControlToken::BeginOfSentence => self.bos,
+            ControlToken::EndOfSentence => self.eos,
+            ControlToken::User => self.user,
+            ControlToken::Assistant => self.assistant,
+            ControlToken::ThinkStart => self.think_start,
+            ControlToken::ThinkEnd => self.think_end,
+            ControlToken::Dsml => self.dsml,
+        }
+    }
+
     /// `ds4_vocab_tokenize_rendered_chat`: special tokens by ID, the text
-    /// between them through BPE.
+    /// between them through BPE. For raw prompts only: chat prompts keep
+    /// caller text out of this scan through
+    /// [`crate::chat_template::encode_chat`].
     pub fn tokenize_rendered_chat(&self, text: &[u8], out: &mut Vec<i32>) {
         let text = &text[..text.iter().position(|&b| b == 0).unwrap_or(text.len())];
-        let specials = [
-            (BOS, self.bos),
-            (EOS, self.eos),
-            (USER, self.user),
-            (ASSISTANT, self.assistant),
-            (THINK_START, self.think_start),
-            (THINK_END, self.think_end),
-            (DSML, self.dsml),
-        ];
         let mut span = 0;
         let mut p = 0;
         while p < text.len() {
-            if let Some(&(special, token)) = specials
-                .iter()
-                .find(|(special, _)| text[p..].starts_with(special.as_bytes()))
+            if let Some(special) = ControlToken::ALL
+                .into_iter()
+                .find(|special| text[p..].starts_with(special.text().as_bytes()))
             {
                 self.tokenize(&text[span..p], out);
-                out.push(token);
-                p += special.len();
+                out.push(self.control(special));
+                p += special.text().len();
                 span = p;
                 continue;
             }

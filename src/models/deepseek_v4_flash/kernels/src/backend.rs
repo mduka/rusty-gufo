@@ -56,6 +56,32 @@ struct TargetSpan {
     tensor: gufo_hip::DeviceTensor<u8>,
 }
 
+/// Halves of padding after every row of the padded F16 weights
+/// (`DS4_ROCM_F16_ROW_PAD_HALVES`): on gfx1151 a power-of-two row stride
+/// halves F16 GEMV bandwidth (8 KiB rows stream at about 103 GB/s, at about
+/// 204 GB/s with 512 bytes of padding).
+pub const F16_ROW_PAD: u64 = 256;
+
+/// Bytes of the packed F16 weights staged at a time before their rows are
+/// padded (`DS4_ROCM_F16_ROW_STAGING_BYTES`).
+const F16_ROW_STAGING: u64 = 64 << 20;
+
+/// An F16 weight of the target file, `out_dim` rows of `in_dim` values at
+/// `offset`, for the loader to keep with padded rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct F16Rows {
+    pub offset: u64,
+    pub in_dim: u64,
+    pub out_dim: u64,
+}
+
+/// A resident F16 weight with rows `in_dim + F16_ROW_PAD` apart
+/// (`hip_f16_padded_range`); its packed file bytes are not resident.
+struct PaddedF16 {
+    rows: F16Rows,
+    tensor: gufo_hip::DeviceTensor<gufo_hip::F16>,
+}
+
 /// Support file bytes at `offset` held at `arena` in the support arena.
 struct SupportRange {
     offset: u64,
@@ -79,6 +105,8 @@ pub struct Backend {
     support: Option<Arc<MappedFile>>,
     /// Device copies of target file ranges, by offset, in file order.
     target_spans: Vec<TargetSpan>,
+    /// The target's F16 weights with padded rows, by offset.
+    padded_f16: Vec<PaddedF16>,
     /// The support model's resident ranges in one managed arena.
     support_arena: Option<gufo_hip::DeviceTensor<u8>>,
     support_ranges: Vec<SupportRange>,
@@ -154,6 +182,7 @@ impl Backend {
             target: None,
             support: None,
             target_spans: Vec::new(),
+            padded_f16: Vec::new(),
             support_arena: None,
             support_ranges: Vec::new(),
             batch_mode: Cell::new(BatchMode::Off),
@@ -203,9 +232,11 @@ impl Backend {
 
     /// Uploads the target file ranges `spans` (offset and bytes, one device
     /// allocation each, as the C++ engine allocates them, in file order
-    /// without overlap) with gufo-hip's direct copy as the resident weights.
-    /// Returns the bytes.
-    pub fn load_target_spans(&mut self, spans: &[(u64, u64)]) -> Result<u64> {
+    /// without overlap) with gufo-hip's direct copy as the resident weights,
+    /// then the F16 weights `f16_rows`, outside the spans, with padded rows
+    /// ([`F16_ROW_PAD`]; `ds4_gpu_cache_model_f16_rows`). Returns the file
+    /// bytes uploaded.
+    pub fn load_target_spans(&mut self, spans: &[(u64, u64)], f16_rows: &[F16Rows]) -> Result<u64> {
         const OP: &str = "load target spans";
         let fail = |error: gufo_hip::HipError| {
             eprintln!("ds4: ROCm model upload failed: {error}");
@@ -218,7 +249,17 @@ impl Backend {
         // above the dispatch reserve go wholly to coarse-grain managed
         // memory, decided once so the heap keeps room for session state
         // (upstream `WeightAllocator`).
-        let weight_bytes: u64 = spans.iter().map(|&(_, bytes)| bytes).sum();
+        let padded_bytes = f16_rows
+            .iter()
+            .try_fold(0u64, |sum, r| {
+                let bytes = r
+                    .out_dim
+                    .checked_mul(r.in_dim + F16_ROW_PAD)?
+                    .checked_mul(2)?;
+                sum.checked_add(bytes)
+            })
+            .ok_or(Error { op: OP })?;
+        let weight_bytes: u64 = spans.iter().map(|&(_, bytes)| bytes).sum::<u64>() + padded_bytes;
         let (free, _) = gufo_hip::device_memory().map_err(fail)?;
         let managed = !heap_fits_above_reserve(free as u64, weight_bytes);
         if managed {
@@ -255,7 +296,153 @@ impl Backend {
             });
             total += bytes;
         }
+        drop(loaded);
+        total += self.load_f16_rows(&map, &stream, managed, f16_rows)?;
         Ok(total)
+    }
+
+    /// The padded uploads of [`Self::load_target_spans`]: the packed rows go
+    /// through a staging upload of at most [`F16_ROW_STAGING`] bytes at a
+    /// time and are copied row by row into their padded allocations, which
+    /// take the weights' placement. The padding is never read.
+    fn load_f16_rows(
+        &mut self,
+        map: &Arc<MappedFile>,
+        stream: &Stream,
+        managed: bool,
+        f16_rows: &[F16Rows],
+    ) -> Result<u64> {
+        const OP: &str = "load f16 rows";
+        let fail = |error: gufo_hip::HipError| {
+            eprintln!("ds4: ROCm padded F16 upload failed: {error}");
+            Error { op: OP }
+        };
+        let size = map.bytes().len() as u64;
+        let mut rows: Vec<F16Rows> = f16_rows.to_vec();
+        rows.sort_unstable_by_key(|r| r.offset);
+        let packed = |r: &F16Rows| r.in_dim.checked_mul(r.out_dim)?.checked_mul(2);
+        for (i, r) in rows.iter().enumerate() {
+            let bytes = packed(r).ok_or(Error { op: OP })?;
+            let end = r.offset.checked_add(bytes).ok_or(Error { op: OP })?;
+            let overlaps_span = self
+                .target_spans
+                .iter()
+                .any(|s| r.offset < s.offset + s.tensor.len() as u64 && s.offset < end);
+            let overlaps_next = rows.get(i + 1).is_some_and(|next| next.offset < end);
+            if r.in_dim == 0
+                || r.out_dim == 0
+                || r.in_dim + F16_ROW_PAD > u64::from(u32::MAX)
+                || end > size
+                || overlaps_span
+                || overlaps_next
+            {
+                eprintln!(
+                    "ds4: ROCm cannot keep the F16 weight at offset {} with padded rows",
+                    r.offset
+                );
+                return Err(Error { op: OP });
+            }
+        }
+        let mut total = 0;
+        let mut first = 0;
+        while first < rows.len() {
+            // One staging batch: at least one tensor, at most the staging
+            // bytes unless a single tensor is larger.
+            let mut last = first;
+            let mut staged = 0;
+            while last < rows.len() {
+                let bytes = packed(&rows[last]).ok_or(Error { op: OP })?;
+                if last > first && staged + bytes > F16_ROW_STAGING {
+                    break;
+                }
+                staged += bytes;
+                last += 1;
+            }
+            let mut loader = WeightLoader::new(stream, Placement::DirectCopy);
+            let mut pending = Vec::with_capacity(last - first);
+            for r in &rows[first..last] {
+                let offset = usize::try_from(r.offset).map_err(|_| Error { op: OP })?;
+                let len = usize::try_from(r.in_dim * r.out_dim).map_err(|_| Error { op: OP })?;
+                pending.push(
+                    loader
+                        .add::<gufo_hip::F16>(map, offset, len)
+                        .map_err(fail)?,
+                );
+            }
+            let loaded = loader.finish().map_err(fail)?;
+            let mut padded = Vec::with_capacity(last - first);
+            for (r, pending) in rows[first..last].iter().zip(pending) {
+                let source = loaded.get(pending);
+                let (in_dim, out_dim) = (r.in_dim as usize, r.out_dim as usize);
+                let stride = in_dim + F16_ROW_PAD as usize;
+                let len = out_dim.checked_mul(stride).ok_or(Error { op: OP })?;
+                let mut buffer = if managed {
+                    stream.alloc_managed_coarse::<gufo_hip::F16>(len)
+                } else {
+                    stream.alloc_persistent::<gufo_hip::F16>(len)
+                }
+                .map_err(fail)?;
+                stream
+                    .copy_2d(
+                        source.view(),
+                        in_dim,
+                        buffer.as_mut_slice(),
+                        stride,
+                        in_dim,
+                        out_dim,
+                    )
+                    .map_err(fail)?;
+                padded.push((*r, buffer));
+            }
+            stream.synchronize().map_err(fail)?;
+            drop(loaded);
+            for (rows, buffer) in padded {
+                total += rows.in_dim * rows.out_dim * 2;
+                self.padded_f16.push(PaddedF16 {
+                    rows,
+                    tensor: buffer.freeze(stream).map_err(fail)?,
+                });
+            }
+            first = last;
+        }
+        self.padded_f16.sort_unstable_by_key(|p| p.rows.offset);
+        Ok(total)
+    }
+
+    /// `hip_f16_matrix_get`: an F16 weight of `out_dim` rows of `in_dim`
+    /// values and its row stride, padded ([`F16_ROW_PAD`]) when the loader
+    /// kept it so, else packed. A padded weight read with another shape is
+    /// refused.
+    pub(crate) fn f16_matrix(
+        &self,
+        op: &'static str,
+        w: crate::ops::Weight,
+        in_dim: u32,
+        out_dim: u32,
+    ) -> Result<(DeviceSlice<'_, gufo_hip::F16>, u32)> {
+        if w.model == Model::Target
+            && let Ok(index) = self
+                .padded_f16
+                .binary_search_by_key(&w.offset, |p| p.rows.offset)
+        {
+            let p = &self.padded_f16[index];
+            if p.rows.in_dim != u64::from(in_dim) || p.rows.out_dim != u64::from(out_dim) {
+                eprintln!(
+                    "ds4: ROCm {op} reads the padded F16 weight at offset {} as {in_dim}x{out_dim}, \
+                     but it holds {}x{}",
+                    w.offset, p.rows.in_dim, p.rows.out_dim
+                );
+                return Err(Error { op });
+            }
+            let stride = u64::from(in_dim) + F16_ROW_PAD;
+            return Ok((p.tensor.view(), stride as u32));
+        }
+        let bytes = u64::from(in_dim) * u64::from(out_dim) * 2;
+        let weight = self
+            .weight_bytes(w, bytes)?
+            .cast::<gufo_hip::F16>()
+            .ok_or(Error { op })?;
+        Ok((weight, in_dim))
     }
 
     /// Uploads the support model's tensor ranges (offset, bytes, label) of
@@ -336,6 +523,23 @@ impl Backend {
         let end = weight.offset.checked_add(bytes).ok_or(refuse)?;
         match weight.model {
             Model::Target => {
+                // A padded F16 weight has no packed resident bytes
+                // (`hip_f16_padded_overlap`).
+                let next = self.padded_f16.partition_point(|p| p.rows.offset < end);
+                if next
+                    .checked_sub(1)
+                    .and_then(|i| self.padded_f16.get(i))
+                    .is_some_and(|p| {
+                        p.rows.offset + p.rows.in_dim * p.rows.out_dim * 2 > weight.offset
+                    })
+                {
+                    eprintln!(
+                        "ds4: ROCm reads {bytes} bytes at offset {} as packed bytes, but an F16 \
+                         weight there has padded rows",
+                        weight.offset
+                    );
+                    return Err(refuse);
+                }
                 let index = self
                     .target_spans
                     .partition_point(|span| span.offset <= weight.offset);
@@ -429,11 +633,36 @@ impl Backend {
         self.force_managed_kv.set(true);
     }
 
-    /// Disables the Q8 to F16 weight cache for the rest of the registered
-    /// model, as an allocation failure does: the Q8 routes run instead. For
-    /// the tests that record and check those routes.
+    /// Frees the Q8 to F16 weight copies registered so far, as a failed
+    /// build pass does: the Q8 routes run instead. For the tests that record
+    /// and check those routes.
     pub fn disable_f16_weight_cache(&self) {
         self.projections.f16_weights.borrow_mut().disable();
+    }
+
+    /// `gufo::hip::AllocateDevice`: `len` values of device memory while they
+    /// fit above the dispatch reserve and the heap has them, else
+    /// coarse-grain managed memory, the same DRAM on Strix Halo. Also
+    /// whether the buffer is managed.
+    pub(crate) fn alloc_device_or_managed<T: gufo_hip::DeviceCopy>(
+        &self,
+        len: usize,
+    ) -> std::result::Result<(gufo_hip::DeviceBuffer<T>, bool), gufo_hip::HipError> {
+        const OUT_OF_MEMORY: i32 = 2;
+        let bytes = (len as u64).saturating_mul(std::mem::size_of::<T>() as u64);
+        let fits = gufo_hip::device_memory()
+            .is_ok_and(|(free, _)| heap_fits_above_reserve(free as u64, bytes));
+        if fits {
+            match self.stream.alloc_persistent::<T>(len) {
+                Err(error)
+                    if error.kind == gufo_hip::ErrorKind::Runtime
+                        && error.code == OUT_OF_MEMORY => {}
+                other => return other.map(|buffer| (buffer, false)),
+            }
+        }
+        self.stream
+            .alloc_managed_coarse::<T>(len)
+            .map(|buffer| (buffer, true))
     }
 
     /// Copies `data` into `tensor` at `offset`, after all queued work.
@@ -643,6 +872,7 @@ impl Drop for Backend {
             eprintln!("ds4: ROCm MMQ release failed");
         }
         self.target_spans.clear();
+        self.padded_f16.clear();
         self.support_ranges.clear();
         self.support_arena = None;
         ACTIVE.store(false, Ordering::Release);

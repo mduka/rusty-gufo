@@ -3,6 +3,8 @@
 //! matching checkpoint (batched from four new tokens, else token by token)
 //! or prefills from scratch.
 
+use std::sync::Arc;
+
 use gufo_deepseek_v4_flash_kernels::{Result as GpuResult, SnapshotReader};
 
 use crate::dspark_policy::RequestState;
@@ -11,7 +13,8 @@ use crate::engine::Engine;
 mod dspark;
 
 use crate::graph::{
-    BatchItem, Graph, eval_sessions_batch, prefill_capacity, resume_prefill_min_tokens,
+    BatchItem, Graph, PassProgress, PromptPass, eval_sessions_batch, prefill_capacity,
+    resume_prefill_min_tokens,
 };
 pub use dspark::{DsparkItem, DsparkStats};
 
@@ -59,6 +62,26 @@ pub struct Session {
     dspark_state: RequestState,
     /// Every verified row's logits of a sampled cycle.
     spec_rows: Vec<f32>,
+    /// A `sync` stopped between two layer groups of its pass.
+    paused: Option<PausedSync>,
+}
+
+/// A `sync` stopped between two layer groups (#1080): the pass, and the
+/// token that keeps its workspace parked in the engine while it lives.
+struct PausedSync {
+    pass: PromptPass,
+    /// Extending a checkpoint, which keeps its own failure message.
+    resumed: bool,
+    owner: Arc<()>,
+}
+
+/// Where [`Session::begin_sync`] or [`Session::resume_sync`] left a sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncProgress {
+    /// Stopped between two layer groups; the session takes no call but
+    /// `resume_sync` and `invalidate` until it ends.
+    Paused,
+    Done,
 }
 
 /// `ds4_sample_argmax`: the first maximum among the finite logits, or -1.
@@ -81,6 +104,12 @@ impl Engine {
         if speculative && self.dspark.is_none() {
             return Err(gufo_deepseek_v4_flash_kernels::Error {
                 op: "speculative session",
+            });
+        }
+        // Workspaces are chosen and pruned with every one in its place.
+        if self.settle_parked() {
+            return Err(gufo_deepseek_v4_flash_kernels::Error {
+                op: "session during a stopped prompt pass",
             });
         }
         let prefill_capacity = prefill_capacity(context_size);
@@ -108,6 +137,7 @@ impl Engine {
             use_dspark: speculative,
             dspark_state: RequestState::default(),
             spec_rows: Vec::new(),
+            paused: None,
         })
     }
 }
@@ -142,7 +172,100 @@ impl Session {
     /// `ds4_session_invalidate`.
     pub fn invalidate(&mut self) {
         self.checkpoint_valid = false;
+        // The engine takes the parked workspace back once the owner is gone.
+        self.paused = None;
         self.reset_dspark_request_state(false);
+    }
+
+    /// A `sync` of this session is stopped between two layer groups.
+    pub fn paused(&self) -> bool {
+        self.paused.is_some()
+    }
+
+    /// `ds4_session_coherent`: the session holds a frontier, possibly an
+    /// empty one.
+    pub fn coherent(&self) -> bool {
+        self.checkpoint_valid || self.checkpoint.is_empty()
+    }
+
+    /// The logits after the frontier, valid or not
+    /// (`ds4_session_frontier_logits`).
+    pub fn frontier_logits(&self) -> &[f32] {
+        &self.logits
+    }
+
+    pub(crate) fn frontier_logits_mut(&mut self) -> &mut [f32] {
+        &mut self.logits
+    }
+
+    /// The frontier's tokens during a component restore
+    /// (`ds4_session_tokens`).
+    pub(crate) fn tokens_mut(&mut self) -> &mut [i32] {
+        &mut self.checkpoint
+    }
+
+    /// Positions the support model's window covers
+    /// (`ds4_session_draft_tokens`).
+    pub fn draft_tokens(&self) -> u32 {
+        self.graph.dspark_context_len()
+    }
+
+    /// Prefill and decode capture target features for the support model
+    /// (`ds4_session_draft_capture`).
+    pub fn draft_capture(&self) -> bool {
+        self.graph.dspark_capturing()
+    }
+
+    /// `ds4_session_begin_restore`: sizes the compressed caches for a
+    /// frontier at `position` while the old state stays readable. On
+    /// failure the session is unchanged; on success it has no frontier
+    /// until [`Self::finish_component_restore`].
+    pub fn begin_component_restore(
+        &mut self,
+        engine: &Engine,
+        position: u32,
+    ) -> Result<(), SessionError> {
+        if self.graph.reserve_rows(&engine.backend, position).is_err() {
+            return Err(error("DeepSeek restore could not reserve its rows"));
+        }
+        self.paused = None;
+        self.checkpoint_valid = false;
+        self.checkpoint.clear();
+        self.checkpoint.resize(position as usize, 0);
+        Ok(())
+    }
+
+    /// `ds4_session_finish_restore`: the restored rows' counts and DSpark
+    /// coverage, and the request state of the checkpoint.
+    pub fn finish_component_restore(
+        &mut self,
+        engine: &Engine,
+        position: u32,
+        draft_tokens: u32,
+        draft_capture: bool,
+        state: RequestState,
+    ) -> Result<(), SessionError> {
+        if self.checkpoint.len() != position as usize {
+            return Err(error("DeepSeek restore lost its frontier"));
+        }
+        if self
+            .graph
+            .commit_rows(&engine.backend, position, draft_tokens, draft_capture)
+            .is_err()
+        {
+            return Err(error("DeepSeek restore could not commit its rows"));
+        }
+        self.dspark_state = state;
+        self.dspark_state.pending_anchor = -1;
+        self.checkpoint_valid = true;
+        Ok(())
+    }
+
+    /// `ds4_session_clear`: forgets the frontier without device work; the
+    /// next prefill resets the graph.
+    pub fn clear(&mut self) {
+        self.invalidate();
+        self.checkpoint.clear();
     }
 
     /// `session_dspark_reset_request_state`: a new request's controller
@@ -282,6 +405,27 @@ impl Session {
 
     /// `ds4_session_sync`: makes the checkpoint `prompt`.
     pub fn sync(&mut self, engine: &mut Engine, prompt: &[i32]) -> Result<(), SessionError> {
+        match self.begin_sync(engine, prompt, 1)? {
+            SyncProgress::Done => Ok(()),
+            SyncProgress::Paused => Err(error("ROCm prefill stopped an unsplit pass")),
+        }
+    }
+
+    /// `sync`, with each layer-major prompt pass split into `groups` layer
+    /// groups (`ds4_session_set_prefill_yield`): between two it returns
+    /// [`SyncProgress::Paused`], its workspace parked in the engine so that
+    /// other sessions' batches use the engine's small decode workspace, and
+    /// [`Self::resume_sync`] continues. Every layer keeps the arithmetic of
+    /// an unsplit pass. One group runs `sync`.
+    pub fn begin_sync(
+        &mut self,
+        engine: &mut Engine,
+        prompt: &[i32],
+        groups: usize,
+    ) -> Result<SyncProgress, SessionError> {
+        if self.paused.is_some() {
+            return Err(error("session has a paused prefill pass"));
+        }
         if prompt.is_empty() || prompt.len() >= self.context_size as usize {
             return Err(error("prompt exceeds context"));
         }
@@ -304,25 +448,19 @@ impl Session {
                 let _ = self.seed_pending(engine, start as u32);
             }
             if suffix > 0 && suffix as u32 >= resume_prefill_min_tokens() {
-                let resumed = engine.lend(&self.graph.workspace).and_then(|(target, ws)| {
-                    self.graph.prefill_range(
-                        &target,
-                        ws,
-                        prompt,
-                        start as u32,
-                        suffix as u32,
-                        Some(&mut self.logits),
-                    )
+                let pass = engine.lend(&self.graph.workspace).and_then(|(_, ws)| {
+                    self.graph
+                        .begin_range_pass(ws, prompt, start as u32, suffix as u32, groups)
                 });
-                if resumed.is_err() {
-                    self.checkpoint_valid = false;
-                    return Err(error(
-                        "ROCm resumed prefill failed while extending checkpoint",
-                    ));
-                }
-                self.checkpoint = prompt.to_vec();
-                self.checkpoint_valid = true;
-                return Ok(());
+                return match pass {
+                    Ok(pass) => self.run_sync(engine, pass, true),
+                    Err(_) => {
+                        self.checkpoint_valid = false;
+                        Err(error(
+                            "ROCm resumed prefill failed while extending checkpoint",
+                        ))
+                    }
+                };
             }
             for &token in &prompt[start..] {
                 if self.cancelled() {
@@ -333,23 +471,84 @@ impl Session {
                     return Err(error("ROCm decode failed while extending checkpoint"));
                 }
             }
-            return Ok(());
+            return Ok(SyncProgress::Done);
         }
         self.checkpoint_valid = false;
         self.reset_dspark_request_state(true);
         if self.graph.reset(&engine.backend).is_err() {
             return Err(error("ROCm prefill state reset failed"));
         }
-        let prefilled = engine.lend(&self.graph.workspace).and_then(|(target, ws)| {
-            self.graph
-                .prefill(&target, ws, prompt, Some(&mut self.logits))
-        });
-        if prefilled.is_err() {
-            return Err(error("ROCm prefill failed"));
+        let pass = engine
+            .lend(&self.graph.workspace)
+            .and_then(|(target, ws)| self.graph.begin_prompt_pass(&target, ws, prompt, groups));
+        match pass {
+            Ok(pass) => self.run_sync(engine, pass, false),
+            Err(_) => Err(error("ROCm prefill failed")),
         }
-        self.checkpoint = prompt.to_vec();
-        self.checkpoint_valid = true;
-        Ok(())
+    }
+
+    /// Continues the sync stopped between two layer groups.
+    pub fn resume_sync(&mut self, engine: &mut Engine) -> Result<SyncProgress, SessionError> {
+        let Some(PausedSync {
+            pass,
+            resumed,
+            owner,
+        }) = self.paused.take()
+        else {
+            return Err(error("session has no paused prefill pass"));
+        };
+        if !engine.unpark_workspace(&owner) {
+            self.checkpoint_valid = false;
+            return Err(error("ROCm prefill lost its parked workspace"));
+        }
+        self.run_sync(engine, pass, resumed)
+    }
+
+    /// Runs `pass` to its next stop, which parks it, or to its end, which
+    /// makes its prompt the checkpoint.
+    fn run_sync(
+        &mut self,
+        engine: &mut Engine,
+        mut pass: PromptPass,
+        resumed: bool,
+    ) -> Result<SyncProgress, SessionError> {
+        let failed = |session: &mut Self| {
+            session.checkpoint_valid = false;
+            Err(error(if resumed {
+                "ROCm resumed prefill failed while extending checkpoint"
+            } else {
+                "ROCm prefill failed"
+            }))
+        };
+        let progress = engine.lend(&self.graph.workspace).and_then(|(target, ws)| {
+            self.graph
+                .run_prompt_pass(&target, ws, &mut pass, Some(&mut self.logits))
+        });
+        match progress {
+            Ok(PassProgress::Done) => {
+                self.checkpoint = pass.prompt().to_vec();
+                self.checkpoint_valid = true;
+                Ok(SyncProgress::Done)
+            }
+            Ok(PassProgress::Stopped) => {
+                // Mid-pass, the caches hold no checkpoint.
+                self.checkpoint_valid = false;
+                let owner = Arc::new(());
+                if engine
+                    .park_workspace(&self.graph.workspace, Arc::downgrade(&owner))
+                    .is_err()
+                {
+                    return failed(self);
+                }
+                self.paused = Some(PausedSync {
+                    pass,
+                    resumed,
+                    owner,
+                });
+                Ok(SyncProgress::Paused)
+            }
+            Err(_) => failed(self),
+        }
     }
 
     /// `ds4_session_eval`: one token after the checkpoint.

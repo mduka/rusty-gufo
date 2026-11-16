@@ -14,6 +14,81 @@
 #include "src/models/deepseek_v4_flash/kernels/rocm/detail/ds4_rocm_decode_attention.hip.hpp"
 #include "src/models/deepseek_v4_flash/kernels/rocm/detail/ds4_rocm_indexer_score.hip.hpp"
 
+// The single-token decode launch helpers of ds4_rocm_decode_attention.hip.hpp,
+// whose host code the Rust build replaces (AttentionDecodeHeads and
+// AttentionDecodeIndexedOne of kernels/rocm/launch.hip.hpp, which launch the
+// same kernels on the engine's stream).
+static inline uint32_t attention_decode_score_stride(uint32_t n_raw,
+                                                     uint32_t max_comp) {
+  return n_raw + max_comp;
+}
+
+// scores holds n_head * attention_decode_score_stride(n_raw, max_comp)
+// floats, where max_comp is n_comp, or min(top_k, n_comp) with topk. Returns
+// false for unsupported shapes.
+static inline bool attention_decode_one_launch(
+    float* heads, float* scores, const float* q, const float* raw_kv,
+    const float* comp_kv, const int32_t* topk, const float* comp_mask,
+    const float* sinks, uint32_t n_raw, uint32_t raw_cap, uint32_t raw_start,
+    uint32_t n_comp, uint32_t top_k, uint32_t visible_comp, uint32_t n_head,
+    uint32_t head_dim) {
+  if (head_dim != DS4_DECODE_ATTENTION_DIM || n_head == 0u)
+    return false;
+  const uint32_t max_comp = topk && top_k < n_comp ? top_k : n_comp;
+  const uint32_t stride = attention_decode_score_stride(n_raw, max_comp);
+  const uint32_t max_rows = n_raw + max_comp;
+  if (max_rows != 0u) {
+    constexpr uint32_t kScoreBlockHeads = 8u * DS4_DECODE_SCORE_LANE_HEADS;
+    const dim3 grid(
+        (n_head + kScoreBlockHeads - 1u) / kScoreBlockHeads,
+        (max_rows + DS4_DECODE_SCORE_ROWS - 1u) / DS4_DECODE_SCORE_ROWS);
+    if (topk)
+      attention_decode_scores_kernel<true><<<grid, 256>>>(
+          scores, stride, q, raw_kv, comp_kv, topk, comp_mask, n_raw, raw_cap,
+          raw_start, n_comp, top_k, visible_comp, n_head, head_dim);
+    else
+      attention_decode_scores_kernel<false><<<grid, 256>>>(
+          scores, stride, q, raw_kv, comp_kv, topk, comp_mask, n_raw, raw_cap,
+          raw_start, n_comp, top_k, visible_comp, n_head, head_dim);
+  }
+  const dim3 grid((n_head + DS4_DECODE_PV_HEADS - 1u) / DS4_DECODE_PV_HEADS,
+                  DS4_DECODE_ATTENTION_DIM / DS4_DECODE_PV_DIMS);
+  if (topk)
+    attention_decode_softmax_pv_kernel<true><<<grid, DS4_DECODE_PV_THREADS>>>(
+        heads, scores, stride, raw_kv, comp_kv, topk, sinks, n_raw, raw_cap,
+        raw_start, n_comp, top_k, visible_comp, n_head);
+  else
+    attention_decode_softmax_pv_kernel<false><<<grid, DS4_DECODE_PV_THREADS>>>(
+        heads, scores, stride, raw_kv, comp_kv, topk, sinks, n_raw, raw_cap,
+        raw_start, n_comp, top_k, visible_comp, n_head);
+  return true;
+}
+
+static inline bool attention_decode_mixed_one_launch(
+    float* heads, float* scores, const float* q, const float* raw_kv,
+    const float* comp_kv, const float* comp_mask, const float* sinks,
+    uint32_t n_raw, uint32_t raw_cap, uint32_t raw_start, uint32_t n_comp,
+    uint32_t use_mask, uint32_t n_head, uint32_t head_dim) {
+  return attention_decode_one_launch(heads, scores, q, raw_kv, comp_kv, nullptr,
+                                     use_mask ? comp_mask : nullptr, sinks,
+                                     n_raw, raw_cap, raw_start, n_comp, 0,
+                                     n_comp, n_head, head_dim);
+}
+
+static inline bool attention_decode_indexed_mixed_one_launch(
+    float* heads, float* scores, const float* q, const float* raw_kv,
+    const float* comp_kv, const int32_t* topk, const float* sinks,
+    uint32_t n_raw, uint32_t raw_cap, uint32_t raw_start, uint32_t n_comp,
+    uint32_t top_k, uint32_t pos0, uint32_t ratio, uint32_t n_head,
+    uint32_t head_dim) {
+  uint32_t visible = n_comp;
+  if (ratio != 0u && (pos0 + 1u) / ratio < visible)
+    visible = (pos0 + 1u) / ratio;
+  return attention_decode_one_launch(heads, scores, q, raw_kv, comp_kv, topk,
+                                     nullptr, sinks, n_raw, raw_cap, raw_start,
+                                     n_comp, top_k, visible, n_head, head_dim);
+}
+
 void check_indexer_selection(bool benchmark);
 void check_dspark_candidates();
 
@@ -96,6 +171,8 @@ void check_indexer_scores(bool benchmark) {
         // The verifier crosses compression boundaries within its block.
         const uint32_t pos0 = (rows - 2) * ratio - 1;
         const uint32_t last_visible = (pos0 + tokens) / ratio;
+        const uint32_t tiles =
+            (rows + indexer_score_direct_keys - 1) / indexer_score_direct_keys;
         std::vector<float> q(tokens * heads * dim), k(rows * dim),
             weights(tokens * heads), ref(tokens * rows), out(ref.size());
         for (auto& v : q)
@@ -129,7 +206,7 @@ void check_indexer_scores(bool benchmark) {
                         hipMemcpyDeviceToHost));
         for (int repeat = 0; repeat < 2; ++repeat) {
           check(hipMemset(dout, 0xff, out.size() * sizeof(float)));
-          indexer_score_one_direct_kernel<<<dim3(rows, tokens), 128>>>(
+          indexer_score_one_direct_kernel<<<dim3(tiles, tokens), 128>>>(
               dout, dq, dw, dk, rows, pos0, ratio, scale, causal);
           check(hipGetLastError());
           check(hipMemcpy(out.data(), dout, out.size() * sizeof(float),
@@ -195,7 +272,7 @@ void check_indexer_scores(bool benchmark) {
               const bool candidate = (order + pass) % 2;
               auto launch = [&] {
                 if (candidate)
-                  indexer_score_one_direct_kernel<<<dim3(rows, tokens), 128>>>(
+                  indexer_score_one_direct_kernel<<<dim3(tiles, tokens), 128>>>(
                       dout, dq, dw, dk, rows, pos0, ratio, scale, causal);
                 else
                   reference_indexer_scores<<<dim3(rows, tokens), 128>>>(
@@ -418,6 +495,89 @@ __global__ static void reference_attention(float* heads, const float* sinks,
   }
 }
 
+// The decode reference reductions, kept here so the fixture does not depend
+// on the production helpers.
+__device__ static float reference_warp_sum(float v) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    v += __shfl_down(v, offset, 32);
+#else
+    v += __shfl_down_sync(FULL_WARP_MASK, v, offset, 32);
+#endif
+  }
+  return v;
+}
+
+__device__ static float reference_warp_max(float v) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    v = fmaxf(v, __shfl_down(v, offset, 32));
+#else
+    v = fmaxf(v, __shfl_down_sync(FULL_WARP_MASK, v, offset, 32));
+#endif
+  }
+  return v;
+}
+
+__device__ static float reference_block_sum(float v) {
+  __shared__ float sh[32];
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wid = tid >> 5u;
+  const uint32_t nwarp = (blockDim.x + 31u) >> 5u;
+  v = reference_warp_sum(v);
+  if (lane == 0u)
+    sh[wid] = v;
+  __syncthreads();
+  v = (tid < nwarp) ? sh[lane] : 0.0f;
+  if (wid == 0u)
+    v = reference_warp_sum(v);
+  if (tid == 0u)
+    sh[0] = v;
+  __syncthreads();
+  return sh[0];
+}
+
+__device__ static float reference_block_max(float v) {
+  __shared__ float sh[32];
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wid = tid >> 5u;
+  const uint32_t nwarp = (blockDim.x + 31u) >> 5u;
+  v = reference_warp_max(v);
+  if (lane == 0u)
+    sh[wid] = v;
+  __syncthreads();
+  v = (tid < nwarp) ? sh[lane] : -3.4e38f;
+  if (wid == 0u)
+    v = reference_warp_max(v);
+  if (tid == 0u)
+    sh[0] = v;
+  __syncthreads();
+  return sh[0];
+}
+
+__device__ __forceinline__ static float reference_dot_f32_vec4(const float* a,
+                                                               const float* b,
+                                                               uint32_t n) {
+  float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+  const uint32_t n4 = n >> 2u;
+  const float4* a4 = (const float4*)a;
+  const float4* b4 = (const float4*)b;
+  for (uint32_t i = 0; i < n4; i++) {
+    const float4 av = a4[i];
+    const float4 bv = b4[i];
+    s0 += av.x * bv.x;
+    s1 += av.y * bv.y;
+    s2 += av.z * bv.z;
+    s3 += av.w * bv.w;
+  }
+  float s = (s0 + s1) + (s2 + s3);
+  for (uint32_t i = n4 << 2u; i < n; i++)
+    s += a[i] * b[i];
+  return s;
+}
+
 __global__ static void reference_target_attention(
     float* heads, const float* q, const float* raw_kv, const float* comp_kv,
     const float* comp_mask, const float* sinks, uint32_t n_raw,
@@ -436,7 +596,7 @@ __global__ static void reference_target_attention(
   for (uint32_t r = tid; r < n_raw; r += blockDim.x) {
     const uint32_t row = raw_cap ? ((raw_start + r) % raw_cap) : r;
     const float* kv = raw_kv + (uint64_t)row * head_dim;
-    float s = use_vec4 ? attention_dot_f32_vec4_oldhip(qh, kv, head_dim) : 0.0f;
+    float s = use_vec4 ? reference_dot_f32_vec4(qh, kv, head_dim) : 0.0f;
     if (!use_vec4) {
       for (uint32_t i = 0; i < head_dim; i++)
         s += qh[i] * kv[i];
@@ -449,8 +609,7 @@ __global__ static void reference_target_attention(
     float s = -3.4e38f;
     if (!(use_mask && comp_mask && comp_mask[c] <= -5.0e29f)) {
       const float* kv = comp_kv + (uint64_t)c * head_dim;
-      float dot =
-          use_vec4 ? attention_dot_f32_vec4_oldhip(qh, kv, head_dim) : 0.0f;
+      float dot = use_vec4 ? reference_dot_f32_vec4(qh, kv, head_dim) : 0.0f;
       if (!use_vec4) {
         for (uint32_t i = 0; i < head_dim; i++)
           dot += qh[i] * kv[i];
@@ -462,7 +621,7 @@ __global__ static void reference_target_attention(
     scores[n_raw + c] = s;
     local_max = fmaxf(local_max, s);
   }
-  const float max_score = attention_block_max_oldhip_w32(local_max);
+  const float max_score = reference_block_max(local_max);
 
   float local_sum = 0.0f;
   for (uint32_t r = tid; r < n_rows; r += blockDim.x) {
@@ -472,7 +631,7 @@ __global__ static void reference_target_attention(
   }
   if (tid == 0u)
     local_sum += expf(sinks[h] - max_score);
-  const float denom = attention_block_sum_oldhip_w32(local_sum);
+  const float denom = reference_block_sum(local_sum);
   const float inv_denom = 1.0f / denom;
 
   for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
@@ -530,7 +689,7 @@ __global__ static void reference_indexed_attention(
   for (uint32_t r = tid; r < n_raw; r += blockDim.x) {
     const uint32_t row = raw_cap ? ((raw_start + r) % raw_cap) : r;
     const float* kv = raw_kv + (uint64_t)row * head_dim;
-    float s = use_vec4 ? attention_dot_f32_vec4_oldhip(qh, kv, head_dim) : 0.0f;
+    float s = use_vec4 ? reference_dot_f32_vec4(qh, kv, head_dim) : 0.0f;
     if (!use_vec4) {
       for (uint32_t i = 0; i < head_dim; i++)
         s += qh[i] * kv[i];
@@ -542,8 +701,7 @@ __global__ static void reference_indexed_attention(
   for (uint32_t c = tid; c < comp_count; c += blockDim.x) {
     const uint32_t row = comp_rows[c];
     const float* kv = comp_kv + (uint64_t)row * head_dim;
-    float dot =
-        use_vec4 ? attention_dot_f32_vec4_oldhip(qh, kv, head_dim) : 0.0f;
+    float dot = use_vec4 ? reference_dot_f32_vec4(qh, kv, head_dim) : 0.0f;
     if (!use_vec4) {
       for (uint32_t i = 0; i < head_dim; i++)
         dot += qh[i] * kv[i];
@@ -552,7 +710,7 @@ __global__ static void reference_indexed_attention(
     scores[n_raw + c] = s;
     local_max = fmaxf(local_max, s);
   }
-  const float max_score = attention_block_max_oldhip_w32(local_max);
+  const float max_score = reference_block_max(local_max);
 
   float local_sum = 0.0f;
   for (uint32_t r = tid; r < n_rows; r += blockDim.x) {
@@ -562,7 +720,7 @@ __global__ static void reference_indexed_attention(
   }
   if (tid == 0u)
     local_sum += expf(sinks[h] - max_score);
-  const float denom = attention_block_sum_oldhip_w32(local_sum);
+  const float denom = reference_block_sum(local_sum);
   const float inv_denom = 1.0f / denom;
 
   for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
@@ -627,21 +785,22 @@ void check_target_attention() {
       check(hipMemcpy(di, indices.data(), indices.size() * 4,
                       hipMemcpyHostToDevice));
       const size_t shared = (raw + std::min(comp, top_k)) * sizeof(float);
+      float* dscores;
+      check(hipMalloc(&dscores, heads * (raw + comp + 4) * sizeof(float)));
       if (indexed) {
         reference_indexed_attention<<<heads, 256, shared>>>(
             dref, dq, dk, dc, di, ds, raw, cap, start, comp, top_k, position,
             ratio, heads, dim, 1);
-        attention_decode_indexed_mixed_one_fast_oldhip_kernel<<<heads, 256,
-                                                                shared>>>(
-            dout, dq, dk, dc, di, ds, raw, cap, start, comp, top_k, position,
-            ratio, heads, dim, 1);
+        attention_decode_indexed_mixed_one_launch(
+            dout, dscores, dq, dk, dc, di, ds, raw, cap, start, comp, top_k,
+            position, ratio, heads, dim);
       } else {
         reference_target_attention<<<heads, 256, shared>>>(
             dref, dq, dk, dc, dm, ds, raw, cap, start, comp, comp != 0, heads,
             dim, 1);
-        attention_decode_mixed_one_fast_oldhip_kernel<<<heads, 256, shared>>>(
-            dout, dq, dk, dc, dm, ds, raw, cap, start, comp, comp != 0, heads,
-            dim, 1);
+        attention_decode_mixed_one_launch(dout, dscores, dq, dk, dc, dm, ds,
+                                          raw, cap, start, comp, comp != 0,
+                                          heads, dim);
       }
       check(hipGetLastError());
       check(hipMemcpy(expected.data(), dref, q.size() * 4,
@@ -703,7 +862,7 @@ void check_target_attention() {
           }
         }
       }
-      for (auto ptr : {dq, dk, dc, ds, dm, dref, dout})
+      for (auto ptr : {dq, dk, dc, ds, dm, dref, dout, dscores})
         check(hipFree(ptr));
       check(hipFree(di));
     }

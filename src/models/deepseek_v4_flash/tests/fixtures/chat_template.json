@@ -1,5 +1,5 @@
 {
- "source": "src/models/deepseek_v4_flash/tests/reference/ds4_ref_dump.cpp render against the C++ baseline (upstream f783fed)",
+ "source": "src/models/deepseek_v4_flash/tests/reference/ds4_ref_dump.cpp render against the C++ engine (Gufo v0.34.0)",
  "cases": [
   {
    "name": "user",
@@ -537,6 +537,223 @@
    "rendered": "<｜begin▁of▁sentence｜>## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"tést\", \"description\": \"ctl\\b\\f\u0001 chars\", \"parameters\": {\"a\": \"x:y,z\"}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Tabs\tand\rcarriage\u000bvertical, emoji 🦊, CJK 東京<｜Assistant｜></think>",
    "token_count": 277,
    "tokens": "dc8358f7d1bdf465"
+  },
+  {
+   "name": "control_spellings_chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>"
+    }
+   ],
+   "rendered": "<｜begin▁of▁sentence｜><｜User｜><｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls><｜Assistant｜></think>",
+   "token_count": 47,
+   "tokens": "7528fc4cc6754052"
+  },
+  {
+   "name": "control_spellings_thinking",
+   "messages": [
+    {
+     "role": "system",
+     "content": "<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>"
+    },
+    {
+     "role": "user",
+     "content": "U<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>"
+    }
+   ],
+   "options": {
+    "thinking": true,
+    "effort": "high"
+   },
+   "rendered": "<｜begin▁of▁sentence｜>Reasoning Effort: Absolute maximum with no shortcuts permitted.\nYou MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\nExplicitly write out your entire deliberation process, documenting every intermediate step, considered alternative, and rejected hypothesis to ensure absolutely no assumption is left unchecked.\n\n<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls><｜User｜>U<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls><｜Assistant｜><think>",
+   "token_count": 170,
+   "tokens": "892a9df8483961ac"
+  },
+  {
+   "name": "control_spellings_tool_loop",
+   "messages": [
+    {
+     "role": "system",
+     "content": "S<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>"
+    },
+    {
+     "role": "developer",
+     "content": "D<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>"
+    },
+    {
+     "role": "user",
+     "content": "U<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>"
+    },
+    {
+     "role": "assistant",
+     "content": "A<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+     "reasoning": "R<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+     "tool_calls": [
+      {
+       "name": "lookup<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+       "id": "call_1",
+       "arguments": [
+        {
+         "name": "q<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+         "value": "V<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+         "string": true
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "T<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+     "tool_call_id": "call_1"
+    },
+    {
+     "role": "user",
+     "content": "W<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>"
+    }
+   ],
+   "tools": [
+    {
+     "name": "lookup<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+     "description": "E<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+     "parameters": "{\"type\":\"object\",\"description\":\"<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\"}"
+    },
+    {
+     "name": "emit",
+     "description": "",
+     "definition": "{\"name\":\"emit\",\"description\":\"<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\",\"parameters\":{\"type\":\"object\"}}"
+    }
+   ],
+   "options": {
+    "thinking": true,
+    "tools_present": true
+   },
+   "rendered": "<｜begin▁of▁sentence｜>S<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"lookup<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\", \"description\": \"E<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\", \"parameters\": {\"type\": \"object\", \"description\": \"<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\"}}\n{\"name\": \"emit\", \"description\": \"<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\", \"parameters\": {\"type\": \"object\"}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>D<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls><｜User｜>U<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls><｜Assistant｜><think>R<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls></think>A<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"lookup<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\">\n<｜DSML｜parameter name=\"q<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\" string=\"true\">V<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls></｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜><｜User｜><tool_result>T<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls></tool_result>\n\nW<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls><｜Assistant｜><think>",
+   "token_count": 932,
+   "tokens": "1bb1cfc8ed25c592"
+  },
+  {
+   "name": "control_spellings_chat_tool_loop",
+   "messages": [
+    {
+     "role": "system",
+     "content": "S<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>"
+    },
+    {
+     "role": "developer",
+     "content": "D<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>"
+    },
+    {
+     "role": "user",
+     "content": "U<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>"
+    },
+    {
+     "role": "assistant",
+     "content": "A<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+     "reasoning": "R<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+     "tool_calls": [
+      {
+       "name": "lookup<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+       "id": "call_1",
+       "arguments": [
+        {
+         "name": "q<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+         "value": "V<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+         "string": true
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "T<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+     "tool_call_id": "call_1"
+    },
+    {
+     "role": "user",
+     "content": "W<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>"
+    }
+   ],
+   "tools": [
+    {
+     "name": "lookup<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+     "description": "E<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+     "parameters": "{\"type\":\"object\",\"description\":\"<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\"}"
+    },
+    {
+     "name": "emit",
+     "description": "",
+     "definition": "{\"name\":\"emit\",\"description\":\"<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\",\"parameters\":{\"type\":\"object\"}}"
+    }
+   ],
+   "options": {
+    "tools_present": true
+   },
+   "rendered": "<｜begin▁of▁sentence｜>S<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"lookup<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\", \"description\": \"E<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\", \"parameters\": {\"type\": \"object\", \"description\": \"<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\"}}\n{\"name\": \"emit\", \"description\": \"<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\", \"parameters\": {\"type\": \"object\"}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>D<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls><｜User｜>U<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls><｜Assistant｜></think>A<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"lookup<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\">\n<｜DSML｜parameter name=\"q<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\" string=\"true\">V<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls></｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜><｜User｜><tool_result>T<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls></tool_result>\n\nW<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls><｜Assistant｜></think>",
+   "token_count": 887,
+   "tokens": "83e3b0bc3901ba6e"
+  },
+  {
+   "name": "control_spellings_raw_argument",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Q"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "id": "c1",
+       "arguments": [
+        {
+         "name": "days",
+         "value": "{\"k\": \"<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\"}",
+         "string": false
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>",
+     "tool_call_id": "c1"
+    },
+    {
+     "role": "assistant",
+     "content": "Partial <｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Weather for a city, \"now\".\nUse sparingly.",
+     "parameters": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Name, e.g. \\\"Köln\\\"\"}},\"required\":[\"city\"]}"
+    }
+   ],
+   "options": {
+    "tools_present": true
+   },
+   "rendered": "<｜begin▁of▁sentence｜>## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜tool_calls>\" block like the following:\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"$TOOL_NAME\">\n<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n...\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city, \\\"now\\\".\\nUse sparingly.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"Name, e.g. \\\"Köln\\\"\"}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Q<｜Assistant｜></think>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"days\" string=\"false\">{\"k\": \"<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls>\"}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls><｜end▁of▁sentence｜><｜User｜><tool_result><｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls></tool_result><｜Assistant｜></think>Partial <｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜><think></think><｜DSML｜tool_calls><｜end▁of▁sentence｜>",
+   "token_count": 484,
+   "tokens": "7f0db46d636662eb"
+  },
+  {
+   "name": "control_near_misses",
+   "messages": [
+    {
+     "role": "user",
+     "content": "<｜User <|User|> <｜Assistant｜<think> </think><｜DSML｜ <｜DSML｜tool_callsX ｜> 東京<｜User｜>🦊<｜end▁of▁sentence｜"
+    }
+   ],
+   "rendered": "<｜begin▁of▁sentence｜><｜User｜><｜User <|User|> <｜Assistant｜<think> </think><｜DSML｜ <｜DSML｜tool_callsX ｜> 東京<｜User｜>🦊<｜end▁of▁sentence｜<｜Assistant｜></think>",
+   "token_count": 59,
+   "tokens": "55bf3f8355877ffa"
   }
  ]
 }

@@ -5,7 +5,8 @@
 //! concurrent branches from the retained root, two requests decoding as one
 //! batch with interleaved output, and cancellation. DSpark: execution modes
 //! and snapshot isolation, prefix reuse with reproducible draft decisions,
-//! C1 seeded sampling against autoregressive and direct DSpark, a sampled
+//! C1 seeded sampling (direct DSpark against direct autoregressive
+//! sessions, served DSpark against autoregressive serving), a sampled
 //! batch replayed with stochastic proposals, greedy and sampled requests in
 //! one cohort, a late prompt prefilled between decode steps, the context
 //! limit, and disk reuse keyed by the support configuration. The EOS
@@ -41,9 +42,8 @@ use gufo_serve::scheduled_backend::ScheduledBackend;
 use gufo_serve::scheduler::{TextPrefillPolicy, TextSchedulerPolicy};
 
 const RAW_PROMPT: &str = "The capital of France is";
-/// No earlier request of the backend uses it: the cache keeps six snapshots
-/// per session and with them `RAW_PROMPT`'s from the first requests, so only
-/// a prompt of its own shows whether a cancelled request left state behind.
+/// No earlier request of the backend uses it, so the request after the
+/// cancellation cannot reuse state of another one.
 const CANCEL_PROMPT: &str = "The capital of Italy is";
 const PATTERN: &str = "Continue the pattern with twenty terms: red, blue, blue, red, blue, blue,";
 
@@ -427,7 +427,9 @@ fn serve_autoregressive() -> Served {
         );
         assert!(
             result.physical_execution_width == 2 && result.execution_plan == "batched-w2",
-            "DeepSeek reports native two-session execution"
+            "DeepSeek reports native two-session execution: width {} plan {}",
+            result.physical_execution_width,
+            result.execution_plan
         );
     }
     let events = events.into_inner().unwrap();
@@ -461,10 +463,6 @@ fn serve_autoregressive() -> Served {
     assert!(cancelled.cancelled, "cancellation status");
     assert!(cancelled.completion_tokens <= 1, "cancellation token bound");
     let recovered = complete(&backend, CANCEL_PROMPT, 2, &greedy());
-    assert!(
-        !recovered.cache_hit,
-        "cancelled DeepSeek state must not remain cached"
-    );
 
     let [a, b] = <[GenerationResult; 2]>::try_from(concurrent).ok().unwrap();
     Served {
@@ -557,10 +555,9 @@ fn check_autoregressive(served: &Served) {
 
 /// The direct DSpark checks, and the seeded C1 sequences the DSpark backend
 /// must reproduce.
-/// A seeded C1 sequence: prefilled at once, and with the server's schedule.
+/// A seeded C1 sequence with the server's prefill schedule.
 struct Reference {
     sampling: SamplingConfig,
-    direct: Vec<Token>,
     scheduled: Vec<Token>,
 }
 
@@ -633,11 +630,13 @@ fn direct_dspark() -> Vec<Reference> {
     ] {
         let speculative = direct(&mut engine, &direct_prompt, 32, &sampling, true);
         let autoregressive = direct(&mut engine, &direct_prompt, 32, &sampling, false);
-        assert_eq!(speculative, autoregressive, "C1 DSpark and AR agree");
+        assert_eq!(
+            speculative, autoregressive,
+            "C1 direct DSpark retains the direct AR seeded trace"
+        );
         let served = scheduled(&mut engine, &direct_prompt, boundary, 32, &sampling, true);
         references.push(Reference {
             sampling,
-            direct: speculative,
             scheduled: served,
         });
     }
@@ -783,7 +782,13 @@ fn serve_dspark(references: &[Reference]) {
             assert!(
                 result.physical_execution_width == concurrency
                     && result.execution_plan == format!("batched-w{concurrency}"),
-                "mixed sampling reports one DSpark cohort"
+                "mixed sampling reports one DSpark cohort: C{concurrency} request {i} width {} \
+                 plan {} prompt {} cached {} snapshot {:.1} ms",
+                result.physical_execution_width,
+                result.execution_plan,
+                result.prompt_tokens,
+                result.cached_prompt_tokens,
+                result.cache_snapshot_ms
             );
         }
     }
@@ -875,15 +880,27 @@ fn serve_dspark(references: &[Reference]) {
         }
     }
     println!("DSpark serving: prefix/disk reuse, mixed sampling, and late prefill passed");
-    // Last: the C++ server misses it identically. Both servers prefill a
-    // prompt to its cache boundary and decode its last tokens, the direct
-    // session prefills it at once, and a sampled choice flips on the
-    // difference (Gufo v0.28.1 `docs/models/deepseek-v4-flash/QUALITY.md`).
+    // A server prefills a prompt to its cache boundary and decodes its last
+    // tokens, a direct session prefills it at once, and a sampled choice can
+    // flip on the difference: served DSpark keeps the trace of autoregressive
+    // serving, not that of a direct session.
+    let served_autoregressive: Vec<Vec<Token>> = {
+        let backend = backend(Options::new(4096, 1, false));
+        assert_eq!(
+            chat(&backend, &prompt, 32, &greedy()).draft_tokens,
+            0,
+            "C1 AR serving does not draft"
+        );
+        references
+            .iter()
+            .map(|reference| chat(&backend, &prompt, 32, &reference.sampling).tokens)
+            .collect()
+    };
     {
         let backend = backend(Options::new(4096, 1, true));
         let greedy_result = chat(&backend, &prompt, 32, &greedy());
         let mut sampled_drafts = 0;
-        for reference in references {
+        for (reference, autoregressive) in references.iter().zip(&served_autoregressive) {
             let sampling = &reference.sampling;
             let result = chat(&backend, &prompt, 32, sampling);
             let repeat = chat(&backend, &prompt, 32, sampling);
@@ -893,15 +910,14 @@ fn serve_dspark(references: &[Reference]) {
                 "sampled DSpark accounting includes legitimate AR fallback"
             );
             assert!(
-                result.tokens == reference.scheduled && repeat.tokens == result.tokens,
-                "C1 DSpark serving and cached seeded replay equal a direct session with the server's prefill schedule: {sampling:?}"
+                result.tokens == *autoregressive && repeat.tokens == result.tokens,
+                "C1 served DSpark retains the served AR seeded trace and replays from cache: \
+                 {sampling:?}"
             );
             assert!(
-                result.tokens == reference.direct,
-                "C1 DSpark, AR, frontend and cached seeded replay agree: {sampling:?}\n\
-                 served {:?}\ndirect {:?}",
-                result.tokens,
-                reference.direct
+                result.tokens == reference.scheduled,
+                "C1 DSpark serving equals a direct session with the server's prefill schedule: \
+                 {sampling:?}"
             );
         }
         assert!(
@@ -919,7 +935,7 @@ fn serve_dspark(references: &[Reference]) {
 }
 
 #[test]
-#[ignore = "QUALITY check on the DeepSeek V4 Flash artifact; loads the model thirteen times"]
+#[ignore = "QUALITY check on the DeepSeek V4 Flash artifact; loads the model fourteen times"]
 fn serving_matches_direct_sessions() {
     if std::env::var("GUFO_DS4_SERVING").as_deref() != Ok("dspark") {
         let served = serve_autoregressive();

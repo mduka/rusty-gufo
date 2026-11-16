@@ -49,24 +49,16 @@ fn words(path: &Path) -> Vec<u32> {
         .collect()
 }
 
-/// A C++ fixture snapshot as this engine writes it: the payload version
-/// rose from 16 to 17 for the draft head, whose tables are not part of the
-/// payload, and to 18 with the prompt-lookup state after the header.
+/// A C++ fixture snapshot, which this engine writes byte for byte: the
+/// fixtures of Gufo v0.34.0 have this payload version.
 fn cpp_snapshot(path: &Path) -> Vec<u8> {
-    let mut bytes = read(path);
-    if u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) == SNAPSHOT_PAYLOAD_VERSION {
-        return bytes;
-    }
+    let bytes = read(path);
     assert_eq!(
         u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-        16,
-        "{}: fixture payload version",
+        SNAPSHOT_PAYLOAD_VERSION,
+        "{}: fixture payload version (record the fixtures with Gufo v0.34.0)",
         path.display()
     );
-    bytes[8..12].copy_from_slice(&SNAPSHOT_PAYLOAD_VERSION.to_le_bytes());
-    // Version 18 appends the prompt-lookup state to
-    // the 120-byte header: no resume point and no request boundary.
-    bytes.splice(120..120, [0xff; 8]);
     bytes
 }
 
@@ -140,16 +132,15 @@ pub fn compare(model: &Model, dir: &Path, i: usize, out: &Outcome<'_>) {
         expected,
         "{label}: cycles, drafted, accepted"
     );
-    // The C++ fixtures predate the prompt-lookup state; after decoding
-    // Rust's holds the request boundary, which a later step bounds matches by.
+    // After decoding the prompt-lookup state holds the request boundary,
+    // which a later step bounds matches by.
     let rust = model.save_snapshot(out.session).unwrap();
-    let mut cpp = cpp_snapshot(&name("snapshot"));
+    let cpp = cpp_snapshot(&name("snapshot"));
     let lookup = LookupState::read(&rust[120..128]);
     assert!(
         lookup.resume == NO_STATE && lookup.request_start != NO_STATE,
         "{label}: prompt-lookup state after decoding"
     );
-    cpp[120..128].copy_from_slice(&rust[120..128]);
     same_bytes(&format!("{label}: snapshot"), &rust, &cpp);
 }
 

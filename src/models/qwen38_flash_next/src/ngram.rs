@@ -3,17 +3,19 @@
 //! fetches them from the GGUF shard through the kernel page cache,
 //! through a small cache of compressed rows and a resident worker pool.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 
 use gufo_formats::GgmlType;
 use gufo_formats::dequant::dequantize;
 
-use crate::config::{Config, MAX_PLE_NGRAM};
+use crate::config::{Config, MAX_PLE_HEADS, MAX_PLE_NGRAM};
 
 /// Next-chunk prefetch hides later gathers behind the current pass, but a
 /// prefill's first chunk waits for its own gather. Readers block in
@@ -46,6 +48,55 @@ impl Default for NgramHistory {
     }
 }
 
+/// The remainder by a head vocabulary without a division
+/// (`ngram_remainder.hpp`): ceil(2^64 / d) gives a quotient at most one too
+/// large for every u64 dividend. An overshoot wraps the remainder above d;
+/// adding d then recovers the exact remainder.
+#[derive(Debug, Clone, Copy)]
+struct HeadRemainder {
+    divisor: u32,
+    reciprocal: u64,
+}
+
+impl HeadRemainder {
+    const ONE: Self = Self {
+        divisor: 1,
+        reciprocal: 0,
+    };
+
+    fn set_divisor(&mut self, divisor: u32) {
+        if self.divisor == divisor {
+            return;
+        }
+        self.divisor = divisor;
+        self.reciprocal = if divisor > 1 {
+            u64::MAX / u64::from(divisor) + 1
+        } else {
+            0
+        };
+    }
+
+    fn of(&self, value: u64) -> u32 {
+        if self.divisor == 1 {
+            return 0;
+        }
+        let divisor = u64::from(self.divisor);
+        let quotient = ((u128::from(value) * u128::from(self.reciprocal)) >> 64) as u64;
+        let mut remainder = value.wrapping_sub(quotient.wrapping_mul(divisor));
+        if remainder >= divisor {
+            remainder = remainder.wrapping_add(divisor);
+        }
+        remainder as u32
+    }
+}
+
+thread_local! {
+    /// Reciprocals by divisor value, so a changed or reused [`Config`] is
+    /// never served a stale one.
+    static REMAINDERS: RefCell<[HeadRemainder; MAX_PLE_HEADS]> =
+        const { RefCell::new([HeadRemainder::ONE; MAX_PLE_HEADS]) };
+}
+
 /// The table rows every token gathers, `ple_heads` per token, head-major, as
 /// the reference hashes them (`HashNgramRows`). An EOS anywhere in the
 /// window cuts every older token, and a missing predecessor reads as EOS.
@@ -56,6 +107,12 @@ pub fn hash_ngram_rows(c: &Config, history: &mut NgramHistory, tokens: &[i32], r
     let eos = i64::from(c.ple_eos_token);
     let heads = c.ple_heads as usize;
     let per_ngram = c.ple_heads_per_ngram as usize;
+    let remainders = REMAINDERS.with_borrow_mut(|remainders| {
+        for (remainder, &divisor) in remainders.iter_mut().zip(&c.ple_head_vocab[..heads]) {
+            remainder.set_divisor(divisor);
+        }
+        *remainders
+    });
     let mut context = [0u64; MAX_PLE_NGRAM];
     for (i, &token) in tokens.iter().enumerate() {
         // A token's own EOS does not cut its context, only an older one does.
@@ -79,12 +136,53 @@ pub fn hash_ngram_rows(c: &Config, history: &mut NgramHistory, tokens: &[i32], r
             let base = (order - 2) * per_ngram;
             for g in 0..per_ngram {
                 let h = base + g;
-                out[h] = (mixed % u64::from(c.ple_head_vocab[h])) as u32 + c.ple_head_offsets[h];
+                out[h] = remainders[h].of(mixed) + c.ple_head_offsets[h];
             }
         }
         history.prev.copy_within(0..MAX_PLE_NGRAM - 2, 1);
         history.prev[0] = token;
     }
+}
+
+/// Rows a sequence gathered (`NgramTotals`). Every row is a deduplicated
+/// copy of another row in the same gather, a row-cache hit or a disk read,
+/// so `rows == dedup_rows + cache_hits + disk_reads` once its gathers
+/// complete.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NgramTotals {
+    pub rows: u64,
+    pub dedup_rows: u64,
+    pub cache_hits: u64,
+    pub disk_reads: u64,
+}
+
+/// Per-sequence counters (`NgramCounters`); gathers and table readers
+/// update them concurrently.
+#[derive(Debug, Default)]
+pub struct NgramCounters {
+    rows: AtomicU64,
+    dedup_rows: AtomicU64,
+    cache_hits: AtomicU64,
+    disk_reads: AtomicU64,
+}
+
+impl NgramCounters {
+    pub fn load(&self) -> NgramTotals {
+        NgramTotals {
+            rows: self.rows.load(Ordering::Relaxed),
+            dedup_rows: self.dedup_rows.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            disk_reads: self.disk_reads.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The next `rows` rows of a gather belong to the sequence counted by
+/// `counters` (`NgramGatherOwner`).
+#[derive(Debug, Clone)]
+pub struct NgramGatherOwner {
+    pub rows: usize,
+    pub counters: Arc<NgramCounters>,
 }
 
 /// One cached compressed row. A busy slot is skipped, never waited for.
@@ -98,12 +196,16 @@ struct Job {
     row: u32,
     /// Row index in the output.
     at: usize,
+    /// The index of the counters among the gather's owners.
+    owner: Option<usize>,
 }
 
 struct Gather {
     jobs: Vec<Job>,
     /// (source, destination) output rows of repeated IDs.
     copies: Vec<(usize, usize)>,
+    /// The counters of the gather's owners, for the readers.
+    owners: Vec<Arc<NgramCounters>>,
     next: usize,
     pending: usize,
     active: bool,
@@ -156,6 +258,7 @@ impl NgramTable {
     ) -> Result<Self, String> {
         let (block, block_bytes) = match ty {
             GgmlType::Iq4Nl => (32, 18),
+            GgmlType::Q8_0 => (32, 34),
             GgmlType::Bf16 => (1, 2),
             _ => return Err("unsupported n-gram table format".into()),
         };
@@ -193,6 +296,7 @@ impl NgramTable {
             gather: Mutex::new(Gather {
                 jobs: Vec::new(),
                 copies: Vec::new(),
+                owners: Vec::new(),
                 next: 0,
                 pending: 0,
                 active: false,
@@ -224,26 +328,55 @@ impl NgramTable {
     }
 
     /// Starts gathering `rows`; false (nothing started) for a row past the
-    /// table or while a gather is outstanding. Only one gather at a time.
-    pub fn start_read(&self, rows: &[u32]) -> bool {
+    /// table, owners that do not partition `rows`, or while a gather is
+    /// outstanding. Only one gather at a time. `owners` partitions `rows` in
+    /// order and counts each owner's rows; empty leaves the gather
+    /// uncounted.
+    pub fn start_read(&self, rows: &[u32], owners: &[NgramGatherOwner]) -> bool {
         let s = &self.shared;
         let mut gather = lock(&s.gather);
-        if gather.active || rows.iter().any(|&r| u64::from(r) >= s.rows) {
+        if gather.active
+            || rows.iter().any(|&r| u64::from(r) >= s.rows)
+            || (!owners.is_empty() && owners.iter().map(|o| o.rows).sum::<usize>() != rows.len())
+        {
             return false;
+        }
+        for owner in owners {
+            owner
+                .counters
+                .rows
+                .fetch_add(owner.rows as u64, Ordering::Relaxed);
         }
         lock(&s.output).resize(rows.len() * s.row_dim, 0.0);
         // Each distinct row is read once and copied to its other places.
         let mut first = HashMap::with_capacity(rows.len());
         gather.jobs.clear();
         gather.copies.clear();
+        gather.owners.clear();
+        gather
+            .owners
+            .extend(owners.iter().map(|o| Arc::clone(&o.counters)));
+        let mut owner = 0;
+        let mut owner_end = owners.first().map_or(rows.len(), |o| o.rows);
         for (at, &row) in rows.iter().enumerate() {
+            while at == owner_end {
+                owner += 1;
+                owner_end += owners[owner].rows;
+            }
+            let owner = (owner < owners.len()).then_some(owner);
             match first.entry(row) {
                 std::collections::hash_map::Entry::Vacant(v) => {
                     v.insert(at);
-                    gather.jobs.push(Job { row, at });
+                    gather.jobs.push(Job { row, at, owner });
                 }
                 std::collections::hash_map::Entry::Occupied(o) => {
-                    gather.copies.push((*o.get(), at))
+                    gather.copies.push((*o.get(), at));
+                    if let Some(owner) = owner {
+                        owners[owner]
+                            .counters
+                            .dedup_rows
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -330,8 +463,8 @@ impl Drop for NgramTable {
 impl Shared {
     fn decode(&self, src: &[u8], dst: &mut [f32]) {
         match self.ty {
-            GgmlType::Iq4Nl => {
-                let _ = dequantize(GgmlType::Iq4Nl, src, dst);
+            GgmlType::Iq4Nl | GgmlType::Q8_0 => {
+                let _ = dequantize(self.ty, src, dst);
             }
             _ => {
                 let (pairs, _) = src.as_chunks::<2>();
@@ -361,13 +494,13 @@ impl Shared {
     }
 
     /// Reads and decodes one row into `dst`; `buffer` is the worker's
-    /// staging.
-    fn read_one(&self, row: u32, dst: &mut [f32], buffer: &mut Vec<u8>) -> io::Result<()> {
+    /// staging. True when the row cache served it, false for a disk read.
+    fn read_one(&self, row: u32, dst: &mut [f32], buffer: &mut Vec<u8>) -> io::Result<bool> {
         if u64::from(row) >= self.rows {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         if self.read_cached(row, dst) {
-            return Ok(());
+            return Ok(true);
         }
         let offset = self.base_offset + u64::from(row) * self.row_bytes as u64;
         buffer.resize(self.row_bytes, 0);
@@ -391,7 +524,7 @@ impl Shared {
             slot.valid = true;
         }
         self.decode(bytes, dst);
-        Ok(())
+        Ok(false)
     }
 
     fn work(&self) {
@@ -416,9 +549,10 @@ impl Shared {
                 1
             };
             let count = take.min(gather.jobs.len() - gather.next);
-            let batch: Vec<(u32, usize)> = gather.jobs[gather.next..gather.next + count]
+            let batch: Vec<(u32, usize, Option<usize>)> = gather.jobs
+                [gather.next..gather.next + count]
                 .iter()
-                .map(|job| (job.row, job.at))
+                .map(|job| (job.row, job.at, job.owner))
                 .collect();
             gather.next += count;
             let more = gather.next < gather.jobs.len();
@@ -428,18 +562,34 @@ impl Shared {
             }
             decoded.resize(count * self.row_dim, 0.0);
             let mut ok = true;
-            for (i, &(row, _)) in batch.iter().enumerate() {
+            // Per job: served by the row cache, else read from disk; `None`
+            // for a failed read.
+            let mut served = [None; READ_BATCH];
+            for (i, &(row, _, _)) in batch.iter().enumerate() {
                 let dst = &mut decoded[i * self.row_dim..(i + 1) * self.row_dim];
-                ok = self.read_one(row, dst, &mut buffer).is_ok() && ok;
+                served[i] = self.read_one(row, dst, &mut buffer).ok();
+                ok = served[i].is_some() && ok;
             }
             {
                 let mut output = lock(&self.output);
-                for (i, &(_, at)) in batch.iter().enumerate() {
+                for (i, &(_, at, _)) in batch.iter().enumerate() {
                     output[at * self.row_dim..(at + 1) * self.row_dim]
                         .copy_from_slice(&decoded[i * self.row_dim..(i + 1) * self.row_dim]);
                 }
             }
             gather = lock(&self.gather);
+            // The owners stay until the gather completes, which this batch
+            // still holds back.
+            for (&(_, _, owner), cached) in batch.iter().zip(served) {
+                if let (Some(owner), Some(cached)) = (owner, cached) {
+                    let counters = &gather.owners[owner];
+                    if cached {
+                        counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        counters.disk_reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
             gather.failed = gather.failed || !ok;
             gather.pending -= count;
             if gather.pending == 0 {
@@ -457,6 +607,59 @@ mod tests {
         let mut c = crate::config::tests_support::flash_next();
         c.ple_eos_token = 7;
         c
+    }
+
+    #[test]
+    fn reciprocal_remainders_are_exact() {
+        // A fixed xorshift sequence stands in for random dividends.
+        let mut state = 716u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut divisors = vec![1, u32::MAX];
+        for bit in 1..32 {
+            let power = 1u32 << bit;
+            divisors.extend([power - 1, power, power + 1]);
+        }
+        divisors.extend((0..256).map(|_| next() as u32 | 1));
+        for divisor in divisors {
+            let mut remainder = HeadRemainder::ONE;
+            remainder.set_divisor(divisor);
+            let d = u64::from(divisor);
+            let mut values = vec![0, 1, d - 1, d, u64::MAX];
+            for _ in 0..512 {
+                let value = next();
+                let multiple = value / d * d;
+                values.extend([value, multiple, multiple.wrapping_sub(1)]);
+                values.push(multiple.saturating_add(1));
+            }
+            for value in values {
+                assert_eq!(
+                    u64::from(remainder.of(value)),
+                    value % d,
+                    "{value} % {divisor}"
+                );
+            }
+        }
+        // Changing a config's divisors never reuses a stale reciprocal.
+        let mut c = config();
+        let heads = c.ple_heads as usize;
+        let mut rows = vec![0u32; heads];
+        for divisor in [20_000_003, 1, u32::MAX, 17] {
+            c.ple_head_vocab = [divisor; MAX_PLE_HEADS];
+            c.ple_head_offsets = [0; MAX_PLE_HEADS];
+            hash_ngram_rows(&c, &mut NgramHistory::default(), &[123], &mut rows);
+            for (h, &row) in rows.iter().enumerate() {
+                let mut mixed = 123u64.wrapping_mul(c.ple_multipliers[0]);
+                for j in 1..=1 + h / c.ple_heads_per_ngram as usize {
+                    mixed ^= (c.ple_eos_token as u64).wrapping_mul(c.ple_multipliers[j]);
+                }
+                assert_eq!(u64::from(row), mixed % u64::from(divisor), "head {h}");
+            }
+        }
     }
 
     #[test]
@@ -518,8 +721,8 @@ mod tests {
             vec![5u32, 2999, 5, 0],
             (0..2000u32).map(|i| (i * 7) % 3000).collect(),
         ] {
-            assert!(table.start_read(&request));
-            assert!(!table.start_read(&request), "one gather at a time");
+            assert!(table.start_read(&request, &[]));
+            assert!(!table.start_read(&request, &[]), "one gather at a time");
             let mut out = vec![0f32; request.len() * 64];
             assert!(table.wait_read(&mut out));
             for (i, &r) in request.iter().enumerate() {
@@ -530,8 +733,63 @@ mod tests {
                 );
             }
         }
-        assert!(!table.start_read(&[3000]), "a row past the table");
+        assert!(!table.start_read(&[3000], &[]), "a row past the table");
         assert!(!table.wait_read(&mut []), "nothing outstanding");
+        drop(table);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gathers_count_each_owners_rows_by_how_they_were_served() {
+        let path =
+            std::env::temp_dir().join(format!("gufo-ngram-owners-{}.bin", std::process::id()));
+        // 64 BF16 rows of 32 values.
+        let rows = 64usize;
+        let bytes: Vec<u8> = (0..rows * 32)
+            .flat_map(|v| (v as u16).to_le_bytes())
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let table = NgramTable::open(&file, 0, rows as u64, 32, GgmlType::Bf16).unwrap();
+        let first = Arc::new(NgramCounters::default());
+        let second = Arc::new(NgramCounters::default());
+        let owners = [
+            NgramGatherOwner {
+                rows: 3,
+                counters: first.clone(),
+            },
+            NgramGatherOwner {
+                rows: 2,
+                counters: second.clone(),
+            },
+        ];
+        assert!(
+            !table.start_read(&[1, 2], &owners),
+            "owners must partition the rows"
+        );
+        assert_eq!(first.load(), NgramTotals::default());
+        let mut out = vec![0f32; 5 * 32];
+        // The first owner repeats a row, the second repeats one of the
+        // first's: a copy of the earlier occurrence in both cases.
+        assert!(table.start_read(&[7, 9, 7, 9, 11], &owners));
+        assert!(table.wait_read(&mut out));
+        let totals = first.load();
+        assert_eq!((totals.rows, totals.dedup_rows), (3, 1));
+        assert_eq!(totals.cache_hits + totals.disk_reads, 2);
+        let totals = second.load();
+        assert_eq!((totals.rows, totals.dedup_rows), (2, 1));
+        assert_eq!(totals.cache_hits + totals.disk_reads, 1);
+        // Read again: every row is cached now (a busy slot may still read
+        // from disk); the counts keep adding up.
+        assert!(table.start_read(&[7, 11], &owners[1..]));
+        assert!(table.wait_read(&mut out));
+        let totals = second.load();
+        assert_eq!(totals.rows, 4);
+        assert_eq!(
+            totals.rows,
+            totals.dedup_rows + totals.cache_hits + totals.disk_reads
+        );
+        assert_eq!(first.load().rows, 3, "an uncounted owner changed");
         drop(table);
         let _ = std::fs::remove_file(&path);
     }
@@ -711,7 +969,7 @@ mod tests {
     }
 
     fn gather(table: &NgramTable, ids: &[u32], out: &mut [f32]) -> bool {
-        table.start_read(ids) && table.wait_read(out)
+        table.start_read(ids, &[]) && table.wait_read(out)
     }
 
     /// A BF16 table at an unaligned offset where row `r` holds `r + i/1000`
@@ -743,15 +1001,15 @@ mod tests {
             }
         }
         let expected = out.clone();
-        assert!(!table.start_read(&[rows]), "out-of-range row rejected");
-        assert!(table.start_read(&ids));
-        assert!(!table.start_read(&ids), "overlapping gather rejected");
+        assert!(!table.start_read(&[rows], &[]), "out-of-range row rejected");
+        assert!(table.start_read(&ids, &[]));
+        assert!(!table.start_read(&ids, &[]), "overlapping gather rejected");
         out.fill(-1.0);
         assert!(table.wait_read(&mut out));
         assert_eq!(out, expected, "asynchronous rows and duplicates match");
         assert!(!table.wait_read(&mut out), "a gather is consumed once");
         assert!(gather(&table, &[], &mut []), "empty gather completes");
-        assert!(table.start_read(&ids));
+        assert!(table.start_read(&ids, &[]));
         assert!(!table.wait_read(&mut out[..dim]), "short output rejected");
         assert!(gather(&table, &ids, &mut out), "the reader stays usable");
         // More distinct rows than the batching threshold, shuffled with
@@ -773,7 +1031,7 @@ mod tests {
             "batched output guard"
         );
         // Dropping a reader with an outstanding gather joins its workers.
-        assert!(table.start_read(&ids));
+        assert!(table.start_read(&ids, &[]));
         drop(table);
         // Valid metadata over a truncated file fails at the read and leaves
         // the readers usable.
@@ -871,6 +1129,58 @@ mod tests {
             .unwrap();
         check(&warm);
         check(&mixed);
+        drop(table);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A Q8_0 table (the source converter's format) decodes exactly
+    /// through the same cold, cached and mixed gathers (`TestQ8Rows`).
+    #[test]
+    fn q8_rows_decode_exactly_from_the_file_and_the_cache() {
+        let path = temp("q8");
+        let (dim, rows, offset) = (160u32, 129u32, 4096 + 90usize);
+        let quant = |row: u32, col: u32| ((row * 7 + col * 3) % 255) as i32 - 127;
+        let mut bytes = vec![0u8; offset];
+        for row in 0..rows {
+            for block in 0..dim / 32 {
+                // Exactly representable half scales: 0.5 and -2.
+                let scale: u16 = if row % 2 == 0 { 0x3800 } else { 0xC000 };
+                bytes.extend_from_slice(&scale.to_le_bytes());
+                for col in 0..32 {
+                    bytes.push(quant(row, block * 32 + col) as i8 as u8);
+                }
+            }
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let table =
+            NgramTable::open(&file, offset as u64, u64::from(rows), dim, GgmlType::Q8_0).unwrap();
+        let check = |ids: &[u32]| {
+            let mut out = vec![-123.0f32; ids.len() * dim as usize + 16];
+            let size = ids.len() * dim as usize;
+            assert!(
+                gather(&table, ids, &mut out[..size]),
+                "Q8_0 gather completes"
+            );
+            for (i, &r) in ids.iter().enumerate() {
+                let scale = if r % 2 == 0 { 0.5 } else { -2.0 };
+                for col in 0..dim {
+                    assert_eq!(
+                        out[i * dim as usize + col as usize],
+                        scale * quant(r, col) as f32,
+                        "Q8_0 exact decoded value"
+                    );
+                }
+            }
+            assert!(
+                out[size..].iter().all(|&v| v == -123.0),
+                "Q8_0 output guard"
+            );
+        };
+        let warm = [0, 7, 128, 7, 0, 32];
+        check(&warm);
+        check(&warm);
+        check(&[128, 3, 7, 64, 3, 32, 1]);
         drop(table);
         let _ = std::fs::remove_file(&path);
     }

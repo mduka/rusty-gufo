@@ -19,8 +19,9 @@ mod moe;
 mod norm;
 mod routed;
 
-pub use compressor::CompressorWeights;
+pub use compressor::{CompressorStep, CompressorWeights};
 pub use dspark::CANDIDATES_BYTES;
+pub use matmul::F16WeightCopy;
 pub(crate) use matmul::Projections;
 pub use moe::{ExpertSelection, HashTable, N_EXPERT, N_EXPERT_USED, RoutedExperts, RoutedMoe};
 
@@ -105,6 +106,63 @@ pub(crate) fn ensure(op: &'static str, condition: bool) -> Result<()> {
 pub(crate) const F32: u64 = 4;
 pub(crate) const F16: u64 = 2;
 pub(crate) const I32: u64 = 4;
+
+/// Bytes of a Q8_0 block's int8 values.
+const Q8_0_VALUES: u64 = 32;
+/// Bytes of one Q8_K block of 256 values (`hip_block_q8_K`).
+pub(crate) const Q8_K_BLOCK: u64 = 292;
+
+/// Bytes of the Q8_0 form of `rows` activation rows of `in_dim` values as the
+/// narrow projections consume it (`hip_q8_0_act`): the int8 blocks, then from
+/// a 16-byte boundary one F32 scale per block. One row is
+/// `ds4_gpu_q8_0_act_bytes`.
+pub fn q8_0_act_bytes(rows: u64, in_dim: u64) -> u64 {
+    let blocks = rows * in_dim.div_ceil(32);
+    (blocks * Q8_0_VALUES).next_multiple_of(16) + blocks * F32
+}
+
+/// `ds4_gpu_q8_K_act_bytes`: one Q8_K activation row of `in_dim` values.
+pub fn q8_k_act_bytes(in_dim: u64) -> u64 {
+    in_dim / 256 * Q8_K_BLOCK
+}
+
+/// The int8 values and scales of a Q8_0 activation of `blocks` blocks
+/// ([`q8_0_act_bytes`]); refused when `bytes` is shorter.
+pub(crate) fn q8_act<'a>(
+    op: &'static str,
+    bytes: DeviceSlice<'a, u8>,
+    blocks: u64,
+) -> Result<(DeviceSlice<'a, u8>, DeviceSlice<'a, f32>)> {
+    let values = product(op, &[blocks, Q8_0_VALUES])?;
+    let scales = values.next_multiple_of(16);
+    let end = product(op, &[blocks, F32])?
+        .checked_add(scales)
+        .ok_or(Error { op })?;
+    ensure(op, end <= bytes.len() as u64)?;
+    Ok((
+        bytes.range(0..values as usize),
+        typed(op, bytes.range(scales as usize..end as usize))?,
+    ))
+}
+
+/// [`q8_act`] of an output.
+pub(crate) fn q8_act_mut<'a>(
+    op: &'static str,
+    bytes: DeviceSliceMut<'a, u8>,
+    blocks: u64,
+) -> Result<(DeviceSliceMut<'a, u8>, DeviceSliceMut<'a, f32>)> {
+    let values = product(op, &[blocks, Q8_0_VALUES])?;
+    let scales = values.next_multiple_of(16);
+    let end = product(op, &[blocks, F32])?
+        .checked_add(scales)
+        .ok_or(Error { op })?;
+    ensure(op, end <= bytes.len() as u64)?;
+    let (values_part, scale_part) = bytes.range(0..end as usize).split_at(scales as usize);
+    Ok((
+        values_part.range(0..values as usize),
+        typed_mut(op, scale_part)?,
+    ))
+}
 
 /// The RoPE parameters the rotating launchers take, in their order.
 #[derive(Debug, Clone, Copy, PartialEq)]

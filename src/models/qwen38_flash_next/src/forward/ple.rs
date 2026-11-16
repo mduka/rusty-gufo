@@ -20,14 +20,20 @@ pub(crate) fn draft_table_logits(
             QuantSlice::new(table.rows.as_slice(), GgmlType::Q8_0),
             ctx.stage.x_q8[slot].slice(0..bytes),
             out.reborrow(),
-            DRAFT_EXTRA_ROWS,
+            DRAFT_VOCAB_EXTRA_ROWS,
             1,
             q.k,
         ),
         "draft table GEMV failed",
     )?;
-    k::mask_draft_logits(ctx.stream, out, table.ids.view(), DRAFT_EXTRA_ROWS, vocab)
-        .map_err(launch_error("draft table mask"))
+    k::mask_draft_logits(
+        ctx.stream,
+        out,
+        table.ids.view(),
+        DRAFT_VOCAB_EXTRA_ROWS,
+        vocab,
+    )
+    .map_err(launch_error("draft table mask"))
 }
 
 /// A mixer's F32 inject weights, which its combine can apply
@@ -56,8 +62,12 @@ impl Pass<'_> {
             self.wait_ple()?;
             self.upload_ple(n)?;
             // The table is free again: read the named successor's rows
-            // during this pass.
-            if let Some(ngram) = self.ngram {
+            // during this pass. A pass that stops between layer groups starts
+            // the read after its first stop, whose decodes would first wait
+            // for it.
+            if self.prefetch.defer_start {
+                self.prefetch.start_deferred = self.prefetch.next.is_some();
+            } else if let Some(ngram) = self.ngram {
                 self.prefetch.start(ngram);
             }
         }
@@ -138,8 +148,8 @@ impl Pass<'_> {
                 row.buffer.slice_mut(at..len)
             })
             .collect();
-        // The checkpoint's history, before the convolution advances it.
-        if let Some(checkpoint) = &mut self.checkpoint {
+        // Each checkpoint's history, before the convolution advances it.
+        for checkpoint in &mut self.checkpoints {
             let tokens = checkpoint.tokens;
             let destination = checkpoint
                 .storage
@@ -200,7 +210,7 @@ impl Pass<'_> {
         let vocab = self.c().vocab_size;
         let cols = draft.prefix.cols;
         let prefix = draft.prefix.rows as usize;
-        let at_row = row * (prefix + DRAFT_EXTRA_ROWS as usize);
+        let at_row = row * (prefix + DRAFT_VOCAB_EXTRA_ROWS as usize);
         let q = self
             .ctx
             .quantize(at(&self.s.mixed, row * cols as usize), 1, cols)?;
@@ -209,7 +219,7 @@ impl Pass<'_> {
             &q,
             self.s.logits.slice_mut(at_row..at_row + prefix),
         )?;
-        let end = at_row + prefix + DRAFT_EXTRA_ROWS as usize;
+        let end = at_row + prefix + DRAFT_VOCAB_EXTRA_ROWS as usize;
         draft_table_logits(
             &mut self.ctx,
             table,
@@ -234,7 +244,8 @@ impl Pass<'_> {
             if std::mem::take(&mut prefetch.pending) {
                 ngram.wait_read(ple.host_mut()?)
             } else if std::mem::take(&mut prefetch.ready) {
-                let count = prefetch.tokens.len() * ngram.row_dim();
+                // Every n-gram head's row of every claimed token.
+                let count = prefetch.tokens.len() * self.ctx.config().ple_embedding_dim() as usize;
                 ple.host_mut()?[..count].copy_from_slice(&prefetch.rows[..count]);
                 true
             } else {

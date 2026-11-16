@@ -402,15 +402,17 @@ impl Pass<'_> {
                 0,
             )?;
         }
-        let checkpoint = self.checkpoint.as_ref().map_or(0, |c| c.tokens);
-        if checkpoint != 0 && checkpoint < n {
+        let checkpoints: Vec<u32> = self.checkpoints.iter().map(|c| c.tokens).collect();
+        if checkpoints.first().is_some_and(|&first| first < n) {
             // Sparse tiles compact the union of their queries' selected
-            // keys: the rows before the checkpoint keep the query grouping
+            // keys: the rows before each checkpoint keep the query grouping
             // of a pass ending there.
-            if !self.attend(cache, control, 0, checkpoint, false)?
-                || !self.attend(cache, control, checkpoint, n - checkpoint, false)?
-            {
-                return Err("checkpoint attention geometry is unsupported".into());
+            let mut first = 0;
+            for end in checkpoints.iter().map(|&t| t.min(n)).chain([n]) {
+                if end > first && !self.attend(cache, control, first, end - first, false)? {
+                    return Err("checkpoint attention geometry is unsupported".into());
+                }
+                first = first.max(end);
             }
             if !project_output {
                 return Ok(());
@@ -467,6 +469,7 @@ impl Pass<'_> {
                 self.s.attn_lists.as_mut_slice(),
                 self.s.attn_counts.as_mut_slice(),
                 crate::state::attention_list_capacity(&c),
+                c.indexer_top_k,
                 max_context,
             )
         } else {
@@ -484,6 +487,7 @@ impl Pass<'_> {
                 kv_heads,
                 d,
                 ratio,
+                c.indexer_top_k,
                 max_context,
             )
         }

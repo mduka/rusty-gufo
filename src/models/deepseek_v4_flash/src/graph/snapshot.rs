@@ -22,14 +22,14 @@ pub const PAYLOAD_VERSION: u32 = 4;
 const HEADER_FIELDS: usize = 19 + MAX_TARGET_LAYERS as usize;
 /// Device writes go in pieces of this size (`DS4_SESSION_IO_CHUNK`).
 const IO_CHUNK: usize = 8 << 20;
-const ROW_BYTES: u64 = N_HEAD_DIM as u64 * F32;
+pub(super) const ROW_BYTES: u64 = N_HEAD_DIM as u64 * F32;
 
-fn attn_state_bytes(r: u32) -> u64 {
+pub(super) fn attn_state_bytes(r: u32) -> u64 {
     let coff: u64 = if r == 4 { 2 } else { 1 };
     coff * u64::from(N_HEAD_DIM) * coff * u64::from(r) * F32
 }
 
-fn index_state_bytes(r: u32) -> u64 {
+pub(super) fn index_state_bytes(r: u32) -> u64 {
     let coff: u64 = if r == 4 { 2 } else { 1 };
     coff * u64::from(N_INDEXER_HEAD_DIM) * coff * u64::from(r) * F32
 }
@@ -98,7 +98,7 @@ impl<'a> Reader<'a> {
 
 /// The spans of a ring window of `live` rows ending at row `context`: at
 /// most two contiguous runs (`payload_ring_tensor`).
-fn ring_spans(capacity: u32, context: u32, live: u32) -> [(u64, u64); 2] {
+pub(super) fn ring_spans(capacity: u32, context: u32, live: u32) -> [(u64, u64); 2] {
     let first = (context - live) % capacity;
     let before_wrap = live.min(capacity - first);
     [
@@ -113,7 +113,7 @@ fn ring_spans(capacity: u32, context: u32, live: u32) -> [(u64, u64); 2] {
 impl LayerCache {
     /// `rocm_graph_rebuild_attn_comp_mirror`: the F16 mirror of the first
     /// `rows` compressed rows.
-    fn rebuild_comp_mirror(&mut self, b: &Backend, rows: u32) -> Result<()> {
+    pub(super) fn rebuild_comp_mirror(&mut self, b: &Backend, rows: u32) -> Result<()> {
         match &mut self.attn_comp_f16 {
             Some(mirror) if rows != 0 => b.convert_f32_to_f16(
                 mirror,
@@ -128,7 +128,7 @@ impl LayerCache {
 impl Graph {
     /// `session_raw_live_rows`: the raw rows a payload keeps, the last
     /// window; the next suffix writes its own rows before attention reads.
-    fn raw_live_rows(&self, checkpoint_len: u32) -> u32 {
+    pub(super) fn raw_live_rows(&self, checkpoint_len: u32) -> u32 {
         let window = if self.raw_window != 0 {
             self.raw_window
         } else {

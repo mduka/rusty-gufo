@@ -39,8 +39,10 @@ of text, images, video and audio.
 - `--context` — maximum context capacity; memory use depends on the model and
   the number of resident sessions.
 - `--enable-yarn` — Qwen3.8-Flash-Next only: allow a `--context` above the native
-  262144 tokens through static YaRN, which applies to every request. Required
-  above 262144 and rejected at or below it.
+  262144 tokens through YaRN. A session keeps the native rotation while it
+  holds at most 262144 tokens, then takes the smallest whole factor covering
+  its positions, up to `--context` / 262144. Required above 262144 and
+  rejected at or below it.
 - `--prefill-chunk` — prompt tokens processed between active decode steps in
   HTTP serving, for models that do not split prompt passes by layers. Model
   runtimes choose their own internal prefill batch sizes. Models that split

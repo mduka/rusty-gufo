@@ -13,8 +13,6 @@ use crate::backend::{Backend, BatchMode, Error, Result};
 use crate::generated;
 use crate::tensor::{Input, Output};
 
-use super::matmul::Cached;
-
 /// Rows from which an attention batch is a prompt chunk for the rocWMMA
 /// producer (`DS4_ROCM_ATTENTION_WIDE_ROWS`): it converts Q and KV to F16.
 const ATTENTION_WIDE_ROWS: u32 = 96;
@@ -23,9 +21,36 @@ const ATTENTION_WIDE_ROWS: u32 = 96;
 static RESUMED_WMMA_NOTICE: AtomicBool = AtomicBool::new(false);
 static PREFILL_WMMA_NOTICE: AtomicBool = AtomicBool::new(false);
 
-use super::{F16, F32, I32, Rope, Weight, ensure, launched, need, product, typed, typed_mut};
+use super::{
+    F16, F32, I32, Rope, Weight, ensure, launched, need, product, q8_act, q8_act_mut, typed,
+    typed_mut,
+};
 
 impl Backend {
+    /// `attention_decode_scores_alloc`: the score scratch of single-token
+    /// decode attention, `n_head` rows of `rows` scores, in the scratch
+    /// rounded up to whole MiB so it stops regrowing as the context
+    /// lengthens; `scores` gets its first `n_head * rows` floats.
+    fn with_decode_scores<T>(
+        &self,
+        op: &'static str,
+        n_head: u32,
+        rows: u64,
+        run: impl FnOnce(DeviceSliceMut<'_, f32>) -> Result<T>,
+    ) -> Result<T> {
+        let bytes = product(op, &[u64::from(n_head), rows, F32])?;
+        let mut scratch = self
+            .scratch(
+                bytes.div_ceil(1 << 20) * (1 << 20),
+                "attention decode scores",
+            )
+            .ok_or(Error { op })?;
+        run(typed_mut(
+            op,
+            scratch.as_mut_slice().range(0..bytes as usize),
+        )?)
+    }
+
     /// `kv` (one row) into row `row % raw_cap` of the ring.
     pub fn store_raw_kv(
         &self,
@@ -116,24 +141,28 @@ impl Backend {
             .transpose()?
             .unwrap_or(raw_kv);
         let comp_mask = comp_mask.map(|m| typed(OP, m.input())).transpose()?;
-        launched(
-            OP,
-            generated::attention_decode_heads(
-                self.stream(),
-                typed_mut(OP, heads.output())?,
-                sinks,
-                typed(OP, q.input())?,
-                raw_kv,
-                n_raw,
-                raw_cap,
-                raw_start,
-                comp_kv,
-                n_comp,
-                comp_mask,
-                n_head,
-                head_dim,
-            ),
-        )
+        let rows = u64::from(n_raw) + u64::from(n_comp);
+        self.with_decode_scores(OP, n_head, rows, |scores| {
+            launched(
+                OP,
+                generated::attention_decode_heads(
+                    self.stream(),
+                    typed_mut(OP, heads.output())?,
+                    scores,
+                    sinks,
+                    typed(OP, q.input())?,
+                    raw_kv,
+                    n_raw,
+                    raw_cap,
+                    raw_start,
+                    comp_kv,
+                    n_comp,
+                    comp_mask,
+                    n_head,
+                    head_dim,
+                ),
+            )
+        })
     }
 
     /// Causal attention of `n_tokens` over their own raw rows (the first
@@ -402,24 +431,28 @@ impl Backend {
                     None => None,
                 };
                 ensure(op, (t + 1) * row <= heads.len() && (t + 1) * row <= q.len())?;
-                launched(
-                    op,
-                    generated::attention_decode_heads(
-                        stream,
-                        heads.reborrow().range(t * row..(t + 1) * row),
-                        sinks,
-                        q.range(t * row..(t + 1) * row),
-                        raw_kv,
-                        row_raw,
-                        raw_cap,
-                        row_start,
-                        comp,
-                        row_comp,
-                        row_mask,
-                        n_head,
-                        head_dim,
-                    ),
-                )?;
+                let rows = u64::from(row_raw) + u64::from(row_comp);
+                self.with_decode_scores(op, n_head, rows, |scores| {
+                    launched(
+                        op,
+                        generated::attention_decode_heads(
+                            stream,
+                            heads.reborrow().range(t * row..(t + 1) * row),
+                            scores,
+                            sinks,
+                            q.range(t * row..(t + 1) * row),
+                            raw_kv,
+                            row_raw,
+                            raw_cap,
+                            row_start,
+                            comp,
+                            row_comp,
+                            row_mask,
+                            n_head,
+                            head_dim,
+                        ),
+                    )
+                })?;
             }
             return Ok(());
         }
@@ -549,10 +582,16 @@ impl Backend {
                    n_raw: u32,
                    raw_start: u32,
                    pos: u32| {
-            generated::attention_decode_indexed_one(
-                stream, heads, q, raw_kv, comp, topk, sinks, n_raw, raw_cap, raw_start, n_comp,
-                top_k, pos, ratio, n_head, head_dim,
-            )
+            let rows = u64::from(n_raw) + u64::from(top_k.min(n_comp));
+            self.with_decode_scores(OP, n_head, rows, |scores| {
+                launched(
+                    OP,
+                    generated::attention_decode_indexed_one(
+                        stream, heads, scores, q, raw_kv, comp, topk, sinks, n_raw, raw_cap,
+                        raw_start, n_comp, top_k, pos, ratio, n_head, head_dim,
+                    ),
+                )
+            })
         };
         if self.batch_mode() == BatchMode::Verifier && n_tokens > 1 && n_tokens <= 6 {
             let first_raw_pos = pos0.wrapping_add(n_tokens).wrapping_sub(n_raw);
@@ -574,16 +613,13 @@ impl Backend {
                         && (t_ + 1) * row <= q.len()
                         && (t_ + 1) * k <= topk.len(),
                 )?;
-                launched(
-                    OP,
-                    one(
-                        heads.reborrow().range(t_ * row..(t_ + 1) * row),
-                        q.range(t_ * row..(t_ + 1) * row),
-                        topk.range(t_ * k..(t_ + 1) * k),
-                        row_raw,
-                        row_start,
-                        pos0.wrapping_add(t),
-                    ),
+                one(
+                    heads.reborrow().range(t_ * row..(t_ + 1) * row),
+                    q.range(t_ * row..(t_ + 1) * row),
+                    topk.range(t_ * k..(t_ + 1) * k),
+                    row_raw,
+                    row_start,
+                    pos0.wrapping_add(t),
                 )?;
             }
             return Ok(());
@@ -594,16 +630,13 @@ impl Backend {
                 OP,
                 row <= heads.len() && row <= q.len() && top_k as usize <= topk.len(),
             )?;
-            return launched(
-                OP,
-                one(
-                    heads.range(0..row),
-                    q.range(0..row),
-                    topk.range(0..top_k as usize),
-                    n_raw,
-                    raw_start,
-                    pos0,
-                ),
+            return one(
+                heads.range(0..row),
+                q.range(0..row),
+                topk.range(0..top_k as usize),
+                n_raw,
+                raw_start,
+                pos0,
             );
         }
         // The kernels visit the selected rows in ascending order.
@@ -1018,6 +1051,8 @@ impl Backend {
         rank: u64,
         n_groups: u32,
         heads: &impl Input,
+        heads_q8: Option<&dyn Input>,
+        low_q8: Option<&mut dyn Output>,
     ) -> Result<()> {
         const OP: &str = "attention output low q8";
         let (group_dim, rank) = (dim(OP, group_dim)?, dim(OP, rank)?);
@@ -1025,6 +1060,49 @@ impl Backend {
         let blocks = u64::from(group_dim.div_ceil(32));
         let a_bytes = product(OP, &[u64::from(n_groups), u64::from(rank), blocks, 34])?;
         let out_a = self.weight_bytes(w_a, a_bytes)?;
+        let launch = |xq: DeviceSlice<'_, u8>, xscale: DeviceSlice<'_, f32>| match low_q8 {
+            Some(low_q8) => {
+                let low_dim = u64::from(n_groups) * u64::from(rank);
+                let (lq, ls) = q8_act_mut(OP, low_q8.output(), low_dim / 32)?;
+                launched(
+                    OP,
+                    generated::attn_out_a_preq_low_q8(
+                        self.stream(),
+                        typed_mut(OP, low.output())?,
+                        lq,
+                        ls,
+                        out_a,
+                        xq,
+                        xscale,
+                        group_dim,
+                        rank,
+                        n_groups,
+                    ),
+                )
+            }
+            None => launched(
+                OP,
+                generated::attn_out_a_preq_warp8(
+                    self.stream(),
+                    typed_mut(OP, low.output())?,
+                    out_a,
+                    xq,
+                    xscale,
+                    group_dim,
+                    rank,
+                    n_groups,
+                    1,
+                    32,
+                ),
+            ),
+        };
+        // The heads' Q8_0 form from their producer
+        // ([`Self::rope_tail_quantize_q8_0`]) replaces the quantize pass.
+        if let Some(heads_q8) = heads_q8 {
+            ensure(OP, group_dim.is_multiple_of(32))?;
+            let (xq, xscale) = q8_act(OP, heads_q8.input(), u64::from(n_groups) * blocks)?;
+            return launch(xq, xscale);
+        }
         // The split-K16x8 shape of the old-HIP decode path: the full-row
         // reduction is close but crosses FP8 KV midpoints downstream.
         let Some(mut scratch) = self.scratch(
@@ -1040,21 +1118,7 @@ impl Backend {
             group_dim,
             n_groups,
         )?;
-        launched(
-            OP,
-            generated::attn_out_a_preq_warp8(
-                self.stream(),
-                typed_mut(OP, low.output())?,
-                out_a,
-                q.xq.as_const(),
-                q.xscale.as_const(),
-                group_dim,
-                rank,
-                n_groups,
-                1,
-                32,
-            ),
-        )
+        launch(q.xq.as_const(), q.xscale.as_const())
     }
 
     /// The attention output projection of `n_tokens` rows: A to the low
@@ -1221,27 +1285,21 @@ impl Backend {
                 out_dim,
                 typed(op, low.input())?,
                 n_tokens,
-                Cached::AttentionOutput,
             )?;
             return Ok(true);
         }
 
-        let mut a_f16 = if n_tokens >= 2 {
-            self.f16_weight(w_a, group_dim, low_dim, Cached::AttentionOutput, false)?
+        let a_f16 = if n_tokens >= 2 {
+            self.f16_weight(w_a, group_dim, low_dim, false)?
         } else {
             None
         };
-        if let Some(a_index) = a_f16 {
-            if let Some(done) = self.attention_output_f16(
+        if let Some(a_index) = a_f16
+            && let Some(done) = self.attention_output_f16(
                 op, out, a_index, w_b, group_dim, rank, n_groups, out_dim, heads, n_tokens, rope,
-            )? {
-                return Ok(done);
-            }
-            // Building the output-B cache may fail and release every cached
-            // weight, A's included; the cache is then disabled.
-            if self.projections.f16_weights.borrow().is_disabled() {
-                a_f16 = None;
-            }
+            )?
+        {
+            return Ok(done);
         }
         if rope.is_some() {
             return Ok(false);
@@ -1338,28 +1396,14 @@ impl Backend {
                 ),
             )?;
         }
-        let low_rows = typed(op, low.input())?;
-        if self.q8_f16_gemm(
-            op,
-            typed_mut(op, out.output())?,
-            w_b,
-            low_dim,
-            out_dim,
-            low_rows,
-            n_tokens,
-            Cached::AttentionOutput,
-        )? {
-            return Ok(true);
-        }
         self.q8_projection(
             op,
             typed_mut(op, out.output())?,
             w_b,
             low_dim,
             out_dim,
-            low_rows,
+            typed(op, low.input())?,
             n_tokens,
-            Cached::AttentionOutput,
         )?;
         Ok(true)
     }
@@ -1367,8 +1411,8 @@ impl Backend {
     /// The packed F16 route: A batched over the groups into the interleaved
     /// low rows (each group's rank block at `g * rank` of a low row), B
     /// through the transposed weight's rocWMMA tile or hipBLAS. `None` when
-    /// it declines (no B expansion, or BLAS failed and the caller falls
-    /// back).
+    /// it declines (no transposed B copy, or BLAS failed and the caller
+    /// falls back).
     fn attention_output_f16(
         &self,
         op: &'static str,
@@ -1385,14 +1429,9 @@ impl Backend {
     ) -> Result<Option<bool>> {
         let stream = self.stream();
         let low_dim = rank * n_groups;
-        let b_t = self.f16_weight(w_b, low_dim, out_dim, Cached::AttentionOutput, true)?;
-        let b = match b_t {
-            Some(_) => None,
-            None => self.f16_weight(w_b, low_dim, out_dim, Cached::AttentionOutput, false)?,
-        };
-        if b_t.is_none() && b.is_none() {
+        let Some(b_index) = self.f16_weight(w_b, low_dim, out_dim, true)? else {
             return Ok(None);
-        }
+        };
         let gfx1151 = self.projections.gfx1151.get();
         let padded_eligible = |m: u32, n_pad: u32, k: u32| {
             gfx1151 && n_pad.is_multiple_of(128) && k.is_multiple_of(32) && m.is_multiple_of(128)
@@ -1402,8 +1441,7 @@ impl Backend {
         // width rounded up to one (zero padding, never read back), at
         // prompt-chunk width only.
         let mut pad_n = n_tokens.div_ceil(128) * 128;
-        if b_t.is_none()
-            || n_tokens < ATTENTION_WIDE_ROWS
+        if n_tokens < ATTENTION_WIDE_ROWS
             || !padded_eligible(out_dim, pad_n, low_dim)
             || (out.len() as u64) < u64::from(pad_n) * u64::from(out_dim)
         {
@@ -1524,17 +1562,10 @@ impl Backend {
             return Ok(None);
         }
         // B: the rocWMMA tile moves 3.22 GB against Tensile's 5.7 GB here
-        // and needs the transposed cache (op N); hipBLASLt stays off for this
+        // and needs the transposed copy (op N); hipBLASLt stays off for this
         // route, whose faster algorithm fails the retained trajectory.
-        let (b_values, b_op, b_lda) = match b_t {
-            Some(index) => (cache.values(index).ok_or(Error { op })?, Op::N, out_dim),
-            None => (
-                cache.values(b.ok_or(Error { op })?).ok_or(Error { op })?,
-                Op::T,
-                low_dim,
-            ),
-        };
-        if b_t.is_some() && padded_eligible(out_dim, pad_n, low_dim) {
+        let b_values = cache.values(b_index).ok_or(Error { op })?;
+        if padded_eligible(out_dim, pad_n, low_dim) {
             launched(
                 op,
                 generated::gemm_f16_wmma_padded(
@@ -1553,13 +1584,13 @@ impl Backend {
         let low_rows = low_h.as_const().range(0..n * k);
         match self.blas.gemm(
             stream,
-            b_op,
+            Op::N,
             Op::N,
             m,
             n,
             k,
             b_values,
-            b_lda as usize,
+            m,
             low_rows,
             k,
             out,

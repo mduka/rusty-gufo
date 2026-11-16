@@ -392,6 +392,51 @@ probes = [
 ]
 
 [[launcher]]
+name = "hc_mix_q8_fused"
+cpp = "HcMixQ8FusedRows"
+returns = "supported"
+doc = "A decode batch's (1..8 rows) hc_combine_q8_1, Q8_0 down projection, silu_scale_q8_1, Q8_0 up projection and mixer epilogue (with `inject_w`, writing the mixer's inject partials over the combine's in `inject`) in one launch, byte for byte their outputs; the up projection's gate rows are not stored. Only 4 x 2560 streams and rank 320. `state` holds the counters and intermediates: zeroed once, every completed launch leaves its counters zero again, so graphs replay it; launches sharing it are stream-ordered."
+params = [
+  { name = "down", kind = "quant", rows = "rank", cols = "streams * hidden", formats = ["Q8_0"] },
+  { name = "up", kind = "quant", rows = "streams * hidden", cols = "rank", formats = ["Q8_0"] },
+  { name = "res", kind = "inout", elem = "f32", len = "n_tokens * streams * hidden" },
+  { name = "block_out", kind = "in", elem = "f32", len = "n_tokens * hidden" },
+  { name = "inject", kind = "inout", elem = "f32", len = "inject_len" },
+  { name = "inject_parts", kind = "scalar", type = "u32" },
+  { name = "gamma", kind = "in", elem = "f32", len = "streams * hidden" },
+  { name = "xn", kind = "out", elem = "f32", len = "n_tokens * streams * hidden" },
+  { name = "xn_q8", kind = "out", elem = "bytes", len = "n_tokens * ((streams * hidden + 511) / 512 * 512) / 32 * 36" },
+  { name = "lo", kind = "out", elem = "f32", len = "n_tokens * rank" },
+  { name = "lo_q8", kind = "out", elem = "bytes", len = "n_tokens * lo_q8_cols / 32 * 36" },
+  { name = "lo_q8_cols", kind = "scalar", type = "u32" },
+  { name = "inject_w", kind = "in", elem = "f32", len = "streams * streams * hidden", optional = true },
+  { name = "mixed", kind = "out", elem = "f32", len = "n_tokens * hidden" },
+  { name = "mixed_q8", kind = "out", elem = "bytes", len = "n_tokens * ((hidden + 511) / 512 * 512) / 32 * 36", optional = true },
+  { name = "hidden", kind = "scalar", type = "u32" },
+  { name = "streams", kind = "scalar", type = "u32" },
+  { name = "rank", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "state", kind = "inout", elem = "u32", len = "state_words" },
+  { name = "state_words", kind = "scalar", type = "usize" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "inject_len", kind = "scalar", type = "usize", contract_only = true },
+]
+# The combine reads n_tokens * streams * inject_parts partials; with
+# inject_w the epilogue writes (hidden + 255) / 256 per logit after every
+# combine row has finished reading. The adapter refuses a state smaller than
+# HcMixQ8FusedStateBytes(). That the counters are zero when a launch starts
+# is not part of the contract: the executor zeroes the buffer once and only
+# this launcher writes it (a nonzero counter skips work or spins, it does
+# not reach outside the declared buffers).
+requires = ["n_tokens >= 1", "n_tokens <= 8", "lo_q8_cols >= rank", "lo_q8_cols % 32 == 0", "inject_len >= n_tokens * streams * inject_parts", "inject_len >= n_tokens * streams * ((hidden + 255) / 256)"]
+probes = [
+  { down = "Q8_0", up = "Q8_0", n_tokens = 1, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 40, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5136, state = 0 },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2560, streams = 4, rank = 320, inject_parts = 3, inject_len = 320, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5136, state = 0, with = ["inject_w", "mixed_q8"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 5, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 200, lo_q8_cols = 320, eps = 1e-6, scale = 0.25, state_words = 5136, state = 0, with = ["inject_w"] },
+]
+
+[[launcher]]
 name = "hc_combine_moe_f16"
 cpp = "HcCombineMoeF16Plain"
 returns = "supported"
@@ -839,9 +884,9 @@ probes = [
 
 [[launcher]]
 name = "dense_f16_ssm_gemm"
-cpp = "DenseF16SsmGemm"
+cpp = "DenseF16SsmGemmRows"
 returns = "supported"
-doc = "The Q8_0 SSM projection [16384 x 2560] fused with the four-tap convolution of its first `channels` rows (at least 1024 tokens); qkvz keeps every Z row and the QKV rows at tile boundaries and, for a nonzero checkpoint_tokens, the three before that token. With `z_stream`, the launcher records `z_start` after the QKV tiles and queues the Z tiles on `z_stream`: the Z rows of qkvz are complete only after an event the caller records there, which their reader waits for (`z_ready` of the gated DeltaNet)."
+doc = "The Q8_0 SSM projection [16384 x 2560] fused with the four-tap convolution of its first `channels` rows (at least 1024 tokens); qkvz keeps every Z row and the QKV rows at tile boundaries and, for each of the first `checkpoints` in-pass checkpoints (ascending prefixes checkpoint_tokens_i, 1 to n_tokens), the three before its token. With `z_stream`, the launcher records `z_start` after the QKV tiles and queues the Z tiles on `z_stream`: the Z rows of qkvz are complete only after an event the caller records there, which their reader waits for (`z_ready` of the gated DeltaNet)."
 params = [
   { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["Q8_0"] },
   { name = "x", kind = "in", elem = "f16", len = "n_tokens * k" },
@@ -854,15 +899,19 @@ params = [
   { name = "k", kind = "scalar", type = "u32" },
   { name = "channels", kind = "scalar", type = "u32" },
   { name = "kernel", kind = "scalar", type = "u32" },
-  { name = "stream", kind = "stream" },
-  { name = "checkpoint_tokens", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_0", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_1", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_2", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_3", kind = "scalar", type = "u32" },
+  { name = "checkpoints", kind = "scalar", type = "u32" },
   { name = "z_stream", kind = "side_stream" },
   { name = "z_start", kind = "event" },
 ]
-requires = ["kernel >= 1", "checkpoint_tokens <= n_tokens"]
+requires = ["kernel >= 1", "checkpoints <= 4", "checkpoint_tokens_0 <= n_tokens", "checkpoint_tokens_1 <= n_tokens", "checkpoint_tokens_2 <= n_tokens", "checkpoint_tokens_3 <= n_tokens"]
 probes = [
-  { w = "Q8_0", n_tokens = 1030, m = 16384, k = 2560, channels = 10240, kernel = 4, checkpoint_tokens = 0 },
-  { w = "Q8_0", n_tokens = 1030, m = 16384, k = 2560, channels = 10240, kernel = 4, checkpoint_tokens = 1023 },
+  { w = "Q8_0", n_tokens = 1030, m = 16384, k = 2560, channels = 10240, kernel = 4, checkpoint_tokens_0 = 0, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 0 },
+  { w = "Q8_0", n_tokens = 1030, m = 16384, k = 2560, channels = 10240, kernel = 4, checkpoint_tokens_0 = 1023, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 1 },
+  { w = "Q8_0", n_tokens = 1030, m = 16384, k = 2560, channels = 10240, kernel = 4, checkpoint_tokens_0 = 2, checkpoint_tokens_1 = 130, checkpoint_tokens_2 = 512, checkpoint_tokens_3 = 1030, checkpoints = 4 },
 ]
 
 [[launcher]]
@@ -951,7 +1000,7 @@ probes = [{ n_tokens = 130, k = 10, n_experts = 512, slot_bound = 2000, counts =
 name = "routed_f16_gemm"
 cpp = "RoutedF16Gemm"
 returns = "supported"
-doc = "Routed expert GEMM on the F16 WMMA cores: tile y computes expert tiles[y] & 0xFFFF against its compact rows [pad_bounds[e] + (tiles[y] >> 16) * tile_rows, +tile_rows) and writes out[rows_out[c]] (F32)."
+doc = "Routed expert GEMM on the F16 WMMA cores: tile y computes expert tiles[y] & 0xFFFF against its compact rows [pad_bounds[e] + (tiles[y] >> 16) * tile_rows, +tile_rows) and writes out[rows_out[c]] (F32); tile_rows 16 or 48."
 params = [
   { name = "w", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q5_1", "Q8_0"] },
   { name = "weight_type", kind = "format", of = "w" },
@@ -975,14 +1024,14 @@ params = [
 probes = [
   { w = "Q4_K", n_experts = 4, m = 200, k = 512, n_tiles = 3, tile_rows = 16, rows = 100, src_rows = 20, out_rows = 60 },
   { w = "Q5_K", n_experts = 4, m = 128, k = 256, n_tiles = 2, tile_rows = 48, rows = 100, src_rows = 20, out_rows = 60 },
-  { w = "Q8_0", n_experts = 3, m = 256, k = 640, n_tiles = 2, tile_rows = 64, rows = 90, src_rows = 60, out_rows = 60 },
+  { w = "Q8_0", n_experts = 3, m = 256, k = 640, n_tiles = 2, tile_rows = 48, rows = 90, src_rows = 60, out_rows = 60 },
 ]
 
 [[launcher]]
 name = "routed_f16_gemm_half"
 cpp = "RoutedF16Gemm"
 returns = "supported"
-doc = "routed_f16_gemm writing F16 rows; with `swiglu_gate` (the gate projection over the same rows) silu(gate) * result."
+doc = "routed_f16_gemm writing F16 rows; with `swiglu_gate` (the gate projection over the same rows) silu(gate) * result. tile_rows 16 or 48, or 128 for Q5_1/Q8_0 rows without `swiglu_gate` (the prefill down projection)."
 params = [
   { name = "w", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q5_1", "Q8_0"] },
   { name = "weight_type", kind = "format", of = "w" },
@@ -1005,7 +1054,8 @@ params = [
 ]
 probes = [
   { w = "Q4_K", n_experts = 4, m = 200, k = 512, n_tiles = 3, tile_rows = 48, rows = 100, src_rows = 20, out_rows = 60, with = ["swiglu_gate"] },
-  { w = "Q5_1", n_experts = 3, m = 256, k = 640, n_tiles = 2, tile_rows = 64, rows = 90, src_rows = 60, out_rows = 60 },
+  { w = "Q5_1", n_experts = 3, m = 256, k = 640, n_tiles = 2, tile_rows = 128, rows = 90, src_rows = 60, out_rows = 60 },
+  { w = "Q8_0", n_experts = 3, m = 200, k = 640, n_tiles = 2, tile_rows = 128, rows = 290, src_rows = 60, out_rows = 60 },
 ]
 
 [[launcher]]
@@ -1214,20 +1264,33 @@ params = [
   { name = "convolved", kind = "scalar", type = "bool" },
   { name = "eps", kind = "scalar", type = "f32" },
   { name = "out_half_stride", kind = "const", cpp_type = "std::uint32_t", value = "0" },
-  { name = "checkpoint_state", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
-  { name = "checkpoint_history", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
-  { name = "checkpoint_tokens", kind = "scalar", type = "u32" },
+  { name = "checkpoint_state_0", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_1", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_2", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_3", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_history_0", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_1", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_2", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_3", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_tokens_0", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_1", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_2", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_3", kind = "scalar", type = "u32" },
+  { name = "checkpoints", kind = "scalar", type = "u32" },
   { name = "z_ready", kind = "event" },
 ]
-# The row-split recurrence keeps its scales in qn and its decays in kn.
-requires = ["n_tokens >= 1", "checkpoint_tokens <= n_tokens", "kernel >= 1", "k_heads >= 1", "2 * v_heads <= k_heads * 128"]
+# The fused prefill route (row_split over 128-wide heads without rollback
+# rows) leaves the qn, kn and raw scratch untouched.
+requires = ["n_tokens >= 1", "checkpoints <= 4", "checkpoint_tokens_0 <= n_tokens", "checkpoint_tokens_1 <= n_tokens", "checkpoint_tokens_2 <= n_tokens", "checkpoint_tokens_3 <= n_tokens", "kernel >= 1", "k_heads >= 1", "2 * v_heads <= k_heads * 128"]
 probes = [
-  { checkpoint_tokens = 0, rest = 0, n_tokens = 3, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6 },
-  { checkpoint_tokens = 0, rest = 0, n_tokens = 11, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, kernel = 4, row_split = false, convolved = false, eps = 1e-6 },
-  { checkpoint_tokens = 0, rest = 2, n_tokens = 4, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = false, convolved = false, eps = 1e-6, with = ["state_first", "conv_first"] },
-  { checkpoint_tokens = 0, rest = 0, n_tokens = 2, qkv_stride = 1024, z_stride = 256, k_heads = 2, v_heads = 2, kernel = 3, row_split = false, convolved = false, eps = 1e-6 },
-  { checkpoint_tokens = 5, rest = 0, n_tokens = 11, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, kernel = 4, row_split = false, convolved = false, eps = 1e-6, with = ["checkpoint_state", "checkpoint_history"] },
-  { checkpoint_tokens = 2, rest = 0, n_tokens = 3, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, with = ["checkpoint_state", "checkpoint_history"] },
+  { checkpoint_tokens_0 = 0, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 0, rest = 0, n_tokens = 3, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6 },
+  { checkpoint_tokens_0 = 0, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 0, rest = 0, n_tokens = 11, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, kernel = 4, row_split = false, convolved = false, eps = 1e-6 },
+  { checkpoint_tokens_0 = 0, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 0, rest = 2, n_tokens = 4, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = false, convolved = false, eps = 1e-6, with = ["state_first", "conv_first"] },
+  { checkpoint_tokens_0 = 0, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 0, rest = 0, n_tokens = 2, qkv_stride = 1024, z_stride = 256, k_heads = 2, v_heads = 2, kernel = 3, row_split = false, convolved = false, eps = 1e-6 },
+  { checkpoint_tokens_0 = 5, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 1, rest = 0, n_tokens = 11, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, kernel = 4, row_split = false, convolved = false, eps = 1e-6, with = ["checkpoint_state_0", "checkpoint_history_0"] },
+  { checkpoint_tokens_0 = 2, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 1, rest = 0, n_tokens = 3, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, with = ["checkpoint_state_0", "checkpoint_history_0"] },
+  { checkpoint_tokens_0 = 1, checkpoint_tokens_1 = 4, checkpoint_tokens_2 = 9, checkpoint_tokens_3 = 11, checkpoints = 4, rest = 0, n_tokens = 11, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, kernel = 4, row_split = false, convolved = false, eps = 1e-6, with = ["checkpoint_state_0", "checkpoint_history_0", "checkpoint_state_1", "checkpoint_history_1", "checkpoint_state_2", "checkpoint_history_2", "checkpoint_state_3", "checkpoint_history_3"] },
+  { checkpoint_tokens_0 = 1, checkpoint_tokens_1 = 3, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 2, rest = 0, n_tokens = 3, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, with = ["checkpoint_state_0", "checkpoint_history_0", "checkpoint_state_1", "checkpoint_history_1"] },
 ]
 
 [[launcher]]
@@ -1268,18 +1331,30 @@ params = [
   { name = "convolved", kind = "scalar", type = "bool" },
   { name = "eps", kind = "scalar", type = "f32" },
   { name = "out_half_stride", kind = "const", cpp_type = "std::uint32_t", value = "0" },
-  { name = "checkpoint_state", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
-  { name = "checkpoint_history", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
-  { name = "checkpoint_tokens", kind = "scalar", type = "u32" },
+  { name = "checkpoint_state_0", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_1", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_2", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_3", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_history_0", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_1", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_2", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_3", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_tokens_0", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_1", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_2", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_3", kind = "scalar", type = "u32" },
+  { name = "checkpoints", kind = "scalar", type = "u32" },
   { name = "z_ready", kind = "event" },
 ]
-# The row-split recurrence keeps its scales in qn and its decays in kn.
-requires = ["n_tokens >= 1", "checkpoint_tokens <= n_tokens", "kernel >= 1", "k_heads >= 1", "2 * v_heads <= k_heads * 128"]
+# The fused prefill route (row_split over 128-wide heads without rollback
+# rows) leaves the qn, kn and raw scratch untouched.
+requires = ["n_tokens >= 1", "checkpoints <= 4", "checkpoint_tokens_0 <= n_tokens", "checkpoint_tokens_1 <= n_tokens", "checkpoint_tokens_2 <= n_tokens", "checkpoint_tokens_3 <= n_tokens", "kernel >= 1", "k_heads >= 1", "2 * v_heads <= k_heads * 128"]
 probes = [
-  { checkpoint_tokens = 0, rest = 0, n_tokens = 3, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6 },
-  { checkpoint_tokens = 0, rest = 0, n_tokens = 11, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, kernel = 4, row_split = false, convolved = false, eps = 1e-6 },
-  { checkpoint_tokens = 0, rest = 2, n_tokens = 4, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = false, convolved = false, eps = 1e-6, with = ["state_first", "conv_first"] },
-  { checkpoint_tokens = 2, rest = 0, n_tokens = 3, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, with = ["checkpoint_state", "checkpoint_history"] },
+  { checkpoint_tokens_0 = 0, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 0, rest = 0, n_tokens = 3, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6 },
+  { checkpoint_tokens_0 = 0, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 0, rest = 0, n_tokens = 11, qkv_stride = 10240, z_stride = 6144, k_heads = 16, v_heads = 48, kernel = 4, row_split = false, convolved = false, eps = 1e-6 },
+  { checkpoint_tokens_0 = 0, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 0, rest = 2, n_tokens = 4, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = false, convolved = false, eps = 1e-6, with = ["state_first", "conv_first"] },
+  { checkpoint_tokens_0 = 2, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 1, rest = 0, n_tokens = 3, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, with = ["checkpoint_state_0", "checkpoint_history_0"] },
+  { checkpoint_tokens_0 = 1, checkpoint_tokens_1 = 2, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 2, rest = 0, n_tokens = 3, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, with = ["checkpoint_state_0", "checkpoint_history_0", "checkpoint_state_1", "checkpoint_history_1"] },
 ]
 
 [[launcher]]
@@ -1320,16 +1395,27 @@ params = [
   { name = "convolved", kind = "scalar", type = "bool" },
   { name = "eps", kind = "scalar", type = "f32" },
   { name = "out_half_stride", kind = "const", cpp_type = "std::uint32_t", value = "0" },
-  { name = "checkpoint_state", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
-  { name = "checkpoint_history", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
-  { name = "checkpoint_tokens", kind = "scalar", type = "u32" },
+  { name = "checkpoint_state_0", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_1", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_2", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_3", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_history_0", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_1", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_2", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_3", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_tokens_0", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_1", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_2", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_3", kind = "scalar", type = "u32" },
+  { name = "checkpoints", kind = "scalar", type = "u32" },
   { name = "z_ready", kind = "event" },
 ]
-requires = ["n_tokens >= 1", "checkpoint_tokens <= n_tokens", "kernel >= 1", "k_heads >= 1", "2 * v_heads <= k_heads * 128"]
+requires = ["n_tokens >= 1", "checkpoints <= 4", "checkpoint_tokens_0 <= n_tokens", "checkpoint_tokens_1 <= n_tokens", "checkpoint_tokens_2 <= n_tokens", "checkpoint_tokens_3 <= n_tokens", "kernel >= 1", "k_heads >= 1", "2 * v_heads <= k_heads * 128"]
 probes = [
-  { checkpoint_tokens = 0, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6 },
-  { checkpoint_tokens = 0, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = true, eps = 1e-6 },
-  { checkpoint_tokens = 129, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, with = ["checkpoint_state", "checkpoint_history"] },
+  { checkpoint_tokens_0 = 0, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 0, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6 },
+  { checkpoint_tokens_0 = 0, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 0, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = true, eps = 1e-6 },
+  { checkpoint_tokens_0 = 129, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 1, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, with = ["checkpoint_state_0", "checkpoint_history_0"] },
+  { checkpoint_tokens_0 = 4, checkpoint_tokens_1 = 64, checkpoint_tokens_2 = 130, checkpoint_tokens_3 = 0, checkpoints = 3, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = true, eps = 1e-6, with = ["checkpoint_state_0", "checkpoint_history_0", "checkpoint_state_1", "checkpoint_history_1", "checkpoint_state_2", "checkpoint_history_2"] },
 ]
 
 [[launcher]]
@@ -1370,15 +1456,26 @@ params = [
   { name = "convolved", kind = "scalar", type = "bool" },
   { name = "eps", kind = "scalar", type = "f32" },
   { name = "out_half_stride", kind = "const", cpp_type = "std::uint32_t", value = "0" },
-  { name = "checkpoint_state", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
-  { name = "checkpoint_history", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
-  { name = "checkpoint_tokens", kind = "scalar", type = "u32" },
+  { name = "checkpoint_state_0", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_1", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_2", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_3", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_history_0", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_1", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_2", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_3", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_tokens_0", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_1", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_2", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_3", kind = "scalar", type = "u32" },
+  { name = "checkpoints", kind = "scalar", type = "u32" },
   { name = "z_ready", kind = "event" },
 ]
-requires = ["n_tokens >= 1", "checkpoint_tokens <= n_tokens", "kernel >= 1", "k_heads >= 1", "2 * v_heads <= k_heads * 128"]
+requires = ["n_tokens >= 1", "checkpoints <= 4", "checkpoint_tokens_0 <= n_tokens", "checkpoint_tokens_1 <= n_tokens", "checkpoint_tokens_2 <= n_tokens", "checkpoint_tokens_3 <= n_tokens", "kernel >= 1", "k_heads >= 1", "2 * v_heads <= k_heads * 128"]
 probes = [
-  { checkpoint_tokens = 0, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6 },
-  { checkpoint_tokens = 129, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, with = ["checkpoint_state", "checkpoint_history"] },
+  { checkpoint_tokens_0 = 0, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 0, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6 },
+  { checkpoint_tokens_0 = 129, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 1, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, with = ["checkpoint_state_0", "checkpoint_history_0"] },
+  { checkpoint_tokens_0 = 1, checkpoint_tokens_1 = 2, checkpoint_tokens_2 = 3, checkpoint_tokens_3 = 129, checkpoints = 4, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, with = ["checkpoint_state_0", "checkpoint_history_0", "checkpoint_state_1", "checkpoint_history_1", "checkpoint_state_2", "checkpoint_history_2", "checkpoint_state_3", "checkpoint_history_3"] },
 ]
 
 [[launcher]]
@@ -1419,15 +1516,26 @@ params = [
   { name = "convolved", kind = "scalar", type = "bool" },
   { name = "eps", kind = "scalar", type = "f32" },
   { name = "out_half_stride", kind = "scalar", type = "u32" },
-  { name = "checkpoint_state", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
-  { name = "checkpoint_history", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
-  { name = "checkpoint_tokens", kind = "scalar", type = "u32" },
+  { name = "checkpoint_state_0", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_1", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_2", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_state_3", kind = "out", elem = "f32", len = "v_heads * 128 * 128", optional = true },
+  { name = "checkpoint_history_0", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_1", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_2", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_history_3", kind = "out", elem = "f32", len = "(kernel - 1) * (2 * k_heads * 128 + v_heads * 128)", optional = true },
+  { name = "checkpoint_tokens_0", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_1", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_2", kind = "scalar", type = "u32" },
+  { name = "checkpoint_tokens_3", kind = "scalar", type = "u32" },
+  { name = "checkpoints", kind = "scalar", type = "u32" },
   { name = "z_ready", kind = "event" },
 ]
-requires = ["n_tokens >= 1", "checkpoint_tokens <= n_tokens", "kernel >= 1", "k_heads >= 1", "2 * v_heads <= k_heads * 128", "out_half_stride >= v_heads * 128"]
+requires = ["n_tokens >= 1", "checkpoints <= 4", "checkpoint_tokens_0 <= n_tokens", "checkpoint_tokens_1 <= n_tokens", "checkpoint_tokens_2 <= n_tokens", "checkpoint_tokens_3 <= n_tokens", "kernel >= 1", "k_heads >= 1", "2 * v_heads <= k_heads * 128", "out_half_stride >= v_heads * 128"]
 probes = [
-  { checkpoint_tokens = 0, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, out_half_stride = 6176 },
-  { checkpoint_tokens = 129, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, out_half_stride = 6176, with = ["checkpoint_state", "checkpoint_history"] },
+  { checkpoint_tokens_0 = 0, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 0, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, out_half_stride = 6176 },
+  { checkpoint_tokens_0 = 129, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 1, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, out_half_stride = 6176, with = ["checkpoint_state_0", "checkpoint_history_0"] },
+  { checkpoint_tokens_0 = 64, checkpoint_tokens_1 = 128, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 2, rest = 0, n_tokens = 130, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6, out_half_stride = 6176, with = ["checkpoint_state_0", "checkpoint_history_0", "checkpoint_state_1", "checkpoint_history_1"] },
 ]
 
 [[launcher]]
@@ -1672,6 +1780,74 @@ requires = ["ratio >= 1", "dim <= 256", "rotary_dim <= dim", "capacity >= 1", "n
 probes = [{ n_tokens = 3, grid_blocks = 4, ratio = 4, dim = 128, rotary_dim = 64, theta = 1e7, eps = 1e-6, capacity = 16, max_context = 16, yarn_enabled = 0, yarn_low = 0.0, yarn_high = 0.0, yarn_inv_factor = 1.0, yarn_mscale = 1.0 }]
 
 [[launcher]]
+name = "rerotate_keys_in_place"
+cpp = "RerotateKeysYarn"
+returns = "void"
+doc = "Dynamic YaRN: re-rotates `n_rows` cached post-RoPE key rows of `heads` heads (`head_dim` apart, the first `rotary` dimensions rotated split-half) in place from the scaling `from` to `to` (`YarnRope` fields; disabled: native). Row r is at rope position (first_row + r) * pos_stride."
+params = [
+  { name = "source", kind = "alias", of = "keys", elem = "f16", read_only = true },
+  { name = "keys", kind = "inout", elem = "f16", len = "n_rows * heads * head_dim" },
+  { name = "first_row", kind = "scalar", type = "u32" },
+  { name = "n_rows", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "head_dim", kind = "scalar", type = "u32" },
+  { name = "rotary", kind = "scalar", type = "u32" },
+  { name = "pos_stride", kind = "scalar", type = "u32" },
+  { name = "theta", kind = "scalar", type = "f32" },
+  { name = "rope", kind = "table", elem = "i32", width = 3, cpp_type = "const gufo::models::qwen::vision::DeviceRope*", optional = true },
+  { name = "from_enabled", kind = "scalar", type = "u32" },
+  { name = "from_low", kind = "scalar", type = "f32" },
+  { name = "from_high", kind = "scalar", type = "f32" },
+  { name = "from_inv_factor", kind = "scalar", type = "f32" },
+  { name = "from_mscale", kind = "scalar", type = "f32" },
+  { name = "to_enabled", kind = "scalar", type = "u32" },
+  { name = "to_low", kind = "scalar", type = "f32" },
+  { name = "to_high", kind = "scalar", type = "f32" },
+  { name = "to_inv_factor", kind = "scalar", type = "f32" },
+  { name = "to_mscale", kind = "scalar", type = "f32" },
+]
+requires = ["heads >= 1", "rotary >= 2", "rotary % 2 == 0", "rotary <= head_dim"]
+probes = [
+  { first_row = 0, n_rows = 5, heads = 2, head_dim = 256, rotary = 64, pos_stride = 1, theta = 1e7, from_enabled = 0, from_low = 0.0, from_high = 0.0, from_inv_factor = 1.0, from_mscale = 1.0, to_enabled = 1, to_low = 9.0, to_high = 15.0, to_inv_factor = 0.5, to_mscale = 1.0693147 },
+  { first_row = 300, n_rows = 3, heads = 1, head_dim = 128, rotary = 64, pos_stride = 4, theta = 1e7, from_enabled = 1, from_low = 9.0, from_high = 15.0, from_inv_factor = 0.25, from_mscale = 1.0693147, to_enabled = 0, to_low = 0.0, to_high = 0.0, to_inv_factor = 1.0, to_mscale = 1.0 },
+  { first_row = 7, n_rows = 1, heads = 2, head_dim = 256, rotary = 64, pos_stride = 1, theta = 1e7, from_enabled = 1, from_low = 9.0, from_high = 15.0, from_inv_factor = 0.5, from_mscale = 1.0693147, to_enabled = 1, to_low = 9.0, to_high = 15.0, to_inv_factor = 0.25, to_mscale = 1.0693147 },
+]
+
+[[launcher]]
+name = "rerotate_keys"
+cpp = "RerotateKeysYarn"
+returns = "void"
+doc = "rerotate_keys_in_place from `source` into `destination`, which holds only the requested rows (`CopyNativeKeys`)."
+params = [
+  { name = "source", kind = "in", elem = "f16", len = "n_rows * heads * head_dim" },
+  { name = "destination", kind = "out", elem = "f16", len = "n_rows * heads * head_dim" },
+  { name = "first_row", kind = "scalar", type = "u32" },
+  { name = "n_rows", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "head_dim", kind = "scalar", type = "u32" },
+  { name = "rotary", kind = "scalar", type = "u32" },
+  { name = "pos_stride", kind = "scalar", type = "u32" },
+  { name = "theta", kind = "scalar", type = "f32" },
+  { name = "rope", kind = "table", elem = "i32", width = 3, cpp_type = "const gufo::models::qwen::vision::DeviceRope*", optional = true },
+  { name = "from_enabled", kind = "scalar", type = "u32" },
+  { name = "from_low", kind = "scalar", type = "f32" },
+  { name = "from_high", kind = "scalar", type = "f32" },
+  { name = "from_inv_factor", kind = "scalar", type = "f32" },
+  { name = "from_mscale", kind = "scalar", type = "f32" },
+  { name = "to_enabled", kind = "scalar", type = "u32" },
+  { name = "to_low", kind = "scalar", type = "f32" },
+  { name = "to_high", kind = "scalar", type = "f32" },
+  { name = "to_inv_factor", kind = "scalar", type = "f32" },
+  { name = "to_mscale", kind = "scalar", type = "f32" },
+]
+requires = ["heads >= 1", "rotary >= 2", "rotary % 2 == 0", "rotary <= head_dim"]
+probes = [
+  { first_row = 0, n_rows = 5, heads = 2, head_dim = 256, rotary = 64, pos_stride = 1, theta = 1e7, from_enabled = 0, from_low = 0.0, from_high = 0.0, from_inv_factor = 1.0, from_mscale = 1.0, to_enabled = 1, to_low = 9.0, to_high = 15.0, to_inv_factor = 0.5, to_mscale = 1.0693147 },
+  { first_row = 300, n_rows = 3, heads = 1, head_dim = 128, rotary = 64, pos_stride = 4, theta = 1e7, from_enabled = 1, from_low = 9.0, from_high = 15.0, from_inv_factor = 0.25, from_mscale = 1.0693147, to_enabled = 0, to_low = 0.0, to_high = 0.0, to_inv_factor = 1.0, to_mscale = 1.0 },
+  { first_row = 7, n_rows = 1, heads = 2, head_dim = 256, rotary = 64, pos_stride = 1, theta = 1e7, from_enabled = 1, from_low = 9.0, from_high = 15.0, from_inv_factor = 0.5, from_mscale = 1.0693147, to_enabled = 1, to_low = 9.0, to_high = 15.0, to_inv_factor = 0.25, to_mscale = 1.0693147 },
+]
+
+[[launcher]]
 name = "select_blocks"
 cpp = "SelectBlocks"
 returns = "void"
@@ -1706,7 +1882,7 @@ probes = [
 name = "attention"
 cpp = "Attention"
 returns = "void"
-doc = "Per-token attention over cache rows 0..=position with the optional block mask (256-wide heads)."
+doc = "Per-token attention over cache rows 0..=position with the optional block mask (256-wide heads); rows seeing at most `dense_extent` keys ignore the mask and sweep densely."
 params = [
   { name = "q", kind = "in", elem = "f32", len = "n_tokens * heads * d" },
   { name = "k_cache", kind = "in", elem = "f16", len = "max_context * kv_heads * d" },
@@ -1726,12 +1902,14 @@ params = [
   { name = "lists", kind = "const", cpp_type = "std::uint32_t*", value = "nullptr" },
   { name = "counts", kind = "const", cpp_type = "std::uint32_t*", value = "nullptr" },
   { name = "list_capacity", kind = "const", cpp_type = "std::uint32_t", value = "0" },
+  { name = "dense_extent", kind = "scalar", type = "u32" },
   { name = "max_context", kind = "scalar", type = "u32", contract_only = true },
 ]
 requires = ["n_tokens <= max_context", "kv_heads >= 1", "kv_heads <= heads", "heads % kv_heads == 0", "(heads / kv_heads) % 4 == 0", "ratio >= 1", "ratio <= 256", "max_context / ratio <= mask_words * 32"]
 probes = [
-  { n_tokens = 3, mask_words = 1, heads = 24, kv_heads = 2, d = 256, ratio = 4, max_context = 40, with = ["mask"] },
-  { n_tokens = 2, mask_words = 3, heads = 24, kv_heads = 2, d = 256, ratio = 4, max_context = 300 },
+  { n_tokens = 3, mask_words = 1, heads = 24, kv_heads = 2, d = 256, ratio = 4, dense_extent = 0, max_context = 40, with = ["mask"] },
+  { n_tokens = 3, mask_words = 1, heads = 24, kv_heads = 2, d = 256, ratio = 4, dense_extent = 20, max_context = 40, with = ["mask"] },
+  { n_tokens = 2, mask_words = 3, heads = 24, kv_heads = 2, d = 256, ratio = 4, dense_extent = 0, max_context = 300 },
 ]
 
 [[launcher]]
@@ -1758,14 +1936,16 @@ params = [
   { name = "lists", kind = "out", elem = "u32", len = "n_tokens * list_capacity" },
   { name = "counts", kind = "out", elem = "u32", len = "n_tokens" },
   { name = "list_capacity", kind = "scalar", type = "u32" },
+  { name = "dense_extent", kind = "scalar", type = "u32" },
   { name = "max_context", kind = "scalar", type = "u32", contract_only = true },
 ]
 # The kernels write at most list_capacity entries per row: SelectMark marks
 # at most the selection budget, which the caller passes as the capacity.
 requires = ["splits >= 1", "n_tokens <= max_context", "kv_heads >= 1", "kv_heads <= heads", "heads % kv_heads == 0", "(heads / kv_heads) % 4 == 0", "ratio >= 1", "ratio <= 256", "max_context / ratio <= mask_words * 32"]
 probes = [
-  { n_tokens = 3, mask_words = 1, splits = 8, heads = 24, kv_heads = 2, d = 256, ratio = 4, list_capacity = 512, max_context = 40, with = ["mask"] },
-  { n_tokens = 1, mask_words = 9, splits = 8, heads = 24, kv_heads = 2, d = 256, ratio = 4, list_capacity = 512, max_context = 1100 },
+  { n_tokens = 3, mask_words = 1, splits = 8, heads = 24, kv_heads = 2, d = 256, ratio = 4, list_capacity = 512, dense_extent = 0, max_context = 40, with = ["mask"] },
+  { n_tokens = 3, mask_words = 1, splits = 8, heads = 24, kv_heads = 2, d = 256, ratio = 4, list_capacity = 512, dense_extent = 20, max_context = 40, with = ["mask"] },
+  { n_tokens = 1, mask_words = 9, splits = 8, heads = 24, kv_heads = 2, d = 256, ratio = 4, list_capacity = 512, dense_extent = 0, max_context = 1100 },
 ]
 
 [[launcher]]

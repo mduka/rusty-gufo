@@ -3,8 +3,8 @@
 //! `rocm_graph_eval_token_raw_swa`).
 
 use gufo_deepseek_v4_flash_kernels::{
-    Backend, CompressorWeights, DeviceTensor, Error, HashTable, Input, Output, Result,
-    RoutedExperts, RoutedMoe, TensorView, TensorViewMut,
+    Backend, CompressorStep, CompressorWeights, DeviceTensor, Error, HashTable, Input, Output,
+    Result, RoutedExperts, RoutedMoe, TensorView, TensorViewMut,
 };
 
 use super::alloc::LayerCache;
@@ -169,7 +169,9 @@ pub(crate) struct CoreRows<'a> {
 
 impl Graph {
     /// `rocm_graph_encode_decode_layer`: one layer of a single-token decode
-    /// at `pos`.
+    /// at `pos`. Producers write the Q8 forms of the rows that quantized
+    /// projections read, and the norm, rotation, FP8 rounding and raw-cache
+    /// store of the query and KV rows run fused.
     pub(crate) fn encode_decode_layer(
         &mut self,
         t: &Target<'_>,
@@ -178,27 +180,33 @@ impl Graph {
         token: i32,
     ) -> Result<()> {
         let b = t.b;
+        if self.raw_cap == 0 {
+            return Err(Error { op: "raw cache" });
+        }
         self.reserve_compressed_position(b, il, u64::from(pos) + 1)?;
         let layer = &t.weights.layers[il as usize];
         let q_rank = layer.attn_q_a.dim[1];
         let shared_dim = layer.ffn_gate_shexp.dim[1];
         let target = gufo_deepseek_v4_flash_kernels::Model::Target;
-        let d = &mut self.d;
+        let raw_cap = self.raw_cap;
+        let rope = rope(il, pos);
+        let Graph { d, layers, .. } = self;
 
-        b.rms_norm_plain(&mut d.flat_hc, &d.cur_hc, HC_DIM as u32, RMS_EPS)?;
-        matmul_plain(
-            b,
+        // The row's plain norm folds into the mix projection.
+        b.hc_mix_decode(
             &mut d.hc_mix,
-            &layer.hc_attn_fn,
-            target,
-            HC_DIM,
-            MIX_HC,
-            &d.flat_hc,
-            1,
+            &d.cur_hc,
+            w(&layer.hc_attn_fn),
+            N_EMBD,
+            N_HC,
+            MIX_HC as u32,
+            RMS_EPS,
         )?;
         b.hc_split_weighted_sum_norm(
             &mut d.attn_cur,
             &mut d.attn_norm,
+            Some(&mut d.attn_norm_q8),
+            None,
             &mut d.hc_split,
             &d.hc_mix,
             &d.cur_hc,
@@ -211,24 +219,20 @@ impl Graph {
             HC_EPS,
             RMS_EPS,
         )?;
-        b.matmul_q8_0(
+        b.matmul_q8_0_shared_input(
             &mut d.qr,
             w(&layer.attn_q_a),
-            u64::from(N_EMBD),
             q_rank,
-            &d.attn_norm,
-            1,
-        )?;
-        b.matmul_q8_0(
             &mut d.kv_raw,
             w(&layer.attn_kv),
-            u64::from(N_EMBD),
             u64::from(N_HEAD_DIM),
-            &d.attn_norm,
-            1,
+            u64::from(N_EMBD),
+            &d.attn_norm_q8,
         )?;
-        b.qkv_rms_norm_rows(
+        // The KV row also gets its rotation, FP8 rounding and raw-cache row.
+        b.qkv_rms_norm_decode(
             &mut d.qr_norm,
+            &mut d.qr_norm_q8,
             &d.qr,
             w(&layer.attn_q_a_norm),
             q_rank as u32,
@@ -236,12 +240,15 @@ impl Graph {
             &d.kv_raw,
             w(&layer.attn_kv_a_norm),
             N_HEAD_DIM,
-            1,
+            &mut layers[il as usize].raw,
+            raw_cap,
+            pos % raw_cap,
+            rope,
             RMS_EPS,
         )?;
-        b.matmul_q8_0(&mut d.q, w(&layer.attn_q_b), q_rank, Q_DIM, &d.qr_norm, 1)?;
+        b.matmul_q8_0_preq(&mut d.q, w(&layer.attn_q_b), q_rank, Q_DIM, &d.qr_norm_q8)?;
         // in place
-        b.head_rms_norm(&mut d.q, 1, N_HEAD, N_HEAD_DIM, RMS_EPS)?;
+        b.head_rms_norm_rope(&mut d.q, 1, N_HEAD, N_HEAD_DIM, false, rope, RMS_EPS)?;
         self.attention_core(t, il, pos, None)?;
         let d = &mut self.d;
         b.attention_output_low_q8(
@@ -251,6 +258,8 @@ impl Graph {
             u64::from(N_LORA_O),
             N_OUT_GROUP,
             &d.heads,
+            Some(&d.heads_q8),
+            Some(&mut d.attn_low_q8),
         )?;
         b.matmul_q8_0_hc_expand(
             &mut d.after_attn_hc,
@@ -259,26 +268,27 @@ impl Graph {
             LOW_DIM,
             u64::from(N_EMBD),
             &d.attn_low,
+            Some(&d.attn_low_q8),
             &d.cur_hc,
             &d.hc_split,
             N_EMBD,
             N_HC,
         )?;
 
-        b.rms_norm_plain(&mut d.flat_hc, &d.after_attn_hc, HC_DIM as u32, RMS_EPS)?;
-        matmul_plain(
-            b,
+        b.hc_mix_decode(
             &mut d.hc_mix,
-            &layer.hc_ffn_fn,
-            target,
-            HC_DIM,
-            MIX_HC,
-            &d.flat_hc,
-            1,
+            &d.after_attn_hc,
+            w(&layer.hc_ffn_fn),
+            N_EMBD,
+            N_HC,
+            MIX_HC as u32,
+            RMS_EPS,
         )?;
         b.hc_split_weighted_sum_norm(
             &mut d.ffn_cur,
             &mut d.ffn_norm,
+            Some(&mut d.ffn_norm_q8),
+            Some(&mut d.ffn_norm_q8k),
             &mut d.hc_split,
             &d.hc_mix,
             &d.after_attn_hc,
@@ -323,16 +333,19 @@ impl Graph {
             &mut d.router,
             SWIGLU_CLAMP_EXP,
             &d.ffn_norm,
+            Some(&d.ffn_norm_q8k),
         )?;
         b.shared_gate_up_swiglu_q8_0(
             &mut d.shared_gate,
             &mut d.shared_up,
             &mut d.shared_mid,
+            Some(&mut d.shared_mid_q8),
             w(&layer.ffn_gate_shexp),
             w(&layer.ffn_up_shexp),
             u64::from(N_EMBD),
             shared_dim,
             &d.ffn_norm,
+            Some(&d.ffn_norm_q8),
             SWIGLU_CLAMP_EXP,
             1,
         )?;
@@ -343,6 +356,7 @@ impl Graph {
             shared_dim,
             u64::from(N_EMBD),
             &d.shared_mid,
+            Some(&d.shared_mid_q8),
             &d.routed_out,
             &d.after_attn_hc,
             &d.hc_split,
@@ -353,9 +367,14 @@ impl Graph {
 
     /// `rocm_graph_encode_session_attention_core`: the stateful middle of
     /// one decode row at `pos` (rotations, the raw cache store, compressor
-    /// and indexer updates, attention, the inverse rotation of the heads)
-    /// on the graph's decode tensors, or on `rows` of a multi-session batch,
-    /// whose dense front end and output projection are shared.
+    /// and indexer updates, attention, the inverse rotation of the heads) on
+    /// `rows` of a multi-session batch, whose dense front end and output
+    /// projection are shared; without `rows`, the same middle of
+    /// [`Self::encode_decode_layer`] on the graph's decode tensors, whose
+    /// front end already rotated and stored the query and KV rows, with the
+    /// compressors in one launch, the indexer query's rotation fused into its
+    /// rounding and the heads' Q8_0 form written with their inverse
+    /// rotation.
     pub(crate) fn attention_core(
         &mut self,
         t: &Target<'_>,
@@ -389,6 +408,7 @@ impl Graph {
         let n_raw = self.raw_span_for_batch(pos, 1);
         let raw_start = self.raw_start_for_span(pos, n_raw);
         let Graph { d, layers, .. } = self;
+        let decode = rows.is_none();
         let mut rows = match rows {
             Some(rows) => rows,
             None => CoreRows {
@@ -405,19 +425,21 @@ impl Graph {
         let rope = rope(il, pos);
         let cache = &mut layers[il as usize];
 
-        // in place
-        b.rope_tail(&mut rows.q, 1, N_HEAD, N_HEAD_DIM, false, rope)?;
-        // in place
-        b.rope_tail(&mut rows.kv, 1, N_HEAD_KV, N_HEAD_DIM, false, rope)?;
-        // in place, then stored
-        b.kv_fp8_store_raw(
-            &mut rows.kv,
-            &mut cache.raw,
-            raw_cap,
-            raw_row,
-            N_HEAD_DIM,
-            N_ROT,
-        )?;
+        if !decode {
+            // in place
+            b.rope_tail(&mut rows.q, 1, N_HEAD, N_HEAD_DIM, false, rope)?;
+            // in place
+            b.rope_tail(&mut rows.kv, 1, N_HEAD_KV, N_HEAD_DIM, false, rope)?;
+            // in place, then stored
+            b.kv_fp8_store_raw(
+                &mut rows.kv,
+                &mut cache.raw,
+                raw_cap,
+                raw_row,
+                N_HEAD_DIM,
+                N_ROT,
+            )?;
+        }
 
         let mut n_comp = 0;
         let mut n_selected = 0;
@@ -430,92 +452,166 @@ impl Graph {
                     op: "compressed capacity",
                 });
             }
-            let (comp_kv, comp_sc) = match &rows.comp {
-                Some((kv, sc)) => (kv.as_view(), sc.as_view()),
-                None => {
-                    b.matmul_f16_pair(
-                        &mut d.comp_kv_cur,
-                        &mut d.comp_sc_cur,
-                        w(present(&layer.attn_compressor_kv)?),
-                        w(present(&layer.attn_compressor_gate)?),
-                        u64::from(N_EMBD),
-                        u64::from(comp_width),
-                        &rows.attn_norm,
-                        1,
-                    )?;
-                    (d.comp_kv_cur.whole(), d.comp_sc_cur.whole())
-                }
-            };
-            let comp_row = cache.n_comp;
-            // in place: the compressor state
-            b.compressor_update(
-                &comp_kv,
-                &comp_sc,
-                cached_mut(&mut cache.attn_state_kv)?,
-                cached_mut(&mut cache.attn_state_score)?,
-                cached_mut(&mut cache.attn_comp)?,
-                compressor(&layer.attn_compressor_ape, &layer.attn_compressor_norm)?,
-                N_HEAD_DIM,
-                r,
-                pos,
-                comp_row,
-                rope,
-                RMS_EPS,
-                false,
-            )?;
-            if emit {
-                cache.quantize_comp_row(b, comp_row)?;
-                cache.n_comp += 1;
-            }
-            if r == 4 {
-                let index_width = coff * N_INDEXER_HEAD_DIM;
-                if emit && cache.n_index_comp >= cache.comp_cap {
-                    eprintln!(
-                        "ds4: ROCm graph indexer compressed KV cache capacity exceeded at layer {il}"
-                    );
-                    return Err(Error {
-                        op: "indexer capacity",
-                    });
-                }
+            if decode {
                 b.matmul_f16_pair(
                     &mut d.comp_kv_cur,
                     &mut d.comp_sc_cur,
-                    w(present(&layer.indexer_compressor_kv)?),
-                    w(present(&layer.indexer_compressor_gate)?),
+                    w(present(&layer.attn_compressor_kv)?),
+                    w(present(&layer.attn_compressor_gate)?),
                     u64::from(N_EMBD),
-                    u64::from(index_width),
+                    u64::from(comp_width),
                     &rows.attn_norm,
                     1,
                 )?;
-                let index_row = cache.n_index_comp;
+                if r == 4 {
+                    let index_width = coff * N_INDEXER_HEAD_DIM;
+                    if emit && cache.n_index_comp >= cache.comp_cap {
+                        eprintln!(
+                            "ds4: ROCm graph indexer compressed KV cache capacity exceeded at layer {il}"
+                        );
+                        return Err(Error {
+                            op: "indexer capacity",
+                        });
+                    }
+                    b.matmul_f16_pair(
+                        &mut d.index_kv_cur,
+                        &mut d.index_sc_cur,
+                        w(present(&layer.indexer_compressor_kv)?),
+                        w(present(&layer.indexer_compressor_gate)?),
+                        u64::from(N_EMBD),
+                        u64::from(index_width),
+                        &rows.attn_norm,
+                        1,
+                    )?;
+                }
+                let attn = CompressorStep {
+                    kv: &d.comp_kv_cur,
+                    sc: &d.comp_sc_cur,
+                    state_kv: cached_mut(&mut cache.attn_state_kv)?,
+                    state_score: cached_mut(&mut cache.attn_state_score)?,
+                    comp_cache: cached_mut(&mut cache.attn_comp)?,
+                    comp_mirror: cache.attn_comp_f16.as_mut().map(|m| m as &mut dyn Output),
+                    comp_row: cache.n_comp,
+                    weights: compressor(&layer.attn_compressor_ape, &layer.attn_compressor_norm)?,
+                    head_dim: N_HEAD_DIM,
+                };
+                let index = if r == 4 {
+                    Some(CompressorStep {
+                        kv: &d.index_kv_cur,
+                        sc: &d.index_sc_cur,
+                        state_kv: cached_mut(&mut cache.index_state_kv)?,
+                        state_score: cached_mut(&mut cache.index_state_score)?,
+                        comp_cache: cached_mut(&mut cache.index_comp)?,
+                        comp_mirror: None,
+                        comp_row: cache.n_index_comp,
+                        weights: compressor(
+                            &layer.indexer_compressor_ape,
+                            &layer.indexer_compressor_norm,
+                        )?,
+                        head_dim: N_INDEXER_HEAD_DIM,
+                    })
+                } else {
+                    None
+                };
+                // The compressors rotate at the window's first position with
+                // the compressed layers' original context.
+                b.compressor_decode(attn, index, r, pos, rope, RMS_EPS)?;
+                if emit {
+                    cache.n_comp += 1;
+                    if r == 4 {
+                        cache.n_index_comp += 1;
+                    }
+                }
+            } else {
+                let (comp_kv, comp_sc) = match &rows.comp {
+                    Some((kv, sc)) => (kv.as_view(), sc.as_view()),
+                    None => {
+                        b.matmul_f16_pair(
+                            &mut d.comp_kv_cur,
+                            &mut d.comp_sc_cur,
+                            w(present(&layer.attn_compressor_kv)?),
+                            w(present(&layer.attn_compressor_gate)?),
+                            u64::from(N_EMBD),
+                            u64::from(comp_width),
+                            &rows.attn_norm,
+                            1,
+                        )?;
+                        (d.comp_kv_cur.whole(), d.comp_sc_cur.whole())
+                    }
+                };
+                let comp_row = cache.n_comp;
                 // in place: the compressor state
                 b.compressor_update(
-                    &d.comp_kv_cur,
-                    &d.comp_sc_cur,
-                    cached_mut(&mut cache.index_state_kv)?,
-                    cached_mut(&mut cache.index_state_score)?,
-                    cached_mut(&mut cache.index_comp)?,
-                    compressor(
-                        &layer.indexer_compressor_ape,
-                        &layer.indexer_compressor_norm,
-                    )?,
-                    N_INDEXER_HEAD_DIM,
+                    &comp_kv,
+                    &comp_sc,
+                    cached_mut(&mut cache.attn_state_kv)?,
+                    cached_mut(&mut cache.attn_state_score)?,
+                    cached_mut(&mut cache.attn_comp)?,
+                    compressor(&layer.attn_compressor_ape, &layer.attn_compressor_norm)?,
+                    N_HEAD_DIM,
                     r,
                     pos,
-                    index_row,
+                    comp_row,
                     rope,
                     RMS_EPS,
                     false,
                 )?;
                 if emit {
-                    let width = u64::from(N_INDEXER_HEAD_DIM) * F32;
-                    let mut row = cached_mut(&mut cache.index_comp)?
-                        .view_mut(u64::from(index_row) * width, width)
-                        .ok_or(Error { op: "index row" })?;
-                    // in place
-                    b.indexer_qat(&mut row, 1, N_INDEXER_HEAD_DIM)?;
-                    cache.n_index_comp += 1;
+                    cache.quantize_comp_row(b, comp_row)?;
+                    cache.n_comp += 1;
                 }
+                if r == 4 {
+                    let index_width = coff * N_INDEXER_HEAD_DIM;
+                    if emit && cache.n_index_comp >= cache.comp_cap {
+                        eprintln!(
+                            "ds4: ROCm graph indexer compressed KV cache capacity exceeded at layer {il}"
+                        );
+                        return Err(Error {
+                            op: "indexer capacity",
+                        });
+                    }
+                    b.matmul_f16_pair(
+                        &mut d.comp_kv_cur,
+                        &mut d.comp_sc_cur,
+                        w(present(&layer.indexer_compressor_kv)?),
+                        w(present(&layer.indexer_compressor_gate)?),
+                        u64::from(N_EMBD),
+                        u64::from(index_width),
+                        &rows.attn_norm,
+                        1,
+                    )?;
+                    let index_row = cache.n_index_comp;
+                    // in place: the compressor state
+                    b.compressor_update(
+                        &d.comp_kv_cur,
+                        &d.comp_sc_cur,
+                        cached_mut(&mut cache.index_state_kv)?,
+                        cached_mut(&mut cache.index_state_score)?,
+                        cached_mut(&mut cache.index_comp)?,
+                        compressor(
+                            &layer.indexer_compressor_ape,
+                            &layer.indexer_compressor_norm,
+                        )?,
+                        N_INDEXER_HEAD_DIM,
+                        r,
+                        pos,
+                        index_row,
+                        rope,
+                        RMS_EPS,
+                        false,
+                    )?;
+                    if emit {
+                        let width = u64::from(N_INDEXER_HEAD_DIM) * F32;
+                        let mut row = cached_mut(&mut cache.index_comp)?
+                            .view_mut(u64::from(index_row) * width, width)
+                            .ok_or(Error { op: "index row" })?;
+                        // in place
+                        b.indexer_qat(&mut row, 1, N_INDEXER_HEAD_DIM)?;
+                        cache.n_index_comp += 1;
+                    }
+                }
+            }
+            if r == 4 {
                 let index_rows = cache.n_index_comp;
                 if cache.n_comp > N_INDEXER_TOP_K && index_rows > N_INDEXER_TOP_K {
                     b.matmul_f16(
@@ -526,17 +622,27 @@ impl Graph {
                         &rows.qr_norm,
                         1,
                     )?;
-                    // in place
-                    b.rope_tail(
-                        &mut d.indexer_q,
-                        1,
-                        N_INDEXER_HEAD,
-                        N_INDEXER_HEAD_DIM,
-                        false,
-                        rope,
-                    )?;
-                    // in place
-                    b.indexer_qat(&mut d.indexer_q, N_INDEXER_HEAD, N_INDEXER_HEAD_DIM)?;
+                    if decode {
+                        // in place
+                        b.indexer_rope_qat(
+                            &mut d.indexer_q,
+                            N_INDEXER_HEAD,
+                            N_INDEXER_HEAD_DIM,
+                            rope,
+                        )?;
+                    } else {
+                        // in place
+                        b.rope_tail(
+                            &mut d.indexer_q,
+                            1,
+                            N_INDEXER_HEAD,
+                            N_INDEXER_HEAD_DIM,
+                            false,
+                            rope,
+                        )?;
+                        // in place
+                        b.indexer_qat(&mut d.indexer_q, N_INDEXER_HEAD, N_INDEXER_HEAD_DIM)?;
+                    }
                     b.matmul_f16(
                         &mut d.indexer_weights,
                         w(present(&layer.indexer_proj)?),
@@ -611,6 +717,17 @@ impl Graph {
                 N_HEAD_DIM,
             )?;
         }
+        if decode {
+            // in place, with the Q8_0 form the output projection reads
+            return b.rope_tail_quantize_q8_0(
+                &mut rows.heads,
+                &mut d.heads_q8,
+                N_HEAD,
+                N_HEAD_DIM,
+                true,
+                rope,
+            );
+        }
         // in place
         b.rope_tail(&mut rows.heads, 1, N_HEAD, N_HEAD_DIM, true, rope)
     }
@@ -630,14 +747,14 @@ impl Graph {
             Some(hc) => hc,
             None => d.cur_hc.whole(),
         };
-        b.rms_norm_plain(&mut d.flat_hc, &hc, HC_DIM as u32, RMS_EPS)?;
-        b.matmul_f16(
+        b.hc_mix_decode(
             &mut d.output_pre,
+            &hc,
             w(&wt.output_hc_fn),
-            HC_DIM,
-            u64::from(N_HC),
-            &d.flat_hc,
-            1,
+            N_EMBD,
+            N_HC,
+            N_HC,
+            RMS_EPS,
         )?;
         b.output_hc_weights(
             &mut d.output_weights,

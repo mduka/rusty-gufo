@@ -30,16 +30,53 @@ void QkvRmsNormRows(float* q_out, const float* q, const float* q_w,
                     hipStream_t stream) {
   if ((q_n == 0u && kv_n == 0u) || rows == 0u) return;
   dim3 grid(rows, 2u, 1u);
-  dsv4_qkv_rms_norm_rows_kernel<<<grid, 256, 0, stream>>>(
-      q_out, q, q_w, q_n, kv_out, kv, kv_w, kv_n, rows, eps);
+  dsv4_qkv_rms_norm_rows_kernel<false><<<grid, 256, 0, stream>>>(
+      q_out, q, q_w, q_n, kv_out, kv, kv_w, kv_n, rows, eps,
+      dsv4_qkv_decode_tail{});
+}
+
+void QkvRmsNormDecode(float* q_out, void* q_q8, float* q_q8_scale,
+                      const float* q, const float* q_w, uint32_t q_n,
+                      float* kv_out, const float* kv, const float* kv_w,
+                      uint32_t kv_n, float* raw_cache, uint32_t raw_cap,
+                      uint32_t raw_row, uint32_t n_rot, uint32_t pos,
+                      uint32_t n_ctx_orig, float freq_base, float freq_scale,
+                      float ext_factor, float attn_factor, float beta_fast,
+                      float beta_slow, float eps, hipStream_t stream) {
+  (void)raw_cap;
+  dsv4_qkv_decode_tail tail = {};
+  tail.q_q8 = static_cast<int8_t*>(q_q8);
+  tail.q_q8_scale = q_q8_scale;
+  tail.raw_row = raw_cache + (uint64_t)raw_row * kv_n;
+  tail.pos = pos;
+  tail.rope = ds4_rope_tail_args{n_rot,      n_ctx_orig,  0,
+                                 freq_base,  freq_scale,  ext_factor,
+                                 attn_factor, beta_fast, beta_slow};
+  dsv4_qkv_rms_norm_rows_kernel<true><<<dim3(1u, 2u, 1u), 256, 0, stream>>>(
+      q_out, q, q_w, q_n, kv_out, kv, kv_w, kv_n, 1u, eps, tail);
 }
 
 void HeadRmsNorm(float* x, uint32_t n_tok, uint32_t n_head, uint32_t head_dim,
                  float eps, hipStream_t stream) {
   const uint32_t rows = n_tok * n_head;
   if (rows == 0u || head_dim == 0u) return;
-  head_rms_norm_kernel<<<rows, 256, 0, stream>>>(x, n_tok, n_head, head_dim,
-                                                 eps);
+  head_rms_norm_kernel<false><<<rows, 256, 0, stream>>>(
+      x, n_tok, n_head, head_dim, eps, 0u, ds4_rope_tail_args{});
+}
+
+void HeadRmsNormRope(float* x, uint32_t n_tok, uint32_t n_head,
+                     uint32_t head_dim, uint32_t n_rot, uint32_t pos0,
+                     uint32_t n_ctx_orig, bool inverse, float freq_base,
+                     float freq_scale, float ext_factor, float attn_factor,
+                     float beta_fast, float beta_slow, float eps,
+                     hipStream_t stream) {
+  const uint32_t rows = n_tok * n_head;
+  if (rows == 0u || head_dim == 0u) return;
+  head_rms_norm_kernel<true><<<rows, 256, 0, stream>>>(
+      x, n_tok, n_head, head_dim, eps, pos0,
+      ds4_rope_tail_args{n_rot, n_ctx_orig, inverse ? 1 : 0, freq_base,
+                         freq_scale, ext_factor, attn_factor, beta_fast,
+                         beta_slow});
 }
 
 bool HeadRmsNormRopeTail(float* x, uint32_t n_tok, uint32_t n_head,
@@ -92,7 +129,8 @@ void HcSplitWeightedSum(float* out, float* split, const float* mix,
 
 bool HcNormMixSplitWeightedSum(float* out, float* mix, float* split,
                                const float* residual_hc, const __half* mix_w,
-                               const float* scale, const float* base,
+                               uint32_t w_stride, const float* scale,
+                               const float* base,
                                uint32_t n_embd, uint32_t n_rows,
                                uint32_t sinkhorn_iters, float eps,
                                float norm_eps, hipStream_t stream) {
@@ -107,8 +145,8 @@ bool HcNormMixSplitWeightedSum(float* out, float* mix, float* split,
   }
   hc4_norm_mix_split_weighted_sum_kernel<TOK, TPT, COLS>
       <<<(n_rows + TOK - 1u) / TOK, TOK * TPT, 0, stream>>>(
-          out, mix, split, residual_hc, mix_w, scale, base, n_embd, n_rows,
-          sinkhorn_iters, eps, norm_eps);
+          out, mix, split, residual_hc, mix_w, w_stride, scale, base, n_embd,
+          n_rows, sinkhorn_iters, eps, norm_eps);
   return true;
 }
 
@@ -119,9 +157,41 @@ void HcSplitWeightedSumNorm(float* out, float* norm_out, float* split,
                             uint32_t n_hc, uint32_t n_rows,
                             uint32_t sinkhorn_iters, float eps, float norm_eps,
                             hipStream_t stream) {
-  hc_split_weighted_sum_norm_fused_kernel<<<n_rows, 256, 0, stream>>>(
-      out, norm_out, split, mix, residual_hc, scale, base, norm_w, n_embd,
-      n_hc, n_rows, sinkhorn_iters, eps, norm_eps);
+  (void)n_hc;
+  hc_split_weighted_sum_norm_fused_kernel<1, false><<<n_rows, 256, 0, stream>>>(
+      out, norm_out, nullptr, nullptr, nullptr, split, mix, residual_hc, scale,
+      base, norm_w, n_embd, n_rows, sinkhorn_iters, eps, norm_eps);
+}
+
+void HcSplitWeightedSumNormQ8(float* out, float* norm_out, void* norm_q8,
+                              float* norm_q8_scale, void* norm_q8k,
+                              float* split, const float* mix,
+                              const float* residual_hc, const float* scale,
+                              const float* base, const float* norm_w,
+                              uint32_t n_embd, uint32_t n_hc, uint32_t n_rows,
+                              uint32_t sinkhorn_iters, float eps,
+                              float norm_eps, hipStream_t stream) {
+  // Each of a row's sixteen blocks normalizes and quantizes 256 of its
+  // 4,096 values.
+  (void)n_hc;
+  constexpr uint32_t slices = 16u;
+  hc_split_weighted_sum_norm_fused_kernel<slices, true>
+      <<<n_rows * slices, 256, 0, stream>>>(
+          out, norm_out, static_cast<int8_t*>(norm_q8), norm_q8_scale,
+          static_cast<hip_block_q8_K*>(norm_q8k), split, mix, residual_hc,
+          scale, base, norm_w, n_embd, n_rows, sinkhorn_iters, eps, norm_eps);
+}
+
+bool HcMixDecode(float* mix, const float* residual_hc, const __half* w,
+                 uint32_t w_stride, uint32_t n_embd, uint32_t mix_rows,
+                 float norm_eps, hipStream_t stream) {
+  // `ds4_gpu_hc_mix_decode_tensor`: the row is read in float4 and the
+  // weight in half pairs.
+  if (((uintptr_t)residual_hc & 15u) != 0u || ((uintptr_t)w & 3u) != 0u)
+    return false;
+  hc_mix_decode_kernel<<<mix_rows, 256, 0, stream>>>(
+      mix, residual_hc, w, w_stride, n_embd, 4u * n_embd, norm_eps);
+  return true;
 }
 
 void OutputHcWeights(float* out, const float* pre, const float* scale,
@@ -271,6 +341,14 @@ void Swiglu(float* out, const float* gate, const float* up, uint32_t n,
                                                      weight);
 }
 
+void SwigluQuantizeQ8(float* out, void* out_q8, float* out_q8_scale,
+                      const float* gate, const float* up, uint32_t n,
+                      float clamp, float weight, hipStream_t stream) {
+  swiglu_quantize_q8_0_kernel<<<n / 256u, 256, 0, stream>>>(
+      out, static_cast<int8_t*>(out_q8), out_q8_scale, gate, up, clamp,
+      weight);
+}
+
 void StoreRawKvBatch(float* raw_cache, const float* kv, uint32_t raw_cap,
                      uint32_t pos0, uint32_t n_tokens, uint32_t head_dim,
                      hipStream_t stream) {
@@ -281,7 +359,32 @@ void StoreRawKvBatch(float* raw_cache, const float* kv, uint32_t raw_cap,
 
 void IndexerQat(float* x, uint32_t n_rows, uint32_t head_dim,
                 hipStream_t stream) {
-  indexer_hadamard_fp4_kernel<<<n_rows, 128, 0, stream>>>(x, n_rows, head_dim);
+  indexer_hadamard_fp4_kernel<false><<<n_rows, 128, 0, stream>>>(
+      x, n_rows, head_dim, 0u, ds4_rope_tail_args{});
+}
+
+void IndexerRopeQat(float* x, uint32_t n_rows, uint32_t head_dim,
+                    uint32_t n_rot, uint32_t pos, uint32_t n_ctx_orig,
+                    float freq_base, float freq_scale, float ext_factor,
+                    float attn_factor, float beta_fast, float beta_slow,
+                    hipStream_t stream) {
+  indexer_hadamard_fp4_kernel<true><<<n_rows, 128, 0, stream>>>(
+      x, n_rows, head_dim, pos,
+      ds4_rope_tail_args{n_rot, n_ctx_orig, 0, freq_base, freq_scale,
+                         ext_factor, attn_factor, beta_fast, beta_slow});
+}
+
+void RopeTailQuantizeQ8(float* x, void* xq, float* xscale, uint32_t n_head,
+                        uint32_t head_dim, uint32_t n_rot, uint32_t pos,
+                        uint32_t n_ctx_orig, bool inverse, float freq_base,
+                        float freq_scale, float ext_factor, float attn_factor,
+                        float beta_fast, float beta_slow, hipStream_t stream) {
+  const uint64_t n = (uint64_t)n_head * head_dim;
+  rope_tail_quantize_q8_0_kernel<<<(uint32_t)(n / 32u), 32, 0, stream>>>(
+      x, static_cast<int8_t*>(xq), xscale, head_dim, pos,
+      ds4_rope_tail_args{n_rot, n_ctx_orig, inverse ? 1 : 0, freq_base,
+                         freq_scale, ext_factor, attn_factor, beta_fast,
+                         beta_slow});
 }
 
 // DSpark path selection for one drafted position. Selecting each position
@@ -380,19 +483,58 @@ bool DsparkMarkovArgmaxBatch(int32_t* out_index, uint64_t* scratch_key,
   return true;
 }
 
-void AttentionDecodeHeads(float* heads, const float* sinks, const float* q,
-                          const float* raw_kv, uint32_t n_raw,
+// Single-token decode attention in two launches (`attention_decode_one_launch`
+// on the engine's stream): the scores of every head and row into `scores`,
+// rows `score_stride` = n_raw + max_comp apart, then the softmax and the
+// values. max_comp is n_comp, or min(top_k, n_comp) with topk.
+static void AttentionDecodeOne(float* heads, float* scores, const float* q,
+                               const float* raw_kv, const float* comp_kv,
+                               const int32_t* topk, const float* comp_mask,
+                               const float* sinks, uint32_t n_raw,
+                               uint32_t raw_cap, uint32_t raw_start,
+                               uint32_t n_comp, uint32_t top_k,
+                               uint32_t visible_comp, uint32_t n_head,
+                               uint32_t head_dim, hipStream_t stream) {
+  const uint32_t max_comp = topk && top_k < n_comp ? top_k : n_comp;
+  const uint32_t stride = n_raw + max_comp;  // attention_decode_score_stride
+  const uint32_t max_rows = n_raw + max_comp;
+  if (max_rows != 0u) {
+    constexpr uint32_t kScoreBlockHeads = 8u * DS4_DECODE_SCORE_LANE_HEADS;
+    const dim3 grid(
+        (n_head + kScoreBlockHeads - 1u) / kScoreBlockHeads,
+        (max_rows + DS4_DECODE_SCORE_ROWS - 1u) / DS4_DECODE_SCORE_ROWS);
+    if (topk)
+      attention_decode_scores_kernel<true><<<grid, 256, 0, stream>>>(
+          scores, stride, q, raw_kv, comp_kv, topk, comp_mask, n_raw, raw_cap,
+          raw_start, n_comp, top_k, visible_comp, n_head, head_dim);
+    else
+      attention_decode_scores_kernel<false><<<grid, 256, 0, stream>>>(
+          scores, stride, q, raw_kv, comp_kv, topk, comp_mask, n_raw, raw_cap,
+          raw_start, n_comp, top_k, visible_comp, n_head, head_dim);
+  }
+  const dim3 grid((n_head + DS4_DECODE_PV_HEADS - 1u) / DS4_DECODE_PV_HEADS,
+                  DS4_DECODE_ATTENTION_DIM / DS4_DECODE_PV_DIMS);
+  if (topk)
+    attention_decode_softmax_pv_kernel<true>
+        <<<grid, DS4_DECODE_PV_THREADS, 0, stream>>>(
+            heads, scores, stride, raw_kv, comp_kv, topk, sinks, n_raw,
+            raw_cap, raw_start, n_comp, top_k, visible_comp, n_head);
+  else
+    attention_decode_softmax_pv_kernel<false>
+        <<<grid, DS4_DECODE_PV_THREADS, 0, stream>>>(
+            heads, scores, stride, raw_kv, comp_kv, topk, sinks, n_raw,
+            raw_cap, raw_start, n_comp, top_k, visible_comp, n_head);
+}
+
+void AttentionDecodeHeads(float* heads, float* scores, const float* sinks,
+                          const float* q, const float* raw_kv, uint32_t n_raw,
                           uint32_t raw_cap, uint32_t raw_start,
                           const float* comp_kv, uint32_t n_comp,
                           const float* comp_mask, uint32_t n_head,
                           uint32_t head_dim, hipStream_t stream) {
-  const uint32_t use_mask = comp_mask != nullptr ? 1u : 0u;
-  const size_t shmem = (size_t)(n_raw + n_comp) * sizeof(float);
-  attention_decode_mixed_one_fast_oldhip_kernel<<<n_head, 256, shmem,
-                                                  stream>>>(
-      heads, q, raw_kv, comp_kv, comp_mask, sinks, n_raw,
-      raw_cap, raw_start, n_comp, use_mask, n_head, head_dim,
-      (uint32_t)((head_dim & 3u) == 0u));
+  AttentionDecodeOne(heads, scores, q, raw_kv, comp_kv, nullptr, comp_mask,
+                     sinks, n_raw, raw_cap, raw_start, n_comp, 0u, n_comp,
+                     n_head, head_dim, stream);
 }
 
 void AttentionNoncausalRawBatchHeads(float* heads, const float* sinks,
@@ -463,6 +605,78 @@ void CompressorUpdatePool(float* row, const float* state_kv,
       row, state_kv, state_score, head_dim, ratio);
 }
 
+// `ds4_gpu_compressor_decode_tensor`: one block per compressor of the layer;
+// the row pointers name the row `row` of each cache.
+static void CompressorDecodeJobs(const ds4_compressor_decode_job& job0,
+                                 const ds4_compressor_decode_job* job1,
+                                 uint32_t ratio, uint32_t pos, uint32_t n_rot,
+                                 uint32_t n_ctx_orig, float freq_base,
+                                 float freq_scale, float ext_factor,
+                                 float attn_factor, float beta_fast,
+                                 float beta_slow, float rms_eps,
+                                 hipStream_t stream) {
+  const uint32_t emit = ((pos + 1u) % ratio) == 0u ? 1u : 0u;
+  compressor_decode_kernel<<<job1 ? 2u : 1u, 256, 0, stream>>>(
+      job0, job1 ? *job1 : ds4_compressor_decode_job{}, ratio, pos, emit,
+      ds4_rope_tail_args{n_rot, n_ctx_orig, 0, freq_base, freq_scale,
+                         ext_factor, attn_factor, beta_fast, beta_slow},
+      rms_eps);
+}
+
+static ds4_compressor_decode_job CompressorDecodeJob(
+    const float* kv, const float* sc, float* state_kv, float* state_score,
+    float* comp, __half* mirror, const __half* ape, const float* norm,
+    uint32_t head_dim, uint32_t row, bool qat) {
+  ds4_compressor_decode_job job = {};
+  job.kv = kv;
+  job.sc = sc;
+  job.state_kv = state_kv;
+  job.state_score = state_score;
+  job.comp_row = comp + (uint64_t)row * head_dim;
+  job.comp_mirror = mirror ? mirror + (uint64_t)row * head_dim : nullptr;
+  job.ape = ape;
+  job.norm_w = norm;
+  job.ape_type = kCompressorApeF16;
+  job.head_dim = head_dim;
+  job.qat = qat ? 1u : 0u;
+  return job;
+}
+
+void CompressorDecode(const float* kv, const float* sc, float* state_kv,
+                      float* state_score, float* comp, __half* mirror,
+                      const __half* ape, const float* norm,
+                      uint32_t /*coff*/, uint32_t head_dim, uint32_t ratio,
+                      uint32_t row, uint32_t pos, uint32_t n_rot,
+                      uint32_t n_ctx_orig, float freq_base, float freq_scale,
+                      float ext_factor, float attn_factor, float beta_fast,
+                      float beta_slow, float rms_eps, hipStream_t stream) {
+  CompressorDecodeJobs(
+      CompressorDecodeJob(kv, sc, state_kv, state_score, comp, mirror, ape,
+                          norm, head_dim, row, false),
+      nullptr, ratio, pos, n_rot, n_ctx_orig, freq_base, freq_scale,
+      ext_factor, attn_factor, beta_fast, beta_slow, rms_eps, stream);
+}
+
+void CompressorDecodeIndexed(
+    const float* kv, const float* sc, float* state_kv, float* state_score,
+    float* comp, __half* mirror, const __half* ape, const float* norm,
+    uint32_t head_dim, uint32_t row, const float* index_kv,
+    const float* index_sc, float* index_state_kv, float* index_state_score,
+    float* index_comp, const __half* index_ape, const float* index_norm,
+    uint32_t index_row, uint32_t pos, uint32_t n_rot, uint32_t n_ctx_orig,
+    float freq_base, float freq_scale, float ext_factor, float attn_factor,
+    float beta_fast, float beta_slow, float rms_eps, hipStream_t stream) {
+  // The indexer rows take the Hadamard FP4 rounding, 128 values wide.
+  const ds4_compressor_decode_job index_job = CompressorDecodeJob(
+      index_kv, index_sc, index_state_kv, index_state_score, index_comp,
+      nullptr, index_ape, index_norm, 128u, index_row, true);
+  CompressorDecodeJobs(
+      CompressorDecodeJob(kv, sc, state_kv, state_score, comp, mirror, ape,
+                          norm, head_dim, row, false),
+      &index_job, 4u, pos, n_rot, n_ctx_orig, freq_base, freq_scale,
+      ext_factor, attn_factor, beta_fast, beta_slow, rms_eps, stream);
+}
+
 void CompressorShiftRatio4(float* state_kv, float* state_score, uint32_t width,
                            hipStream_t stream) {
   const uint64_t half = 4ull * width;
@@ -474,8 +688,8 @@ void CompressorShiftRatio4(float* state_kv, float* state_score, uint32_t width,
 // 2 * in_dim floats, at most 64 KiB.
 constexpr uint32_t kGroupPairSharedMaxInDim = 8192u;
 
-void MatmulF16EqualGroupPairs(float* out, const __half* w, const float* x,
-                              uint32_t in_dim, uint32_t out_dim,
+void MatmulF16EqualGroupPairs(float* out, const __half* w, uint32_t w_stride,
+                              const float* x, uint32_t in_dim, uint32_t out_dim,
                               uint32_t rows_per_group, uint32_t pairs,
                               hipStream_t stream) {
   if (in_dim <= kGroupPairSharedMaxInDim) {
@@ -484,16 +698,17 @@ void MatmulF16EqualGroupPairs(float* out, const __half* w, const float* x,
                     pairs * rows_per_group, 1u);
     matmul_f16_f32_equal_group_pairs_sharedx_warp_rows_w32_kernel<<<
         grid, rows_per_block * 32u, 2u * static_cast<size_t>(in_dim) * sizeof(float),
-        stream>>>(out, w, x, in_dim, out_dim, rows_per_group);
+        stream>>>(out, w, w_stride, x, in_dim, out_dim, rows_per_group);
     return;
   }
   const dim3 grid(out_dim, pairs * rows_per_group, 1u);
   matmul_f16_ordered_equal_group_pairs_exact_kernel<<<grid, 32u, 0, stream>>>(
-      out, w, x, in_dim, out_dim, rows_per_group);
+      out, w, w_stride, x, in_dim, out_dim, rows_per_group);
 }
 
-void MatmulF16RaggedGroupPair(float* out, const __half* w, const float* x,
-                              uint32_t in_dim, uint32_t out_dim, uint32_t row0,
+void MatmulF16RaggedGroupPair(float* out, const __half* w, uint32_t w_stride,
+                              const float* x, uint32_t in_dim, uint32_t out_dim,
+                              uint32_t row0,
                               uint32_t rows0, uint32_t rows1,
                               hipStream_t stream) {
   const uint32_t row1 = row0 + rows0;
@@ -504,50 +719,60 @@ void MatmulF16RaggedGroupPair(float* out, const __half* w, const float* x,
                     pair_rows, 1u);
     matmul_f16_f32_ragged_group_pair_sharedx_warp_rows_w32_kernel<<<
         grid, rows_per_block * 32u, 2u * static_cast<size_t>(in_dim) * sizeof(float),
-        stream>>>(out, w, x, in_dim, out_dim, row0, row1, rows0, rows1);
+        stream>>>(out, w, w_stride, x, in_dim, out_dim, row0, row1, rows0,
+                  rows1);
     return;
   }
   const dim3 grid(out_dim, pair_rows, 1u);
   matmul_f16_ordered_ragged_group_pair_exact_kernel<<<grid, 32u, 0, stream>>>(
-      out, w, x, in_dim, out_dim, row0, row1, rows0, rows1);
+      out, w, w_stride, x, in_dim, out_dim, row0, row1, rows0, rows1);
 }
 
 template <uint32_t Batch>
 void LaunchF16PairNarrow(float* out0, float* out1, const __half* w0,
-                         const __half* w1, const float* x, uint32_t in_dim,
-                         uint32_t out_dim, hipStream_t stream) {
+                         const __half* w1, uint32_t w_stride, const float* x,
+                         uint32_t in_dim, uint32_t out_dim,
+                         hipStream_t stream) {
   constexpr uint32_t rows_per_block = 32u;
   const unsigned grid =
       (unsigned)(((uint64_t)out_dim + rows_per_block - 1u) / rows_per_block);
   matmul_f16_pair_batch_reuse_warp_rows_w32_kernel<Batch>
-      <<<grid, rows_per_block * 32u, 0, stream>>>(out0, out1, w0, w1, x, in_dim,
-                                                  out_dim, rows_per_block);
+      <<<grid, rows_per_block * 32u, 0, stream>>>(
+          out0, out1, w0, w1, w_stride, x, in_dim, out_dim, rows_per_block);
 }
 
 void MatmulF16PairNarrow(float* out0, float* out1, const __half* w0,
-                         const __half* w1, const float* x, uint32_t in_dim,
-                         uint32_t out_dim, uint32_t n_tok, hipStream_t stream) {
+                         const __half* w1, uint32_t w_stride, const float* x,
+                         uint32_t in_dim, uint32_t out_dim, uint32_t n_tok,
+                         hipStream_t stream) {
   switch (n_tok) {
     case 2u:
-      LaunchF16PairNarrow<2u>(out0, out1, w0, w1, x, in_dim, out_dim, stream);
+      LaunchF16PairNarrow<2u>(out0, out1, w0, w1, w_stride, x, in_dim, out_dim,
+                              stream);
       break;
     case 3u:
-      LaunchF16PairNarrow<3u>(out0, out1, w0, w1, x, in_dim, out_dim, stream);
+      LaunchF16PairNarrow<3u>(out0, out1, w0, w1, w_stride, x, in_dim, out_dim,
+                              stream);
       break;
     case 4u:
-      LaunchF16PairNarrow<4u>(out0, out1, w0, w1, x, in_dim, out_dim, stream);
+      LaunchF16PairNarrow<4u>(out0, out1, w0, w1, w_stride, x, in_dim, out_dim,
+                              stream);
       break;
     case 5u:
-      LaunchF16PairNarrow<5u>(out0, out1, w0, w1, x, in_dim, out_dim, stream);
+      LaunchF16PairNarrow<5u>(out0, out1, w0, w1, w_stride, x, in_dim, out_dim,
+                              stream);
       break;
     case 6u:
-      LaunchF16PairNarrow<6u>(out0, out1, w0, w1, x, in_dim, out_dim, stream);
+      LaunchF16PairNarrow<6u>(out0, out1, w0, w1, w_stride, x, in_dim, out_dim,
+                              stream);
       break;
     case 7u:
-      LaunchF16PairNarrow<7u>(out0, out1, w0, w1, x, in_dim, out_dim, stream);
+      LaunchF16PairNarrow<7u>(out0, out1, w0, w1, w_stride, x, in_dim, out_dim,
+                              stream);
       break;
     default:
-      LaunchF16PairNarrow<8u>(out0, out1, w0, w1, x, in_dim, out_dim, stream);
+      LaunchF16PairNarrow<8u>(out0, out1, w0, w1, w_stride, x, in_dim, out_dim,
+                              stream);
       break;
   }
 }
@@ -943,7 +1168,9 @@ void MatmulQ8HcExpandPreqRows(float* out_hc, float* block_out,
                               const void* xq, const float* xscale,
                               uint32_t in_dim, uint32_t n_embd, uint32_t n_hc,
                               hipStream_t stream) {
-  // Without a block to add the kernel never reads `block_add`.
+  // Without a block to add the kernel never reads `block_add`; four lanes of
+  // each row's wave write the four streams.
+  (void)n_hc;
   const uint64_t blocks = (in_dim + 31u) / 32u;
   const uint32_t rows_per_block = 16u;
   matmul_q8_0_hc_expand_preq_rows_w32_kernel<<<(n_embd + rows_per_block - 1u) /
@@ -952,8 +1179,8 @@ void MatmulQ8HcExpandPreqRows(float* out_hc, float* block_out,
                                                stream>>>(
       out_hc, block_out, block_add != nullptr ? block_add : block_out,
       residual_hc, split, static_cast<const unsigned char*>(w),
-      static_cast<const int8_t*>(xq), xscale, in_dim, n_embd, n_embd, n_hc,
-      blocks, rows_per_block, block_add != nullptr ? 1 : 0, 1);
+      static_cast<const int8_t*>(xq), xscale, in_dim, n_embd, n_embd, blocks,
+      rows_per_block, block_add != nullptr ? 1 : 0);
 }
 
 void DequantQ8ToF16(__half* out, const void* w, uint32_t in_dim,
@@ -970,80 +1197,82 @@ bool MmqQ8Dense(float* out, const void* w, const float* x, uint32_t in_dim,
                             stream) == 0;
 }
 
-void MatmulF16TinyBatch(float* out, const __half* w, const float* x,
-                        uint32_t in_dim, uint32_t out_dim, uint32_t n_tok,
-                        hipStream_t stream) {
+void MatmulF16TinyBatch(float* out, const __half* w, uint32_t w_stride,
+                        const float* x, uint32_t in_dim, uint32_t out_dim,
+                        uint32_t n_tok, hipStream_t stream) {
   const dim3 grid(out_dim, n_tok, 1u);
-  matmul_f16_tiny_batch_wave_kernel<<<grid, 32u, 0, stream>>>(out, w, x, in_dim,
-                                                              out_dim, n_tok);
+  matmul_f16_tiny_batch_wave_kernel<<<grid, 32u, 0, stream>>>(
+      out, w, w_stride, x, in_dim, out_dim, n_tok);
 }
 
 template <uint32_t Batch>
-static void LaunchF16OrderedReuse(float* out, const __half* w, const float* x,
+static void LaunchF16OrderedReuse(float* out, const __half* w,
+                                  uint32_t w_stride, const float* x,
                                   uint32_t in_dim, uint32_t out_dim,
                                   hipStream_t stream) {
   matmul_f16_ordered_batch_reuse_kernel<Batch>
-      <<<dim3(out_dim, 1u, 1u), 32u, 0, stream>>>(out, w, x, in_dim, out_dim);
+      <<<dim3(out_dim, 1u, 1u), 32u, 0, stream>>>(out, w, w_stride, x, in_dim,
+                                                   out_dim);
 }
 
-void MatmulF16OrderedReuse(float* out, const __half* w, const float* x,
-                           uint32_t in_dim, uint32_t out_dim, uint32_t n_tok,
-                           hipStream_t stream) {
+void MatmulF16OrderedReuse(float* out, const __half* w, uint32_t w_stride,
+                           const float* x, uint32_t in_dim, uint32_t out_dim,
+                           uint32_t n_tok, hipStream_t stream) {
   switch (n_tok) {
     case 1u:
-      LaunchF16OrderedReuse<1u>(out, w, x, in_dim, out_dim, stream);
+      LaunchF16OrderedReuse<1u>(out, w, w_stride, x, in_dim, out_dim, stream);
       break;
     case 2u:
-      LaunchF16OrderedReuse<2u>(out, w, x, in_dim, out_dim, stream);
+      LaunchF16OrderedReuse<2u>(out, w, w_stride, x, in_dim, out_dim, stream);
       break;
     case 3u:
-      LaunchF16OrderedReuse<3u>(out, w, x, in_dim, out_dim, stream);
+      LaunchF16OrderedReuse<3u>(out, w, w_stride, x, in_dim, out_dim, stream);
       break;
     case 4u:
-      LaunchF16OrderedReuse<4u>(out, w, x, in_dim, out_dim, stream);
+      LaunchF16OrderedReuse<4u>(out, w, w_stride, x, in_dim, out_dim, stream);
       break;
     case 5u:
-      LaunchF16OrderedReuse<5u>(out, w, x, in_dim, out_dim, stream);
+      LaunchF16OrderedReuse<5u>(out, w, w_stride, x, in_dim, out_dim, stream);
       break;
     default:
-      LaunchF16OrderedReuse<6u>(out, w, x, in_dim, out_dim, stream);
+      LaunchF16OrderedReuse<6u>(out, w, w_stride, x, in_dim, out_dim, stream);
       break;
   }
 }
 
-void MatmulF16SharedxRows(float* out, const __half* w, const float* x,
-                          uint32_t in_dim, uint32_t out_dim,
-                          hipStream_t stream) {
-  const uint32_t rows_per_block = 32u;
-  matmul_f16_f32_sharedx_warp_rows_w32_kernel<<<
+void MatmulF16WarpRows(float* out, const __half* w, uint32_t w_stride,
+                       const float* x, uint32_t in_dim, uint32_t out_dim,
+                       hipStream_t stream) {
+  const uint32_t rows_per_block = F16_DECODE_ROWS_PER_BLOCK;
+  matmul_f16_f32_warp_rows_w32_kernel<<<
       (out_dim + rows_per_block - 1u) / rows_per_block, rows_per_block * 32u,
-      (size_t)in_dim * sizeof(float), stream>>>(out, w, x, in_dim, out_dim);
+      0, stream>>>(out, w, w_stride, x, in_dim, out_dim);
 }
 
-void MatmulF16OrderedChunks(float* out, const __half* w, const float* x,
-                            uint32_t in_dim, uint32_t out_dim, uint32_t n_tok,
-                            hipStream_t stream) {
+void MatmulF16OrderedChunks(float* out, const __half* w, uint32_t w_stride,
+                            const float* x, uint32_t in_dim, uint32_t out_dim,
+                            uint32_t n_tok, hipStream_t stream) {
   dim3 grid(out_dim, n_tok, 1);
-  matmul_f16_ordered_chunks_kernel<<<grid, 32, 0, stream>>>(out, w, x, in_dim,
-                                                            out_dim, n_tok);
+  matmul_f16_ordered_chunks_kernel<<<grid, 32, 0, stream>>>(
+      out, w, w_stride, x, in_dim, out_dim, n_tok);
 }
 
-void MatmulF16PairSharedxRows(float* out0, float* out1, const __half* w0,
-                              const __half* w1, const float* x, uint32_t in_dim,
-                              uint32_t out_dim, hipStream_t stream) {
-  const uint32_t rows_per_block = 32u;
-  matmul_f16_pair_f32_sharedx_warp_rows_w32_kernel<<<
+void MatmulF16PairWarpRows(float* out0, float* out1, const __half* w0,
+                           const __half* w1, uint32_t w_stride, const float* x,
+                           uint32_t in_dim, uint32_t out_dim,
+                           hipStream_t stream) {
+  const uint32_t rows_per_block = F16_DECODE_ROWS_PER_BLOCK;
+  matmul_f16_pair_f32_warp_rows_w32_kernel<<<
       (out_dim + rows_per_block - 1u) / rows_per_block, rows_per_block * 32u,
-      (size_t)in_dim * sizeof(float), stream>>>(out0, out1, w0, w1, x, in_dim,
-                                                out_dim);
+      0, stream>>>(out0, out1, w0, w1, w_stride, x, in_dim, out_dim);
 }
 
 void MatmulF16PairOrderedChunks(float* out0, float* out1, const __half* w0,
-                                const __half* w1, const float* x,
-                                uint32_t in_dim, uint32_t out_dim,
-                                hipStream_t stream) {
+                                const __half* w1, uint32_t w_stride,
+                                const float* x, uint32_t in_dim,
+                                uint32_t out_dim, hipStream_t stream) {
   matmul_f16_pair_ordered_chunks_kernel<<<out_dim, 32, 0, stream>>>(
-      out0, out1, w0, w1, x, in_dim, out_dim, out_dim);
+      out0, out1, w0, w1, w_stride, x, in_dim, out_dim, out_dim);
 }
 
 void MatmulF32Plain(float* out, const float* w, const float* x, uint32_t in_dim,
@@ -1124,7 +1353,7 @@ void AttentionDecodeMixed(float* heads, const float* sinks, const float* q,
       n_comp, window, ratio, n_head, head_dim);
 }
 
-void AttentionDecodeIndexedOne(float* heads, const float* q,
+void AttentionDecodeIndexedOne(float* heads, float* scores, const float* q,
                                const float* raw_kv, const float* comp_kv,
                                const int32_t* topk, const float* sinks,
                                uint32_t n_raw, uint32_t raw_cap,
@@ -1132,13 +1361,13 @@ void AttentionDecodeIndexedOne(float* heads, const float* q,
                                uint32_t top_k, uint32_t pos, uint32_t ratio,
                                uint32_t n_head, uint32_t head_dim,
                                hipStream_t stream) {
-  // One score per raw row and selected compressed row in shared memory.
-  const uint32_t rows = n_raw + (top_k < n_comp ? top_k : n_comp);
-  const size_t shmem = (size_t)(rows ? rows : 1u) * sizeof(float);
-  attention_decode_indexed_mixed_one_fast_oldhip_kernel<<<n_head, 256, shmem,
-                                                          stream>>>(
-      heads, q, raw_kv, comp_kv, topk, sinks, n_raw, raw_cap, raw_start, n_comp,
-      top_k, pos, ratio, n_head, head_dim, (uint32_t)((head_dim & 3u) == 0u));
+  // `attention_decode_indexed_mixed_one_launch`: compressed rows become
+  // visible one window after they close.
+  uint32_t visible = n_comp;
+  if (ratio != 0u && (pos + 1u) / ratio < visible) visible = (pos + 1u) / ratio;
+  AttentionDecodeOne(heads, scores, q, raw_kv, comp_kv, topk, nullptr, sinks,
+                     n_raw, raw_cap, raw_start, n_comp, top_k, visible, n_head,
+                     head_dim, stream);
 }
 
 void IndexedTopkSort512(int32_t* dst, const int32_t* src, uint32_t n_tokens,
@@ -1377,10 +1606,27 @@ void AttnOutAPreqWarp8(float* low, const void* w, const void* xq,
   const uint64_t blocks = (group_dim + 31u) / 32u;
   dim3 grid((unsigned)((low_dim + rows_per_block - 1u) / rows_per_block),
             n_tokens, 1);
-  grouped_q8_0_a_preq_warp8_kernel<<<grid, rows_per_block * 32u, 0, stream>>>(
-      low, static_cast<const unsigned char*>(w),
-      static_cast<const int8_t*>(xq), xscale, group_dim, rank, n_groups,
-      n_tokens, blocks, 1);
+  grouped_q8_0_a_preq_warp8_kernel<false>
+      <<<grid, rows_per_block * 32u, 0, stream>>>(
+          low, static_cast<const unsigned char*>(w),
+          static_cast<const int8_t*>(xq), xscale, group_dim, rank, n_groups,
+          n_tokens, blocks, 1, nullptr, nullptr);
+}
+
+void AttnOutAPreqLowQ8(float* low, void* low_q8, float* low_q8_scale,
+                       const void* w, const void* xq, const float* xscale,
+                       uint32_t group_dim, uint32_t rank, uint32_t n_groups,
+                       hipStream_t stream) {
+  // One token, 32 rows per block: each block writes one Q8_0 block of low.
+  const uint64_t low_dim = (uint64_t)n_groups * rank;
+  const uint64_t blocks = group_dim / 32u;
+  const uint32_t rows_per_block = 32u;
+  grouped_q8_0_a_preq_warp8_kernel<true>
+      <<<(unsigned)(low_dim / rows_per_block), rows_per_block * 32u, 0,
+         stream>>>(low, static_cast<const unsigned char*>(w),
+                   static_cast<const int8_t*>(xq), xscale, group_dim, rank,
+                   n_groups, 1u, blocks, 1, static_cast<int8_t*>(low_q8),
+                   low_q8_scale);
 }
 
 void PackGroupHeadsF16(__half* dst, const float* heads, uint32_t n_tokens,
@@ -1491,7 +1737,10 @@ void IndexerScoreDirect(float* scores, const float* q, const float* weights,
                         const float* index_comp, uint32_t n_comp,
                         uint32_t n_tokens, uint32_t pos0, uint32_t ratio,
                         float scale, bool causal, hipStream_t stream) {
-  indexer_score_one_direct_kernel<<<dim3(n_comp, n_tokens), 128, 0, stream>>>(
+  // One block per indexer_score_direct_keys keys.
+  const uint32_t tiles =
+      (n_comp + indexer_score_direct_keys - 1u) / indexer_score_direct_keys;
+  indexer_score_one_direct_kernel<<<dim3(tiles, n_tokens), 128, 0, stream>>>(
       scores, q, weights, index_comp, n_comp, pos0, ratio, scale,
       causal ? 1 : 0);
 }
@@ -1543,16 +1792,55 @@ void IndexerScores(float* scores, const float* q, const float* weights,
 void IndexerTopkPartial(int32_t* selected, const float* scores,
                         uint32_t n_comp, uint32_t n_tokens,
                         hipStream_t stream) {
+  // `indexer_partial_topk_launch`: decode rows take 512 threads.
   auto* out = reinterpret_cast<uint32_t*>(selected);
-  if (n_comp <= 8192u)
+  if (n_comp <= 8192u && n_tokens <= 8u)
+    indexer_partial_topk_kernel<8192, 512>
+        <<<n_tokens, 512, 0, stream>>>(out, scores, n_comp, n_tokens);
+  else if (n_comp <= 8192u)
     indexer_partial_topk_kernel<8192>
         <<<n_tokens, 256, 0, stream>>>(out, scores, n_comp, n_tokens);
   else if (n_comp <= 16384u)
-    indexer_partial_topk_kernel<16384>
-        <<<n_tokens, 256, 0, stream>>>(out, scores, n_comp, n_tokens);
-  else
+    indexer_partial_topk_kernel<16384, 512>
+        <<<n_tokens, 512, 0, stream>>>(out, scores, n_comp, n_tokens);
+  else if (n_comp <= 32768u)
     indexer_partial_topk_kernel<32768, 512>
         <<<n_tokens, 512, 0, stream>>>(out, scores, n_comp, n_tokens);
+  else
+    indexer_partial_topk_kernel<65536, 1024>
+        <<<n_tokens, 1024, 0, stream>>>(out, scores, n_comp, n_tokens);
+}
+
+bool IndexerTopkSeeded(int32_t* selected, const float* scores,
+                       uint32_t* histogram, uint32_t n_comp, uint32_t n_tokens,
+                       hipStream_t stream) {
+  // `indexer_seeded_topk_launch`: the 12-bit key histogram of every row
+  // seeds the selection, which relies on it being exact, so it starts from
+  // zero and nothing runs when that clear fails.
+  const size_t bytes =
+      size_t(n_tokens) * indexer_topk_histogram_bins * sizeof(uint32_t);
+  if (hipMemsetAsync(histogram, 0, bytes, stream) != hipSuccess) {
+    (void)hipGetLastError();
+    return false;
+  }
+  const uint32_t blocks =
+      (n_comp + indexer_topk_histogram_keys - 1u) / indexer_topk_histogram_keys;
+  indexer_topk_histogram_kernel<<<dim3(blocks, n_tokens), 256, 0, stream>>>(
+      histogram, scores, n_comp);
+  auto* out = reinterpret_cast<uint32_t*>(selected);
+  if (n_comp <= 16384u)
+    indexer_partial_topk_kernel<16384, 512, true>
+        <<<n_tokens, 512, 0, stream>>>(out, scores, n_comp, n_tokens,
+                                       histogram);
+  else if (n_comp <= 32768u)
+    indexer_partial_topk_kernel<32768, 512, true>
+        <<<n_tokens, 512, 0, stream>>>(out, scores, n_comp, n_tokens,
+                                       histogram);
+  else
+    indexer_partial_topk_kernel<65536, 1024, true>
+        <<<n_tokens, 1024, 0, stream>>>(out, scores, n_comp, n_tokens,
+                                        histogram);
+  return true;
 }
 
 void IndexerTopk1024(int32_t* selected, const float* scores, uint32_t n_comp,
@@ -1654,11 +1942,23 @@ void RouterSelect(int32_t* selected, float* weights, float* probs,
   // Hash-routed layers take no bias.
   const bool hash_mode = hash != nullptr;
   const float* used_bias = hash_mode ? nullptr : bias;
-  const dim3 block(32, 4, 1);
-  router_select_warp_topk_kernel<<<(n_tokens + 3u) / 4u, block, 0, stream>>>(
-      selected, weights, probs, used_bias, hash, logits, tokens,
-      (int32_t)token, hash_rows, n_tokens, used_bias != nullptr ? 1 : 0,
-      hash_mode ? 1 : 0);
+  // Up to four rows (decode included) take one thread per expert for the
+  // probabilities; wider batches one wave per row.
+  if (n_tokens <= DS4_ROCM_ROUTER_EXPERT_THREAD_MAX_ROWS) {
+    const dim3 block(32, DS4_ROCM_ROUTER_ROWS, 1);
+    router_select_warp_topk_kernel<true><<<1, block, 0, stream>>>(
+        selected, weights, probs, used_bias, hash, logits, tokens,
+        (int32_t)token, hash_rows, n_tokens, used_bias != nullptr ? 1 : 0,
+        hash_mode ? 1 : 0);
+    return;
+  }
+  const uint32_t rows = DS4_ROCM_ROUTER_WAVE_ROWS;
+  const dim3 block(32, rows, 1);
+  router_select_warp_topk_kernel<false>
+      <<<(n_tokens + rows - 1u) / rows, block, 0, stream>>>(
+          selected, weights, probs, used_bias, hash, logits, tokens,
+          (int32_t)token, hash_rows, n_tokens, used_bias != nullptr ? 1 : 0,
+          hash_mode ? 1 : 0);
 }
 
 // --- Routed experts: the IQ2_XXS gate/up and Q2_K down route ----------------

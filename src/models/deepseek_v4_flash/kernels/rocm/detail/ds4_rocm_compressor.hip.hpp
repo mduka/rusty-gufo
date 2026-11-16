@@ -118,14 +118,9 @@ __global__ static void compressor_prefill_pool_kernel(
     comp[(uint64_t)c * head_dim + d] = den != 0.0f ? acc / den : 0.0f;
 }
 
-__global__ static void compressor_update_pool_kernel(
-        float *row,
-        const float *state_kv,
-        const float *state_score,
-        uint32_t head_dim,
-        uint32_t ratio) {
-    uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= head_dim) return;
+/* Score-softmax pool of one dimension over the compressor state window. */
+__device__ static float compressor_pool_dim(const float *state_kv, const float *state_score,
+                                            uint32_t d, uint32_t head_dim, uint32_t ratio) {
     uint32_t coff = ratio == 4u ? 2u : 1u;
     uint32_t width = coff * head_dim;
     float vals[DS4_ROCM_COMPRESSOR_MAX_RATIO];
@@ -156,7 +151,18 @@ __global__ static void compressor_update_pool_kernel(
         den += w;
         acc += vals[i] * w;
     }
-    row[d] = den != 0.0f ? acc / den : 0.0f;
+    return den != 0.0f ? acc / den : 0.0f;
+}
+
+__global__ static void compressor_update_pool_kernel(
+        float *row,
+        const float *state_kv,
+        const float *state_score,
+        uint32_t head_dim,
+        uint32_t ratio) {
+    uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= head_dim) return;
+    row[d] = compressor_pool_dim(state_kv, state_score, d, head_dim, ratio);
 }
 
 __global__ static void compressor_shift_ratio4_kernel(float *state_kv, float *state_score, uint32_t width) {
@@ -170,3 +176,85 @@ __global__ static void compressor_shift_ratio4_kernel(float *state_kv, float *st
     state_kv[half + i] = v;
     state_score[half + i] = s;
 }
+
+/* One compressor of a single-token decode step. A non-null mirror also gets
+ * the F16 copy of an FP8-rounded row. */
+struct ds4_compressor_decode_job {
+    const float *kv;
+    const float *sc;
+    float *state_kv;
+    float *state_score;
+    float *comp_row;
+    __half *comp_mirror;
+    const void *ape;
+    const float *norm_w;
+    uint32_t ape_type;
+    uint32_t head_dim;
+    uint32_t qat;
+};
+
+/* Single-token compressor update, one block per job: store this token's
+ * kv/score into the state and, on the token that completes a window, pool it,
+ * RMS-normalize, rotate the tail, round the row (FP8 for attention rows, the
+ * Hadamard FP4 QAT for indexer rows) and shift the ratio-4 state. Each step
+ * repeats its standalone kernel's per-element arithmetic. */
+__global__ static void compressor_decode_kernel(ds4_compressor_decode_job job0,
+                                                ds4_compressor_decode_job job1,
+                                                uint32_t ratio, uint32_t pos, uint32_t emit,
+                                                ds4_rope_tail_args rope, float rms_eps) {
+    const ds4_compressor_decode_job &job = blockIdx.x == 0u ? job0 : job1;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t head_dim = job.head_dim;
+    const uint32_t width = (ratio == 4u ? 2u : 1u) * head_dim;
+    const uint32_t pos_mod = pos % ratio;
+    const uint32_t dst_row = ratio == 4u ? ratio + pos_mod : pos_mod;
+    for (uint32_t j = tid; j < width; j += blockDim.x) {
+        job.state_kv[(uint64_t)dst_row * width + j] = job.kv[j];
+        job.state_score[(uint64_t)dst_row * width + j] =
+            job.sc[j] + model_ape_value_dev(job.ape, 0, job.ape_type, width, pos_mod, j);
+    }
+    if (!emit) return;
+    __syncthreads();
+    for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
+        job.comp_row[d] = compressor_pool_dim(job.state_kv, job.state_score, d, head_dim, ratio);
+    }
+    __syncthreads();
+    __shared__ float scratch[256];
+    rms_norm_weight_row(job.comp_row, job.comp_row, job.norm_w, head_dim, rms_eps, scratch);
+    __syncthreads();
+    if (tid < rope.n_rot / 2u) {
+        rope_tail_rotate_pair(job.comp_row + head_dim - rope.n_rot, tid, pos + 1u - ratio, rope);
+    }
+    __syncthreads();
+    if (job.qat) {
+        __shared__ float absbuf[128];
+        indexer_hadamard_fp4_row(job.comp_row, tid, scratch, absbuf);
+    } else {
+        const uint32_t n_nope = head_dim - rope.n_rot;
+        const uint32_t groups = job.comp_mirror ? head_dim / 64u : n_nope / 64u;
+        for (uint32_t g0 = 0; g0 < groups; g0 += blockDim.x / 64u) {
+            __syncthreads();
+            const uint32_t d = g0 * 64u + tid;
+            const bool own = d < groups * 64u;
+            float v = own ? job.comp_row[d] : 0.0f;
+            const float scale = dsv4_fp8_kv_group_scale(
+                    scratch + (tid & ~63u), tid & 63u, own && d < n_nope ? fabsf(v) : 0.0f);
+            if (own && d < n_nope) {
+                v = dsv4_fp8_kv_round(v, scale);
+                job.comp_row[d] = v;
+            }
+            if (own && job.comp_mirror) job.comp_mirror[d] = __float2half(v);
+        }
+    }
+    if (ratio != 4u) return;
+    __syncthreads();
+    for (uint32_t i = tid; i < 4u * width; i += blockDim.x) {
+        const float v = job.state_kv[4u * width + i];
+        const float s = job.state_score[4u * width + i];
+        job.state_kv[i] = v;
+        job.state_score[i] = s;
+        job.state_kv[4u * width + i] = v;
+        job.state_score[4u * width + i] = s;
+    }
+}
+

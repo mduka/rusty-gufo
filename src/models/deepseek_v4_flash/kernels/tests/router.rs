@@ -2,9 +2,10 @@
 //! the softplus of 256 logits per row, for dense small scores, threshold
 //! crossings, ties and zero rows, within the independent FP64 bound that
 //! both the ROCm 7.2 F32 path and the 10.1 path (rounding only the final
-//! score) meet. The selected experts and their weights stay on the device
-//! for the routed experts, so their part of the C++ test has no
-//! counterpart here:
+//! score) meet, and each row routed alone (the decode form, one thread per
+//! expert) gives the bits of the same row in the batch. The selected experts
+//! and their weights stay on the device for the routed experts, so their
+//! part of the C++ test has no counterpart here:
 //! cargo test -p gufo-deepseek-v4-flash-kernels --features gpu --test router
 
 #![cfg(feature = "gpu")]
@@ -51,6 +52,21 @@ fn run(b: &Backend, rows: u32) {
     .unwrap();
     let mut out = vec![0u8; bytes.len()];
     b.read(&probs, 0, &mut out).unwrap();
+    let row_bytes = experts as u64 * 4;
+    for row in 0..u64::from(rows) {
+        let row_logits = x.view(row * row_bytes, row_bytes).unwrap();
+        let mut row_probs = b.alloc(row_bytes).unwrap();
+        let mut one = b.alloc_expert_selection(1).unwrap();
+        b.router_select(&mut one, &mut row_probs, &row_logits, None, None, 0)
+            .unwrap();
+        let mut single = vec![0u8; row_bytes as usize];
+        b.read(&row_probs, 0, &mut single).unwrap();
+        let batch = &out[(row * row_bytes) as usize..((row + 1) * row_bytes) as usize];
+        assert!(
+            single == batch,
+            "router row {row} of {rows}: the decode form gives the batch bits"
+        );
+    }
     for (i, chunk) in out.as_chunks::<4>().0.iter().enumerate() {
         let actual = f32::from_le_bytes(*chunk);
         let value = f64::from(logits[i]);

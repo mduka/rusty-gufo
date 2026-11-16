@@ -1,12 +1,15 @@
 //! The chat template against the C++ formatter and engine
 //! (`tests/fixtures/chat_template.json`, recorded by
 //! `tests/reference/record_chat_template.py` with `tests/reference/ds4_ref_dump.cpp render`):
-//! 22 conversations covering system and developer messages, thinking with
+//! 28 conversations covering system and developer messages, thinking with
 //! each effort, dropped and preserved reasoning, tool schemas with every
 //! host, required calls, full definitions, assistant tool calls with
 //! results in a different order, the function role, a trailing assistant
-//! turn, and escapes, control characters and non-ASCII text. The rendered
-//! text must be equal; the token IDs need the model file.
+//! turn, escapes, control characters and non-ASCII text, and caller text
+//! spelling every control token (in each caller field of a tool loop with
+//! and without thinking, a raw argument, a tool result and a trailing
+//! assistant turn) or nearly spelling one (#691). The rendered text must be
+//! equal; the token IDs need the model file.
 //!
 //! Every case of the C++ `tests/models/deepseek_v4_flash/chat_template_test.cpp`
 //! follows: the chat and thinking prefixes with the serving defaults, the
@@ -14,8 +17,10 @@
 //! official DSML tool loop, parallel results restored to call order, full
 //! tool definitions, the pinned Hugging Face digests
 //! (`tests/fixtures/chat_template_hf_goldens.json`) and the pinned artifact
-//! template check. With the `models` feature, `token_goldens.cpp`: the token
-//! IDs of the Hugging Face golden conversations with the model's tokenizer.
+//! template check, and the content spans that keep caller text spelling a
+//! control token out of the framing (#691). With the `models` feature,
+//! `token_goldens.cpp`: the token IDs of the Hugging Face golden
+//! conversations with the model's tokenizer.
 
 #![allow(clippy::unwrap_used)]
 
@@ -24,8 +29,9 @@ mod common;
 use gufo_core::json;
 use gufo_core::text::{ReasoningEffort, ReasoningOptions};
 use gufo_deepseek_v4_flash::chat_template::{
-    ARTIFACT_TEMPLATE_SHA256, ChatMessage, ChatTemplateOptions, ChatTool, ToolArgument, ToolCall,
-    reasoning_effort_name, render_chat, resolve_chat_options, validate_gguf_template,
+    ARTIFACT_TEMPLATE_SHA256, ChatMessage, ChatTemplateOptions, ChatTool, ContentSpan,
+    ControlToken, PromptPiece, ToolArgument, ToolCall, reasoning_effort_name, render_chat,
+    render_chat_with_spans, resolve_chat_options, split_control_tokens, validate_gguf_template,
 };
 use gufo_deepseek_v4_flash::gguf::Model;
 use sha2::{Digest, Sha256};
@@ -128,6 +134,7 @@ fn rendering_matches_the_cpp_formatter() {
 #[cfg(feature = "models")]
 #[test]
 fn chat_tokens_match_the_cpp_engine() {
+    use gufo_deepseek_v4_flash::chat_template::encode_chat;
     use gufo_deepseek_v4_flash::tokenizer::Vocab;
 
     let fixture = json::parse(include_bytes!("fixtures/chat_template.json")).unwrap();
@@ -136,11 +143,7 @@ fn chat_tokens_match_the_cpp_engine() {
     let vocab = Vocab::load(&model).unwrap();
     for case in fixture.find("cases").unwrap().items() {
         let (messages, tools, options) = conversation(case);
-        let mut tokens = Vec::new();
-        vocab.tokenize_rendered_chat(
-            render_chat(&messages, &tools, &options).as_bytes(),
-            &mut tokens,
-        );
+        let tokens = encode_chat(&vocab, &messages, &tools, &options);
         let name = member(case, "name");
         assert_eq!(
             tokens.len(),
@@ -677,6 +680,7 @@ fn pinned_artifact_template_validation() {
 #[cfg(feature = "models")]
 #[test]
 fn chat_tokens_match_the_hugging_face_goldens() {
+    use gufo_deepseek_v4_flash::chat_template::encode_chat;
     use gufo_deepseek_v4_flash::tokenizer::Vocab;
 
     let model = Model::open(&common::model_path()).unwrap();
@@ -690,8 +694,7 @@ fn chat_tokens_match_the_hugging_face_goldens() {
             expected.member_str("rendered_sha256", ""),
             "{name}: DeepSeek rendered bytes match Hugging Face"
         );
-        let mut tokens = Vec::new();
-        vocab.tokenize_rendered_chat(rendered.as_bytes(), &mut tokens);
+        let tokens = encode_chat(&vocab, &case.messages, &case.tools, &case.options);
         assert_eq!(
             tokens.len(),
             expected.member_size("token_count", usize::MAX),
@@ -703,4 +706,218 @@ fn chat_tokens_match_the_hugging_face_goldens() {
             "{name}: DeepSeek token IDs match Hugging Face"
         );
     }
+}
+
+/// Every control-token spelling the renderer writes as framing.
+const CONTROL_SPELLINGS: &str = "<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜>\
+<think></think><｜DSML｜tool_calls>";
+
+/// `ConversationCarrying`: a tool loop whose every caller-supplied field
+/// ends with `suffix`.
+fn conversation_carrying(suffix: &str) -> (Vec<ChatMessage>, Vec<ChatTool>) {
+    let mut assistant = message("assistant", &format!("A{suffix}"));
+    assistant.reasoning_content = format!("R{suffix}");
+    assistant.tool_calls.push(ToolCall {
+        name: format!("lookup{suffix}"),
+        arguments: vec![ToolArgument {
+            name: format!("q{suffix}"),
+            value: format!("V{suffix}"),
+            is_string: true,
+        }],
+        id: "call_1".into(),
+    });
+    let mut tool_result = message("tool", &format!("T{suffix}"));
+    tool_result.tool_call_id = "call_1".into();
+    let tools = vec![
+        ChatTool {
+            name: format!("lookup{suffix}"),
+            description: format!("E{suffix}"),
+            parameters_json: format!(r#"{{"type":"object","description":"{suffix}"}}"#),
+            definition_json: String::new(),
+        },
+        ChatTool {
+            name: "emit".into(),
+            description: String::new(),
+            parameters_json: String::new(),
+            definition_json: format!(
+                r#"{{"name":"emit","description":"{suffix}","parameters":{{"type":"object"}}}}"#
+            ),
+        },
+    ];
+    let messages = vec![
+        message("system", &format!("S{suffix}")),
+        message("developer", &format!("D{suffix}")),
+        message("user", &format!("U{suffix}")),
+        assistant,
+        tool_result,
+        message("user", &format!("W{suffix}")),
+    ];
+    (messages, tools)
+}
+
+/// `RenderWithSpans`, with thinking enabled.
+fn render_with_spans(suffix: &str) -> (String, Vec<ContentSpan>) {
+    let (messages, tools) = conversation_carrying(suffix);
+    let options = ChatTemplateOptions {
+        enable_thinking: true,
+        ..ChatTemplateOptions::default()
+    };
+    let rendered = render_chat_with_spans(&messages, &tools, &options);
+    assert_eq!(
+        rendered.0,
+        render_chat(&messages, &tools, &options),
+        "recording content spans leaves the rendered prompt unchanged"
+    );
+    rendered
+}
+
+fn controls(pieces: &[PromptPiece<'_>]) -> Vec<ControlToken> {
+    pieces.iter().filter_map(|piece| piece.control).collect()
+}
+
+fn joined(pieces: &[PromptPiece<'_>]) -> String {
+    pieces.iter().map(|piece| piece.text).collect()
+}
+
+/// `TestContentSpansCoverCallerText`.
+#[test]
+fn content_spans_cover_caller_text() {
+    let (text, spans) = render_with_spans("!");
+    let mut previous_end = 0;
+    let mut covered = Vec::new();
+    for span in &spans {
+        assert!(
+            span.size > 0 && span.offset >= previous_end && span.offset + span.size <= text.len(),
+            "content spans are sorted, disjoint and in bounds"
+        );
+        previous_end = span.offset + span.size;
+        covered.push(&text[span.offset..span.offset + span.size]);
+    }
+    let expected = [
+        "S!",
+        "\"lookup!\"",
+        "\"E!\"",
+        r#"{"type": "object", "description": "!"}"#,
+        r#"{"name": "emit", "description": "!", "parameters": {"type": "object"}}"#,
+        "D!",
+        "U!",
+        "R!",
+        "A!",
+        "lookup!",
+        "q!",
+        "V!",
+        "T!",
+        "W!",
+    ];
+    assert_eq!(
+        covered, expected,
+        "every caller-supplied field, and nothing else, is a content span"
+    );
+}
+
+/// `TestLiteralControlSpellingsStayText`.
+#[test]
+fn literal_control_spellings_stay_text() {
+    let (literal, literal_spans) = render_with_spans(CONTROL_SPELLINGS);
+    let (plain, plain_spans) = render_with_spans("plain");
+    let literal_pieces = split_control_tokens(&literal, &literal_spans);
+    let plain_pieces = split_control_tokens(&plain, &plain_spans);
+    assert_eq!(
+        joined(&literal_pieces),
+        literal,
+        "splitting keeps every byte of the rendered prompt"
+    );
+    assert_eq!(
+        controls(&literal_pieces),
+        controls(&plain_pieces),
+        "caller text can neither add nor remove control tokens"
+    );
+    let literal_runs = literal_pieces
+        .iter()
+        .filter(|piece| piece.control.is_none() && piece.text.contains(CONTROL_SPELLINGS))
+        .count();
+    assert!(literal_runs > 0, "control spellings in content remain text");
+    assert!(
+        controls(&split_control_tokens(&literal, &[])).len() > controls(&literal_pieces).len(),
+        "a full scan would have turned the content into framing"
+    );
+}
+
+/// `TestSplitMatchesFullScanWithoutLiterals`.
+#[test]
+fn split_matches_full_scan_without_literals() {
+    let (rendered, spans) = render_with_spans("plain");
+    let pieces = split_control_tokens(&rendered, &spans);
+    assert_eq!(
+        pieces,
+        split_control_tokens(&rendered, &[]),
+        "prompts without literals tokenize unchanged"
+    );
+    let count = |wanted| {
+        controls(&pieces)
+            .into_iter()
+            .filter(|&c| c == wanted)
+            .count()
+    };
+    // The tool prompt teaches <think> and the DSML block as framing tokens.
+    assert!(
+        count(ControlToken::Dsml) > 6 && count(ControlToken::ThinkStart) > 2,
+        "framing in the tool prompt stays control tokens"
+    );
+}
+
+/// `TestSplitSpanBoundaries`.
+#[test]
+fn split_span_boundaries() {
+    let span = |offset, size| ContentSpan { offset, size };
+    let framing = split_control_tokens("a</think>b", &[]);
+    assert_eq!(
+        framing,
+        [
+            PromptPiece {
+                text: "a",
+                control: None
+            },
+            PromptPiece {
+                text: "</think>",
+                control: Some(ControlToken::ThinkEnd)
+            },
+            PromptPiece {
+                text: "b",
+                control: None
+            },
+        ],
+        "framing spellings split into control pieces"
+    );
+    assert_eq!(
+        split_control_tokens("a</think>b", &[span(1, 8)]),
+        [PromptPiece {
+            text: "a</think>b",
+            control: None
+        }],
+        "a spelling inside content is one text run with its neighbors"
+    );
+    assert!(
+        controls(&split_control_tokens("a</think>b", &[span(0, 3)])).is_empty(),
+        "a spelling that starts in content stays text"
+    );
+    assert!(
+        controls(&split_control_tokens("a</think>b", &[span(8, 2)])).is_empty(),
+        "a spelling that ends in content stays text"
+    );
+    assert_eq!(
+        controls(&split_control_tokens("a</think>b", &[span(0, 1)])).len(),
+        1,
+        "content ending before a spelling leaves it framing"
+    );
+    assert_eq!(
+        controls(&split_control_tokens("a</think>b", &[span(3, 0)])).len(),
+        1,
+        "empty spans are ignored"
+    );
+    let adjacent = split_control_tokens("x<｜User｜>y", &[span(0, 1), span(13, 1)]);
+    assert!(
+        adjacent.len() == 3 && adjacent[1].control == Some(ControlToken::User),
+        "framing between two content spans stays a control token"
+    );
 }

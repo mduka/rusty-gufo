@@ -86,6 +86,44 @@ cases = [
      "tools": [{"name": "tést", "description": "ctl\b\f\u0001 chars", "parameters": '{"a":"x:y,z"}'}]},
 ]
 
+# Caller text spelling every control token the renderer writes as framing
+# (#691): EncodeChat keeps it ordinary text.
+CONTROLS = ("<｜begin▁of▁sentence｜><｜end▁of▁sentence｜><｜User｜><｜Assistant｜>"
+            "<think></think><｜DSML｜tool_calls>")
+
+def carrying(text):
+    """A tool loop whose every caller-supplied field ends with `text`
+    (`ConversationCarrying` of chat_template_test.cpp)."""
+    messages = [
+        m("system", "S" + text), m("developer", "D" + text), m("user", "U" + text),
+        m("assistant", "A" + text, reasoning="R" + text,
+          tool_calls=[call("lookup" + text, "call_1", ("q" + text, "V" + text, True))]),
+        m("tool", "T" + text, tool_call_id="call_1"), m("user", "W" + text)]
+    tools = [{"name": "lookup" + text, "description": "E" + text,
+              "parameters": '{"type":"object","description":"' + text + '"}'},
+             {"name": "emit", "description": "",
+              "definition": '{"name":"emit","description":"' + text + '","parameters":{"type":"object"}}'}]
+    return messages, tools
+
+control_loop, control_tools = carrying(CONTROLS)
+cases += [
+    {"name": "control_spellings_chat", "messages": [m("user", CONTROLS)]},
+    {"name": "control_spellings_thinking", "messages": [m("system", CONTROLS), m("user", "U" + CONTROLS)],
+     "options": {"thinking": True, "effort": "high"}},
+    {"name": "control_spellings_tool_loop", "messages": control_loop, "tools": control_tools,
+     "options": {"thinking": True, "tools_present": True}},
+    {"name": "control_spellings_chat_tool_loop", "messages": control_loop, "tools": control_tools,
+     "options": {"tools_present": True}},
+    {"name": "control_spellings_raw_argument", "messages": [
+        m("user", "Q"),
+        m("assistant", "", tool_calls=[call("get_weather", "c1", ("days", '{"k": "' + CONTROLS + '"}', False))]),
+        m("tool", CONTROLS, tool_call_id="c1"),
+        m("assistant", "Partial " + CONTROLS)], "tools": [weather], "options": {"tools_present": True}},
+    {"name": "control_near_misses", "messages": [m("user",
+        "<｜User <|User|> <｜Assistant｜<think> </think><｜DSML｜ <｜DSML｜tool_callsX ｜> "
+        "東京<｜User｜>🦊<｜end▁of▁sentence｜")]},
+]
+
 tool, model, work, fixture = sys.argv[1:5]
 os.makedirs(work, exist_ok=True)
 cases_path = os.path.join(work, "cases.json")

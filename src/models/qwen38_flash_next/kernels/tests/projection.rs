@@ -3,8 +3,9 @@
 //! tiles of wide shapes included, and nothing is written past the output
 //! (`CheckDecodeGrouping` of the C++
 //! `tests/models/qwen38_flash_next/projection_ops_test.cpp`); Q8_0 weights
-//! expanded to F32 equal their codes (`CheckExpandQ8_0`); prefill W8A8 rows
-//! do not depend on the pass width (`CheckW8A8PassWidths`):
+//! expanded to F32 equal their codes (`CheckExpandQ8_0`); prefill W8A8 and
+//! F16 rows do not depend on the pass width or the launch groups of a wide
+//! pass (`CheckW8A8PassWidths`):
 //! cargo test -p gufo-qwen38-flash-next-kernels --features gpu --test projection
 
 #![cfg(feature = "gpu")]
@@ -199,7 +200,10 @@ fn q8_0_weights_expand_to_their_codes() {
 /// last rows with the 64-token tile (below 96 rows), a wide pass with the
 /// 128-token tiles, their tail kernel or, from 1,024 rows of the 2560 x 6144
 /// output projection, the wave64 kernel. Each short pass quantizes its own
-/// rows, as its combine would (`CheckW8A8PassWidths`).
+/// rows, as its combine would. The F16 route is held to the same contract;
+/// a pass over 4,096 rows also changes the order in which tiles are
+/// launched (`GroupedRasterTile`), never their arithmetic
+/// (`CheckW8A8PassWidths`).
 fn check_w8a8_pass_widths(m: usize, k: usize, wide: usize, seed: u32) {
     let stream = Stream::new().unwrap();
     let host = weights(m, k, seed);
@@ -210,6 +214,8 @@ fn check_w8a8_pass_widths(m: usize, k: usize, wide: usize, seed: u32) {
     let w = || QuantSlice::new(w.as_slice(), GgmlType::Q8_0);
     let mut input = stream.alloc::<f32>(x.len()).unwrap();
     stream.upload(&x, input.as_mut_slice()).unwrap();
+    let mut half = stream.alloc::<gufo_hip::F16>(x.len()).unwrap();
+    k::narrow_f16(&stream, input.as_slice(), half.as_mut_slice(), x.len()).unwrap();
     let tiled_bytes = |rows: usize| rows.div_ceil(128) * 8 * (k / 32) * 576;
     let mut tiled = stream.alloc::<u8>(tiled_bytes(wide)).unwrap();
     let mut out = stream.alloc::<f32>(wide * m).unwrap();
@@ -238,52 +244,91 @@ fn check_w8a8_pass_widths(m: usize, k: usize, wide: usize, seed: u32) {
     );
     let mut reference = vec![0f32; wide * m];
     stream.download(out.as_slice(), &mut reference).unwrap();
+    let launched = k::dense_f16_gemm(
+        &stream,
+        w(),
+        half.as_slice(),
+        out.as_mut_slice(),
+        wide,
+        m,
+        k,
+    )
+    .unwrap();
+    assert_eq!(
+        launched,
+        gufo_hip::Launch::Launched,
+        "F16 wide pass rejected"
+    );
+    let mut reference_f16 = vec![0f32; wide * m];
+    stream.download(out.as_slice(), &mut reference_f16).unwrap();
+    // Rows ending each 4,096-row launch group and starting the next, too.
+    let group = 4096;
+    let across = if wide > group + 48 { group - 48 } else { 0 };
     let mut failures = Vec::new();
-    for rows in [1usize, 7, 9, 95, 96] {
-        for first in [0, (wide - rows) / 2, wide - rows] {
-            k::quantize_q8_tiled(
-                &stream,
-                input.slice(first * k..(first + rows) * k),
-                tiled.slice_mut(0..tiled_bytes(rows)),
-                rows,
-                k,
-            )
-            .unwrap();
-            let launched = k::w8a8_gemm(
-                &stream,
-                w(),
-                tiled.slice(0..tiled_bytes(rows)),
-                out.slice_mut(0..rows * m),
-                rows,
-                m,
-                k,
-            )
-            .unwrap();
-            assert_eq!(
-                launched,
-                gufo_hip::Launch::Launched,
-                "W8A8 short pass rejected"
-            );
-            let mut actual = vec![0f32; rows * m];
-            stream
-                .download(out.slice(0..rows * m), &mut actual)
-                .unwrap();
-            let differ = (0..rows)
-                .filter(|&r| {
-                    actual[r * m..(r + 1) * m]
-                        .iter()
-                        .zip(&reference[(first + r) * m..(first + r + 1) * m])
-                        .any(|(a, b)| a.to_bits() != b.to_bits())
-                })
-                .count();
-            if differ != 0 {
-                failures.push(format!(
-                    "{differ} of {rows} rows from {first} differ from the {wide}-row pass"
-                ));
+    for f16 in [false, true] {
+        let expected = if f16 { &reference_f16 } else { &reference };
+        // F16 short passes keep the wide pass's tile plan (from 1,024 rows).
+        let widths: &[usize] = if f16 {
+            &[1031, 4096]
+        } else {
+            &[1, 7, 9, 95, 96, 1031, 4096]
+        };
+        for &rows in widths.iter().filter(|&&rows| rows <= wide) {
+            for first in [0, (wide - rows) / 2, across.min(wide - rows), wide - rows] {
+                let launched = if f16 {
+                    k::dense_f16_gemm(
+                        &stream,
+                        w(),
+                        half.slice(first * k..(first + rows) * k),
+                        out.slice_mut(0..rows * m),
+                        rows,
+                        m,
+                        k,
+                    )
+                    .unwrap()
+                } else {
+                    k::quantize_q8_tiled(
+                        &stream,
+                        input.slice(first * k..(first + rows) * k),
+                        tiled.slice_mut(0..tiled_bytes(rows)),
+                        rows,
+                        k,
+                    )
+                    .unwrap();
+                    k::w8a8_gemm(
+                        &stream,
+                        w(),
+                        tiled.slice(0..tiled_bytes(rows)),
+                        out.slice_mut(0..rows * m),
+                        rows,
+                        m,
+                        k,
+                    )
+                    .unwrap()
+                };
+                assert_eq!(launched, gufo_hip::Launch::Launched, "short pass rejected");
+                let mut actual = vec![0f32; rows * m];
+                stream
+                    .download(out.slice(0..rows * m), &mut actual)
+                    .unwrap();
+                let differ = (0..rows)
+                    .filter(|&r| {
+                        actual[r * m..(r + 1) * m]
+                            .iter()
+                            .zip(&expected[(first + r) * m..(first + r + 1) * m])
+                            .any(|(a, b)| a.to_bits() != b.to_bits())
+                    })
+                    .count();
+                if differ != 0 {
+                    failures.push(format!(
+                        "{}: {differ} of {rows} rows from {first} differ from the {wide}-row pass",
+                        if f16 { "F16" } else { "W8A8" }
+                    ));
+                }
             }
         }
     }
-    assert!(failures.is_empty(), "W8A8 m={m} k={k}: {failures:#?}");
+    assert!(failures.is_empty(), "m={m} k={k}: {failures:#?}");
 }
 
 #[test]
@@ -294,4 +339,8 @@ fn w8a8_rows_do_not_depend_on_the_pass_width() {
     check_w8a8_pass_widths(2560, 6144, 1549, 0x5B_6144);
     check_w8a8_pass_widths(320, 10240, 1549, 0x5A_0320);
     check_w8a8_pass_widths(640, 2560, 1619, 0x5A_0640);
+    // Lone-prompt passes span several 4,096-row launch groups.
+    check_w8a8_pass_widths(320, 10240, 9001, 0x5C_0320);
+    check_w8a8_pass_widths(640, 2560, 9001, 0x5C_0640);
+    check_w8a8_pass_widths(2560, 6144, 9001, 0x5C_6144);
 }

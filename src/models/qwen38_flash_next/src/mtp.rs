@@ -14,13 +14,13 @@ use gufo_hip::Stream;
 use gufo_qwen38_flash_next_kernels as k;
 
 use crate::device::Block;
-use crate::draft_vocab::DRAFT_EXTRA_ROWS;
 use crate::executor::{
     Core, Executor, PenaltyRows, ROPE_KEY_BIT, VerificationScratch, verification_logits,
 };
 use crate::forward::{AttentionControl, at, at_mut};
 use crate::routes::{Error, launch_error};
 use crate::state::{DraftTable, PENALTY_ROWS, Session, VEC_BATCH};
+use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
 /// Partial candidates per row of the argmax kernels (`kArgmaxParts`).
 const ARGMAX_PARTS: usize = 64;
@@ -618,6 +618,7 @@ impl Core {
         session: &mut Session,
         b: MtpBody,
     ) -> Result<(), Error> {
+        self.use_yarn(session);
         let c = self.model.config.clone();
         let model = Arc::clone(&self.model);
         let l = model.mtp.as_ref().ok_or("no MTP block loaded")?;
@@ -932,7 +933,7 @@ impl Core {
                     tail_rows,
                 )?;
             }
-            pass.combine(Some(&l.hc_ffn.norm), Some(&l.hc_ffn.down), tail_rows, None)?;
+            pass.combine(Some(&l.hc_ffn.norm), Some(&l.hc_ffn), tail_rows, None, true)?;
             if cancelled {
                 return Err("generation cancelled".into());
             }
@@ -949,7 +950,7 @@ impl Core {
                 pass.ctx.route.mixed_q8 = None;
             }
             pass.moe(&l.moe, tail_rows, last_only)?;
-            pass.combine(None, None, tail_rows, None)?;
+            pass.combine(None, None, tail_rows, None, false)?;
         }
         let last = (n - 1) as usize * hc;
         stream.graph_copy(self.s.res.slice(last..last + hc), mtp.h.as_mut_slice())?;
@@ -987,7 +988,7 @@ impl Core {
             match small {
                 Some((table, draft)) => {
                     pass.draft_logits(draft, table, 0)?;
-                    draft.prefix.rows + DRAFT_EXTRA_ROWS
+                    draft.prefix.rows + DRAFT_VOCAB_EXTRA_ROWS
                 }
                 None => {
                     pass.ctx.dense(
@@ -1027,13 +1028,13 @@ impl Core {
                 n,
                 prefix,
                 table.ids.view(),
-                DRAFT_EXTRA_ROWS,
+                DRAFT_VOCAB_EXTRA_ROWS,
                 vocab,
             )
             .map_err(launch_error("draft ID remap"))
         };
         if candidates {
-            let count = MTP_CANDIDATES.min((prefix + DRAFT_EXTRA_ROWS) as usize);
+            let count = MTP_CANDIDATES.min((prefix + DRAFT_VOCAB_EXTRA_ROWS) as usize);
             remap(self.s.mtp_ids.slice_mut(0..count), count as u32)?;
         }
         if token {

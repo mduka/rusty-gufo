@@ -710,8 +710,13 @@ impl Saver {
     /// Payload bytes of the checkpoint a pass from `session` would take at
     /// `position` (`PrefillCheckpointBytes`).
     pub fn checkpoint_bytes(&self, session: &Session, position: u32) -> u64 {
-        let frontier =
-            crate::checkpoint::Frontier::new(&self.config, session, position, self.max_speculative);
+        let frontier = crate::checkpoint::Frontier::new(
+            &self.config,
+            session,
+            position,
+            session.position,
+            self.max_speculative,
+        );
         self.frontier_bytes(session, &frontier)
     }
 

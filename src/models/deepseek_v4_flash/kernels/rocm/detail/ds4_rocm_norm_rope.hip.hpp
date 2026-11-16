@@ -1,16 +1,14 @@
 #include "ds4_rocm_norm.hip.hpp"
 
-__global__ static void rms_norm_weight_kernel(float *out, const float *x, const float *w, uint32_t n, uint32_t rows, float eps) {
-    uint32_t row = blockIdx.x;
-    if (row >= rows) return;
-    const float *xr = x + (uint64_t)row * n;
-    float *orow = out + (uint64_t)row * n;
+/* One row of rms_norm_weight_kernel; `partial` is blockDim.x shared floats.
+ * orow may alias xr. */
+__device__ static void rms_norm_weight_row(float *orow, const float *xr, const float *w, uint32_t n,
+                                           float eps, float *partial) {
     float sum = 0.0f;
     for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
         float v = xr[i];
         sum += v * v;
     }
-    __shared__ float partial[256];
     partial[threadIdx.x] = sum;
     __syncthreads();
     for (uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
@@ -23,60 +21,11 @@ __global__ static void rms_norm_weight_kernel(float *out, const float *x, const 
     }
 }
 
-__global__ static void dsv4_qkv_rms_norm_rows_kernel(
-        float *q_out,
-        const float *q,
-        const float *q_w,
-        uint32_t q_n,
-        float *kv_out,
-        const float *kv,
-        const float *kv_w,
-        uint32_t kv_n,
-        uint32_t rows,
-        float eps) {
-    const uint32_t row = blockIdx.x;
-    const uint32_t which = blockIdx.y;
-    if (row >= rows || which > 1u) return;
-    const uint32_t n = which == 0u ? q_n : kv_n;
-    const float *xr = (which == 0u ? q : kv) + (uint64_t)row * n;
-    float *orow = (which == 0u ? q_out : kv_out) + (uint64_t)row * n;
-    const float *w = which == 0u ? q_w : kv_w;
-    float sum = 0.0f;
-    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-        const float v = xr[i];
-        sum += v * v;
-    }
-    __shared__ float partial[256];
-    partial[threadIdx.x] = sum;
-    __syncthreads();
-    for (uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) partial[threadIdx.x] += partial[threadIdx.x + stride];
-        __syncthreads();
-    }
-    const float scale = rsqrtf(partial[0] / (float)n + eps);
-    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-        orow[i] = xr[i] * scale * w[i];
-    }
-}
-
-__global__ static void head_rms_norm_kernel(float *x, uint32_t n_tok, uint32_t n_head, uint32_t head_dim, float eps) {
+__global__ static void rms_norm_weight_kernel(float *out, const float *x, const float *w, uint32_t n, uint32_t rows, float eps) {
     uint32_t row = blockIdx.x;
-    if (row >= n_tok * n_head) return;
-    float *xr = x + (uint64_t)row * head_dim;
-    float sum = 0.0f;
-    for (uint32_t i = threadIdx.x; i < head_dim; i += blockDim.x) {
-        float v = xr[i];
-        sum += v * v;
-    }
+    if (row >= rows) return;
     __shared__ float partial[256];
-    partial[threadIdx.x] = sum;
-    __syncthreads();
-    for (uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) partial[threadIdx.x] += partial[threadIdx.x + stride];
-        __syncthreads();
-    }
-    float scale = rsqrtf(partial[0] / (float)head_dim + eps);
-    for (uint32_t i = threadIdx.x; i < head_dim; i += blockDim.x) xr[i] *= scale;
+    rms_norm_weight_row(out + (uint64_t)row * n, x + (uint64_t)row * n, w, n, eps, partial);
 }
 
 __device__ static float rope_yarn_ramp_dev(float low, float high, int i0);
@@ -179,6 +128,61 @@ __device__ static float rope_yarn_ramp_dev(float low, float high, int i0) {
     return 1.0f - fminf(1.0f, fmaxf(0.0f, y));
 }
 
+struct ds4_rope_tail_args {
+    uint32_t n_rot;
+    uint32_t n_ctx_orig;
+    int inverse;
+    float freq_base;
+    float freq_scale;
+    float ext_factor;
+    float attn_factor;
+    float beta_fast;
+    float beta_slow;
+};
+
+/* Rotates pair `pair` of a RoPE tail in place at position `pos`. */
+__device__ __forceinline__ static void rope_tail_rotate_pair(
+        float *tail, uint32_t pair, uint32_t pos, const ds4_rope_tail_args &a) {
+    const uint32_t n_rot = a.n_rot;
+    const uint32_t n_ctx_orig = a.n_ctx_orig;
+    const int inverse = a.inverse;
+    const float freq_base = a.freq_base;
+    const float freq_scale = a.freq_scale;
+    const float ext_factor = a.ext_factor;
+    const float attn_factor = a.attn_factor;
+    const float beta_fast = a.beta_fast;
+    const float beta_slow = a.beta_slow;
+    uint32_t i = pair * 2;
+
+    float corr0 = 0.0f, corr1 = 0.0f;
+    if (ext_factor != 0.0f) {
+        float denom = 2.0f * logf(freq_base);
+        corr0 = floorf((float)n_rot * logf((float)n_ctx_orig / (beta_fast * 2.0f * (float)M_PI)) / denom);
+        corr1 = ceilf((float)n_rot * logf((float)n_ctx_orig / (beta_slow * 2.0f * (float)M_PI)) / denom);
+        corr0 = fmaxf(0.0f, corr0);
+        corr1 = fminf((float)(n_rot - 1), corr1);
+    }
+
+    const float theta_scale = powf(freq_base, -2.0f / (float)n_rot);
+    float theta_extrap = (float)pos * powf(theta_scale, (float)pair);
+    float theta_interp = freq_scale * theta_extrap;
+    float theta = theta_interp;
+    float mscale = attn_factor;
+    if (ext_factor != 0.0f) {
+        float ramp_mix = rope_yarn_ramp_dev(corr0, corr1, (int)i) * ext_factor;
+        theta = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+        mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+    }
+    float c = cosf(theta) * mscale;
+    float s = sinf(theta) * mscale;
+    if (inverse) s = -s;
+
+    float x0 = tail[i];
+    float x1 = tail[i + 1];
+    tail[i] = x0 * c - x1 * s;
+    tail[i + 1] = x0 * s + x1 * c;
+}
+
 __global__ static void rope_tail_kernel(
         float *x,
         uint32_t n_tok,
@@ -203,36 +207,11 @@ __global__ static void rope_tail_kernel(
     uint32_t h = tmp % n_head;
     uint32_t t = tmp / n_head;
     uint32_t n_nope = head_dim - n_rot;
-    uint32_t i = pair * 2;
-
-    float corr0 = 0.0f, corr1 = 0.0f;
-    if (ext_factor != 0.0f) {
-        float denom = 2.0f * logf(freq_base);
-        corr0 = floorf((float)n_rot * logf((float)n_ctx_orig / (beta_fast * 2.0f * (float)M_PI)) / denom);
-        corr1 = ceilf((float)n_rot * logf((float)n_ctx_orig / (beta_slow * 2.0f * (float)M_PI)) / denom);
-        corr0 = fmaxf(0.0f, corr0);
-        corr1 = fminf((float)(n_rot - 1), corr1);
-    }
-
-    const float theta_scale = powf(freq_base, -2.0f / (float)n_rot);
-    float theta_extrap = (float)(pos0 + t * pos_stride) * powf(theta_scale, (float)pair);
-    float theta_interp = freq_scale * theta_extrap;
-    float theta = theta_interp;
-    float mscale = attn_factor;
-    if (ext_factor != 0.0f) {
-        float ramp_mix = rope_yarn_ramp_dev(corr0, corr1, (int)i) * ext_factor;
-        theta = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
-        mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
-    }
-    float c = cosf(theta) * mscale;
-    float s = sinf(theta) * mscale;
-    if (inverse) s = -s;
-
-    float *tail = x + ((uint64_t)t * n_head + h) * head_dim + n_nope;
-    float x0 = tail[i];
-    float x1 = tail[i + 1];
-    tail[i] = x0 * c - x1 * s;
-    tail[i + 1] = x0 * s + x1 * c;
+    rope_tail_rotate_pair(x + ((uint64_t)t * n_head + h) * head_dim + n_nope,
+                          pair, pos0 + t * pos_stride,
+                          ds4_rope_tail_args{n_rot, n_ctx_orig, inverse, freq_base,
+                                             freq_scale, ext_factor, attn_factor,
+                                             beta_fast, beta_slow});
 }
 
 __device__ static float dsv4_e4m3fn_value_dev(int i) {
@@ -258,6 +237,149 @@ __device__ static float dsv4_e4m3fn_dequant_dev(float x) {
         if (nd < bd || (nd == bd && (((best + 1) & 1) == 0) && ((best & 1) != 0))) best++;
     }
     return sign * dsv4_e4m3fn_value_dev(best);
+}
+
+/* With kRope the rotated tail follows in the same pass: each row's RoPE reads
+ * the normalized values back after a barrier, exactly as the separate
+ * rope_tail_kernel launch would. */
+template <bool kRope>
+__global__ static void head_rms_norm_kernel(float *x, uint32_t n_tok, uint32_t n_head, uint32_t head_dim, float eps,
+                                            uint32_t pos0, ds4_rope_tail_args rope) {
+    uint32_t row = blockIdx.x;
+    if (row >= n_tok * n_head) return;
+    float *xr = x + (uint64_t)row * head_dim;
+    float sum = 0.0f;
+    for (uint32_t i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        float v = xr[i];
+        sum += v * v;
+    }
+    __shared__ float partial[256];
+    partial[threadIdx.x] = sum;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) partial[threadIdx.x] += partial[threadIdx.x + stride];
+        __syncthreads();
+    }
+    float scale = rsqrtf(partial[0] / (float)head_dim + eps);
+    for (uint32_t i = threadIdx.x; i < head_dim; i += blockDim.x) xr[i] *= scale;
+    if (!kRope) return;
+    __syncthreads();
+    /* One pair per thread, as in rope_tail_kernel. A strided pair loop let the
+     * compiler hoist and contract the YaRN angle differently, which moved 13%
+     * of the rotated values in YaRN layers. */
+    if (threadIdx.x < rope.n_rot / 2u) {
+        rope_tail_rotate_pair(xr + head_dim - rope.n_rot, threadIdx.x, pos0 + row / n_head, rope);
+    }
+}
+
+/* RoPE tail of every head of one row, then the row's Q8_0 blocks, in one
+ * pass. A 32-value block is either all rotated tail or all untouched head
+ * (n_nope % 32 == 0); even lanes rotate their pair exactly as rope_tail_kernel
+ * does before the block reads the values back. */
+__global__ static void rope_tail_quantize_q8_0_kernel(
+        float *x, int8_t *xq, float *xscale, uint32_t head_dim, uint32_t pos,
+        ds4_rope_tail_args rope) {
+    const uint32_t b = blockIdx.x;
+    const uint32_t lane = threadIdx.x;
+    const uint64_t i0 = (uint64_t)b * 32u;
+    const uint32_t d0 = (uint32_t)(i0 % head_dim);
+    const uint32_t n_nope = head_dim - rope.n_rot;
+    if (d0 >= n_nope && (lane & 1u) == 0u) {
+        rope_tail_rotate_pair(x + (i0 - d0) + n_nope, (d0 - n_nope + lane) / 2u, pos, rope);
+    }
+    __syncthreads();
+    quantize_q8_0_block32(x[i0 + lane], lane, 32u, xq + i0, xscale + b);
+}
+
+/* FP8 (E4M3) scale of one 64-value KV group from each lane's |value|. Every
+ * thread of the block calls it; `scratch` is this group's 64 shared floats. */
+__device__ static float dsv4_fp8_kv_group_scale(float *scratch, uint32_t lane, float absv) {
+    scratch[lane] = absv;
+    __syncthreads();
+    for (uint32_t stride = 32; stride > 0; stride >>= 1) {
+        if (lane < stride) scratch[lane] = fmaxf(scratch[lane], scratch[lane + stride]);
+        __syncthreads();
+    }
+    return exp2f(ceilf(log2f(fmaxf(scratch[0], 1.0e-4f) / 448.0f)));
+}
+
+__device__ static float dsv4_fp8_kv_round(float v, float scale) {
+    return dsv4_e4m3fn_dequant_dev(fminf(448.0f, fmaxf(-448.0f, v / scale))) * scale;
+}
+
+/* What single-token decode does with the normalized q/kv rows besides the
+ * norm: q's Q8_0 form for q_b, and the KV row finished in place (RoPE tail,
+ * FP8 rounding of the rest, F16-rounded store to the raw cache). */
+struct dsv4_qkv_decode_tail {
+    int8_t *q_q8;
+    float *q_q8_scale;
+    float *raw_row;
+    uint32_t pos;
+    ds4_rope_tail_args rope;
+};
+
+template <bool kDecode>
+__global__ static void dsv4_qkv_rms_norm_rows_kernel(
+        float *q_out,
+        const float *q,
+        const float *q_w,
+        uint32_t q_n,
+        float *kv_out,
+        const float *kv,
+        const float *kv_w,
+        uint32_t kv_n,
+        uint32_t rows,
+        float eps,
+        dsv4_qkv_decode_tail tail) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t which = blockIdx.y;
+    if (row >= rows || which > 1u) return;
+    const uint32_t n = which == 0u ? q_n : kv_n;
+    const float *xr = (which == 0u ? q : kv) + (uint64_t)row * n;
+    float *orow = (which == 0u ? q_out : kv_out) + (uint64_t)row * n;
+    const float *w = which == 0u ? q_w : kv_w;
+    float sum = 0.0f;
+    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = xr[i];
+        sum += v * v;
+    }
+    __shared__ float partial[256];
+    partial[threadIdx.x] = sum;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) partial[threadIdx.x] += partial[threadIdx.x + stride];
+        __syncthreads();
+    }
+    const float scale = rsqrtf(partial[0] / (float)n + eps);
+    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+        const float y = xr[i] * scale * w[i];
+        orow[i] = y;
+        if (kDecode && which == 0u) {
+            quantize_q8_0_block32(y, threadIdx.x & 31u, 32u, tail.q_q8 + (i & ~31u),
+                                  tail.q_q8_scale + (i >> 5));
+        }
+    }
+    if (!kDecode || which == 0u) return;
+
+    const uint32_t n_nope = n - tail.rope.n_rot;
+    __syncthreads();
+    if (threadIdx.x < tail.rope.n_rot / 2u) {
+        rope_tail_rotate_pair(orow + n_nope, threadIdx.x, tail.pos, tail.rope);
+    }
+    __shared__ float fp8_scratch[256];
+    const uint32_t lane = threadIdx.x & 63u;
+    for (uint32_t g0 = 0; g0 * 64u < n_nope; g0 += blockDim.x / 64u) {
+        __syncthreads();
+        const uint32_t d = g0 * 64u + threadIdx.x;
+        const float v = d < n_nope ? orow[d] : 0.0f;
+        const float fp8_scale = dsv4_fp8_kv_group_scale(
+                fp8_scratch + (threadIdx.x & ~63u), lane, d < n_nope ? fabsf(v) : 0.0f);
+        if (d < n_nope) orow[d] = dsv4_fp8_kv_round(v, fp8_scale);
+    }
+    __syncthreads();
+    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+        tail.raw_row[i] = f16_bits_to_f32(f32_to_f16_bits_hip_round(orow[i]));
+    }
 }
 
 __device__ static float dsv4_e2m1fn_value_dev(int i) {

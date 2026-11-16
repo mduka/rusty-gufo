@@ -149,9 +149,11 @@ correction; greedy verification follows target argmax. Draft and verification
 work can batch across ready requests. See the
 [Flash-Next benchmark and quality contract](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-flash-next/BENCHMARKS.md).
 Flash-Next's native context is 262144. `--context` above it requires
-`--enable-yarn`, which enables static YaRN with factor context / 262144; the
-server refuses to start without the flag, and the flag is an error at or below
-262144. The factor applies to every request, including short ones; see the
+`--enable-yarn`, which enables YaRN up to factor context / 262144; the server
+refuses to start without the flag, and the flag is an error at or below
+262144. A session keeps the native rotation while it holds at most 262144
+tokens and takes the smallest whole factor covering its positions past that,
+re-rotating its cached keys when the factor changes; see the
 [measurements](https://github.com/gufo-org/gufo/pull/350#issuecomment-6323981940),
 the
 [opt-in proposal](https://github.com/gufo-org/gufo/pull/350#issuecomment-6323982386),
@@ -211,6 +213,14 @@ includes target KV and recurrent state, image-prefix identity, sampled frontier
 and pending output tokens. DFlash2 also retains its independently positioned
 ring KV, pending target features and draft controller state. Completed prefill
 steps can be retained after cancellation. MTP is unsupported on Qwen27B.
+
+Qwen3.8 Flash-Next captures the intermediate and prompt checkpoints a prefill
+pass covers inside that pass, up to four per pass, instead of ending the pass
+at each, and a cancelled prefill keeps the frontier it reached. A step that
+ends at a checkpoint reads the n-gram rows of the tokens after it, so the next
+step does not wait for them; the request log line reports the n-gram rows a
+request gathered (`ngram_rows`, with `ngram_dedup_rows`, `ngram_cache_hits`
+and `ngram_disk_reads`).
 
 Prompt reuse is enabled by default; how the cache finds, retains and
 evicts that state is described in [the KV cache](KV-CACHE.md).

@@ -15,7 +15,7 @@ mod common;
 
 use common::{mtp_path, trunk_path};
 use gufo_core::sampling::{SamplerState, SamplingConfig};
-use gufo_qwen38_flash_next::draft_vocab::DRAFT_VOCAB;
+use gufo_qwen::draft_vocab::DRAFT_VOCAB_PREFIX;
 use gufo_qwen38_flash_next::engine::{DecodeRequest, Model, ModelOptions, Session};
 use gufo_qwen38_flash_next::executor::SessionMode;
 
@@ -304,7 +304,7 @@ fn drafts_over_the_request_vocabulary() {
         let english = model.tokenize(ENGLISH);
         let thai = model.tokenize(THAI);
         assert!(
-            thai.iter().any(|&t| t as u32 >= DRAFT_VOCAB),
+            thai.iter().any(|&t| t as u32 >= DRAFT_VOCAB_PREFIX),
             "the Thai prompt needs tokens above the draft prefix"
         );
         greedy_output_is_unchanged(&mut model, &english, &thai);

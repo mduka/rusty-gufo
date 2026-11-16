@@ -30,9 +30,9 @@ SUITES = {
     ],
     "model": [
         ["cargo", "test", "--profile", "gpu-test", "-p", "gufo-deepseek-v4-flash",
-         "--features", FEATURES, "--test", "forward", "--test", "dspark", "--test", "routes",
-         "--test", "q8_routes", "--test", "chat_template",
-         "--test", "tokenizer"],
+         "--features", FEATURES, "--test", "forward", "--test", "dspark", "--test", "dspark_verify",
+         "--test", "layered_prefill", "--test", "routes", "--test", "q8_routes",
+         "--test", "chat_template", "--test", "tokenizer"],
         ["cargo", "test", "--profile", "gpu-test", "-p", "gufo-deepseek-v4-flash",
          "--features", FEATURES, "--lib", "--test", "quality", "--test", "serving", "--",
          "--ignored", "--nocapture", "--test-threads", "1"],

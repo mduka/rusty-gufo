@@ -75,8 +75,9 @@ pub struct Config {
     /// Speculative MTP blocks (`nextn`), present in the draft sidecar only.
     pub nextn_layers: u32,
 
-    /// Static YaRN, set by `ModelOptions::rope_scaling`; no GGUF key sets
-    /// it. The native `context_length` is never rewritten.
+    /// YaRN, set by `ModelOptions::rope_scaling`: the largest factor a
+    /// session takes; no GGUF key sets it. The native `context_length` is
+    /// never rewritten.
     pub rope_scaling: RopeScaling,
 }
 

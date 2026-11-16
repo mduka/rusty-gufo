@@ -1,0 +1,448 @@
+//! The one-launch decode mixer (`hc_mix_q8_fused`) writes byte for byte what
+//! the separate kernels write: the combine with its norm's Q8_1 rows, the
+//! Q8_0 down projection, the SiLU scale with its Q8_1 rows, the Q8_0 up
+//! projection and the epilogue with mixed's Q8_1 rows and the inject
+//! partials, for 1 to 8 rows, on repeated launches and graph replays (its
+//! counters reset), against the session route and the batched route at small
+//! and large inputs (`CheckFusedDecodeMixer`):
+//! cargo test --profile gpu-test -p gufo-qwen38-flash-next-kernels --features gpu --test hc_mix
+
+#![cfg(feature = "gpu")]
+#![allow(clippy::unwrap_used)]
+
+use gufo_hip::{
+    DeviceBuffer, DeviceCopy, GgmlType, GraphCache, GraphRun, Launch, QuantSlice, Stream,
+};
+use gufo_qwen38_flash_next_kernels as k;
+
+const HIDDEN: u32 = 2560;
+const STREAMS: u32 = 4;
+const RANK: u32 = 320;
+const DIM: u32 = STREAMS * HIDDEN;
+const EPS: f32 = 1e-6;
+/// The weight tail the launch contract requires.
+const TAIL: usize = 4096;
+
+fn next_random(state: &mut u32) -> u32 {
+    *state ^= *state << 13;
+    *state ^= *state >> 17;
+    *state ^= *state << 5;
+    *state
+}
+
+/// `MakeValues`: values in `[-scale, scale)` from a xorshift stream.
+fn make_values(count: usize, mut seed: u32, scale: f32) -> Vec<f32> {
+    (0..count)
+        .map(|_| scale * ((next_random(&mut seed) & 0xFFFF) as i32 - 32768) as f32 / 32768.0)
+        .collect()
+}
+
+/// `MakeQ8_0`: blocks with small half scales and codes in -127..=127, and
+/// the zero tail.
+fn make_q8_0(blocks: usize, mut seed: u32) -> Vec<u8> {
+    let mut bytes = vec![0u8; blocks * 34 + TAIL];
+    for block in bytes[..blocks * 34].chunks_mut(34) {
+        let scale = gufo_hip::F16::from_f32((1 + next_random(&mut seed) % 13) as f32 / 2048.0);
+        block[..2].copy_from_slice(&scale.0.to_le_bytes());
+        for code in &mut block[2..] {
+            *code = ((next_random(&mut seed) % 255) as i32 - 127) as i8 as u8;
+        }
+    }
+    bytes
+}
+
+fn upload<T: DeviceCopy>(stream: &Stream, host: &[T]) -> DeviceBuffer<T> {
+    let mut buffer = stream.alloc::<T>(host.len()).unwrap();
+    stream.upload(host, buffer.as_mut_slice()).unwrap();
+    buffer
+}
+
+fn bytes<T: DeviceCopy>(stream: &Stream, buffer: &DeviceBuffer<T>) -> Vec<u8> {
+    let mut host = vec![0u8; buffer.len() * size_of::<T>()];
+    stream.download_bytes(buffer.as_slice(), &mut host).unwrap();
+    host
+}
+
+/// Q8_1 columns of each `lo` row: 320 values padded to 512.
+fn lo_cols() -> u32 {
+    (k::q8_1_bytes(1, RANK as usize) / 36 * 32) as u32
+}
+
+/// Every output of one mixer, and the inject partials it reads and
+/// rewrites.
+struct Outputs {
+    res: DeviceBuffer<f32>,
+    xn: DeviceBuffer<f32>,
+    xn_q8: DeviceBuffer<u8>,
+    lo: DeviceBuffer<f32>,
+    lo_q8: DeviceBuffer<u8>,
+    gate: DeviceBuffer<f32>,
+    mixed: DeviceBuffer<f32>,
+    mixed_q8: DeviceBuffer<u8>,
+    inject: DeviceBuffer<f32>,
+}
+
+impl Outputs {
+    fn new(stream: &Stream, n: usize) -> Self {
+        let alloc_f32 = |len| stream.alloc::<f32>(len).unwrap();
+        let alloc_u8 = |len| stream.alloc::<u8>(len).unwrap();
+        Self {
+            res: alloc_f32(n * DIM as usize),
+            xn: alloc_f32(n * DIM as usize),
+            xn_q8: alloc_u8(k::q8_1_bytes(n, DIM as usize)),
+            lo: alloc_f32(n * RANK as usize),
+            lo_q8: alloc_u8(n * lo_cols() as usize / 32 * 36),
+            gate: alloc_f32(n * DIM as usize),
+            mixed: alloc_f32(n * HIDDEN as usize),
+            mixed_q8: alloc_u8(k::q8_1_bytes(n, HIDDEN as usize)),
+            inject: alloc_f32(n * (STREAMS * k::inject_parts(HIDDEN)) as usize),
+        }
+    }
+
+    /// Poisons every output (a skipped write cannot match) and reloads the
+    /// residual and the combine's inject partials.
+    fn reset(&mut self, stream: &Stream, poison: u8, res: &[f32], inject: &[f32]) {
+        stream.fill_bytes(self.xn.as_mut_slice(), poison).unwrap();
+        stream
+            .fill_bytes(self.xn_q8.as_mut_slice(), poison)
+            .unwrap();
+        stream.fill_bytes(self.lo.as_mut_slice(), poison).unwrap();
+        stream
+            .fill_bytes(self.lo_q8.as_mut_slice(), poison)
+            .unwrap();
+        stream
+            .fill_bytes(self.mixed.as_mut_slice(), poison)
+            .unwrap();
+        stream
+            .fill_bytes(self.mixed_q8.as_mut_slice(), poison)
+            .unwrap();
+        stream.upload(res, self.res.as_mut_slice()).unwrap();
+        stream.upload(inject, self.inject.as_mut_slice()).unwrap();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Reference {
+    /// The session route: hc_combine_q8_1, the Q8_0 GEMVs over its rows,
+    /// silu_scale_q8_1 and the Q8_1-writing epilogue.
+    Session,
+    /// The batched route: hc_combine and the epilogue without rows, each
+    /// projection's input quantized on its own.
+    Batch,
+}
+
+fn check_fused_decode_mixer(n: u32, with_inject: bool, input_scale: f32, reference: Reference) {
+    let stream = Stream::new().unwrap();
+    let rows = n as usize;
+    let parts = k::inject_parts(HIDDEN);
+    let mixed_count = rows * HIDDEN as usize;
+    let inject_count = rows * (STREAMS * parts) as usize;
+    let down = upload(
+        &stream,
+        &make_q8_0((RANK * DIM / 32) as usize, 0x5EED_0001 + n),
+    );
+    let up = upload(
+        &stream,
+        &make_q8_0((DIM * RANK / 32) as usize, 0x5EED_0002 + n),
+    );
+    let down = || QuantSlice::new(down.as_slice(), GgmlType::Q8_0);
+    let up = || QuantSlice::new(up.as_slice(), GgmlType::Q8_0);
+    let res = make_values(rows * DIM as usize, 0x0123_ABCD + n, input_scale);
+    let block_out = upload(
+        &stream,
+        &make_values(mixed_count, 0x0BAD_F00D + n, 0.25 * input_scale),
+    );
+    let inject = make_values(inject_count, 0xC0FF_EE00 + n, 0.05);
+    let gamma: Vec<f32> = make_values(DIM as usize, 0x6A6A_6A6A, 0.25)
+        .into_iter()
+        .map(|g| g + 1.0)
+        .collect();
+    let gamma = upload(&stream, &gamma);
+    let inject_w = upload(
+        &stream,
+        &make_values((STREAMS * DIM) as usize, 0x1F1F_1F1F, 0.02),
+    );
+    let inject_w = || with_inject.then(|| inject_w.as_slice());
+    let scale = 1.0 / STREAMS as f32;
+
+    let mut reference_out = Outputs::new(&stream, rows);
+    reference_out.reset(&stream, 0x5A, &res, &inject);
+    let r = &mut reference_out;
+    let launched = |result: Result<Launch, gufo_hip::LaunchError>| {
+        assert_eq!(result.unwrap(), Launch::Launched);
+    };
+    match reference {
+        Reference::Session => {
+            launched(k::hc_combine_q8_1(
+                &stream,
+                r.res.as_mut_slice(),
+                block_out.as_slice(),
+                r.inject.as_slice(),
+                parts,
+                gamma.as_slice(),
+                r.xn.as_mut_slice(),
+                r.xn_q8.as_mut_slice(),
+                n,
+                HIDDEN,
+                STREAMS,
+                EPS,
+            ));
+            launched(k::mmq_q8_dense_vec(
+                &stream,
+                down(),
+                r.xn_q8.as_slice(),
+                r.lo.as_mut_slice(),
+                RANK,
+                n,
+                DIM,
+            ));
+            // The lo rows are Q8_1 rows padded to 512 values, as in the
+            // session route's staging slot.
+            launched(k::silu_scale_q8_1(
+                &stream,
+                r.lo.as_mut_slice(),
+                scale,
+                r.lo_q8.as_mut_slice(),
+                n,
+                RANK,
+            ));
+            launched(k::mmq_q8_dense_vec(
+                &stream,
+                up(),
+                r.lo_q8.as_slice(),
+                r.gate.as_mut_slice(),
+                DIM,
+                n,
+                RANK,
+            ));
+            launched(match inject_w() {
+                Some(w) => k::hc_mix_epilogue_inject_q8_1(
+                    &stream,
+                    r.xn.as_slice(),
+                    r.gate.as_slice(),
+                    w,
+                    r.mixed.as_mut_slice(),
+                    r.inject.as_mut_slice(),
+                    r.mixed_q8.as_mut_slice(),
+                    n,
+                    HIDDEN,
+                    STREAMS,
+                ),
+                None => k::hc_mix_epilogue_q8_1(
+                    &stream,
+                    r.xn.as_slice(),
+                    r.gate.as_slice(),
+                    r.mixed.as_mut_slice(),
+                    r.mixed_q8.as_mut_slice(),
+                    n,
+                    HIDDEN,
+                    STREAMS,
+                ),
+            });
+        }
+        Reference::Batch => {
+            k::hc_combine(
+                &stream,
+                r.res.as_mut_slice(),
+                block_out.as_slice(),
+                r.inject.as_slice(),
+                parts,
+                Some(gamma.as_slice()),
+                r.xn.as_mut_slice(),
+                n,
+                HIDDEN,
+                STREAMS,
+                EPS,
+                true,
+            )
+            .unwrap();
+            launched(k::mmq_quantize_q8_1(
+                &stream,
+                r.xn.as_slice(),
+                r.xn_q8.as_mut_slice(),
+                n,
+                DIM,
+            ));
+            launched(k::mmq_q8_dense_vec(
+                &stream,
+                down(),
+                r.xn_q8.as_slice(),
+                r.lo.as_mut_slice(),
+                RANK,
+                n,
+                DIM,
+            ));
+            k::silu_scale(&stream, r.lo.as_mut_slice(), scale, rows * RANK as usize).unwrap();
+            launched(k::mmq_quantize_q8_1(
+                &stream,
+                r.lo.as_slice(),
+                r.lo_q8.as_mut_slice(),
+                n,
+                RANK,
+            ));
+            launched(k::mmq_q8_dense_vec(
+                &stream,
+                up(),
+                r.lo_q8.as_slice(),
+                r.gate.as_mut_slice(),
+                DIM,
+                n,
+                RANK,
+            ));
+            match inject_w() {
+                Some(w) => k::hc_mix_epilogue_inject(
+                    &stream,
+                    r.xn.as_slice(),
+                    r.gate.as_slice(),
+                    w,
+                    r.mixed.as_mut_slice(),
+                    r.inject.as_mut_slice(),
+                    n,
+                    HIDDEN,
+                    STREAMS,
+                ),
+                None => k::hc_mix_epilogue(
+                    &stream,
+                    r.xn.as_slice(),
+                    r.gate.as_slice(),
+                    r.mixed.as_mut_slice(),
+                    n,
+                    HIDDEN,
+                    STREAMS,
+                ),
+            }
+            .unwrap();
+            launched(k::mmq_quantize_q8_1(
+                &stream,
+                r.mixed.as_slice(),
+                r.mixed_q8.as_mut_slice(),
+                n,
+                HIDDEN,
+            ));
+        }
+    }
+
+    let mut state = stream.alloc::<u32>(k::HC_MIX_Q8_FUSED_STATE_WORDS).unwrap();
+    stream.fill_bytes(state.as_mut_slice(), 0).unwrap();
+    let mut out = Outputs::new(&stream, rows);
+    let inject_len = inject_count;
+    let fused = |stream: &Stream, out: &mut Outputs, state: &mut DeviceBuffer<u32>| {
+        k::hc_mix_q8_fused(
+            stream,
+            down(),
+            up(),
+            out.res.as_mut_slice(),
+            block_out.as_slice(),
+            out.inject.as_mut_slice(),
+            parts,
+            gamma.as_slice(),
+            out.xn.as_mut_slice(),
+            out.xn_q8.as_mut_slice(),
+            out.lo.as_mut_slice(),
+            out.lo_q8.as_mut_slice(),
+            lo_cols(),
+            inject_w(),
+            out.mixed.as_mut_slice(),
+            Some(out.mixed_q8.as_mut_slice()),
+            HIDDEN,
+            STREAMS,
+            RANK,
+            EPS,
+            scale,
+            state.as_mut_slice(),
+            k::HC_MIX_Q8_FUSED_STATE_WORDS,
+            n,
+            inject_len,
+        )
+    };
+    let what = format!("{n} rows, inject {with_inject}, scale {input_scale}, {reference:?}");
+    let compare = |out: &Outputs, when: &str| {
+        let same = |a: &[u8], b: &[u8], name: &str| {
+            assert!(a == b, "fused decode mixer changed {name} ({when}, {what})");
+        };
+        let r = &reference_out;
+        same(&bytes(&stream, &r.res), &bytes(&stream, &out.res), "res");
+        same(&bytes(&stream, &r.xn), &bytes(&stream, &out.xn), "xn");
+        same(
+            &bytes(&stream, &r.xn_q8),
+            &bytes(&stream, &out.xn_q8),
+            "xn Q8_1",
+        );
+        same(&bytes(&stream, &r.lo), &bytes(&stream, &out.lo), "lo");
+        // Only each row's ten blocks are written; its padding keeps the
+        // poison.
+        let (lo_ref, lo_out) = (bytes(&stream, &r.lo_q8), bytes(&stream, &out.lo_q8));
+        for t in 0..rows {
+            let row = t * lo_cols() as usize / 32 * 36;
+            let blocks = row..row + RANK as usize / 32 * 36;
+            same(&lo_ref[blocks.clone()], &lo_out[blocks], "lo Q8_1");
+        }
+        same(
+            &bytes(&stream, &r.mixed),
+            &bytes(&stream, &out.mixed),
+            "mixed",
+        );
+        same(
+            &bytes(&stream, &r.mixed_q8),
+            &bytes(&stream, &out.mixed_q8),
+            "mixed Q8_1",
+        );
+        same(
+            &bytes(&stream, &r.inject),
+            &bytes(&stream, &out.inject),
+            "inject partials",
+        );
+    };
+    // Eager launches, then a captured graph replayed from poisoned outputs.
+    for launch in 0..3u8 {
+        out.reset(&stream, 0xA5 + launch, &res, &inject);
+        assert_eq!(
+            fused(&stream, &mut out, &mut state).unwrap(),
+            Launch::Launched
+        );
+        compare(&out, "eager");
+    }
+    let mut graphs = GraphCache::new().with_validation(true);
+    let mut runs = Vec::new();
+    for replay in 0..4u8 {
+        out.reset(&stream, 0x3C + replay, &res, &inject);
+        let run = graphs
+            .run(&stream, 0u32, |s| {
+                assert_eq!(fused(s, &mut out, &mut state)?, Launch::Launched);
+                Ok(())
+            })
+            .unwrap();
+        runs.push(run);
+        compare(&out, "graph");
+    }
+    use GraphRun::*;
+    assert_eq!(runs, [Eager, Captured, Replayed, Replayed]);
+    // The compared outputs are finite and carry signal.
+    for buffer in [&out.res, &out.xn, &out.lo, &out.mixed] {
+        let mut values = vec![0f32; buffer.len()];
+        stream.download(buffer.as_slice(), &mut values).unwrap();
+        assert!(values.iter().all(|v| v.is_finite()), "{what}");
+        let nonzero = values.iter().filter(|&&v| v != 0.0).count();
+        assert!(nonzero * 10 >= values.len() * 9, "mostly zero ({what})");
+    }
+}
+
+#[test]
+fn fused_decode_mixer_equals_the_session_route() {
+    for n in 1..=8 {
+        check_fused_decode_mixer(n, true, 1.0, Reference::Session);
+    }
+    check_fused_decode_mixer(1, false, 1.0, Reference::Session);
+    check_fused_decode_mixer(5, false, 1.0, Reference::Session);
+}
+
+#[test]
+fn fused_decode_mixer_equals_the_batched_route() {
+    for n in 1..=8 {
+        for with_inject in [false, true] {
+            for scale in [1e-4, 1.0, 1e4] {
+                check_fused_decode_mixer(n, with_inject, scale, Reference::Batch);
+            }
+        }
+    }
+}

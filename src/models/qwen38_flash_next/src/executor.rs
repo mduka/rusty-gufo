@@ -14,19 +14,19 @@ use gufo_qwen::vision::{Encoder, Prompt};
 use gufo_qwen38_flash_next_kernels as k;
 
 use crate::borrowed::{Pool, SPARE_BLOCKS};
-use crate::checkpoint::{CheckpointStorage, PrefillCheckpoint};
+use crate::checkpoint::{CheckpointStorage, MAX_PASS_CHECKPOINTS, PrefillCheckpoint};
 use crate::config::Config;
 use crate::device::{Block, DeviceModel, Layer};
-use crate::draft_vocab::DRAFT_EXTRA_ROWS;
 use crate::forward::{AttentionControl, Checkpoint, Pass, Widths, at, at_mut, inject_weights};
 use crate::mtp::{HiddenSource, MtpOutput};
-use crate::ngram::{NgramHistory, NgramTable, hash_ngram_rows};
-use crate::rope_scaling::{YarnRope, make_yarn_rope};
+use crate::ngram::{NgramCounters, NgramGatherOwner, NgramHistory, NgramTable, hash_ngram_rows};
+use crate::rope_scaling::{RopeScaling, YarnRope, make_yarn_rope};
 use crate::routes::{Ctx, Error, Route, launch_error};
 use crate::state::{
     Host, ROLLBACK_ROWS, Scratch, Session, Stage, VEC_BATCH, gdn_rollback_row_floats,
     indexer_capacity,
 };
+use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
 static NEXT_EXECUTOR: AtomicU64 = AtomicU64::new(1);
 
@@ -108,14 +108,34 @@ pub(crate) struct Core {
     /// context or a longer YaRN one.
     pub context_capacity: u32,
     /// The YaRN constants every rope launch receives (disabled: the
-    /// original instruction sequence).
+    /// original instruction sequence); with dynamic YaRN those of the
+    /// session that runs (`use_yarn`).
     pub yarn: YarnRope,
+    /// Dynamic YaRN (a configured scaling): a session runs unscaled while it
+    /// fits the native context and takes the smallest whole factor covering
+    /// its positions past it, up to the configured one; its cached keys are
+    /// re-rotated when the factor changes.
+    pub dynamic_yarn: bool,
+    /// The configured scaling, the dynamic ceiling.
+    pub yarn_max: RopeScaling,
     /// The wide mixer route (F16 norm for the epilogue, tiled Q8 norm for
     /// the W8A8 down projection) fits the model's geometry.
     pub wide_mixer: bool,
+    /// Decode passes (1 to 8 rows) run the shared expert on the side
+    /// stream. Their graphs then fork and join once per MoE layer, and what
+    /// those cross-stream dependencies cost depends on the runtime: the
+    /// executor measures both layouts when it is created
+    /// (`calibrate_decode_overlap`). Wide and prefill passes always overlap
+    /// (`decode_overlap_`).
+    pub decode_overlap: bool,
     pub ple_pending: bool,
     /// The n-gram rows of the next prefill chunk.
     pub prefetch: PlePrefetch,
+    /// The current forward reads its n-gram rows itself rather than from a
+    /// previous pass's prefetch.
+    pub ple_cold: bool,
+    /// The parked-row buffer of the last layered pass that resumed.
+    pub park_spare: Option<gufo_hip::DeviceBuffer<u8>>,
     /// Logit rows of the last batched forward, allocated on first use.
     pub batch_logits: Option<gufo_hip::DeviceBuffer<f32>>,
     /// The batched GatedDeltaNet's request descriptors, one slot per layer
@@ -130,8 +150,10 @@ pub(crate) struct Core {
     pub penalty_rows: Option<PenaltyRows>,
     /// Compact sampled verification's selections, allocated on first use.
     pub verification: Option<VerificationScratch>,
-    /// Where a prefill pass leaves its checkpoint, allocated on first use.
-    pub checkpoint: Option<CheckpointStorage>,
+    /// Where a prefill pass leaves its checkpoints, one slot each: slot 0 is
+    /// reserved on first use and kept, the others exist only while a pass
+    /// with several checkpoints runs (`checkpoint_storage_`).
+    pub checkpoints: [Option<CheckpointStorage>; MAX_PASS_CHECKPOINTS],
 }
 
 /// The n-gram rows of the next prefill chunk, read while this chunk's layers
@@ -155,6 +177,10 @@ pub(crate) struct PlePrefetch {
     /// history after it; its read starts at the PLE layer, once the
     /// forward's own rows are in.
     pub next: Option<NextChunk>,
+    /// The current pass stops between layer groups: its PLE layer leaves the
+    /// successor's read to its first stop (`prefetch_deferred_`).
+    pub defer_start: bool,
+    pub start_deferred: bool,
 }
 
 pub(crate) struct NextChunk {
@@ -162,6 +188,8 @@ pub(crate) struct NextChunk {
     pub after: NgramHistory,
     pub tokens: Vec<i32>,
     pub rows: Vec<u32>,
+    /// The session whose gathers count the read.
+    pub counters: Arc<NgramCounters>,
 }
 
 impl PlePrefetch {
@@ -179,7 +207,11 @@ impl PlePrefetch {
         let Some(next) = self.next.take() else {
             return;
         };
-        if !self.pending && ngram.start_read(&next.rows) {
+        let owner = NgramGatherOwner {
+            rows: next.rows.len(),
+            counters: next.counters,
+        };
+        if !self.pending && ngram.start_read(&next.rows, std::slice::from_ref(&owner)) {
             self.pending = true;
             self.ready = false;
             self.before = next.before;
@@ -221,8 +253,239 @@ pub(crate) struct Body {
     end_layer: u32,
     /// The n-gram rows are on the device before the body runs.
     embeddings_ready: bool,
-    /// Rows before a prefill checkpoint the body captures (0: none).
-    checkpoint: u32,
+    /// The prefill checkpoints the body captures.
+    checkpoints: PassRows,
+}
+
+/// The in-pass checkpoints of a body, in their storage slots: the rows
+/// before each boundary (ascending) and the trunk rows each keeps for the
+/// draft block.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PassRows {
+    pub tokens: [u32; MAX_PASS_CHECKPOINTS],
+    pub hidden: [u32; MAX_PASS_CHECKPOINTS],
+    pub count: usize,
+}
+
+impl PassRows {
+    fn new(checkpoints: &[PrefillCheckpoint]) -> Self {
+        let mut rows = Self::default();
+        for (i, checkpoint) in checkpoints.iter().enumerate() {
+            rows.tokens[i] = checkpoint.tokens;
+            rows.hidden[i] = checkpoint.frontier.hidden_rows;
+        }
+        rows.count = checkpoints.len();
+        rows
+    }
+
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens[..self.count]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+/// The row windows `[first, end)` of the last layer's FFN a prefill pass
+/// without the draft block runs when it skips rows before `skipped`: one
+/// ending at each checkpoint frontier (from a 128-row tile start at least 96
+/// rows before it) and the tail, merged where they meet.
+fn finish_windows(n: u32, skipped: u32, checkpoints: &PassRows) -> Vec<(u32, u32)> {
+    if skipped == 0 {
+        return vec![(0, n)];
+    }
+    let mut windows = Vec::new();
+    for &end in checkpoints.tokens() {
+        if end > skipped {
+            break;
+        }
+        windows.push((if end > 96 { (end - 96) / 128 * 128 } else { 0 }, end));
+    }
+    windows.push((skipped, n));
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(windows.len());
+    for window in windows {
+        match merged.last_mut() {
+            Some(last) if window.0 <= last.1 => last.1 = last.1.max(window.1),
+            _ => merged.push(window),
+        }
+    }
+    merged
+}
+
+/// What [`Executor::plan_forward`] prepared: the body to run and what the
+/// end of the forward needs.
+struct ForwardPlan {
+    body: Body,
+    prefill: bool,
+    graph: bool,
+    key: u64,
+    /// Complete selection blocks after the forward.
+    complete: u32,
+}
+
+/// Rows of the shared scratch every decode route stays below: single and
+/// batched decode and verification, MTP chains included
+/// (`kHookParkedRows`). A stopped prefill pass parks these rows of the
+/// buffers it carries into its next layer.
+pub(crate) const PARKED_ROWS: usize = 64;
+
+/// A prefill pass split into layer groups ([`Executor::begin_layered`]).
+/// Between two groups it owns the scratch rows other sessions' decode steps
+/// may overwrite, and the producer state of its next layer.
+pub struct LayeredPass {
+    plan: ForwardPlan,
+    tokens: Vec<i32>,
+    /// Layers after which the pass stops (ascending).
+    stops: Vec<u32>,
+    /// The PLE layer, when the pass reads its n-gram rows itself: the pass
+    /// stops after it too.
+    ple_stop: Option<u32>,
+    next_layer: u32,
+    normed: bool,
+    parked: Option<Parked>,
+}
+
+impl LayeredPass {
+    /// Whether the pass waits between two layer groups.
+    pub fn stopped(&self) -> bool {
+        self.parked.is_some()
+    }
+}
+
+/// What a stopped pass set aside (`RunLayerHook`).
+struct Parked {
+    rows: gufo_hip::DeviceBuffer<u8>,
+    xn_half: bool,
+    deferred: bool,
+    dispatch: Dispatch,
+    selected: Option<u32>,
+    prefetch_next: Option<NextChunk>,
+    start_deferred: bool,
+}
+
+/// A buffer of the shared scratch a stopped pass parks rows of.
+#[derive(Clone, Copy)]
+enum ScratchRows {
+    Res,
+    Inject,
+    XnHalf,
+    XnQ8t,
+    Xn,
+    BlockOut,
+    DeferW,
+}
+
+/// The first `bytes` of one scratch buffer.
+struct ParkedSpan {
+    rows: ScratchRows,
+    bytes: usize,
+}
+
+impl ParkedSpan {
+    fn view<'a>(&self, s: &'a Scratch) -> Result<gufo_hip::DeviceSlice<'a, u8>, Error> {
+        let view = match self.rows {
+            ScratchRows::Res => s.res.as_slice().cast::<u8>(),
+            ScratchRows::Inject => s.inject.as_slice().cast::<u8>(),
+            ScratchRows::XnHalf => s.xn_half.as_slice().cast::<u8>(),
+            ScratchRows::XnQ8t => Some(s.xn_q8t.as_slice()),
+            ScratchRows::Xn => s.xn.as_slice().cast::<u8>(),
+            ScratchRows::BlockOut => s.block_out.as_slice().cast::<u8>(),
+            ScratchRows::DeferW => s.hc_defer_w.as_slice().cast::<u8>(),
+        };
+        Ok(view.ok_or("misaligned scratch rows")?.range(0..self.bytes))
+    }
+
+    fn view_mut<'a>(&self, s: &'a mut Scratch) -> Result<gufo_hip::DeviceSliceMut<'a, u8>, Error> {
+        let view = match self.rows {
+            ScratchRows::Res => s.res.as_mut_slice().cast::<u8>(),
+            ScratchRows::Inject => s.inject.as_mut_slice().cast::<u8>(),
+            ScratchRows::XnHalf => s.xn_half.as_mut_slice().cast::<u8>(),
+            ScratchRows::XnQ8t => Some(s.xn_q8t.as_mut_slice()),
+            ScratchRows::Xn => s.xn.as_mut_slice().cast::<u8>(),
+            ScratchRows::BlockOut => s.block_out.as_mut_slice().cast::<u8>(),
+            ScratchRows::DeferW => s.hc_defer_w.as_mut_slice().cast::<u8>(),
+        };
+        Ok(view.ok_or("misaligned scratch rows")?.range(0..self.bytes))
+    }
+}
+
+/// The rows a stopped pass parks: the residual streams, the inject partials,
+/// the next mixer's norm (F16 and tiled Q8 on the wide route, else F32) and
+/// a deferred residual update.
+fn parked_spans(core: &Core, xn_half: bool, deferred: bool) -> Vec<ParkedSpan> {
+    let w = core.widths;
+    let rows = PARKED_ROWS.min(core.options.max_batch as usize);
+    let f32s = |count: usize| count * size_of::<f32>();
+    let mut spans = vec![
+        ParkedSpan {
+            rows: ScratchRows::Res,
+            bytes: f32s(rows * w.hc),
+        },
+        ParkedSpan {
+            rows: ScratchRows::Inject,
+            bytes: f32s(rows * w.inject),
+        },
+    ];
+    if xn_half {
+        spans.push(ParkedSpan {
+            rows: ScratchRows::XnHalf,
+            bytes: rows * w.hc * size_of::<gufo_hip::F16>(),
+        });
+        spans.push(ParkedSpan {
+            rows: ScratchRows::XnQ8t,
+            bytes: k::q8_tiled_bytes(rows, w.hc),
+        });
+    } else {
+        spans.push(ParkedSpan {
+            rows: ScratchRows::Xn,
+            bytes: f32s(rows * w.hc),
+        });
+    }
+    if deferred {
+        spans.push(ParkedSpan {
+            rows: ScratchRows::BlockOut,
+            bytes: f32s(rows * w.hidden),
+        });
+        spans.push(ParkedSpan {
+            rows: ScratchRows::DeferW,
+            bytes: f32s(rows * core.model.config.hc_count as usize),
+        });
+    }
+    spans
+}
+
+/// Bytes of the largest set of [`parked_spans`].
+fn parked_capacity(core: &Core) -> usize {
+    [(false, true), (true, true)]
+        .iter()
+        .map(|&(xn_half, deferred)| {
+            parked_spans(core, xn_half, deferred)
+                .iter()
+                .map(|span| span.bytes)
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Layers after which a prefill pass split into `groups` groups of about
+/// equal depth stops (`LayerHookBoundaries`): never before the PLE layer has
+/// read its n-gram rows, whose table read uses buffers a decode reuses.
+fn layer_stops(c: &Config, groups: usize) -> Vec<u32> {
+    let first = c.ple_layer.unwrap_or(0);
+    let layers = c.num_layers as usize;
+    let mut after: Vec<u32> = Vec::new();
+    for k in 1..groups {
+        let Some(layer) = (k * layers / groups).checked_sub(1) else {
+            continue;
+        };
+        let layer = layer as u32;
+        if layer >= first && layer + 1 < c.num_layers && after.last() != Some(&layer) {
+            after.push(layer);
+        }
+    }
+    after
 }
 
 impl Executor {
@@ -245,7 +508,15 @@ impl Executor {
             return Err("executor context exceeds the model context".into());
         }
         let context_capacity = c.context_length.max(options.max_context);
-        let yarn = make_yarn_rope(&c.rope_scaling, c.rotary_dim, c.rope_theta);
+        // With YaRN configured, every session starts unscaled
+        // (`set_yarn_factor` re-rotates its keys as it grows).
+        let dynamic_yarn = c.rope_scaling.enabled();
+        let yarn_max = c.rope_scaling;
+        let yarn = if dynamic_yarn {
+            YarnRope::default()
+        } else {
+            make_yarn_rope(&c.rope_scaling, c.rotary_dim, c.rope_theta)
+        };
         let stream = Stream::new().map_err(|e| format!("hipStreamCreate: {e}"))?;
         // The first token would otherwise load these functions on the decode
         // path; preparation launches no work.
@@ -289,7 +560,7 @@ impl Executor {
             options.max_speculative,
             Arc::clone(&pool),
         )?;
-        Ok(Self {
+        let mut executor = Self {
             id,
             stream,
             pool,
@@ -312,18 +583,87 @@ impl Executor {
                 mask_words,
                 context_capacity,
                 yarn,
+                dynamic_yarn,
+                yarn_max,
                 wide_mixer,
+                decode_overlap: false,
                 ple_pending: false,
                 prefetch: PlePrefetch::default(),
+                ple_cold: false,
+                park_spare: None,
                 batch_logits: None,
                 batch_gdn: None,
                 batch_rows: 0,
                 selected: None,
                 penalty_rows: None,
                 verification: None,
-                checkpoint: None,
+                checkpoints: Default::default(),
             },
-        })
+        };
+        executor.calibrate_decode_overlap()?;
+        Ok(executor)
+    }
+
+    /// Times every layer's one-row MoE with and without the shared-expert
+    /// overlap and keeps the faster layout in `decode_overlap`
+    /// (`CalibrateDecodeOverlap`, about 120 ms). Touches only scratch and
+    /// restores the dispatch state: no session or model state.
+    fn calibrate_decode_overlap(&mut self) -> Result<(), String> {
+        let core = &mut self.core;
+        core.decode_overlap = false;
+        // Only Q8_0 shared experts overlap (see `Pass::moe`).
+        let q8_shared = |l: &Layer| {
+            [&l.moe.shexp_gate, &l.moe.shexp_up, &l.moe.shexp_down]
+                .iter()
+                .all(|w| w.format() == gufo_formats::GgmlType::Q8_0)
+        };
+        if !core.model.layers.iter().any(q8_shared) {
+            return Ok(());
+        }
+        let error = |e: &dyn std::fmt::Display| format!("overlap calibration: {e}");
+        // One decode row through every layer: the weights stream from memory
+        // as they do in decode instead of being reread from cache.
+        let hidden = core.model.config.hidden_size as usize;
+        let row: Vec<f32> = (0..hidden).map(|i| 0.1 * (i as f32 * 0.13).sin()).collect();
+        self.stream
+            .upload(&row, core.s.mixed.slice_mut(0..hidden))
+            .map_err(|e| error(&e))?;
+        // Eager passes, not graph replays: the fork and join cost shows in
+        // eager passes too, so they rank the layouts the same way. Alternate
+        // the layouts and keep each one's fastest pass; the first round is
+        // not timed.
+        let dispatch = core.dispatch();
+        let model = Arc::clone(&core.model);
+        let mut best = [f64::INFINITY; 2];
+        for round in 0..4 {
+            for (layout, best) in best.iter_mut().enumerate() {
+                core.decode_overlap = layout == 1;
+                let start = std::time::Instant::now();
+                for layer in &model.layers {
+                    // In decode the mixer rewrites each layer's MoE input,
+                    // which invalidates the converted-input caches: every
+                    // layer converts its input instead of reusing the
+                    // previous layer's copy of the same `mixed`.
+                    core.route.xn_q8 = None;
+                    core.route.mixed_q8 = None;
+                    core.route.pending_combine = None;
+                    core.stage.q8t_src = None;
+                    core.stage.half_src = None;
+                    core.pass(&self.stream, 0)
+                        .moe(&layer.moe, 1, false)
+                        .map_err(|e| error(&e))?;
+                }
+                self.stream.synchronize().map_err(|e| error(&e))?;
+                if round > 0 {
+                    *best = best.min(start.elapsed().as_secs_f64());
+                }
+            }
+        }
+        core.set_dispatch(dispatch);
+        // A tie keeps the serial layout. The layouts' outputs are identical,
+        // so either choice changes only speed.
+        core.decode_overlap = best[1] < best[0];
+        Ok(())
     }
 
     pub fn config(&self) -> &Config {
@@ -342,6 +682,18 @@ impl Executor {
         self.core.model.mtp.is_some()
     }
 
+    /// Whether decode passes run the shared expert on the side stream, as
+    /// the load-time calibration chose.
+    pub fn decode_overlap(&self) -> bool {
+        self.core.decode_overlap
+    }
+
+    /// Sets the decode layout, so checks cover both; their outputs are
+    /// identical.
+    pub fn set_decode_overlap(&mut self, overlap: bool) {
+        self.core.decode_overlap = overlap;
+    }
+
     /// Device bytes of the weights.
     pub fn resident_bytes(&self) -> usize {
         self.core.model.resident_bytes
@@ -356,7 +708,9 @@ impl Executor {
         } else {
             batch_logit_bytes(c, self.core.options)
         };
-        let checkpoint = if self.core.checkpoint.is_some() {
+        // Slot 0 holds a pass's first checkpoint; a pass with more takes the
+        // others only while it runs (`release_pass_checkpoints`).
+        let checkpoint = if self.core.checkpoints[0].is_some() {
             0
         } else {
             CheckpointStorage::bytes(c, self.core.options.max_speculative, self.has_mtp())
@@ -419,7 +773,7 @@ impl Executor {
             .and_then(|m| m.draft.as_mut())
             .filter(|_| session.owner == self.id)
             .ok_or("session without a draft table")?;
-        let (first, slots) = (first as usize, DRAFT_EXTRA_ROWS as usize);
+        let (first, slots) = (first as usize, DRAFT_VOCAB_EXTRA_ROWS as usize);
         if first > slots || ids.len() > slots - first {
             return Err("invalid draft table update".into());
         }
@@ -476,7 +830,7 @@ impl Executor {
             state + (rollback_depth as usize - 1) * gdn_rollback_row_floats(1, c)
         };
         let draft = self.core.model.draft.as_ref().map_or(0, |d| {
-            DRAFT_EXTRA_ROWS as usize * (d.row_bytes + 4) + crate::device::TAIL
+            DRAFT_VOCAB_EXTRA_ROWS as usize * (d.row_bytes + 4) + crate::device::TAIL
         });
         let speculative = if mode == SessionMode::Speculative {
             kv + index
@@ -524,14 +878,312 @@ impl Executor {
         logits: Option<&mut [f32]>,
         mode: ForwardMode,
     ) -> Result<(), String> {
-        self.forward_checkpoint(session, tokens, n_logits, logits, mode, None, &[])
+        self.forward_checkpoint(session, tokens, n_logits, logits, mode, &mut [], &[])
+    }
+
+    /// Commits checkpoint slot 0 on first use (`ReservePrefillCheckpoint`).
+    /// False without device headroom for it: the caller then captures at a
+    /// pass boundary instead. The lazy-scratch reserve counts the slot, so it
+    /// may take its own share of the reserve.
+    pub(crate) fn reserve_checkpoint(&mut self) -> Result<bool, String> {
+        if self.core.checkpoints[0].is_some() {
+            return Ok(true);
+        }
+        let c = self.config();
+        let bytes = CheckpointStorage::bytes(c, self.core.options.max_speculative, self.has_mtp());
+        if !self.pool.fits_reserved(bytes, bytes) {
+            return Ok(false);
+        }
+        let storage = CheckpointStorage::new(
+            &self.stream,
+            c,
+            self.core.options.max_speculative,
+            self.has_mtp(),
+            true,
+        )
+        .map_err(|e| format!("checkpoint storage: {e}"))?;
+        self.core.checkpoints[0] = Some(storage);
+        Ok(true)
+    }
+
+    /// Makes checkpoint slot `slot` exist for the pass about to run. Slot 0
+    /// must be reserved; the others are allocated when a pass first needs
+    /// them, and without device headroom (false) the pass ends at the
+    /// previous checkpoint instead.
+    pub(crate) fn checkpoint_slot(&mut self, slot: usize) -> Result<bool, String> {
+        if slot >= MAX_PASS_CHECKPOINTS {
+            return Err("prefill checkpoint slot out of range".into());
+        }
+        if self.core.checkpoints[slot].is_some() {
+            return Ok(true);
+        }
+        if slot == 0 {
+            return Err("prefill checkpoint arena is not reserved".into());
+        }
+        let c = self.config();
+        let bytes = CheckpointStorage::bytes(c, self.core.options.max_speculative, self.has_mtp());
+        if !self.pool.fits(bytes) {
+            return Ok(false);
+        }
+        // A failed allocation also ends the pass at the previous checkpoint.
+        let Ok(storage) = CheckpointStorage::new(
+            &self.stream,
+            c,
+            self.core.options.max_speculative,
+            self.has_mtp(),
+            false,
+        ) else {
+            return Ok(false);
+        };
+        self.core.checkpoints[slot] = Some(storage);
+        Ok(true)
+    }
+
+    /// Whether sessions scale YaRN with their context (`DynamicYarn`).
+    pub fn dynamic_yarn(&self) -> bool {
+        self.core.dynamic_yarn
+    }
+
+    /// The factor a session ending at `end_position` takes (`YarnLevelFor`):
+    /// 1 within the native context, else the smallest whole factor covering
+    /// it, at most the configured one.
+    pub fn yarn_level_for(&self, end_position: usize) -> f32 {
+        let native = self.core.yarn_max.original_context as usize;
+        if !self.core.dynamic_yarn || native == 0 || end_position <= native {
+            return 1.0;
+        }
+        let level = end_position.div_ceil(native) as f32;
+        level.min(self.core.yarn_max.factor)
+    }
+
+    /// The factor a session's cached keys are rotated with (`YarnFactor`).
+    pub fn yarn_factor(&self, session: &Session) -> f32 {
+        session.yarn_factor
+    }
+
+    /// The rope constants of `factor` (1: native).
+    fn yarn_rope_for(&self, factor: f32) -> YarnRope {
+        if factor == 1.0 {
+            return YarnRope::default();
+        }
+        let c = self.config();
+        let scaling = RopeScaling {
+            factor,
+            ..self.core.yarn_max
+        };
+        make_yarn_rope(&scaling, c.rotary_dim, c.rope_theta)
+    }
+
+    /// Moves the session to `factor` (`SetYarnFactor`): re-rotates its cached
+    /// attention keys and pooled indexer keys, trunk and draft block, from
+    /// the factor they were written with, and drops its graphs, which carry
+    /// the old constants. Retained snapshots copy out the rows first. A
+    /// prefill checkpoint over these rows is consumed before the next
+    /// forward, which this precedes.
+    pub fn set_yarn_factor(&mut self, session: &mut Session, factor: f32) -> Result<(), String> {
+        if !self.core.dynamic_yarn || factor == session.yarn_factor {
+            return Ok(());
+        }
+        let to = self.yarn_rope_for(factor);
+        let from = session.yarn_rope;
+        session.preserve(0, 0)?;
+        let c = self.config().clone();
+        let error = |e: LaunchError| format!("dynamic YaRN re-rotation failed: {e}");
+        let (position, blocks) = (session.position, session.blocks);
+        let rope = session.vision.rope();
+        for cache in session.attention.iter_mut().flatten() {
+            if position != 0 {
+                rerotate(
+                    &self.stream,
+                    cache
+                        .k_cache
+                        .slice_mut(0..position as usize * c.attention_kv_dim() as usize),
+                    0,
+                    position,
+                    c.num_kv_heads,
+                    c.head_dim,
+                    &c,
+                    1,
+                    rope,
+                    from,
+                    to,
+                )
+                .map_err(error)?;
+            }
+            if blocks != 0 && c.compress_ratio != 0 {
+                rerotate(
+                    &self.stream,
+                    cache
+                        .block_k
+                        .slice_mut(0..blocks as usize * c.indexer_head_dim as usize),
+                    0,
+                    blocks,
+                    1,
+                    c.indexer_head_dim,
+                    &c,
+                    c.compress_ratio,
+                    rope,
+                    from,
+                    to,
+                )
+                .map_err(error)?;
+            }
+        }
+        if let Some(mtp) = &mut session.mtp {
+            if mtp.position != 0 {
+                rerotate(
+                    &self.stream,
+                    mtp.attention
+                        .k_cache
+                        .slice_mut(0..mtp.position as usize * c.attention_kv_dim() as usize),
+                    0,
+                    mtp.position,
+                    c.num_kv_heads,
+                    c.head_dim,
+                    &c,
+                    1,
+                    rope,
+                    from,
+                    to,
+                )
+                .map_err(error)?;
+            }
+            if mtp.blocks != 0 && c.compress_ratio != 0 {
+                rerotate(
+                    &self.stream,
+                    mtp.attention
+                        .block_k
+                        .slice_mut(0..mtp.blocks as usize * c.indexer_head_dim as usize),
+                    0,
+                    mtp.blocks,
+                    1,
+                    c.indexer_head_dim,
+                    &c,
+                    c.compress_ratio,
+                    rope,
+                    from,
+                    to,
+                )
+                .map_err(error)?;
+            }
+        }
+        self.stream
+            .synchronize()
+            .map_err(|e| format!("dynamic YaRN re-rotation failed: {e}"))?;
+        // Captured graphs carry the old constants by value.
+        session.graphs = gufo_hip::GraphCache::new();
+        session.yarn_factor = factor;
+        session.yarn_rope = to;
+        self.core.use_yarn(session);
+        Ok(())
+    }
+
+    /// Whether a snapshot's keys rotated with `factor` fit this model: the
+    /// native rotation, or with dynamic YaRN a factor up to the configured
+    /// one.
+    pub fn check_yarn_factor(&self, factor: f32) -> Result<(), String> {
+        let valid = if self.core.dynamic_yarn {
+            factor.is_finite() && factor >= 1.0 && factor <= self.core.yarn_max.factor
+        } else {
+            factor == 1.0
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("session snapshot YaRN factor does not fit this model".into())
+        }
+    }
+
+    /// After a restore: the session's keys are rotated with `factor`
+    /// (`AdoptYarnFactor`, checked by [`check_yarn_factor`](Self::check_yarn_factor)).
+    pub fn adopt_yarn_factor(&mut self, session: &mut Session, factor: f32) {
+        if !self.core.dynamic_yarn {
+            return;
+        }
+        if factor != session.yarn_factor {
+            session.graphs = gufo_hip::GraphCache::new();
+        }
+        session.yarn_factor = factor;
+        session.yarn_rope = self.yarn_rope_for(factor);
+        self.core.use_yarn(session);
+    }
+
+    /// Writes `count` key rows of the session from `first` as the native
+    /// rotation would have written them (`CopyNativeKeys`), for a session
+    /// whose factor is not 1: `rows` holds the cache from row 0 (`pooled`:
+    /// the indexer block layout), `destination` only the requested rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_native_keys(
+        &self,
+        session: &Session,
+        rows: gufo_hip::DeviceSlice<'_, gufo_hip::F16>,
+        first: u32,
+        count: u32,
+        pooled: bool,
+        destination: gufo_hip::DeviceSliceMut<'_, gufo_hip::F16>,
+        stream: &Stream,
+    ) -> Result<(), String> {
+        let c = self.config();
+        let (heads, dim) = if pooled {
+            (1, c.indexer_head_dim)
+        } else {
+            (c.num_kv_heads, c.head_dim)
+        };
+        let width = (heads * dim) as usize;
+        let range = first as usize * width..(first + count) as usize * width;
+        if range.end > rows.len() {
+            return Err("native key rows are outside the cache".into());
+        }
+        let from = session.yarn_rope;
+        let to = YarnRope::default();
+        k::rerotate_keys(
+            stream,
+            rows.range(range),
+            destination,
+            first,
+            count,
+            heads,
+            dim,
+            c.rotary_dim,
+            if pooled { c.compress_ratio } else { 1 },
+            c.rope_theta,
+            session.vision.rope(),
+            from.enabled,
+            from.low,
+            from.high,
+            from.inv_factor,
+            from.mscale,
+            to.enabled,
+            to.low,
+            to.high,
+            to.inv_factor,
+            to.mscale,
+        )
+        .map_err(|e| format!("native key copy failed: {e}"))
+    }
+
+    /// Returns the checkpoint slots above 0 (`ReleasePassCheckpointStorage`).
+    pub(crate) fn release_pass_checkpoints(&mut self) {
+        for slot in &mut self.core.checkpoints[1..] {
+            *slot = None;
+        }
+    }
+
+    /// The storage of checkpoint slot `slot`, after the pass that wrote it.
+    pub(crate) fn checkpoint_storage(&self, slot: usize) -> Result<&CheckpointStorage, String> {
+        self.core
+            .checkpoints
+            .get(slot)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| "checkpoint storage is missing".into())
     }
 
     /// [`forward`](Self::forward) of a prefill chunk that also captures
-    /// `checkpoint` (from [`PrefillCheckpoint::new`] on this session and
-    /// chunk) on its way: its logits arrive with the chunk's, its mutable
-    /// state stays in the executor until the next forward
-    /// (`Forward` with a `PrefillCheckpoint`). A prefill may name the `next`
+    /// `checkpoints` (from [`PrefillCheckpoint::new`] on this session and
+    /// chunk, ascending, at most [`MAX_PASS_CHECKPOINTS`], each in the slot
+    /// of its index) on its way: their logits arrive with the chunk's, their
+    /// mutable state stays in the executor until the next forward
+    /// (`Forward` with `PrefillCheckpoint`s). A prefill may name the `next`
     /// chunk of the same prompt: once its own n-gram rows are in, it reads
     /// the next chunk's, so that read overlaps its layers; the rows are used
     /// only by a batch of exactly those tokens.
@@ -543,9 +1195,89 @@ impl Executor {
         n_logits: u32,
         logits: Option<&mut [f32]>,
         mode: ForwardMode,
-        checkpoint: Option<&mut PrefillCheckpoint>,
+        checkpoints: &mut [PrefillCheckpoint],
         next: &[i32],
     ) -> Result<(), String> {
+        let plan = self.plan_forward(
+            session,
+            tokens,
+            n_logits,
+            logits.as_deref().map(<[f32]>::len),
+            mode,
+            checkpoints,
+            next,
+        )?;
+        let c = self.config().clone();
+        let graph = plan.graph;
+        let key = plan.key;
+        let n = plan.body.n;
+        // Tokens and control values go up before the work that reads them.
+        self.core.route.prefill = plan.prefill;
+        let result = self
+            .core
+            .upload_inputs(&self.stream, session, tokens, plan.body.start_pos)
+            .and_then(|()| {
+                // PLE first reads the disk rows at its layer: the layers before
+                // it are queued (or replayed) before the wait.
+                let first_layer = match c.ple_layer {
+                    Some(layer) if graph && layer > 0 => layer,
+                    _ => 0,
+                };
+                let body = Body {
+                    n_logits: 0,
+                    first_layer: 0,
+                    end_layer: first_layer,
+                    embeddings_ready: false,
+                    ..plan.body
+                };
+                if first_layer > 0 {
+                    self.run(session, key | (1 << 35), graph, |core, stream, session| {
+                        core.body(stream, session, body)
+                    })?;
+                }
+                // The wait comes right before the suffix's launch; a replay
+                // validates after it, while the suffix runs.
+                let embeddings_ready = graph && c.ple_layer.is_some();
+                let body = Body {
+                    first_layer,
+                    embeddings_ready,
+                    ..plan.body
+                };
+                self.run_with(
+                    session,
+                    key,
+                    graph,
+                    |core, stream, session| core.body(stream, session, body),
+                    |core, stream| {
+                        if embeddings_ready {
+                            let mut pass = core.pass(stream, 0);
+                            pass.wait_ple()?;
+                            pass.upload_ple(n)?;
+                        }
+                        Ok(())
+                    },
+                )
+            });
+        self.core.route.prefill = false;
+        // Only this forward's PLE layer may start the named successor's read.
+        self.core.prefetch.next = None;
+        result.map_err(|e| e.to_string())?;
+        self.finish_forward(session, &plan, tokens, logits, checkpoints)
+    }
+
+    /// Checks a forward's arguments and prepares the session and the n-gram
+    /// rows for it; what the body and the end of the forward then need.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_forward(
+        &mut self,
+        session: &mut Session,
+        tokens: &[i32],
+        n_logits: u32,
+        logits_len: Option<usize>,
+        mode: ForwardMode,
+        checkpoints: &[PrefillCheckpoint],
+        next: &[i32],
+    ) -> Result<ForwardPlan, String> {
         let speculative = mode == ForwardMode::Verify;
         self.core.selected = None;
         let c = self.config().clone();
@@ -565,33 +1297,29 @@ impl Executor {
         if tokens.iter().any(|&t| t < 0 || t as u32 >= c.vocab_size) {
             return Err("token out of range".into());
         }
-        if let Some(logits) = &logits
-            && logits.len() < (n_logits * c.vocab_size) as usize
-        {
+        if logits_len.is_some_and(|len| len < (n_logits * c.vocab_size) as usize) {
             return Err("logit buffer is too short".into());
         }
         if session.check_cancelled() {
             return Err("generation cancelled".into());
         }
-        if let Some(checkpoint) = &checkpoint
-            && (mode != ForwardMode::Prefill
-                || checkpoint.tokens > n
-                || checkpoint.frontier.position != session.position + checkpoint.tokens)
+        if checkpoints.len() > MAX_PASS_CHECKPOINTS
+            || checkpoints.iter().enumerate().any(|(i, checkpoint)| {
+                mode != ForwardMode::Prefill
+                    || checkpoint.slot != i
+                    || checkpoint.tokens > n
+                    || (i != 0 && checkpoint.tokens <= checkpoints[i - 1].tokens)
+                    || checkpoint.frontier.position != session.position + checkpoint.tokens
+            })
         {
             return Err("prefill checkpoint does not match this pass".into());
         }
-        if checkpoint.is_some() && self.core.checkpoint.is_none() {
-            self.core.checkpoint = Some(
-                CheckpointStorage::new(
-                    &self.stream,
-                    &c,
-                    self.core.options.max_speculative,
-                    self.has_mtp(),
-                )
-                .map_err(|e| format!("checkpoint storage: {e}"))?,
-            );
+        if self.core.checkpoints[..checkpoints.len()]
+            .iter()
+            .any(Option::is_none)
+        {
+            return Err("prefill checkpoint arena is not reserved".into());
         }
-        let checkpoint_tokens = checkpoint.as_ref().map_or(0, |c| c.tokens);
         session.prepare_vision(n)?;
         let start_pos = session.position;
         let prefill = mode == ForwardMode::Prefill;
@@ -628,6 +1356,7 @@ impl Executor {
                     after,
                     tokens: next.to_vec(),
                     rows,
+                    counters: Arc::clone(&session.ngram_counters),
                 });
             }
         }
@@ -644,7 +1373,7 @@ impl Executor {
         // first batch past the budget) needs the wider eager grid.
         let graph_pool_grid = n / c.compress_ratio + 1;
         let graph = !prefill && n <= VEC_BATCH && pool_grid <= graph_pool_grid;
-        let download = logits.is_some();
+        let download = logits_len.is_some();
         // A session's first image creates its mRoPE table, which the
         // attention launches then read: graphs from before it do not apply.
         let key = u64::from(n)
@@ -653,76 +1382,53 @@ impl Executor {
             | (u64::from(sparse) << 33)
             | (u64::from(download) << 34)
             | (u64::from(session.vision.rope().is_some()) << ROPE_KEY_BIT);
-        // Tokens and control values go up before the work that reads them.
-        self.core.route.prefill = prefill;
-        let result = self
-            .core
-            .upload_inputs(&self.stream, session, tokens, start_pos)
-            .and_then(|()| {
-                let pool = if graph { graph_pool_grid } else { pool_grid };
-                // PLE first reads the disk rows at its layer: the layers before
-                // it are queued (or replayed) before the wait.
-                let first_layer = match c.ple_layer {
-                    Some(layer) if graph && layer > 0 => layer,
-                    _ => 0,
-                };
-                let body = Body {
-                    n,
-                    n_logits: 0,
-                    speculative,
-                    sparse,
-                    start_pos,
-                    pool_grid: pool,
-                    first_layer: 0,
-                    end_layer: first_layer,
-                    embeddings_ready: false,
-                    checkpoint: checkpoint_tokens,
-                };
-                if first_layer > 0 {
-                    self.run(session, key | (1 << 35), graph, |core, stream, session| {
-                        core.body(stream, session, body)
-                    })?;
-                }
-                // The wait comes right before the suffix's launch; a replay
-                // validates after it, while the suffix runs.
-                let embeddings_ready = graph && c.ple_layer.is_some();
-                let body = Body {
-                    n_logits,
-                    first_layer,
-                    end_layer: c.num_layers,
-                    embeddings_ready,
-                    ..body
-                };
-                self.run_with(
-                    session,
-                    key,
-                    graph,
-                    |core, stream, session| core.body(stream, session, body),
-                    |core, stream| {
-                        if embeddings_ready {
-                            let mut pass = core.pass(stream, 0);
-                            pass.wait_ple()?;
-                            pass.upload_ple(n)?;
-                        }
-                        Ok(())
-                    },
-                )
-            });
-        self.core.route.prefill = false;
-        // Only this forward's PLE layer may start the named successor's read.
-        self.core.prefetch.next = None;
-        result.map_err(|e| e.to_string())?;
-        if let Some(checkpoint) = checkpoint {
+        Ok(ForwardPlan {
+            body: Body {
+                n,
+                n_logits,
+                speculative,
+                sparse,
+                start_pos,
+                pool_grid: if graph { graph_pool_grid } else { pool_grid },
+                first_layer: 0,
+                end_layer: c.num_layers,
+                embeddings_ready: false,
+                checkpoints: PassRows::new(checkpoints),
+            },
+            prefill,
+            graph,
+            key,
+            complete,
+        })
+    }
+
+    /// The end of a forward whose body ran: logits, the session's position
+    /// and the draft block's catch-up after a prefill.
+    fn finish_forward(
+        &mut self,
+        session: &mut Session,
+        plan: &ForwardPlan,
+        tokens: &[i32],
+        logits: Option<&mut [f32]>,
+        checkpoints: &mut [PrefillCheckpoint],
+    ) -> Result<(), String> {
+        let c = self.config().clone();
+        let (n, n_logits) = (plan.body.n, plan.body.n_logits);
+        for checkpoint in checkpoints {
             let storage = self
                 .core
-                .checkpoint
-                .as_ref()
+                .checkpoints
+                .get(checkpoint.slot)
+                .and_then(Option::as_ref)
                 .ok_or("checkpoint storage is missing")?;
             self.stream
                 .download(storage.logits(), &mut checkpoint.logits)
                 .map_err(|e| format!("checkpoint logits: {e}"))?;
         }
         if let Some(logits) = logits {
+            if logits.len() < (n_logits * c.vocab_size) as usize {
+                return Err("logit buffer is too short".into());
+            }
             let count = (n_logits * c.vocab_size) as usize;
             let Core { s, host, .. } = &mut self.core;
             download_logits(&self.stream, s.logits.slice(0..count), host, logits)
@@ -733,10 +1439,10 @@ impl Executor {
                 .map_err(|e| format!("forward: {e}"))?;
         }
         session.position += n;
-        if sparse {
-            session.blocks = complete;
+        if plan.body.sparse {
+            session.blocks = plan.complete;
         }
-        if session.mtp_enabled && prefill && n > 1 {
+        if session.mtp_enabled && plan.prefill && n > 1 {
             // Every successor but the last is known: the draft block catches
             // up while the trunk residual is still in scratch. Prefill needs
             // only the draft K/V; the next draft starts from a known row.
@@ -750,6 +1456,213 @@ impl Executor {
                 },
                 HiddenSource::Trunk,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Starts a prefill pass that stops between `groups` layer groups of
+    /// about equal depth (`SetPrefillYield`, `LayerHookBoundaries`): its
+    /// layers then run with [`run_layered`](Self::run_layered), and
+    /// [`finish_layered`](Self::finish_layered) ends it like
+    /// [`forward_checkpoint`](Self::forward_checkpoint) with the same
+    /// arguments. Every layer keeps the arithmetic of the unsplit pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_layered(
+        &mut self,
+        session: &mut Session,
+        tokens: &[i32],
+        n_logits: u32,
+        checkpoints: &[PrefillCheckpoint],
+        next: &[i32],
+        groups: usize,
+    ) -> Result<LayeredPass, String> {
+        let plan = self.plan_forward(
+            session,
+            tokens,
+            n_logits,
+            None,
+            ForwardMode::Prefill,
+            checkpoints,
+            next,
+        )?;
+        let stops = layer_stops(self.config(), groups);
+        // A pass whose n-gram rows were not prefetched (a prompt's first)
+        // waits for the table read at the PLE layer: it stops right after it
+        // as well.
+        let ple_stop = (groups > 1 && self.core.ple_cold)
+            .then_some(self.config().ple_layer)
+            .flatten();
+        let pass = LayeredPass {
+            plan,
+            tokens: tokens.to_vec(),
+            stops,
+            ple_stop,
+            next_layer: 0,
+            normed: false,
+            parked: None,
+        };
+        self.core.route.prefill = true;
+        let started = self
+            .core
+            .upload_inputs(&self.stream, session, tokens, pass.plan.body.start_pos)
+            .and_then(|()| self.core.body_start(&self.stream, session, pass.plan.body));
+        self.core.route.prefill = false;
+        if let Err(e) = started {
+            self.core.prefetch.next = None;
+            return Err(e.to_string());
+        }
+        Ok(pass)
+    }
+
+    /// Runs the layers of `pass` up to its next stop (`Ok(false)`: it waits
+    /// there with its rows parked, and other sessions may run meanwhile) or
+    /// to its end (`Ok(true)`: [`finish_layered`](Self::finish_layered)
+    /// follows).
+    pub fn run_layered(
+        &mut self,
+        session: &mut Session,
+        pass: &mut LayeredPass,
+    ) -> Result<bool, String> {
+        let result = self.run_layers(session, pass);
+        if !matches!(result, Ok(false)) {
+            self.core.route.prefill = false;
+            self.core.prefetch.next = None;
+            self.core.prefetch.defer_start = false;
+            self.core.prefetch.start_deferred = false;
+        }
+        result.map_err(|e| e.to_string())
+    }
+
+    fn run_layers(&mut self, session: &mut Session, pass: &mut LayeredPass) -> Result<bool, Error> {
+        let num_layers = self.config().num_layers;
+        if pass.next_layer >= num_layers {
+            return Err("the layered pass has ended".into());
+        }
+        if let Some(parked) = pass.parked.take() {
+            self.unpark(parked)?;
+        }
+        // Sessions that ran between the groups used their own constants.
+        self.core.use_yarn(session);
+        self.core.route.prefill = true;
+        // A decode between layer groups first finishes the table read in
+        // flight, so a pass that stops starts the successor's read after its
+        // first stop.
+        self.core.prefetch.defer_start = !pass.stops.is_empty() || pass.ple_stop.is_some();
+        let stop = pass
+            .stops
+            .iter()
+            .copied()
+            .chain(pass.ple_stop)
+            .filter(|&layer| layer >= pass.next_layer && layer + 1 < num_layers)
+            .min();
+        let end = stop.map_or(num_layers, |layer| layer + 1);
+        let body = pass.plan.body;
+        let mut storage = self.core.take_checkpoints(body.checkpoints.count)?;
+        let result = self
+            .core
+            .body_layers(
+                &self.stream,
+                session,
+                body,
+                pass.next_layer..end,
+                &mut pass.normed,
+                &mut storage,
+            )
+            .and_then(|()| {
+                if end == num_layers {
+                    self.core
+                        .body_finish(&self.stream, session, body, &mut storage)
+                } else {
+                    Ok(())
+                }
+            });
+        self.core.put_checkpoints(storage);
+        result?;
+        pass.next_layer = end;
+        if end == num_layers {
+            return Ok(true);
+        }
+        pass.parked = Some(self.park()?);
+        Ok(false)
+    }
+
+    /// Ends `pass` once [`run_layered`](Self::run_layered) ran its last
+    /// layer: as [`forward_checkpoint`](Self::forward_checkpoint) ends.
+    pub fn finish_layered(
+        &mut self,
+        session: &mut Session,
+        pass: LayeredPass,
+        logits: Option<&mut [f32]>,
+        checkpoints: &mut [PrefillCheckpoint],
+    ) -> Result<(), String> {
+        if pass.next_layer < self.config().num_layers {
+            return Err("the layered pass has not run its last layer".into());
+        }
+        self.finish_forward(session, &pass.plan, &pass.tokens, logits, checkpoints)
+    }
+
+    /// Stops a pass between two layer groups (`RunLayerHook`): finishes its
+    /// queued layers, copies the rows of the shared scratch it carries into
+    /// the next layer that other sessions' decode steps may overwrite, and
+    /// leaves the executor as a pass leaves it.
+    fn park(&mut self) -> Result<Parked, Error> {
+        // The host may read pinned buffers this pass still copies from (the
+        // PLE rows), and the decodes rewrite them: finish the queued layers.
+        self.stream.synchronize()?;
+        let core = &mut self.core;
+        let route = core.route;
+        let spans = parked_spans(core, route.xn_half, route.res_deferred);
+        let bytes: usize = spans.iter().map(|span| span.bytes).sum();
+        let mut rows = match core.park_spare.take() {
+            Some(rows) if rows.len() >= bytes => rows,
+            _ => self.stream.alloc_persistent::<u8>(parked_capacity(core))?,
+        };
+        let mut at = 0;
+        for span in &spans {
+            self.stream
+                .copy(span.view(&core.s)?, rows.slice_mut(at..at + span.bytes))?;
+            at += span.bytes;
+        }
+        let parked = Parked {
+            rows,
+            xn_half: route.xn_half,
+            deferred: route.res_deferred,
+            dispatch: core.dispatch(),
+            selected: core.selected,
+            prefetch_next: core.prefetch.next.take(),
+            start_deferred: std::mem::take(&mut core.prefetch.start_deferred),
+        };
+        // A pass ends with no deferred work: hand the decodes that state.
+        core.reset_route();
+        core.route.prefill = false;
+        core.prefetch.defer_start = false;
+        core.selected = None;
+        Ok(parked)
+    }
+
+    /// Resumes a pass [`park`](Self::park) stopped: its rows and dispatch
+    /// state back, then the successor's read it deferred.
+    fn unpark(&mut self, parked: Parked) -> Result<(), Error> {
+        let core = &mut self.core;
+        let spans = parked_spans(core, parked.xn_half, parked.deferred);
+        let mut at = 0;
+        for span in &spans {
+            let source = parked.rows.slice(at..at + span.bytes);
+            self.stream.copy(source, span.view_mut(&mut core.s)?)?;
+            at += span.bytes;
+        }
+        core.set_dispatch(parked.dispatch);
+        // The decodes rewrote the staging buffers.
+        core.stage.q8_src = [None; 2];
+        core.stage.q8t_src = None;
+        core.stage.half_src = None;
+        core.selected = parked.selected;
+        core.prefetch.next = parked.prefetch_next;
+        core.park_spare = Some(parked.rows);
+        if parked.start_deferred
+            && let Some(ngram) = core.ngram.clone()
+        {
+            core.prefetch.start(&ngram);
         }
         Ok(())
     }
@@ -964,6 +1877,15 @@ impl Core {
         }
     }
 
+    /// Dynamic YaRN: points the rope launches at the session's constants
+    /// before its forward, so sessions at different factors never share
+    /// them (`UseYarn`).
+    pub(crate) fn use_yarn(&mut self, session: &Session) {
+        if self.dynamic_yarn {
+            self.yarn = session.yarn_rope;
+        }
+    }
+
     pub(crate) fn set_dispatch(&mut self, dispatch: Dispatch) {
         self.route = dispatch.route;
         self.stage.q8_slot = dispatch.q8_slot;
@@ -986,6 +1908,9 @@ impl Core {
         }
         let ngram = Arc::clone(self.ngram.as_ref().ok_or("n-gram table is not open")?);
         let prefetch = &mut self.prefetch;
+        // Rows a previous pass prefetched are ready by the PLE layer; any
+        // others are read now, and that layer waits for them.
+        self.ple_cold = true;
         if !speculative
             && (prefetch.pending || prefetch.ready)
             && session.ngram == prefetch.before
@@ -995,6 +1920,7 @@ impl Core {
             session.ngram = prefetch.after;
             prefetch.claimed = true;
             self.ple_pending = true;
+            self.ple_cold = false;
             return Ok(());
         }
         prefetch.finish(&ngram);
@@ -1018,7 +1944,11 @@ impl Core {
         } else {
             hash_ngram_rows(&c, &mut session.ngram, tokens, rows);
         }
-        self.ple_pending = ngram.start_read(rows);
+        let owner = NgramGatherOwner {
+            rows: rows.len(),
+            counters: Arc::clone(&session.ngram_counters),
+        };
+        self.ple_pending = ngram.start_read(rows, std::slice::from_ref(&owner));
         if !self.ple_pending {
             return Err("n-gram table read could not start".into());
         }
@@ -1058,6 +1988,8 @@ impl Core {
         self.route.defer_residual = false;
         self.route.res_deferred = false;
         self.route.inject_fused = None;
+        // A cancelled pass may have left one.
+        self.route.pending_combine = None;
     }
 
     /// Forgets which rows the staging buffers hold when another scratch
@@ -1081,6 +2013,7 @@ impl Core {
                 route: &mut self.route,
                 max_batch: self.options.max_batch,
                 yarn: self.yarn,
+                decode_overlap: self.decode_overlap,
             },
             s: &mut self.s,
             host: &mut self.host,
@@ -1092,7 +2025,30 @@ impl Core {
             inject_at: None,
             mask_words: self.mask_words,
             wide_mixer: self.wide_mixer,
-            checkpoint: None,
+            checkpoints: Vec::new(),
+        }
+    }
+
+    /// Moves the storage of a body's `count` checkpoint slots out of the
+    /// executor while the body runs.
+    fn take_checkpoints(&mut self, count: usize) -> Result<Vec<CheckpointStorage>, Error> {
+        let mut taken = Vec::with_capacity(count);
+        for slot in 0..count {
+            match self.checkpoints[slot].take() {
+                Some(storage) => taken.push(storage),
+                None => {
+                    self.put_checkpoints(taken);
+                    return Err("checkpoint storage is missing".into());
+                }
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Returns what [`take_checkpoints`](Self::take_checkpoints) took.
+    fn put_checkpoints(&mut self, taken: Vec<CheckpointStorage>) {
+        for (slot, storage) in taken.into_iter().enumerate() {
+            self.checkpoints[slot] = Some(storage);
         }
     }
 
@@ -1103,19 +2059,9 @@ impl Core {
         session: &mut Session,
         b: Body,
     ) -> Result<(), Error> {
-        let mut storage = if b.checkpoint != 0 {
-            Some(
-                self.checkpoint
-                    .take()
-                    .ok_or("checkpoint storage is missing")?,
-            )
-        } else {
-            None
-        };
-        let result = self.body_with(stream, session, b, storage.as_mut());
-        if storage.is_some() {
-            self.checkpoint = storage;
-        }
+        let mut storage = self.take_checkpoints(b.checkpoints.count)?;
+        let result = self.body_with(stream, session, b, &mut storage);
+        self.put_checkpoints(storage);
         result
     }
 
@@ -1124,16 +2070,39 @@ impl Core {
         stream: &Stream,
         session: &mut Session,
         b: Body,
-        mut storage: Option<&mut CheckpointStorage>,
+        storage: &mut [CheckpointStorage],
     ) -> Result<(), Error> {
+        self.body_start(stream, session, b)?;
+        let mut normed = false;
+        self.body_layers(
+            stream,
+            session,
+            b,
+            b.first_layer..b.end_layer,
+            &mut normed,
+            storage,
+        )?;
+        if b.end_layer < self.model.config.num_layers {
+            return Ok(());
+        }
+        self.body_finish(stream, session, b, storage)
+    }
+
+    /// The start of a body: the route restarts, and the first layer's body
+    /// embeds its tokens.
+    pub(crate) fn body_start(
+        &mut self,
+        stream: &Stream,
+        session: &mut Session,
+        b: Body,
+    ) -> Result<(), Error> {
+        self.use_yarn(session);
         let c = self.model.config.clone();
         let model = Arc::clone(&self.model);
         // Buffer choices restart with every body, so a replay validates
         // against its capture.
         self.reset_route();
         let n = b.n;
-        let max_context = session.max_context;
-        let index_capacity = session.index_capacity;
         if b.first_layer == 0 {
             let token_embd = &model.token_embd;
             k::embed_tokens(
@@ -1159,13 +2128,31 @@ impl Core {
                 )
                 .map_err(launch_error("image injection"))?;
         }
-        let mut normed = false;
+        Ok(())
+    }
+
+    /// Layers `layers` of a body. `normed`: the last combine normed the
+    /// residual for the next layer's mixer.
+    pub(crate) fn body_layers(
+        &mut self,
+        stream: &Stream,
+        session: &mut Session,
+        b: Body,
+        layers: std::ops::Range<u32>,
+        normed: &mut bool,
+        storage: &mut [CheckpointStorage],
+    ) -> Result<(), Error> {
+        let c = self.model.config.clone();
+        let model = Arc::clone(&self.model);
+        let n = b.n;
+        let max_context = session.max_context;
+        let index_capacity = session.index_capacity;
         // Without MTP the last layer serves only the head rows: its attention outputs the final query tile (every K/V
         // and indexer row is still written), and its FFN runs on the trailing
         // rows, at least 96 and aligned to 128 to keep the wide arithmetic.
         let prune_last = self.route.prefill && session.mtp.is_none();
         let hc_dim = c.hc_dim() as usize;
-        for il in b.first_layer..b.end_layer {
+        for il in layers {
             let last = il + 1 == c.num_layers;
             if session.check_cancelled() {
                 return Err("generation cancelled".into());
@@ -1181,10 +2168,11 @@ impl Core {
                 ..
             } = session;
             let mut pass = self.pass(stream, 0);
-            pass.checkpoint = storage.as_deref_mut().map(|storage| Checkpoint {
-                tokens: b.checkpoint,
-                storage,
-            });
+            pass.checkpoints = storage
+                .iter_mut()
+                .zip(b.checkpoints.tokens())
+                .map(|(storage, &tokens)| Checkpoint { tokens, storage })
+                .collect();
             if c.is_ple_layer(il) {
                 let p = layer.ple.as_ref().ok_or("PLE layer without its weights")?;
                 let history = ple_history
@@ -1206,7 +2194,7 @@ impl Core {
                 }
                 Block::Attention(_) => false,
             };
-            pass.hc_mix(&layer.hc_attn, 0, normed, true, n, half_only, false)?;
+            pass.hc_mix(&layer.hc_attn, 0, *normed, true, n, half_only, false)?;
             match &layer.block {
                 Block::Linear(l) => {
                     let state = linear[il as usize]
@@ -1238,61 +2226,22 @@ impl Core {
                         sparse: b.sparse,
                         rope: vision.rope(),
                     };
-                    let last_only =
-                        prune_last && last && n > VEC_BATCH && b.n_logits == 1 && b.checkpoint == 0;
+                    let last_only = prune_last
+                        && last
+                        && n > VEC_BATCH
+                        && b.n_logits == 1
+                        && b.checkpoints.is_empty();
                     pass.attention(a, cache, &attention_control, n, last_only, false, true)?;
                 }
             }
-            // The checkpoint frontier needs its row too.
-            let needed = 96.max(b.n_logits).max(if b.checkpoint != 0 {
-                n - b.checkpoint + 1
-            } else {
-                0
-            });
+            // Without the draft block, only requested head rows and each
+            // checkpoint's frontier row consume the final layer's residual.
+            let needed = 96.max(b.n_logits);
             let skipped = if prune_last && last && n > needed {
                 (n - needed) / 128 * 128
             } else {
                 0
             };
-            if skipped != 0 {
-                // The tail keeps the mixer's inject stride.
-                let inject_parts = pass.ctx.route.inject_parts as usize;
-                pass.row = skipped as usize;
-                pass.inject_at = Some(skipped as usize * c.hc_count as usize * inject_parts);
-                pass.ctx.stage.q8t_src = None;
-                pass.ctx.stage.half_src = None;
-            }
-            let rows = n - skipped;
-            // When the FFN combine fuses the MoE epilogue, this combine may
-            // leave its residual update to it.
-            let moe = &layer.moe;
-            pass.ctx.route.defer_residual = pass.wmma_experts(moe, rows);
-            // The wide FFN then reads the mix only through its F16 rows
-            // (router, routed experts) and tiled Q8 rows (shared expert).
-            let no_f32 = pass.ctx.route.prefill
-                && pass.ctx.route.defer_residual
-                && rows <= pass.ctx.max_batch
-                && moe.router.format() == gufo_formats::GgmlType::F16
-                && moe.shexp_gate.format() == gufo_formats::GgmlType::Q8_0
-                && moe.shexp_up.format() == gufo_formats::GgmlType::Q8_0;
-            // Each combine also norms the residual for the mixer after it,
-            // unless PLE rewrites the residual first.
-            pass.combine(
-                Some(&layer.hc_ffn.norm),
-                Some(&layer.hc_ffn.down),
-                rows,
-                inject_weights(&layer.hc_ffn),
-            )?;
-            pass.hc_mix(
-                &layer.hc_ffn,
-                skipped as usize * hc_dim,
-                true,
-                true,
-                rows,
-                false,
-                no_f32,
-            )?;
-            pass.moe(&layer.moe, rows, false)?;
             // The head mixer norms its rows itself: the last combine needs no
             // norm.
             let next_norm: Option<&DeviceTensor<f32>> = if last || c.is_ple_layer(il + 1) {
@@ -1300,23 +2249,86 @@ impl Core {
             } else {
                 Some(&model.layers[il as usize + 1].hc_attn.norm)
             };
-            let next_down = next_norm
+            let next_mixer = next_norm
                 .is_some()
-                .then(|| &model.layers[il as usize + 1].hc_attn.down);
-            let next_inject =
-                next_norm.and_then(|_| inject_weights(&model.layers[il as usize + 1].hc_attn));
-            pass.combine(next_norm, next_down, rows, next_inject)?;
-            normed = next_norm.is_some();
+                .then(|| &model.layers[il as usize + 1].hc_attn);
+            let next_inject = next_mixer.and_then(inject_weights);
+            for (first, end) in finish_windows(n, skipped, &b.checkpoints) {
+                if skipped != 0 {
+                    // Each window keeps the mixer's inject stride.
+                    let inject_parts = pass.ctx.route.inject_parts as usize;
+                    pass.row = first as usize;
+                    pass.inject_at =
+                        (first != 0).then(|| first as usize * c.hc_count as usize * inject_parts);
+                    pass.ctx.stage.q8t_src = None;
+                    pass.ctx.stage.half_src = None;
+                }
+                let rows = end - first;
+                // When the FFN combine fuses the MoE epilogue, this combine
+                // may leave its residual update to it.
+                let moe = &layer.moe;
+                pass.ctx.route.defer_residual = pass.wmma_experts(moe, rows);
+                // The wide FFN then reads the mix only through its F16 rows
+                // (router, routed experts) and tiled Q8 rows (shared expert).
+                let no_f32 = pass.ctx.route.prefill
+                    && pass.ctx.route.defer_residual
+                    && rows <= pass.ctx.max_batch
+                    && moe.router.format() == gufo_formats::GgmlType::F16
+                    && moe.shexp_gate.format() == gufo_formats::GgmlType::Q8_0
+                    && moe.shexp_up.format() == gufo_formats::GgmlType::Q8_0;
+                // Each combine also norms the residual for the mixer after it,
+                // unless PLE rewrites the residual first.
+                pass.combine(
+                    Some(&layer.hc_ffn.norm),
+                    Some(&layer.hc_ffn),
+                    rows,
+                    inject_weights(&layer.hc_ffn),
+                    true,
+                )?;
+                pass.hc_mix(
+                    &layer.hc_ffn,
+                    first as usize * hc_dim,
+                    true,
+                    true,
+                    rows,
+                    false,
+                    no_f32,
+                )?;
+                pass.moe(&layer.moe, rows, false)?;
+                // The next layer's mixer follows in this pass (without a PLE
+                // step: next_norm is None before a PLE layer).
+                pass.combine(
+                    next_norm,
+                    next_mixer,
+                    rows,
+                    next_inject,
+                    il + 1 < b.end_layer,
+                )?;
+            }
+            *normed = next_norm.is_some();
         }
-        if b.end_layer < c.num_layers {
-            return Ok(());
-        }
-        if let Some(storage) = storage {
+        Ok(())
+    }
+
+    /// The end of a body that ran the last layer: each checkpoint's rows and
+    /// logits, the draft block's trunk rows and the logits.
+    pub(crate) fn body_finish(
+        &mut self,
+        stream: &Stream,
+        session: &mut Session,
+        b: Body,
+        storage: &mut [CheckpointStorage],
+    ) -> Result<(), Error> {
+        let c = self.model.config.clone();
+        let model = Arc::clone(&self.model);
+        let n = b.n;
+        let hc_dim = c.hc_dim() as usize;
+        for (i, storage) in storage.iter_mut().enumerate() {
             // The checkpoint's kept trunk rows and the boundary token's
             // logits, as a pass ending there leaves them.
-            let tokens = b.checkpoint as usize;
-            if session.mtp_enabled && session.mtp.is_some() {
-                let rows = tokens.min(self.options.max_speculative as usize);
+            let tokens = b.checkpoints.tokens[i] as usize;
+            let rows = b.checkpoints.hidden[i] as usize;
+            if rows != 0 {
                 let from = (tokens - rows) * hc_dim;
                 stream.graph_copy(
                     self.s.res.slice(from..tokens * hc_dim),
@@ -1343,11 +2355,11 @@ impl Core {
             result?;
         }
         // Prefill catches up from shared scratch at once; only the short tail
-        // needed across calls (past a checkpoint) belongs to the session.
-        let tail = if b.checkpoint != 0 && b.checkpoint < n {
-            n - b.checkpoint
-        } else {
-            n
+        // needed across calls (past the last checkpoint) belongs to the
+        // session.
+        let tail = match b.checkpoints.tokens().last() {
+            Some(&last) if last < n => n - last,
+            _ => n,
         };
         let kept = tail.min(self.options.max_speculative);
         if let Some(mtp) = &mut session.mtp {
@@ -1386,6 +2398,47 @@ impl Core {
         }
         Ok(())
     }
+}
+
+/// Re-rotates `n_rows` cached key rows of `heads` heads of `head_dim` from
+/// `from` to `to` in place; row r is at rope position (first_row + r) *
+/// pos_stride (`RerotateKeys`).
+#[allow(clippy::too_many_arguments)]
+fn rerotate(
+    stream: &Stream,
+    keys: gufo_hip::DeviceSliceMut<'_, gufo_hip::F16>,
+    first_row: u32,
+    n_rows: u32,
+    heads: u32,
+    head_dim: u32,
+    c: &Config,
+    pos_stride: u32,
+    rope: Option<&gufo_hip::RowTable<i32, 3>>,
+    from: YarnRope,
+    to: YarnRope,
+) -> Result<(), LaunchError> {
+    k::rerotate_keys_in_place(
+        stream,
+        keys,
+        first_row,
+        n_rows,
+        heads,
+        head_dim,
+        c.rotary_dim,
+        pos_stride,
+        c.rope_theta,
+        rope,
+        from.enabled,
+        from.low,
+        from.high,
+        from.inv_factor,
+        from.mscale,
+        to.enabled,
+        to.low,
+        to.high,
+        to.inv_factor,
+        to.mscale,
+    )
 }
 
 /// The logit rows verification reads: a selected batch row, or the

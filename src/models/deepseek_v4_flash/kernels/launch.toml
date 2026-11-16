@@ -149,6 +149,43 @@ probes = [
 ]
 
 [[launcher]]
+name = "qkv_rms_norm_decode"
+cpp = "QkvRmsNormDecode"
+returns = "void"
+doc = "qkv_rms_norm_rows of one token that also writes the query row's Q8_0 form and finishes the KV row in place (RoPE tail at `pos`, FP8 rounding of the rest) and stores its F16-rounded copy at row `raw_row` of `raw_cache`."
+params = [
+  { name = "q_out", kind = "out", elem = "f32", len = "q_n" },
+  { name = "q_q8", kind = "out", elem = "bytes", len = "q_n" },
+  { name = "q_q8_scale", kind = "out", elem = "f32", len = "q_n / 32" },
+  { name = "q", kind = "in", elem = "f32", len = "q_n" },
+  { name = "q_w", kind = "in", elem = "f32", len = "q_n" },
+  { name = "q_n", kind = "scalar", type = "u32" },
+  { name = "kv_out", kind = "out", elem = "f32", len = "kv_n" },
+  { name = "kv", kind = "in", elem = "f32", len = "kv_n" },
+  { name = "kv_w", kind = "in", elem = "f32", len = "kv_n" },
+  { name = "kv_n", kind = "scalar", type = "u32" },
+  { name = "raw_cache", kind = "inout", elem = "f32", len = "raw_cap * kv_n" },
+  { name = "raw_cap", kind = "scalar", type = "u32" },
+  { name = "raw_row", kind = "scalar", type = "u32" },
+  { name = "n_rot", kind = "scalar", type = "u32" },
+  { name = "pos", kind = "scalar", type = "u32" },
+  { name = "n_ctx_orig", kind = "scalar", type = "u32" },
+  { name = "freq_base", kind = "scalar", type = "f32" },
+  { name = "freq_scale", kind = "scalar", type = "f32" },
+  { name = "ext_factor", kind = "scalar", type = "f32" },
+  { name = "attn_factor", kind = "scalar", type = "f32" },
+  { name = "beta_fast", kind = "scalar", type = "f32" },
+  { name = "beta_slow", kind = "scalar", type = "f32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+# Whole Q8_0 blocks of the query row (every lane of a wave quantizes), and
+# one thread per rotated pair of the 256-thread block.
+requires = ["q_n >= 32", "q_n % 32 == 0", "kv_n >= 1", "n_rot <= kv_n", "n_rot % 2 == 0", "n_rot / 2 <= 256", "raw_row < raw_cap"]
+probes = [
+  { q_n = 1024, kv_n = 512, raw_cap = 3, raw_row = 2, n_rot = 64, pos = 7, n_ctx_orig = 65536, freq_base = 10000.0, freq_scale = 0.025, ext_factor = 1.0, attn_factor = 1.0, beta_fast = 32.0, beta_slow = 1.0, eps = 1e-6 },
+]
+
+[[launcher]]
 name = "head_rms_norm"
 cpp = "HeadRmsNorm"
 returns = "void"
@@ -163,6 +200,34 @@ params = [
 requires = ["n_tok * n_head <= 4294967295"]
 probes = [
   { n_tok = 2, n_head = 64, head_dim = 512, eps = 1e-6 },
+]
+
+[[launcher]]
+name = "head_rms_norm_rope"
+cpp = "HeadRmsNormRope"
+returns = "void"
+doc = "head_rms_norm followed by the RoPE tail of each head row at `pos0 + token`, in place."
+params = [
+  { name = "x", kind = "inout", elem = "f32", len = "n_tok * n_head * head_dim" },
+  { name = "n_tok", kind = "scalar", type = "u32" },
+  { name = "n_head", kind = "scalar", type = "u32" },
+  { name = "head_dim", kind = "scalar", type = "u32" },
+  { name = "n_rot", kind = "scalar", type = "u32" },
+  { name = "pos0", kind = "scalar", type = "u32" },
+  { name = "n_ctx_orig", kind = "scalar", type = "u32" },
+  { name = "inverse", kind = "scalar", type = "bool" },
+  { name = "freq_base", kind = "scalar", type = "f32" },
+  { name = "freq_scale", kind = "scalar", type = "f32" },
+  { name = "ext_factor", kind = "scalar", type = "f32" },
+  { name = "attn_factor", kind = "scalar", type = "f32" },
+  { name = "beta_fast", kind = "scalar", type = "f32" },
+  { name = "beta_slow", kind = "scalar", type = "f32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["n_rot <= head_dim", "n_rot % 2 == 0", "n_rot / 2 <= 256", "n_tok * n_head <= 4294967295"]
+probes = [
+  { n_tok = 1, n_head = 64, head_dim = 512, n_rot = 64, pos0 = 7, n_ctx_orig = 65536, inverse = false, freq_base = 10000.0, freq_scale = 0.025, ext_factor = 1.0, attn_factor = 1.0, beta_fast = 32.0, beta_slow = 1.0, eps = 1e-6 },
+  { n_tok = 3, n_head = 4, head_dim = 128, n_rot = 64, pos0 = 0, n_ctx_orig = 0, inverse = true, freq_base = 10000.0, freq_scale = 1.0, ext_factor = 0.0, attn_factor = 1.0, beta_fast = 32.0, beta_slow = 1.0, eps = 1e-6 },
 ]
 
 [[launcher]]
@@ -220,6 +285,34 @@ probes = [
 ]
 
 [[launcher]]
+name = "rope_tail_quantize_q8"
+cpp = "RopeTailQuantizeQ8"
+returns = "void"
+doc = "The RoPE tail of every head of one row at `pos`, in place, then the row's Q8_0 form: `xq` and one scale per 32 values."
+params = [
+  { name = "x", kind = "inout", elem = "f32", len = "n_head * head_dim" },
+  { name = "xq", kind = "out", elem = "bytes", len = "n_head * head_dim" },
+  { name = "xscale", kind = "out", elem = "f32", len = "n_head * head_dim / 32" },
+  { name = "n_head", kind = "scalar", type = "u32" },
+  { name = "head_dim", kind = "scalar", type = "u32" },
+  { name = "n_rot", kind = "scalar", type = "u32" },
+  { name = "pos", kind = "scalar", type = "u32" },
+  { name = "n_ctx_orig", kind = "scalar", type = "u32" },
+  { name = "inverse", kind = "scalar", type = "bool" },
+  { name = "freq_base", kind = "scalar", type = "f32" },
+  { name = "freq_scale", kind = "scalar", type = "f32" },
+  { name = "ext_factor", kind = "scalar", type = "f32" },
+  { name = "attn_factor", kind = "scalar", type = "f32" },
+  { name = "beta_fast", kind = "scalar", type = "f32" },
+  { name = "beta_slow", kind = "scalar", type = "f32" },
+]
+# A 32-value block is either all rotated tail or all untouched head.
+requires = ["n_rot <= head_dim", "n_rot % 2 == 0", "head_dim % 32 == 0", "(head_dim - n_rot) % 32 == 0", "n_head * head_dim >= 32", "n_head * head_dim / 32 <= 4294967295"]
+probes = [
+  { n_head = 64, head_dim = 512, n_rot = 64, pos = 9, n_ctx_orig = 65536, inverse = true, freq_base = 10000.0, freq_scale = 0.025, ext_factor = 1.0, attn_factor = 1.0, beta_fast = 32.0, beta_slow = 1.0 },
+]
+
+[[launcher]]
 name = "hc_weighted_sum"
 cpp = "HcWeightedSum"
 returns = "void"
@@ -270,7 +363,8 @@ params = [
   { name = "mix", kind = "out", elem = "f32", len = "n_rows * 24" },
   { name = "split", kind = "out", elem = "f32", len = "n_rows * 24" },
   { name = "residual_hc", kind = "in", elem = "f32", len = "n_rows * 4 * n_embd" },
-  { name = "mix_w", kind = "in", elem = "f16", len = "24 * 4 * n_embd" },
+  { name = "mix_w", kind = "in", elem = "f16", len = "24 * w_stride" },
+  { name = "w_stride", kind = "scalar", type = "u32" },
   { name = "scale", kind = "in", elem = "f32", len = "3" },
   { name = "base", kind = "in", elem = "f32", len = "24" },
   { name = "n_embd", kind = "scalar", type = "u32" },
@@ -279,9 +373,10 @@ params = [
   { name = "eps", kind = "scalar", type = "f32" },
   { name = "norm_eps", kind = "scalar", type = "f32" },
 ]
-requires = ["n_rows >= 1"]
+requires = ["n_rows >= 1", "w_stride >= 4 * n_embd", "w_stride % 8 == 0"]
 probes = [
-  { n_embd = 4096, n_rows = 5, sinkhorn_iters = 20, eps = 1e-6, norm_eps = 1e-6 },
+  { n_embd = 4096, n_rows = 5, sinkhorn_iters = 20, eps = 1e-6, norm_eps = 1e-6, w_stride = 16384 },
+  { n_embd = 4096, n_rows = 5, sinkhorn_iters = 20, eps = 1e-6, norm_eps = 1e-6, w_stride = 16640 },
 ]
 
 [[launcher]]
@@ -305,9 +400,64 @@ params = [
   { name = "eps", kind = "scalar", type = "f32" },
   { name = "norm_eps", kind = "scalar", type = "f32" },
 ]
-requires = ["n_embd >= 1", "n_hc == 4", "n_rows >= 1"]
+# Each thread holds sixteen values of the 4,096-wide row.
+requires = ["n_embd == 4096", "n_hc == 4", "n_rows >= 1"]
 probes = [
   { n_embd = 4096, n_hc = 4, n_rows = 3, sinkhorn_iters = 20, eps = 1e-6, norm_eps = 1e-6 },
+]
+
+[[launcher]]
+name = "hc_split_weighted_sum_norm_q8"
+cpp = "HcSplitWeightedSumNormQ8"
+returns = "void"
+doc = "hc_split_weighted_sum_norm that also writes the normalized rows' Q8_0 form (`norm_q8` and one scale per 32 values) and, when given, their Q8_K form (292 bytes per 256 values)."
+params = [
+  { name = "out", kind = "out", elem = "f32", len = "n_rows * n_embd" },
+  { name = "norm_out", kind = "out", elem = "f32", len = "n_rows * n_embd" },
+  { name = "norm_q8", kind = "out", elem = "bytes", len = "n_rows * n_embd" },
+  { name = "norm_q8_scale", kind = "out", elem = "f32", len = "n_rows * (n_embd / 32)" },
+  { name = "norm_q8k", kind = "out", elem = "bytes", len = "n_rows * (n_embd / 256) * 292", optional = true },
+  { name = "split", kind = "out", elem = "f32", len = "n_rows * (2 * n_hc + n_hc * n_hc)" },
+  { name = "mix", kind = "in", elem = "f32", len = "n_rows * (2 * n_hc + n_hc * n_hc)" },
+  { name = "residual_hc", kind = "in", elem = "f32", len = "n_rows * n_hc * n_embd" },
+  { name = "scale", kind = "in", elem = "f32", len = "3" },
+  { name = "base", kind = "in", elem = "f32", len = "(2 * n_hc + n_hc * n_hc)" },
+  { name = "norm_w", kind = "in", elem = "f32", len = "n_embd" },
+  { name = "n_embd", kind = "scalar", type = "u32" },
+  { name = "n_hc", kind = "scalar", type = "u32" },
+  { name = "n_rows", kind = "scalar", type = "u32" },
+  { name = "sinkhorn_iters", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "norm_eps", kind = "scalar", type = "f32" },
+]
+# Each row takes sixteen 256-thread blocks, one per 256 of its 4,096 values.
+requires = ["n_embd == 4096", "n_hc == 4", "n_rows >= 1", "n_rows <= 268435455"]
+probes = [
+  { n_embd = 4096, n_hc = 4, n_rows = 1, sinkhorn_iters = 20, eps = 1e-6, norm_eps = 1e-6, with = ["norm_q8k"] },
+  { n_embd = 4096, n_hc = 4, n_rows = 2, sinkhorn_iters = 20, eps = 1e-6, norm_eps = 1e-6 },
+]
+
+[[launcher]]
+name = "hc_mix_decode"
+cpp = "HcMixDecode"
+returns = "supported"
+doc = "The plain RMS norm of one 4 x n_embd hyper-connection row folded into its F16 mix projection of `mix_rows` rows `w_stride` apart, without writing the normalized row; unsupported unless the row is 16-byte and the weight 4-byte aligned."
+params = [
+  { name = "mix", kind = "out", elem = "f32", len = "mix_rows" },
+  { name = "residual_hc", kind = "in", elem = "f32", len = "4 * n_embd" },
+  { name = "w", kind = "in", elem = "f16", len = "mix_rows * w_stride" },
+  { name = "w_stride", kind = "scalar", type = "u32" },
+  { name = "n_embd", kind = "scalar", type = "u32" },
+  { name = "mix_rows", kind = "scalar", type = "u32" },
+  { name = "norm_eps", kind = "scalar", type = "f32" },
+]
+# Each of 256 threads holds sixteen values of each stream; a row of the
+# weight is read in half pairs.
+requires = ["n_embd == 4096", "mix_rows >= 1", "w_stride >= 4 * n_embd", "w_stride % 2 == 0"]
+probes = [
+  { n_embd = 4096, mix_rows = 24, w_stride = 16384, norm_eps = 1e-6 },
+  { n_embd = 4096, mix_rows = 24, w_stride = 16640, norm_eps = 1e-6 },
+  { n_embd = 4096, mix_rows = 4, w_stride = 16384, norm_eps = 1e-6 },
 ]
 
 [[launcher]]
@@ -543,6 +693,26 @@ probes = [
 ]
 
 [[launcher]]
+name = "swiglu_quantize_q8"
+cpp = "SwigluQuantizeQ8"
+returns = "void"
+doc = "swiglu that also writes the result's Q8_0 form: `out_q8` and one scale per 32 values."
+params = [
+  { name = "out", kind = "out", elem = "f32", len = "n" },
+  { name = "out_q8", kind = "out", elem = "bytes", len = "n" },
+  { name = "out_q8_scale", kind = "out", elem = "f32", len = "n / 32" },
+  { name = "gate", kind = "in", elem = "f32", len = "n" },
+  { name = "up", kind = "in", elem = "f32", len = "n" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "clamp", kind = "scalar", type = "f32" },
+  { name = "weight", kind = "scalar", type = "f32" },
+]
+requires = ["n >= 256", "n % 256 == 0"]
+probes = [
+  { n = 2048, clamp = 10.0, weight = 1.0 },
+]
+
+[[launcher]]
 name = "store_raw_kv_batch"
 cpp = "StoreRawKvBatch"
 returns = "void"
@@ -574,6 +744,30 @@ params = [
 requires = ["n_rows >= 1", "head_dim == 128"]
 probes = [
   { n_rows = 64, head_dim = 128 },
+]
+
+[[launcher]]
+name = "indexer_rope_qat"
+cpp = "IndexerRopeQat"
+returns = "void"
+doc = "The RoPE tail of each 128-value indexer row at `pos`, then indexer_qat, in place."
+params = [
+  { name = "x", kind = "inout", elem = "f32", len = "n_rows * head_dim" },
+  { name = "n_rows", kind = "scalar", type = "u32" },
+  { name = "head_dim", kind = "scalar", type = "u32" },
+  { name = "n_rot", kind = "scalar", type = "u32" },
+  { name = "pos", kind = "scalar", type = "u32" },
+  { name = "n_ctx_orig", kind = "scalar", type = "u32" },
+  { name = "freq_base", kind = "scalar", type = "f32" },
+  { name = "freq_scale", kind = "scalar", type = "f32" },
+  { name = "ext_factor", kind = "scalar", type = "f32" },
+  { name = "attn_factor", kind = "scalar", type = "f32" },
+  { name = "beta_fast", kind = "scalar", type = "f32" },
+  { name = "beta_slow", kind = "scalar", type = "f32" },
+]
+requires = ["n_rows >= 1", "head_dim == 128", "n_rot <= head_dim", "n_rot % 2 == 0"]
+probes = [
+  { n_rows = 64, head_dim = 128, n_rot = 64, pos = 5, n_ctx_orig = 65536, freq_base = 160000.0, freq_scale = 0.0625, ext_factor = 1.0, attn_factor = 1.0, beta_fast = 32.0, beta_slow = 1.0 },
 ]
 
 [[launcher]]
@@ -650,9 +844,10 @@ probes = [
 name = "attention_decode_heads"
 cpp = "AttentionDecodeHeads"
 returns = "void"
-doc = "One token's heads over `n_raw` rows of the raw window ring and `n_comp` compressed rows (the raw rows when there are none), optionally masked."
+doc = "One token's heads over `n_raw` rows of the raw window ring and `n_comp` compressed rows (the raw rows when there are none), optionally masked; two launches through the score scratch `scores`."
 params = [
   { name = "heads", kind = "out", elem = "f32", len = "n_head * head_dim" },
+  { name = "scores", kind = "out", elem = "f32", len = "n_head * (n_raw + n_comp)" },
   { name = "sinks", kind = "in", elem = "f32", len = "n_head" },
   { name = "q", kind = "in", elem = "f32", len = "n_head * head_dim" },
   { name = "raw_kv", kind = "in", elem = "f32", len = "raw_cap * head_dim" },
@@ -665,7 +860,9 @@ params = [
   { name = "n_head", kind = "scalar", type = "u32" },
   { name = "head_dim", kind = "scalar", type = "u32" },
 ]
-requires = ["n_raw >= 1", "n_raw <= raw_cap", "raw_start < raw_cap", "(n_raw + n_comp) * 4 <= 4294967295"]
+# The kernels are specialised for 512-wide heads; the score rows of every
+# head hold the raw and compressed rows.
+requires = ["n_raw >= 1", "n_raw <= raw_cap", "raw_start < raw_cap", "n_head >= 1", "head_dim == 512", "n_raw + n_comp <= 4294967295"]
 probes = [
   { n_raw = 128, raw_cap = 384, raw_start = 300, n_comp = 1, n_head = 64, head_dim = 512 },
   { n_raw = 128, raw_cap = 384, raw_start = 7, n_comp = 600, n_head = 64, head_dim = 512, with = ["comp_mask"] },
@@ -804,6 +1001,86 @@ probes = [
 ]
 
 [[launcher]]
+name = "compressor_decode"
+cpp = "CompressorDecode"
+returns = "void"
+doc = "One decode token of a compressor in one launch: the state store, and on the window's last token the pooled, normalized, rotated and FP8-rounded row `row` of `comp` (into the F16 `mirror` too, when given) and the ratio-4 state shift."
+params = [
+  { name = "kv", kind = "in", elem = "f32", len = "coff * head_dim" },
+  { name = "sc", kind = "in", elem = "f32", len = "coff * head_dim" },
+  { name = "state_kv", kind = "inout", elem = "f32", len = "coff * ratio * coff * head_dim" },
+  { name = "state_score", kind = "inout", elem = "f32", len = "coff * ratio * coff * head_dim" },
+  # Row `row` is written only on the window's last token (emit is
+  # 1 - ((pos + 1) % ratio + ratio - 1) / ratio).
+  { name = "comp", kind = "inout", elem = "f32", len = "(row + 1 - ((pos + 1) % ratio + ratio - 1) / ratio) * head_dim" },
+  { name = "mirror", kind = "inout", elem = "f16", len = "(row + 1 - ((pos + 1) % ratio + ratio - 1) / ratio) * head_dim", optional = true },
+  { name = "ape", kind = "in", elem = "f16", len = "ratio * coff * head_dim" },
+  { name = "norm", kind = "in", elem = "f32", len = "head_dim" },
+  { name = "coff", kind = "scalar", type = "u32" },
+  { name = "head_dim", kind = "scalar", type = "u32" },
+  { name = "ratio", kind = "scalar", type = "u32" },
+  { name = "row", kind = "scalar", type = "u32" },
+  { name = "pos", kind = "scalar", type = "u32" },
+  { name = "n_rot", kind = "scalar", type = "u32" },
+  { name = "n_ctx_orig", kind = "scalar", type = "u32" },
+  { name = "freq_base", kind = "scalar", type = "f32" },
+  { name = "freq_scale", kind = "scalar", type = "f32" },
+  { name = "ext_factor", kind = "scalar", type = "f32" },
+  { name = "attn_factor", kind = "scalar", type = "f32" },
+  { name = "beta_fast", kind = "scalar", type = "f32" },
+  { name = "beta_slow", kind = "scalar", type = "f32" },
+  { name = "rms_eps", kind = "scalar", type = "f32" },
+]
+# FP8 groups of 64 values; `pos + 1` stays in 32 bits as in the kernel.
+requires = ["ratio >= 1", "ratio <= 128", "coff == 1 + (4 / ratio) * (ratio / 4)", "head_dim >= 64", "head_dim % 64 == 0", "n_rot <= head_dim", "n_rot % 2 == 0", "(head_dim - n_rot) % 64 == 0", "coff * head_dim <= 4294967295", "pos < 4294967295"]
+probes = [
+  { coff = 1, head_dim = 512, ratio = 128, row = 2, pos = 383, n_rot = 64, n_ctx_orig = 65536, freq_base = 160000.0, freq_scale = 0.0625, ext_factor = 1.0, attn_factor = 1.0, beta_fast = 32.0, beta_slow = 1.0, rms_eps = 1e-6 },
+  { coff = 2, head_dim = 512, ratio = 4, row = 3, pos = 13, n_rot = 64, n_ctx_orig = 65536, freq_base = 160000.0, freq_scale = 0.0625, ext_factor = 1.0, attn_factor = 1.0, beta_fast = 32.0, beta_slow = 1.0, rms_eps = 1e-6, with = ["mirror"] },
+  { coff = 2, head_dim = 512, ratio = 4, row = 3, pos = 15, n_rot = 64, n_ctx_orig = 65536, freq_base = 160000.0, freq_scale = 0.0625, ext_factor = 1.0, attn_factor = 1.0, beta_fast = 32.0, beta_slow = 1.0, rms_eps = 1e-6, with = ["mirror"] },
+]
+
+[[launcher]]
+name = "compressor_decode_indexed"
+cpp = "CompressorDecodeIndexed"
+returns = "void"
+doc = "compressor_decode of a ratio-4 layer's attention compressor and, in a second block of the same launch, its 128-wide indexer compressor, whose emitted row takes the Hadamard FP4 rounding instead of FP8."
+params = [
+  { name = "kv", kind = "in", elem = "f32", len = "2 * head_dim" },
+  { name = "sc", kind = "in", elem = "f32", len = "2 * head_dim" },
+  { name = "state_kv", kind = "inout", elem = "f32", len = "16 * head_dim" },
+  { name = "state_score", kind = "inout", elem = "f32", len = "16 * head_dim" },
+  { name = "comp", kind = "inout", elem = "f32", len = "(row + 1 - ((pos + 1) % 4 + 3) / 4) * head_dim" },
+  { name = "mirror", kind = "inout", elem = "f16", len = "(row + 1 - ((pos + 1) % 4 + 3) / 4) * head_dim", optional = true },
+  { name = "ape", kind = "in", elem = "f16", len = "8 * head_dim" },
+  { name = "norm", kind = "in", elem = "f32", len = "head_dim" },
+  { name = "head_dim", kind = "scalar", type = "u32" },
+  { name = "row", kind = "scalar", type = "u32" },
+  { name = "index_kv", kind = "in", elem = "f32", len = "256" },
+  { name = "index_sc", kind = "in", elem = "f32", len = "256" },
+  { name = "index_state_kv", kind = "inout", elem = "f32", len = "2048" },
+  { name = "index_state_score", kind = "inout", elem = "f32", len = "2048" },
+  { name = "index_comp", kind = "inout", elem = "f32", len = "(index_row + 1 - ((pos + 1) % 4 + 3) / 4) * 128" },
+  { name = "index_ape", kind = "in", elem = "f16", len = "1024" },
+  { name = "index_norm", kind = "in", elem = "f32", len = "128" },
+  { name = "index_row", kind = "scalar", type = "u32" },
+  { name = "pos", kind = "scalar", type = "u32" },
+  { name = "n_rot", kind = "scalar", type = "u32" },
+  { name = "n_ctx_orig", kind = "scalar", type = "u32" },
+  { name = "freq_base", kind = "scalar", type = "f32" },
+  { name = "freq_scale", kind = "scalar", type = "f32" },
+  { name = "ext_factor", kind = "scalar", type = "f32" },
+  { name = "attn_factor", kind = "scalar", type = "f32" },
+  { name = "beta_fast", kind = "scalar", type = "f32" },
+  { name = "beta_slow", kind = "scalar", type = "f32" },
+  { name = "rms_eps", kind = "scalar", type = "f32" },
+]
+requires = ["head_dim >= 128", "head_dim % 64 == 0", "n_rot <= 128", "n_rot % 2 == 0", "(head_dim - n_rot) % 64 == 0", "head_dim <= 2147483647", "pos < 4294967295"]
+probes = [
+  { head_dim = 512, row = 3, index_row = 3, pos = 13, n_rot = 64, n_ctx_orig = 65536, freq_base = 160000.0, freq_scale = 0.0625, ext_factor = 1.0, attn_factor = 1.0, beta_fast = 32.0, beta_slow = 1.0, rms_eps = 1e-6, with = ["mirror"] },
+  { head_dim = 512, row = 3, index_row = 2, pos = 15, n_rot = 64, n_ctx_orig = 65536, freq_base = 160000.0, freq_scale = 0.0625, ext_factor = 1.0, attn_factor = 1.0, beta_fast = 32.0, beta_slow = 1.0, rms_eps = 1e-6 },
+]
+
+[[launcher]]
 name = "compressor_shift_ratio4"
 cpp = "CompressorShiftRatio4"
 returns = "void"
@@ -825,17 +1102,20 @@ returns = "void"
 doc = "F16 projection of `2 * pairs` consecutive groups of `rows_per_group` rows; each block reads row `r` of both groups of a pair."
 params = [
   { name = "out", kind = "out", elem = "f32", len = "2 * pairs * rows_per_group * out_dim" },
-  { name = "w", kind = "in", elem = "f16", len = "out_dim * in_dim" },
+  { name = "w", kind = "in", elem = "f16", len = "out_dim * w_stride" },
+  { name = "w_stride", kind = "scalar", type = "u32" },
   { name = "x", kind = "in", elem = "f32", len = "2 * pairs * rows_per_group * in_dim" },
   { name = "in_dim", kind = "scalar", type = "u32" },
   { name = "out_dim", kind = "scalar", type = "u32" },
   { name = "rows_per_group", kind = "scalar", type = "u32" },
   { name = "pairs", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "in_dim <= 4294967039", "out_dim >= 1", "out_dim <= 2147483647", "rows_per_group >= 1", "rows_per_group <= 6", "pairs >= 1", "pairs <= 4"]
+requires = ["in_dim >= 1", "in_dim <= 4294967039", "out_dim >= 1", "out_dim <= 2147483647", "rows_per_group >= 1", "rows_per_group <= 6", "pairs >= 1", "pairs <= 4", "w_stride >= in_dim"]
 probes = [
-  { in_dim = 4096, out_dim = 1024, rows_per_group = 3, pairs = 2 },
-  { in_dim = 16384, out_dim = 64, rows_per_group = 1, pairs = 4 },
+  { in_dim = 4096, out_dim = 1024, rows_per_group = 3, pairs = 2, w_stride = 4096 },
+  { in_dim = 4096, out_dim = 1024, rows_per_group = 3, pairs = 2, w_stride = 4352 },
+  { in_dim = 16384, out_dim = 64, rows_per_group = 1, pairs = 4, w_stride = 16384 },
+  { in_dim = 16384, out_dim = 64, rows_per_group = 1, pairs = 4, w_stride = 16640 },
 ]
 
 [[launcher]]
@@ -845,7 +1125,8 @@ returns = "void"
 doc = "F16 projection of a group of `rows0` rows from `row0` and the next group of `rows1` rows, read together."
 params = [
   { name = "out", kind = "out", elem = "f32", len = "(row0 + rows0 + rows1) * out_dim" },
-  { name = "w", kind = "in", elem = "f16", len = "out_dim * in_dim" },
+  { name = "w", kind = "in", elem = "f16", len = "out_dim * w_stride" },
+  { name = "w_stride", kind = "scalar", type = "u32" },
   { name = "x", kind = "in", elem = "f32", len = "(row0 + rows0 + rows1) * in_dim" },
   { name = "in_dim", kind = "scalar", type = "u32" },
   { name = "out_dim", kind = "scalar", type = "u32" },
@@ -853,10 +1134,12 @@ params = [
   { name = "rows0", kind = "scalar", type = "u32" },
   { name = "rows1", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "in_dim <= 4294967039", "out_dim >= 1", "out_dim <= 2147483647", "rows0 >= 1", "rows0 <= 6", "rows1 >= 1", "rows1 <= 6", "row0 + rows0 + rows1 <= 4294967295"]
+requires = ["in_dim >= 1", "in_dim <= 4294967039", "out_dim >= 1", "out_dim <= 2147483647", "rows0 >= 1", "rows0 <= 6", "rows1 >= 1", "rows1 <= 6", "row0 + rows0 + rows1 <= 4294967295", "w_stride >= in_dim"]
 probes = [
-  { in_dim = 4096, out_dim = 512, row0 = 3, rows0 = 2, rows1 = 5 },
-  { in_dim = 16384, out_dim = 64, row0 = 0, rows0 = 4, rows1 = 1 },
+  { in_dim = 4096, out_dim = 512, row0 = 3, rows0 = 2, rows1 = 5, w_stride = 4096 },
+  { in_dim = 4096, out_dim = 512, row0 = 3, rows0 = 2, rows1 = 5, w_stride = 4352 },
+  { in_dim = 16384, out_dim = 64, row0 = 0, rows0 = 4, rows1 = 1, w_stride = 16384 },
+  { in_dim = 16384, out_dim = 64, row0 = 0, rows0 = 4, rows1 = 1, w_stride = 16640 },
 ]
 
 [[launcher]]
@@ -867,16 +1150,18 @@ doc = "Two F16 projections of the same 2 to 8 rows, each weight row read once fo
 params = [
   { name = "out0", kind = "out", elem = "f32", len = "n_tok * out_dim" },
   { name = "out1", kind = "out", elem = "f32", len = "n_tok * out_dim" },
-  { name = "w0", kind = "in", elem = "f16", len = "out_dim * in_dim" },
-  { name = "w1", kind = "in", elem = "f16", len = "out_dim * in_dim" },
+  { name = "w0", kind = "in", elem = "f16", len = "out_dim * w_stride" },
+  { name = "w1", kind = "in", elem = "f16", len = "out_dim * w_stride" },
+  { name = "w_stride", kind = "scalar", type = "u32" },
   { name = "x", kind = "in", elem = "f32", len = "n_tok * in_dim" },
   { name = "in_dim", kind = "scalar", type = "u32" },
   { name = "out_dim", kind = "scalar", type = "u32" },
   { name = "n_tok", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "in_dim <= 4294967039", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 2", "n_tok <= 8"]
+requires = ["in_dim >= 1", "in_dim <= 4294967039", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 2", "n_tok <= 8", "w_stride >= in_dim"]
 probes = [
-  { in_dim = 4096, out_dim = 1024, n_tok = 5 },
+  { in_dim = 4096, out_dim = 1024, n_tok = 5, w_stride = 4096 },
+  { in_dim = 4096, out_dim = 1024, n_tok = 5, w_stride = 4352 },
 ]
 
 # Dense projections. A Q8_0 weight row is `(in_dim + 31) / 32` blocks of 34
@@ -1116,7 +1401,8 @@ params = [
   { name = "n_embd", kind = "scalar", type = "u32" },
   { name = "n_hc", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "n_embd >= 1", "n_embd <= 4294967280", "n_hc >= 1"]
+# Four lanes of each row write the four streams.
+requires = ["in_dim >= 1", "n_embd >= 1", "n_embd <= 4294967280", "n_hc == 4"]
 probes = [
   { in_dim = 2048, n_embd = 4096, n_hc = 4 },
   { in_dim = 2048, n_embd = 4096, n_hc = 4, with = ["block_add"] },
@@ -1163,15 +1449,17 @@ returns = "void"
 doc = "F16 projection of a few rows, one wave per output, with the activations rounded to F16 (the DSpark support router)."
 params = [
   { name = "out", kind = "out", elem = "f32", len = "n_tok * out_dim" },
-  { name = "w", kind = "in", elem = "f16", len = "out_dim * in_dim" },
+  { name = "w", kind = "in", elem = "f16", len = "out_dim * w_stride" },
+  { name = "w_stride", kind = "scalar", type = "u32" },
   { name = "x", kind = "in", elem = "f32", len = "n_tok * in_dim" },
   { name = "in_dim", kind = "scalar", type = "u32" },
   { name = "out_dim", kind = "scalar", type = "u32" },
   { name = "n_tok", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "in_dim <= 4294967263", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 1", "n_tok <= 65535"]
+requires = ["in_dim >= 1", "in_dim <= 4294967263", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 1", "n_tok <= 65535", "w_stride >= in_dim"]
 probes = [
-  { in_dim = 16384, out_dim = 24, n_tok = 6 },
+  { in_dim = 16384, out_dim = 24, n_tok = 6, w_stride = 16384 },
+  { in_dim = 16384, out_dim = 24, n_tok = 6, w_stride = 16640 },
 ]
 
 [[launcher]]
@@ -1181,33 +1469,38 @@ returns = "void"
 doc = "F16 projection of 1 to 6 rows in decode's chunked order, each weight row read once for all of them."
 params = [
   { name = "out", kind = "out", elem = "f32", len = "n_tok * out_dim" },
-  { name = "w", kind = "in", elem = "f16", len = "out_dim * in_dim" },
+  { name = "w", kind = "in", elem = "f16", len = "out_dim * w_stride" },
+  { name = "w_stride", kind = "scalar", type = "u32" },
   { name = "x", kind = "in", elem = "f32", len = "n_tok * in_dim" },
   { name = "in_dim", kind = "scalar", type = "u32" },
   { name = "out_dim", kind = "scalar", type = "u32" },
   { name = "n_tok", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 1", "n_tok <= 6"]
+requires = ["in_dim >= 1", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 1", "n_tok <= 6", "w_stride >= in_dim"]
 probes = [
-  { in_dim = 16384, out_dim = 24, n_tok = 4 },
-  { in_dim = 4096, out_dim = 256, n_tok = 1 },
+  { in_dim = 16384, out_dim = 24, n_tok = 4, w_stride = 16384 },
+  { in_dim = 16384, out_dim = 24, n_tok = 4, w_stride = 16640 },
+  { in_dim = 4096, out_dim = 256, n_tok = 1, w_stride = 4096 },
+  { in_dim = 4096, out_dim = 256, n_tok = 1, w_stride = 4352 },
 ]
 
 [[launcher]]
-name = "matmul_f16_sharedx_rows"
-cpp = "MatmulF16SharedxRows"
+name = "matmul_f16_warp_rows"
+cpp = "MatmulF16WarpRows"
 returns = "void"
-doc = "F16 projection of one row staged in shared memory, one warp per output row."
+doc = "F16 projection of one row read directly, one warp per output row."
 params = [
   { name = "out", kind = "out", elem = "f32", len = "out_dim" },
-  { name = "w", kind = "in", elem = "f16", len = "out_dim * in_dim" },
+  { name = "w", kind = "in", elem = "f16", len = "out_dim * w_stride" },
+  { name = "w_stride", kind = "scalar", type = "u32" },
   { name = "x", kind = "in", elem = "f32", len = "in_dim" },
   { name = "in_dim", kind = "scalar", type = "u32" },
   { name = "out_dim", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "in_dim <= 8192", "out_dim >= 1", "out_dim <= 4294967264"]
+requires = ["in_dim >= 1", "in_dim <= 8192", "out_dim >= 1", "out_dim <= 4294967264", "w_stride >= in_dim"]
 probes = [
-  { in_dim = 4096, out_dim = 1024 },
+  { in_dim = 4096, out_dim = 1024, w_stride = 4096 },
+  { in_dim = 4096, out_dim = 1024, w_stride = 4352 },
 ]
 
 [[launcher]]
@@ -1217,34 +1510,38 @@ returns = "void"
 doc = "F16 projection in decode's chunked order, one wave per output."
 params = [
   { name = "out", kind = "out", elem = "f32", len = "n_tok * out_dim" },
-  { name = "w", kind = "in", elem = "f16", len = "out_dim * in_dim" },
+  { name = "w", kind = "in", elem = "f16", len = "out_dim * w_stride" },
+  { name = "w_stride", kind = "scalar", type = "u32" },
   { name = "x", kind = "in", elem = "f32", len = "n_tok * in_dim" },
   { name = "in_dim", kind = "scalar", type = "u32" },
   { name = "out_dim", kind = "scalar", type = "u32" },
   { name = "n_tok", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 1", "n_tok <= 65535"]
+requires = ["in_dim >= 1", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 1", "n_tok <= 65535", "w_stride >= in_dim"]
 probes = [
-  { in_dim = 9000, out_dim = 64, n_tok = 1 },
+  { in_dim = 9000, out_dim = 64, n_tok = 1, w_stride = 9000 },
+  { in_dim = 9000, out_dim = 64, n_tok = 1, w_stride = 9256 },
 ]
 
 [[launcher]]
-name = "matmul_f16_pair_sharedx_rows"
-cpp = "MatmulF16PairSharedxRows"
+name = "matmul_f16_pair_warp_rows"
+cpp = "MatmulF16PairWarpRows"
 returns = "void"
-doc = "Two F16 projections of one row staged in shared memory."
+doc = "Two F16 projections of one row read directly, one warp per output row."
 params = [
   { name = "out0", kind = "out", elem = "f32", len = "out_dim" },
   { name = "out1", kind = "out", elem = "f32", len = "out_dim" },
-  { name = "w0", kind = "in", elem = "f16", len = "out_dim * in_dim" },
-  { name = "w1", kind = "in", elem = "f16", len = "out_dim * in_dim" },
+  { name = "w0", kind = "in", elem = "f16", len = "out_dim * w_stride" },
+  { name = "w1", kind = "in", elem = "f16", len = "out_dim * w_stride" },
+  { name = "w_stride", kind = "scalar", type = "u32" },
   { name = "x", kind = "in", elem = "f32", len = "in_dim" },
   { name = "in_dim", kind = "scalar", type = "u32" },
   { name = "out_dim", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "in_dim <= 8192", "out_dim >= 1", "out_dim <= 4294967264"]
+requires = ["in_dim >= 1", "in_dim <= 8192", "out_dim >= 1", "out_dim <= 4294967264", "w_stride >= in_dim"]
 probes = [
-  { in_dim = 4096, out_dim = 1024 },
+  { in_dim = 4096, out_dim = 1024, w_stride = 4096 },
+  { in_dim = 4096, out_dim = 1024, w_stride = 4352 },
 ]
 
 [[launcher]]
@@ -1255,15 +1552,17 @@ doc = "Two F16 projections of one row in decode's chunked order."
 params = [
   { name = "out0", kind = "out", elem = "f32", len = "out_dim" },
   { name = "out1", kind = "out", elem = "f32", len = "out_dim" },
-  { name = "w0", kind = "in", elem = "f16", len = "out_dim * in_dim" },
-  { name = "w1", kind = "in", elem = "f16", len = "out_dim * in_dim" },
+  { name = "w0", kind = "in", elem = "f16", len = "out_dim * w_stride" },
+  { name = "w1", kind = "in", elem = "f16", len = "out_dim * w_stride" },
+  { name = "w_stride", kind = "scalar", type = "u32" },
   { name = "x", kind = "in", elem = "f32", len = "in_dim" },
   { name = "in_dim", kind = "scalar", type = "u32" },
   { name = "out_dim", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "out_dim >= 1", "out_dim <= 2147483647"]
+requires = ["in_dim >= 1", "out_dim >= 1", "out_dim <= 2147483647", "w_stride >= in_dim"]
 probes = [
-  { in_dim = 16384, out_dim = 64 },
+  { in_dim = 16384, out_dim = 64, w_stride = 16384 },
+  { in_dim = 16384, out_dim = 64, w_stride = 16640 },
 ]
 
 [[launcher]]
@@ -1438,9 +1737,10 @@ probes = [
 name = "attention_decode_indexed_one"
 cpp = "AttentionDecodeIndexedOne"
 returns = "void"
-doc = "One token's heads over `n_raw` rows of the ring from `raw_start` and its top-k compressed rows."
+doc = "One token's heads over `n_raw` rows of the ring from `raw_start` and its top-k compressed rows; two launches through the score scratch `scores`."
 params = [
   { name = "heads", kind = "out", elem = "f32", len = "n_head * head_dim" },
+  { name = "scores", kind = "out", elem = "f32", len = "n_head * (n_raw + top_k)" },
   { name = "q", kind = "in", elem = "f32", len = "n_head * head_dim" },
   { name = "raw_kv", kind = "in", elem = "f32", len = "raw_cap * head_dim" },
   { name = "comp_kv", kind = "in", elem = "f32", len = "n_comp * head_dim" },
@@ -1456,9 +1756,11 @@ params = [
   { name = "n_head", kind = "scalar", type = "u32" },
   { name = "head_dim", kind = "scalar", type = "u32" },
 ]
-# The shared score buffer holds `n_raw + min(top_k, n_comp)` rows, and
-# repeated indices count once each: `top_k <= n_comp` keeps them inside.
-requires = ["n_head >= 1", "head_dim >= 1", "raw_cap >= 1", "n_raw <= raw_cap", "raw_start < raw_cap", "top_k <= n_comp", "(n_raw + top_k) * 4 <= 4294967295"]
+# A score row holds `n_raw + min(top_k, n_comp)` scores, and repeated
+# indices count once each: `top_k <= n_comp` keeps them inside. Indices
+# outside the visible compressed rows are skipped. The kernels are
+# specialised for 512-wide heads.
+requires = ["n_head >= 1", "head_dim == 512", "raw_cap >= 1", "n_raw <= raw_cap", "raw_start < raw_cap", "top_k <= n_comp", "n_raw + top_k <= 4294967295"]
 probes = [
   { n_raw = 128, raw_cap = 384, raw_start = 300, n_comp = 900, top_k = 512, pos = 3999, ratio = 4, n_head = 64, head_dim = 512 },
 ]
@@ -1787,6 +2089,28 @@ probes = [
 ]
 
 [[launcher]]
+name = "attn_out_a_preq_low_q8"
+cpp = "AttnOutAPreqLowQ8"
+returns = "void"
+doc = "attn_out_a_preq_warp8 of one token, 32 rows per block, that also writes the low row's Q8_0 form: `low_q8` and one scale per 32 values."
+params = [
+  { name = "low", kind = "out", elem = "f32", len = "n_groups * rank" },
+  { name = "low_q8", kind = "out", elem = "bytes", len = "n_groups * rank" },
+  { name = "low_q8_scale", kind = "out", elem = "f32", len = "n_groups * rank / 32" },
+  { name = "w", kind = "in", elem = "bytes", len = "n_groups * rank * (group_dim / 32) * 34" },
+  { name = "xq", kind = "in", elem = "bytes", len = "n_groups * group_dim" },
+  { name = "xscale", kind = "in", elem = "f32", len = "n_groups * (group_dim / 32)" },
+  { name = "group_dim", kind = "scalar", type = "u32" },
+  { name = "rank", kind = "scalar", type = "u32" },
+  { name = "n_groups", kind = "scalar", type = "u32" },
+]
+# Every block holds exactly one Q8_0 block of outputs.
+requires = ["group_dim >= 32", "group_dim % 32 == 0", "rank >= 1", "n_groups >= 1", "(n_groups * rank) % 32 == 0", "n_groups * rank / 32 <= 4294967295"]
+probes = [
+  { group_dim = 4096, rank = 1024, n_groups = 8 },
+]
+
+[[launcher]]
 name = "pack_group_heads_f16"
 cpp = "PackGroupHeadsF16"
 returns = "void"
@@ -1920,7 +2244,7 @@ probes = [
 name = "indexer_score_direct"
 cpp = "IndexerScoreDirect"
 returns = "void"
-doc = "Indexer scores of `n_tokens` rows from `pos0` against `n_comp` keys, 64 heads of width 128, one block per score; causal at compression `ratio` when `causal`."
+doc = "Indexer scores of `n_tokens` rows from `pos0` against `n_comp` keys, 64 heads of width 128, one block per 32 keys; causal at compression `ratio` when `causal`."
 params = [
   { name = "scores", kind = "out", elem = "f32", len = "n_tokens * n_comp" },
   { name = "q", kind = "in", elem = "f32", len = "n_tokens * 8192" },
@@ -2048,11 +2372,32 @@ params = [
   { name = "n_comp", kind = "scalar", type = "u32" },
   { name = "n_tokens", kind = "scalar", type = "u32" },
 ]
-requires = ["n_comp >= 1025", "n_comp <= 32768", "n_tokens >= 1"]
+requires = ["n_comp >= 1025", "n_comp <= 65536", "n_tokens >= 1"]
 probes = [
   { n_comp = 2000, n_tokens = 3 },
+  { n_comp = 2000, n_tokens = 9 },
   { n_comp = 12000, n_tokens = 2 },
   { n_comp = 30000, n_tokens = 2 },
+  { n_comp = 65536, n_tokens = 2 },
+]
+
+[[launcher]]
+name = "indexer_topk_seeded"
+cpp = "IndexerTopkSeeded"
+returns = "supported"
+doc = "indexer_topk_partial seeded by a 12-bit key histogram of each row (`histogram`, 4,096 words per row, written here); unsupported, with nothing enqueued, when clearing the histogram fails."
+params = [
+  { name = "selected", kind = "out", elem = "i32", len = "n_tokens * 512" },
+  { name = "scores", kind = "in", elem = "f32", len = "n_tokens * n_comp" },
+  { name = "histogram", kind = "out", elem = "u32", len = "n_tokens * 4096" },
+  { name = "n_comp", kind = "scalar", type = "u32" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+]
+requires = ["n_comp >= 1025", "n_comp <= 65536", "n_tokens >= 1", "n_tokens <= 65535"]
+probes = [
+  { n_comp = 9300, n_tokens = 1 },
+  { n_comp = 20000, n_tokens = 8 },
+  { n_comp = 65536, n_tokens = 2 },
 ]
 
 [[launcher]]

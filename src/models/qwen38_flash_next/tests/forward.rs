@@ -3,7 +3,9 @@
 //! chunks, token-by-token decode, then greedy steps). The 2,048-token
 //! chunks of the fixture also hold for one pass across the indexer budget,
 //! whose earlier queries take the dense tiles, and for chunks that read the
-//! next chunk's n-gram rows on the way:
+//! next chunk's n-gram rows on the way. Decode runs under both
+//! shared-expert layouts (serial, and overlapped on the side stream inside
+//! the graphs):
 //! cargo test -p gufo-qwen38-flash-next --features gpu --test forward
 //!
 //! `GUFO_FLASH_NEXT_FIXTURES` names the directory with `prompt*.bin` and
@@ -158,7 +160,7 @@ fn run(
                         1,
                         Some(&mut logits),
                         ForwardMode::Prefill,
-                        None,
+                        &mut [],
                         next.unwrap_or(&[]),
                     )
                     .unwrap();
@@ -207,7 +209,14 @@ fn logits_match_the_cpp_executor() {
     }
     let mut loaded = load(4096);
     let executor = &mut loaded.executor;
-    run(executor, "decode12", "prompt12.bin", "decode", 1, false);
+    // Decode under both shared-expert layouts: the overlapped one forks onto
+    // the side stream inside its captured graphs.
+    let calibrated = executor.decode_overlap();
+    for overlap in [false, true] {
+        executor.set_decode_overlap(overlap);
+        run(executor, "decode12", "prompt12.bin", "decode", 1, false);
+    }
+    executor.set_decode_overlap(calibrated);
     run(
         executor,
         "prefill50",

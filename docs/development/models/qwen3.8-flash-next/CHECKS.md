@@ -5,13 +5,56 @@ serving checks live in
 [`src/models/qwen38_flash_next/tests`](../../../../src/models/qwen38_flash_next/tests)
 (`quality.rs`, `serving.rs`, `snapshot.rs`; `GUFO_FLASH_NEXT_QUALITY=batch`,
 `prefill`, `cache` or `replay` selects a part of `quality.rs`), its unit checks
-(metadata, n-gram hashing and reads, the MTP policy and proposal sampling)
-next to the code:
+(metadata, n-gram hashing, reads and each sequence's row counts, the MTP
+policy and proposal sampling) next to the code. In-pass prompt checkpoints (`checkpoint.rs`) equal passes
+ending at their boundaries: one near a pass end, behind tails the selection
+block alignment lengthens, and without device headroom for their storage;
+with `--ignored` also several deep inside long passes at 32K context
+(`CheckDeepPrefillCheckpoints`). Capacity-limited serving steps from an
+unaligned frontier end on the selection block (`prefill_steps.rs`,
+`CheckUnalignedContinuationPasses`):
 
 ```sh
 cargo test -p gufo-qwen38-flash-next --lib
 cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu \
-  --test quality --test serving --test snapshot -- --ignored --nocapture
+  --test quality --test serving --test snapshot --test checkpoint -- --ignored --nocapture
+```
+
+The component-cache adapter (`src/continuation.rs`) keeps C++'s component
+inventory, metadata layout and compatibility identity (its unit checks, and
+`continuation_identity.rs` against C++'s goldens). On the artifact,
+`component_adapter.rs` ports `continuation_adapter_test.cpp` through the
+runner:
+- checkpoints captured byte for byte restore into another slot with the same
+  bytes and the same continuation, including a wrapping raw indexer ring and
+  mid-decode draft state;
+- guards see borrowed rows intact before writes, resets and releases;
+- pending transfers and failed loads latch;
+- a reassigned slot continues as a fresh one;
+- in-pass checkpoints equal the native in-pass restore and split passes;
+- keys keep the native rotation under dynamic YaRN;
+- image checkpoints restore only with their attachment.
+
+```sh
+cargo test -p gufo-qwen38-flash-next --lib continuation
+cargo test -p gufo-qwen38-flash-next --test continuation_identity
+cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu,models \
+  --test component_adapter -- --test-threads 1
+```
+
+The kernel crate's GPU tests port the C++ operator checks of the routes this
+engine shares with Gufo, among them attention chains that cross the token
+budget (`attention.rs`, `CheckBudgetRows`), the one-launch decode mixer
+against the separate and the batched kernels, eager and replayed
+(`hc_mix.rs`, `CheckFusedDecodeMixer`), and projection rows across pass
+widths and launch groups (`projection.rs`, `CheckW8A8PassWidths`), up to
+four checkpoints inside one Gated DeltaNet pass and the raw rows the fused
+SSM projection keeps for them (`checkpoint.rs`), and dynamic YaRN's key
+re-rotation against keys written at the target factor (`rope_yarn.rs`,
+`CheckRerotation`):
+
+```sh
+cargo test --profile gpu-test -p gufo-qwen38-flash-next-kernels --features gpu
 ```
 
 The independent MTP audit against the CPU formulas

@@ -43,27 +43,52 @@ impl Pass<'_> {
             stream.download_async(self.s.expert_counts.view().values(), &mut self.host.counts)?;
         }
         // The shared expert does not depend on routing: queued after the
-        // count download, before the host prepares the routed dispatch. A
-        // wide batch runs it on the side stream beside the routed experts,
-        // which leave compute idle while they stream expert weights. The
-        // shared expert writes its own scratch and may quantize `mixed` into
-        // `x_q8t`: the fork hands those to the side, so no main-stream work
-        // may use them before the epilogue joins it. Only the Q8_0 shared
-        // expert overlaps: its kernels take the stream, while the BF16, F16
-        // and F32 routes go through BLAS handles bound to the main stream. A
-        // capture keeps it on `stream`.
-        let overlap = self.ctx.route.expert_matrix_rows(n)
+        // count download, before the host prepares the routed dispatch. The
+        // side stream runs it beside the routed experts; any gain depends on
+        // the workload, as both read weights and can contend for memory
+        // bandwidth. The shared expert writes its own scratch and may
+        // quantize `mixed` into `x_q8t`: the fork hands those to the side, so
+        // no main-stream work may use them before the epilogue joins it.
+        // Only the Q8_0 shared expert overlaps: its kernels take the stream,
+        // while the BF16, F16 and F32 routes go through BLAS handles bound to
+        // the main stream. Inside a graph the side joins the capture through
+        // the fork and leaves it at the join (`Stream::fork`).
+        //
+        // Decode passes (1 to 8 rows) overlap where the executor measured it
+        // to pay for its joins (`decode_overlap`); the 9-32-row route stays
+        // serial. Both streams may read the Q8_1 rows of `mixed` the mixer
+        // left in an `x_q8` slot; the side quantizes into the other slots, and
+        // the routed experts then quantize their input themselves.
+        let decode = !self.ctx.route.expert_matrix_rows(n);
+        let shared_rows = if decode {
+            self.ctx
+                .held_q8(
+                    self.ctx.route.mixed_q8,
+                    at(&self.s.mixed, r * w.hidden),
+                    n,
+                    c.hidden_size,
+                )
+                .and_then(|q| q.slot)
+                .filter(|&slot| self.ctx.stage.q8_slot != slot)
+        } else {
+            None
+        };
+        let overlap = (!decode || (self.ctx.decode_overlap && n <= VEC_BATCH))
             && !last_only
             && [&m.shexp_gate, &m.shexp_up, &m.shexp_down]
                 .iter()
-                .all(|w| w.format() == GgmlType::Q8_0)
-            && !stream.is_recording();
+                .all(|w| w.format() == GgmlType::Q8_0);
         let fork = if overlap {
             let side = self.ctx.side;
             let fork = stream
                 .fork(&side.stream, &side.start, &side.done)
                 .map_err(|e| format!("side stream fork: {e}"))?;
+            let slots = &self.ctx.stage.x_q8;
             fork.lend(self.s.mixed.allocation())
+                .and_then(|()| match shared_rows {
+                    Some(slot) => fork.lend(slots[slot].allocation()),
+                    None => Ok(()),
+                })
                 .and_then(|()| {
                     [
                         self.s.shexp_up.allocation(),
@@ -73,6 +98,11 @@ impl Pass<'_> {
                         self.ctx.stage.x_q8t.allocation(),
                     ]
                     .into_iter()
+                    .chain(
+                        (0..slots.len())
+                            .filter(|&slot| decode && Some(slot) != shared_rows)
+                            .map(|slot| slots[slot].allocation()),
+                    )
                     .try_for_each(|memory| fork.hand_over(memory))
                 })
                 .map_err(|e| format!("side stream fork: {e}"))?;
@@ -83,7 +113,9 @@ impl Pass<'_> {
         };
         let shared = self.shared_expert(m, n);
         self.ctx.stream = stream;
-        let shared_q8 = shared?;
+        // Beside the side's work the routed experts read only the rows both
+        // streams share.
+        let shared_q8 = shared?.filter(|&slot| fork.is_none() || shared_rows == Some(slot));
         if last_only
             && m.gate_exps.format() == GgmlType::Q8_0
             && m.up_exps.format() == GgmlType::Q8_0
@@ -154,9 +186,7 @@ impl Pass<'_> {
         let h = &mut self.ctx.route.hints;
         h.max_rows = 0;
         h.n_tiles = 0;
-        h.tiles_64 = 0;
-        h.pair_tiles = 0;
-        h.pair_offset = 0;
+        h.wide_tiles = 0;
         if !self.ctx.route.expert_matrix_rows(n) {
             return Ok(());
         }
@@ -178,15 +208,13 @@ impl Pass<'_> {
         h.tile_rows = tile_rows;
         h.max_rows = counts.iter().copied().max().unwrap_or(0).max(1);
         if wide {
-            // Prefill: 64-token tiles for the down projection, then 128-token
-            // tiles for the paired gate/up projections.
-            h.tiles_64 = append(tiles, 64);
-            h.pair_offset = h.tiles_64;
-            h.pair_tiles = append(tiles, 128) - h.pair_offset;
+            // Prefill: one map of 128-token tiles serves the paired gate/up
+            // and the down projections.
+            h.wide_tiles = append(tiles, 128);
         } else {
             h.n_tiles = append(tiles, tile_rows);
         }
-        let n_tiles = (h.n_tiles + h.tiles_64 + h.pair_tiles) as usize;
+        let n_tiles = (h.n_tiles + h.wide_tiles) as usize;
         h.tile_cols = k::routed_tile_cols_for_counts(&counts);
         if n_tiles != 0 {
             self.ctx.stream.upload_indices_async(
@@ -254,7 +282,6 @@ impl Pass<'_> {
             let h = self.ctx.route.hints;
             let hidden = w.hidden;
             let ff = w.expert_ff;
-            let tiles = |offset: u32, count: u32| (offset as usize, count as usize);
             let x_rows = w.max_batch;
             let (gated_ok, down_rows) = {
                 let x_half = self.ctx.stage.x_half.slice(0..x_rows * hidden);
@@ -269,16 +296,16 @@ impl Pass<'_> {
                 // Prefill pairs the gate/up projections and applies SwiGLU
                 // without materializing the gate; decode-time batches keep
                 // separate projections.
-                let gated = if h.tiles_64 != 0 {
-                    let (at_tile, count) = tiles(h.pair_offset, h.pair_tiles);
+                let gated = if h.wide_tiles != 0 {
+                    let count = h.wide_tiles as usize;
                     launched(
                         k::routed_gated_f16_gemm(
                             stream,
                             m.gate_exps.view(),
                             m.up_exps.view(),
                             x_half,
-                            self.s.routed_tiles.slice(at_tile..at_tile + count),
-                            h.pair_tiles,
+                            self.s.routed_tiles.slice(0..count),
+                            h.wide_tiles,
                             bounds,
                             rows_token,
                             rows_slot,
@@ -343,11 +370,10 @@ impl Pass<'_> {
                 (gated, compact)
             };
             gated_ok?;
-            // Wide batches take the 64-token down tiles: they decode each
-            // expert's weights over more rows, also where 48-token tiles
-            // would be fewer.
-            let (at_tile, count, tile_rows) = if h.tiles_64 != 0 {
-                (0, h.tiles_64, 64)
+            // Prefill takes the gate/up map's 128-token tiles: each wave
+            // decodes its rows' weights once for up to 128 tokens.
+            let (at_tile, count, tile_rows) = if h.wide_tiles != 0 {
+                (0, h.wide_tiles, 128)
             } else {
                 (0, h.n_tiles, h.tile_rows)
             };

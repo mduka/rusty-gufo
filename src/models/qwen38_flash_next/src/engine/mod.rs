@@ -2,7 +2,7 @@
 //! `Session` (`engine.cpp`): prompt sync with prefix reuse, MTP proposals
 //! (greedy drafts verified on the device, sampled proposals with rejection
 //! and residual correction, the length policy), and host snapshots of
-//! payload version 14.
+//! payload version 20.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,11 +14,10 @@ use gufo_qwen::vision::{Encoder, Prompt};
 
 use crate::batch::{BATCH_SESSIONS, BatchItem, MtpBatchItem, MtpHeadItem};
 use crate::borrowed::Handle;
-use crate::checkpoint::{CheckpointStorage, PrefillCheckpoint};
+use crate::checkpoint::{CheckpointStorage, MAX_PASS_CHECKPOINTS, PrefillCheckpoint};
 use crate::config::Config;
 use crate::device::DeviceModel;
-use crate::draft_vocab::{DRAFT_EXTRA_ROWS, DRAFT_VOCAB, DraftVocab, draft_subset_allowed};
-use crate::executor::{Executor, ForwardMode, Options, SessionMode};
+use crate::executor::{Executor, ForwardMode, LayeredPass, Options, SessionMode};
 use crate::lookup::{self, LookupState, PromptLookup};
 use crate::mtp::{self, ArgmaxCandidate, MTP_CANDIDATES, MtpCandidates, MtpOutput};
 use crate::ngram::NgramTable;
@@ -30,10 +29,16 @@ use crate::rope_scaling::{RopeScaling, validate_rope_scaling};
 use crate::snapshot::SnapshotInfo;
 use crate::state;
 use crate::weights::{GgufFiles, ModelTensors, MtpTensors};
+use gufo_qwen::draft_vocab::{
+    DRAFT_VOCAB_EXTRA_ROWS, DRAFT_VOCAB_PREFIX, DraftVocab, draft_subset_allowed,
+};
 
 mod batch;
+mod components;
+pub(crate) use components::Frontier;
 mod decode;
 mod session;
+pub use session::{InPassCheckpoint, InPassConsumer, PausedSync, ReachedBoundary, SyncProgress};
 mod snapshots;
 
 /// gfx1151, served repository prompts: 4096-token chunks prefill 24K to 102K
@@ -48,7 +53,7 @@ const PREFILL_TAIL_TOKENS: u32 = 128;
 
 /// Compatibility version of session snapshots; bump on payload or inference
 /// arithmetic changes (`kSnapshotPayloadVersion`).
-pub const SNAPSHOT_PAYLOAD_VERSION: u32 = 18;
+pub const SNAPSHOT_PAYLOAD_VERSION: u32 = 20;
 const SESSION_MAGIC: [u8; 8] = *b"QFNSESS1";
 /// `sizeof(SessionSnapshotHeader)`.
 const SESSION_HEADER_BYTES: usize = 128;
@@ -68,9 +73,10 @@ pub struct ModelOptions {
     /// `mmproj-BF16.gguf` next to the model (or one directory up) serves
     /// images when present.
     pub vision_model_path: Option<PathBuf>,
-    /// Static YaRN, which the caller derives from the requested context
-    /// (`rope_scaling_for_context`); `None` keeps the artifact's own, which
-    /// is always off: no GGUF key sets it.
+    /// YaRN, which the caller derives from the requested context
+    /// (`rope_scaling_for_context`): each session scales with the context it
+    /// holds, up to this factor. `None` keeps the artifact's own, which is
+    /// always off: no GGUF key sets it.
     pub rope_scaling: Option<RopeScaling>,
 }
 
@@ -96,7 +102,7 @@ pub struct Model {
     batch_policy: BatchController,
     vision: Option<Arc<Encoder>>,
     /// The special tokens above the draft prefix, ascending, when MTP drafts
-    /// may use the small head ([`crate::draft_vocab`]).
+    /// may use the small head ([`gufo_qwen::draft_vocab`]).
     draft_specials: Option<Vec<i32>>,
     /// See [`Model::expanded_q8_0_tensors`].
     expanded_q8_0: usize,
@@ -229,6 +235,9 @@ struct PendingDecode {
     /// The occupancy the length policy prices this cycle at; 0 keeps the
     /// configured concurrency.
     policy_concurrency: u32,
+    /// A greedy cycle of a jointly planned batch: its observation may end
+    /// the session's AR backoff.
+    planned_greedy: bool,
     /// Trailing chain tokens copied by prompt lookup (after the MTP drafts),
     /// the committed index they were copied from, and the copy budget,
     /// identical in isolated and batched execution and zero on a request's
@@ -258,6 +267,7 @@ impl Default for PendingDecode {
             draft_subset: false,
             sampled_subset_cost: false,
             policy_concurrency: 0,
+            planned_greedy: false,
             lookup: 0,
             lookup_start: 0,
             lookup_cap: 0,
@@ -357,18 +367,18 @@ impl Model {
         drop(stream);
         let mut device = device;
         let mut draft_specials = None;
-        if mtp.is_some() && device.output.rows > DRAFT_VOCAB {
+        if mtp.is_some() && device.output.rows > DRAFT_VOCAB_PREFIX {
             let mut specials: Vec<i32> = tokenizer
                 .special_ids()
-                .filter(|&id| id >= DRAFT_VOCAB && id < device.output.rows)
+                .filter(|&id| id >= DRAFT_VOCAB_PREFIX && id < device.output.rows)
                 .map(|id| id as i32)
                 .collect();
             specials.sort_unstable();
             specials.dedup();
             // A vocabulary with more special tokens than table rows drafts
             // over the full head.
-            if specials.len() < DRAFT_EXTRA_ROWS as usize {
-                device.set_draft_vocab(DRAFT_VOCAB, specials.clone())?;
+            if specials.len() < DRAFT_VOCAB_EXTRA_ROWS as usize {
+                device.set_draft_vocab(DRAFT_VOCAB_PREFIX, specials.clone())?;
                 draft_specials = Some(specials);
             }
         }

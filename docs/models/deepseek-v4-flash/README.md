@@ -27,6 +27,10 @@ DSPARK=models/deepseek-v4-flash/DeepSeek-V4-Flash-DSpark-support-0731.gguf
 ./target/release/gufo serve llm --model "$MODEL" --context 32768 --sessions 1
 ```
 
+Without `--context`, `serve llm` gives each session the GGUF's native
+context (`deepseek4.context_length`, as Gufo does), which needs far more
+memory than the 32,768 tokens above.
+
 Add `--dspark-model "$DSPARK"` to enable DSpark.
 It verifies proposals against the target, commits only accepted prefixes and
 keeps sampling/controller state private to each request. Speed depends on
@@ -38,13 +42,16 @@ Use `--think off` for non-thinking chat or `--reasoning-effort low` for
 lighter reasoning.
 
 The server exposes OpenAI-compatible chat, streaming, tools, reasoning controls,
-and RAM/disk continuation caches. See [server configuration](../../SERVER.md)
+and RAM/disk continuation caches. Message text, reasoning and tool arguments
+that spell a control token such as `</think>` reach the model as text, never
+as framing. See [server configuration](../../SERVER.md)
 and [CLI options](../../CLI.md). Images are unsupported.
 
 ## Verification
 
-On the pinned antirez/ds4 trajectory, rusty-gufo and Gufo v0.28.1's C++
-build give identical logits, and seeded sampling over HTTP agrees in both.
-Agreement with the official DeepSeek V4 Flash model remains open, as
-Gufo's quality report describes. The checks are listed in
+rusty-gufo gives the token IDs and logits of Gufo v0.34.0's C++ build on the
+recorded prompts, batches, snapshots and DSpark cycles. On 100 continuations
+of the official DeepSeek V4 Flash model it scores an NLL of 0.4026 per token
+and matches 59 first tokens, as Gufo does on ROCm 10.1. Full agreement with
+the official model remains open, as Gufo's quality report describes. The checks are listed in
 [DeepSeek V4 Flash checks](../../development/models/deepseek-v4-flash/CHECKS.md).

@@ -40,7 +40,12 @@ impl Pass<'_> {
         let mut qkv_stride = channels;
         let mut z_stride = c.ssm_value_dim();
         let mut convolved = false;
-        let checkpoint_tokens = self.checkpoint.as_ref().map_or(0, |c| c.tokens);
+        // The pass rows of its in-pass checkpoints, ascending.
+        let mut capture_tokens = [0u32; k::MAX_PASS_CHECKPOINTS];
+        for (slot, checkpoint) in capture_tokens.iter_mut().zip(&self.checkpoints) {
+            *slot = checkpoint.tokens;
+        }
+        let capture_count = self.checkpoints.len() as u32;
         // Until the gated DeltaNet queues its wait for the Z rows, every exit
         // orders the main stream after them: the side stream still writes
         // them (`ZJoin`).
@@ -86,7 +91,11 @@ impl Pass<'_> {
                     ssm_in.cols,
                     channels,
                     c.ssm_conv_kernel,
-                    checkpoint_tokens,
+                    capture_tokens[0],
+                    capture_tokens[1],
+                    capture_tokens[2],
+                    capture_tokens[3],
+                    capture_count,
                     side.map(|side| &side.stream),
                     side.map(|side| &side.start),
                 )
@@ -186,18 +195,24 @@ impl Pass<'_> {
             state_rest.push(state);
         }
         let rest_count = conv_rest.len() as u32;
-        // The recurrent state and history a pass ending at the checkpoint
+        // The recurrent state and history a pass ending at each checkpoint
         // leaves.
-        let (capture_state, capture_history) = match &mut self.checkpoint {
-            Some(checkpoint) => {
-                let (history, state) = checkpoint
-                    .storage
-                    .linear_mut(layer)
-                    .ok_or("checkpoint storage without this linear layer")?;
-                (Some(state), Some(history))
-            }
-            None => (None, None),
-        };
+        let mut states = [None, None, None, None];
+        let mut histories = [None, None, None, None];
+        for ((state_slot, history_slot), checkpoint) in states
+            .iter_mut()
+            .zip(histories.iter_mut())
+            .zip(&mut self.checkpoints)
+        {
+            let (history, state) = checkpoint
+                .storage
+                .linear_mut(layer)
+                .ok_or("checkpoint storage without this linear layer")?;
+            *state_slot = Some(state);
+            *history_slot = Some(history);
+        }
+        let [s0, s1, s2, s3] = states;
+        let [h0, h1, h2, h3] = histories;
         let ([qkv, z, alpha_beta], [conv_scratch, qn, kn, raw, gdn_out]) = self.s.phase.views(
             [
                 self.s.qkvz.at(qkv_at),
@@ -259,9 +274,19 @@ impl Pass<'_> {
                 convolved,
                 eps,
                 half_stride,
-                capture_state,
-                capture_history,
-                checkpoint_tokens,
+                s0,
+                s1,
+                s2,
+                s3,
+                h0,
+                h1,
+                h2,
+                h3,
+                capture_tokens[0],
+                capture_tokens[1],
+                capture_tokens[2],
+                capture_tokens[3],
+                capture_count,
                 z_join.event,
             )
         } else if half_output {
@@ -295,9 +320,19 @@ impl Pass<'_> {
                 row_split,
                 convolved,
                 eps,
-                capture_state,
-                capture_history,
-                checkpoint_tokens,
+                s0,
+                s1,
+                s2,
+                s3,
+                h0,
+                h1,
+                h2,
+                h3,
+                capture_tokens[0],
+                capture_tokens[1],
+                capture_tokens[2],
+                capture_tokens[3],
+                capture_count,
                 z_join.event,
             )
         } else if tiled {
@@ -331,9 +366,19 @@ impl Pass<'_> {
                 row_split,
                 convolved,
                 eps,
-                capture_state,
-                capture_history,
-                checkpoint_tokens,
+                s0,
+                s1,
+                s2,
+                s3,
+                h0,
+                h1,
+                h2,
+                h3,
+                capture_tokens[0],
+                capture_tokens[1],
+                capture_tokens[2],
+                capture_tokens[3],
+                capture_count,
                 z_join.event,
             )
         } else if rows {
@@ -370,9 +415,19 @@ impl Pass<'_> {
                 row_split,
                 convolved,
                 eps,
-                capture_state,
-                capture_history,
-                checkpoint_tokens,
+                s0,
+                s1,
+                s2,
+                s3,
+                h0,
+                h1,
+                h2,
+                h3,
+                capture_tokens[0],
+                capture_tokens[1],
+                capture_tokens[2],
+                capture_tokens[3],
+                capture_count,
                 z_join.event,
             )
         } else {
@@ -406,9 +461,19 @@ impl Pass<'_> {
                 row_split,
                 convolved,
                 eps,
-                capture_state,
-                capture_history,
-                checkpoint_tokens,
+                s0,
+                s1,
+                s2,
+                s3,
+                h0,
+                h1,
+                h2,
+                h3,
+                capture_tokens[0],
+                capture_tokens[1],
+                capture_tokens[2],
+                capture_tokens[3],
+                capture_count,
                 z_join.event,
             )
         };

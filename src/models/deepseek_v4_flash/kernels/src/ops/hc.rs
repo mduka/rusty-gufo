@@ -6,11 +6,11 @@
 //! which must be a whole number of rows; the wrappers derive it the same way
 //! and pass it on.
 
-use crate::backend::{Backend, Result};
+use crate::backend::{Backend, Error, Result};
 use crate::generated;
 use crate::tensor::{Input, Output, Tensor};
 
-use super::{F32, Weight, ensure, launched, product, typed, typed_mut};
+use super::{F32, Weight, ensure, launched, product, q8_act_mut, typed, typed_mut};
 
 /// Rows of `row_floats` floats `out` holds exactly.
 fn rows_of(op: &'static str, out: &Tensor, row_floats: u64) -> Result<u32> {
@@ -138,10 +138,7 @@ impl Backend {
         if n_hc != 4 || n_rows == 0 || n_embd != 4096 {
             return Ok(false);
         }
-        let mix_w = typed::<gufo_hip::F16>(
-            OP,
-            self.weight_bytes(mix_weight, product(OP, &[24, 4, u64::from(n_embd), 2])?)?,
-        )?;
+        let (mix_w, stride) = self.f16_matrix(OP, mix_weight, 4 * n_embd, 24)?;
         let scale = self.f32_weight(OP, scale, 3)?;
         let base = self.f32_weight(OP, base, 24)?;
         let launch = launched(
@@ -153,6 +150,7 @@ impl Backend {
                 typed_mut(OP, split.output())?,
                 typed(OP, residual_hc.input())?,
                 mix_w,
+                stride,
                 scale,
                 base,
                 n_embd,
@@ -165,12 +163,48 @@ impl Backend {
         Ok(launch == gufo_hip::Launch::Launched)
     }
 
+    /// `ds4_gpu_hc_mix_decode_tensor`: the plain RMS norm of one
+    /// `n_hc * n_embd` hyper-connection row folded into its F16 mix projection
+    /// of `mix_rows` rows, without writing the normalized row; bit-identical
+    /// to [`Self::rms_norm_plain_rows`] followed by an F16 projection.
+    pub fn hc_mix_decode(
+        &self,
+        mix: &mut impl Output,
+        residual_hc: &impl Input,
+        mix_weight: Weight,
+        n_embd: u32,
+        n_hc: u32,
+        mix_rows: u32,
+        norm_eps: f32,
+    ) -> Result<()> {
+        const OP: &str = "hc mix decode";
+        ensure(OP, n_hc == 4)?;
+        let hc_dim = n_hc.checked_mul(n_embd).ok_or(Error { op: OP })?;
+        let (w, stride) = self.f16_matrix(OP, mix_weight, hc_dim, mix_rows)?;
+        let launch = launched(
+            OP,
+            generated::hc_mix_decode(
+                self.stream(),
+                typed_mut(OP, mix.output())?,
+                typed(OP, residual_hc.input())?,
+                w,
+                stride,
+                n_embd,
+                mix_rows,
+                norm_eps,
+            ),
+        )?;
+        ensure(OP, launch == gufo_hip::Launch::Launched)
+    }
+
     /// The split and weighted sum, and `norm_out = rmsnorm(out) *
     /// norm_weight`.
     pub fn hc_split_weighted_sum_norm(
         &self,
         out: &mut impl Output,
         norm_out: &mut impl Output,
+        norm_q8: Option<&mut dyn Output>,
+        norm_q8k: Option<&mut dyn Output>,
         split: &mut impl Output,
         mix: &impl Input,
         residual_hc: &impl Input,
@@ -189,6 +223,38 @@ impl Backend {
         let scale = self.f32_weight(OP, scale, 3)?;
         let base = self.f32_weight(OP, base, mix_width(n_hc))?;
         let norm_w = self.f32_weight(OP, norm_weight, u64::from(n_embd))?;
+        // The normalized rows' Q8_0 form (and Q8_K form, which needs the
+        // Q8_0 one) for the projections that read them, saving their
+        // quantize launches.
+        ensure(OP, norm_q8.is_some() || norm_q8k.is_none())?;
+        if let Some(norm_q8) = norm_q8 {
+            let blocks = u64::from(n_rows) * u64::from(n_embd / 32);
+            let (q8, q8_scale) = q8_act_mut(OP, norm_q8.output(), blocks)?;
+            let q8k = norm_q8k.map(|q8k| q8k.output());
+            return launched(
+                OP,
+                generated::hc_split_weighted_sum_norm_q8(
+                    self.stream(),
+                    typed_mut(OP, out.output())?,
+                    typed_mut(OP, norm_out.output())?,
+                    q8,
+                    q8_scale,
+                    q8k,
+                    typed_mut(OP, split.output())?,
+                    typed(OP, mix.input())?,
+                    typed(OP, residual_hc.input())?,
+                    scale,
+                    base,
+                    norm_w,
+                    n_embd,
+                    n_hc,
+                    n_rows,
+                    sinkhorn_iters,
+                    eps,
+                    norm_eps,
+                ),
+            );
+        }
         launched(
             OP,
             generated::hc_split_weighted_sum_norm(

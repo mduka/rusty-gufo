@@ -8,6 +8,7 @@
 
 mod alloc;
 mod batch;
+mod continuation;
 mod decode;
 mod dspark;
 mod prefill;
@@ -20,8 +21,10 @@ pub use alloc::{
     resume_prefill_min_tokens,
 };
 pub use batch::{BatchItem, eval_sessions_batch};
+pub use continuation::{ContinuationRing, ContinuationTensor, TensorRange};
 pub use decode::Target;
 pub use dspark::{DraftItem, dspark_draft_head_batch};
+pub use prefill::{PassProgress, PromptPass};
 pub use snapshot::{PAYLOAD_MAGIC, PAYLOAD_VERSION, Restored};
 pub(crate) use verify::greedy_accept;
 pub use verify::{VerifyItem, verify_sessions_batch};

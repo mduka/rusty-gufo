@@ -22,6 +22,15 @@ use crate::weights::{LayerRefs, MixerKind, MixerRefs, ModelTensors, MtpTensors, 
 /// multiple of 32 values (`kTailMargin`).
 pub const TAIL: usize = 4096;
 
+/// Widens little-endian BF16 values to F32 exactly: a BF16 value is the
+/// upper half of an F32 (`WidenBF16`).
+fn widen_bf16(src: &[u8], dst: &mut [f32]) {
+    let (pairs, _) = src.as_chunks::<2>();
+    for (value, bits) in dst.iter_mut().zip(pairs) {
+        *value = f32::from_bits(u32::from(u16::from_le_bytes(*bits)) << 16);
+    }
+}
+
 /// A weight matrix in its GGUF encoding, followed by [`TAIL`] zero bytes.
 #[derive(Clone)]
 pub struct Matrix {
@@ -215,7 +224,7 @@ pub struct DeviceModel {
 
 /// The leading output rows the MTP draft head scores in place, and the
 /// special tokens above them that start every session's draft table
-/// (see [`crate::draft_vocab`]).
+/// (see [`gufo_qwen::draft_vocab`]).
 pub struct DraftHead {
     pub prefix: Matrix,
     pub specials: Vec<i32>,
@@ -345,6 +354,8 @@ enum Queued {
     NarrowQ8(Pending<u8>, u64, u64),
     /// Q8_0 matrices expanded to F32 after loading.
     Expand(Pending<u8>, u64, u64, u64),
+    /// BF16 matrices widened to F32 on the host.
+    Widen(TensorRef),
     /// `nextn.eh_proj`, split into its two halves after loading.
     Split(Pending<u8>, TensorRef),
 }
@@ -562,6 +573,39 @@ impl<'s> Uploader<'s> {
                         rows,
                         cols,
                         experts,
+                    ));
+                }
+                Queued::Widen(t) => {
+                    let count = (t.rows * t.cols * t.experts) as usize;
+                    let file = self
+                        .files
+                        .get(t.shard)
+                        .ok_or_else(|| format!("no file for shard {} of {}", t.shard, t.name))?;
+                    let encoded = file
+                        .bytes()
+                        .get(t.offset..t.offset + count * 2)
+                        .ok_or_else(|| format!("{} lies outside its file", t.name))?;
+                    let mut host = vec![0f32; count];
+                    widen_bf16(encoded, &mut host);
+                    let mut values = self
+                        .stream
+                        .alloc_persistent::<u8>(count * 4 + TAIL)
+                        .map_err(error)?;
+                    let target = values
+                        .slice_mut(0..count * 4)
+                        .cast::<f32>()
+                        .ok_or("misaligned F32 weights")?;
+                    self.stream.upload(&host, target).map_err(error)?;
+                    self.stream
+                        .fill_bytes(values.slice_mut(count * 4..count * 4 + TAIL), 0)
+                        .map_err(error)?;
+                    let tensor = values.freeze(self.stream).map_err(error)?;
+                    self.resident_bytes += count * 4 + TAIL;
+                    matrix = Some(Matrix::quant(
+                        QuantTensor::new(tensor, GgmlType::F32),
+                        t.rows,
+                        t.cols,
+                        t.experts,
                     ));
                 }
                 Queued::Split(pending, t) => {
@@ -839,10 +883,16 @@ impl Group<'_, '_> {
     /// A narrow projection the quantized tier does not cover (the
     /// hyper-connection inject) as F32. A Q8_0 tensor is loaded as is and
     /// expanded after loading, so it runs the F32 kernels with its
-    /// dequantized values instead of quantizing their activations.
+    /// dequantized values instead of quantizing their activations. A BF16
+    /// tensor is widened exactly on the host: the fused inject kernels then
+    /// compute a prompt row the same way at any pass width, where a separate
+    /// 16-bit projection would take the library GEMM, whose sums depend on
+    /// the pass width (`HcInjectUploadFor`).
     fn matrix_f32(&mut self, t: &TensorRef) -> Result<Slot, String> {
-        if t.ty != GgmlType::Q8_0 {
-            return self.matrix(t);
+        match t.ty {
+            GgmlType::Q8_0 => {}
+            GgmlType::Bf16 => return Ok(Slot(self.push(Queued::Widen(t.clone())))),
+            _ => return self.matrix(t),
         }
         let file = Arc::clone(self.file(t)?);
         let pending = self
@@ -1033,5 +1083,27 @@ impl Group<'_, '_> {
             moe,
             nextn,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// BF16 inject rows reach the device as the exact F32 values whose upper
+    /// halves they are, signs, subnormals and non-finite values included.
+    #[test]
+    fn bf16_widening_is_exact() {
+        let halves: [u16; 8] = [
+            0x0000, 0x8000, 0x3F80, 0xC2F7, 0x0001, 0x807F, 0x7F80, 0xFFC1,
+        ];
+        let bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let mut widened = [0f32; 8];
+        widen_bf16(&bytes, &mut widened);
+        for (value, half) in widened.iter().zip(halves) {
+            assert_eq!(value.to_bits(), u32::from(half) << 16);
+        }
+        assert_eq!(widened[2], 1.0);
+        assert_eq!(widened[3], -123.5);
     }
 }

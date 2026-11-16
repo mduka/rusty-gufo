@@ -18,9 +18,10 @@ gpu = []
 models = []
 
 [dependencies]
+gufo-cache.workspace = true
 gufo-core.workspace = true
 gufo-formats.workspace = true
-gufo-hip.workspace = true
+gufo-hip = { workspace = true, features = ["cache"] }
 libc.workspace = true
 gufo-qwen38-flash-next-kernels = { path = "kernels" }
 # The batched greedy argmax of verification rows.

@@ -123,6 +123,7 @@ impl DsparkSampler {
 
     /// A hook whose every draw is `token`, without proposals.
     #[cfg(test)]
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn fixed(token: i32) -> Self {
         let mut sampler = Self::new(&SamplerState::new(SamplingConfig::default(), &[]).unwrap());
         sampler.fixed = Some((token, 0));
@@ -131,6 +132,7 @@ impl DsparkSampler {
 
     /// The draws of a fixed hook.
     #[cfg(test)]
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn fixed_draws(&self) -> u32 {
         self.fixed.map_or(0, |(_, draws)| draws)
     }

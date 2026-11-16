@@ -157,8 +157,8 @@ pub struct LlmOptions {
     pub responses_reasoning_target: ResponsesReasoningTarget,
     /// `--api-compat`: where the compatibility routes follow llama.cpp.
     pub api_compat: ApiCompat,
-    /// `--enable-yarn`: Flash-Next's static YaRN, required for a context
-    /// above the native one.
+    /// `--enable-yarn`: Flash-Next's YaRN, required for a context above the
+    /// native one; each session scales only past the native context.
     pub enable_yarn: bool,
     pub speculative: SpeculativeBackend,
     /// The DSpark, MTP or (for every other backend) DFlash2 path.
@@ -712,8 +712,8 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
         .add_flag(
             "",
             "--enable-yarn",
-            "Flash-Next: static YaRN, required for --context above the native 262144; it \
-             applies to every request",
+            "Flash-Next: YaRN for --context above the native 262144; each session stays \
+             native until it holds more than 262144 tokens",
             "Model",
             enable_yarn,
         )

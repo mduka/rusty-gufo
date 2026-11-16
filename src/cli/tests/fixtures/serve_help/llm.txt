@@ -7,7 +7,7 @@ Model:
       --mmproj <PATH>        Qwen or Gemma 4 BF16 vision sidecar (auto-discovered beside model)
       --served-model-name <ID> Model identifier exposed by the OpenAI API (repeatable; the first is primary)
   -c, --context <N>          Context tokens per session (default: 0 = model native context)
-      --enable-yarn          Flash-Next: static YaRN, required for --context above the native 262144; it applies to every request
+      --enable-yarn          Flash-Next: YaRN for --context above the native 262144; each session stays native until it holds more than 262144 tokens
 
 Sampling Defaults:
   -n, --max-tokens <N>       Default new-token limit (default: -1 = until EOS or context full)

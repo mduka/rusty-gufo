@@ -22,9 +22,10 @@ mod generated {
 /// The extent probes of the generated launchers (`tests/extents.rs`).
 pub use generated::probes;
 
-pub use backend::{Backend, BatchMode, Error, Model, Result, SnapshotReader};
+pub use backend::{Backend, BatchMode, Error, F16_ROW_PAD, F16Rows, Model, Result, SnapshotReader};
 pub use ops::{
-    CANDIDATES_BYTES, CompressorWeights, ExpertSelection, HashTable, N_EXPERT, N_EXPERT_USED, Rope,
-    RoutedExperts, RoutedMoe, Weight,
+    CANDIDATES_BYTES, CompressorStep, CompressorWeights, ExpertSelection, F16WeightCopy, HashTable,
+    N_EXPERT, N_EXPERT_USED, Rope, RoutedExperts, RoutedMoe, Weight, q8_0_act_bytes,
+    q8_k_act_bytes,
 };
 pub use tensor::{DeviceTensor, Input, Output, Tensor, TensorView, TensorViewMut, VIEW_ALIGNMENT};

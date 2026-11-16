@@ -283,7 +283,7 @@ impl ModelTensors {
                     u64::from(c.ple_head_dim),
                     rows,
                     1,
-                    &[GgmlType::Iq4Nl, GgmlType::Bf16],
+                    &[GgmlType::Iq4Nl, GgmlType::Q8_0, GgmlType::Bf16],
                 );
             }
         }

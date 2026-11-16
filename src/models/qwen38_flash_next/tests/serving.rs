@@ -181,6 +181,12 @@ fn serving_keeps_sampling_state() {
             !ar.tokens.is_empty() && ar.draft_tokens == 0 && mtp.draft_tokens > 0,
             "sampling strategy did not exercise AR and MTP: {name}"
         );
+        // Every prompt's prefill gathers PLE n-gram rows, which the request
+        // reports (`ngram_rows=` on its log line).
+        assert!(
+            ar.ngram_rows > 0 && mtp.ngram_rows > 0,
+            "the request reported no n-gram rows: {name}"
+        );
         if !config.uses_random_sampling() {
             assert_eq!(
                 ar.tokens, mtp.tokens,

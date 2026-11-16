@@ -89,8 +89,16 @@ impl Pool {
     /// budget counts host payloads, but an APU's device limit can be lower
     /// than its host RAM, and ROCm's pool corrupts its heap when a page
     /// commit fails: storage is never requested beyond the headroom.
-    fn fits(&self, bytes: usize) -> bool {
-        device_memory().is_ok_and(|(free, _)| free >= bytes && free - bytes >= self.reserve)
+    pub(crate) fn fits(&self, bytes: usize) -> bool {
+        self.fits_reserved(bytes, 0)
+    }
+
+    /// [`fits`](Self::fits) of storage the reserve already counts
+    /// `reserved` bytes of (the checkpoint arena): it needs the reserve free
+    /// only beyond those.
+    pub(crate) fn fits_reserved(&self, bytes: usize, reserved: usize) -> bool {
+        device_memory()
+            .is_ok_and(|(free, _)| free >= bytes && free - bytes + reserved >= self.reserve)
     }
 
     fn block(&self, stream: &Stream, bytes: usize) -> Option<DeviceBuffer<u8>> {

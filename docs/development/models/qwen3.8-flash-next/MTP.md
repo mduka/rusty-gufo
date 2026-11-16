@@ -3,7 +3,7 @@
 How MTP decoding on Flash-Next chooses its drafts. The user-facing summary is
 in the [model page](../../../models/qwen3.8-flash-next/README.md#load-and-run).
 
-Adaptive MTP is default, with `--draft-tokens` capping 1–7 proposals. Eligible
+Adaptive MTP is default and proposes 1–7 tokens. Eligible
 requests draft over the first 98,304 token IDs plus a 1,024-row table containing
 special tokens and other tokens already used by the request. The full head
 remains the fallback when the anchor or two of the last 32 committed tokens

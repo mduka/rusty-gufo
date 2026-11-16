@@ -1,8 +1,9 @@
 //! Compressor spans (`compressor_test` of the C++ tests): positions stored
-//! in spans up to the next pool boundary leave the state of single-position
-//! stores after every span (values, scores with their positional bias,
-//! untouched slots and the ratio-4 shift) and bit-identical compressed
-//! rows; a span across a pool boundary is refused:
+//! in spans up to the next pool boundary, and whole windows replayed at
+//! once, leave the state of single-position stores after every span (values,
+//! scores with their positional bias, untouched slots and the ratio-4 shift)
+//! and bit-identical compressed rows; a span across a pool boundary is
+//! refused:
 //! cargo test -p gufo-deepseek-v4-flash-kernels --features gpu --test compressor
 
 #![cfg(feature = "gpu")]
@@ -82,7 +83,10 @@ fn run(b: &Backend, dim: u32, ratio: u32, phase: u32) {
         .collect();
     let (whole_kv, whole_sc) = (tensor(b, &kv), tensor(b, &scores));
     let mut sequential = Vec::new();
-    for grouped in [false, true] {
+    // Mode 0 stores one row at a time, mode 1 spans up to each boundary, and
+    // mode 2 replays whole windows.
+    for mode in 0..3 {
+        let grouped = mode != 0;
         let mut expected_kv = vec![0.0f32; state_size];
         let mut expected_score = vec![-100.0f32; state_size];
         let mut state = tensor(b, &expected_kv);
@@ -106,7 +110,14 @@ fn run(b: &Backend, dim: u32, ratio: u32, phase: u32) {
         let mut produced = 0;
         let mut t = 0;
         while t < rows {
-            let count = if grouped {
+            let whole = if mode == 2 && (start + t).is_multiple_of(ratio) {
+                (rows - t) / ratio * ratio
+            } else {
+                0
+            };
+            let count = if whole != 0 {
+                whole
+            } else if grouped {
                 (rows - t).min(ratio - (start + t) % ratio)
             } else {
                 1
@@ -115,7 +126,36 @@ fn run(b: &Backend, dim: u32, ratio: u32, phase: u32) {
             let span = t as usize * width..(t + count) as usize * width;
             let (k, s) = (tensor(b, &kv[span.clone()]), tensor(b, &scores[span]));
             let position = start + t + count - 1;
-            if grouped {
+            if whole != 0 {
+                let new_rows = u64::from(whole / ratio);
+                let mut rows_out = b.alloc(new_rows * u64::from(dim) * 4).unwrap();
+                b.compressor_prefill_replay(
+                    &mut rows_out,
+                    &mut state,
+                    &mut ss,
+                    &k,
+                    &s,
+                    w,
+                    dim,
+                    ratio,
+                    start + t,
+                    whole,
+                    rope,
+                    false,
+                    1e-6,
+                    None,
+                )
+                .unwrap();
+                let bytes = new_rows * u64::from(dim) * 4;
+                b.copy(
+                    &mut output,
+                    u64::from(produced * dim) * 4,
+                    &rows_out,
+                    0,
+                    bytes,
+                )
+                .unwrap();
+            } else if grouped {
                 b.compressor_store_batch(
                     &k,
                     &s,
@@ -129,22 +169,24 @@ fn run(b: &Backend, dim: u32, ratio: u32, phase: u32) {
                 )
                 .unwrap();
             }
-            b.compressor_update(
-                &k,
-                &s,
-                &mut state,
-                &mut ss,
-                &mut output,
-                w,
-                dim,
-                ratio,
-                position,
-                produced,
-                rope,
-                1e-6,
-                grouped,
-            )
-            .unwrap();
+            if whole == 0 {
+                b.compressor_update(
+                    &k,
+                    &s,
+                    &mut state,
+                    &mut ss,
+                    &mut output,
+                    w,
+                    dim,
+                    ratio,
+                    position,
+                    produced,
+                    rope,
+                    1e-6,
+                    grouped,
+                )
+                .unwrap();
+            }
             for row in t..t + count {
                 let slot = ((start + row) % ratio) as usize;
                 let dst = if ratio == 4 {
@@ -157,13 +199,13 @@ fn run(b: &Backend, dim: u32, ratio: u32, phase: u32) {
                     expected_score[dst * width + d] =
                         scores[row as usize * width + d] + ape(slot * width + d);
                 }
-            }
-            if (position + 1).is_multiple_of(ratio) {
-                produced += 1;
-                if ratio == 4 {
-                    let half = ratio as usize * width;
-                    expected_kv.copy_within(half..2 * half, 0);
-                    expected_score.copy_within(half..2 * half, 0);
+                if slot + 1 == ratio as usize {
+                    produced += 1;
+                    if ratio == 4 {
+                        let half = ratio as usize * width;
+                        expected_kv.copy_within(half..2 * half, 0);
+                        expected_score.copy_within(half..2 * half, 0);
+                    }
                 }
             }
             assert!(
@@ -184,7 +226,7 @@ fn run(b: &Backend, dim: u32, ratio: u32, phase: u32) {
         if grouped {
             assert_eq!(
                 result, sequential,
-                "grouped and sequential compressed rows are bit-identical"
+                "grouped and replayed compressed rows match the sequential rows bit for bit (mode {mode})"
             );
         } else {
             sequential = result;

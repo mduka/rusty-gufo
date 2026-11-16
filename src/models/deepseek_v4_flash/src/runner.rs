@@ -16,21 +16,22 @@ use gufo_core::sampling::{SamplerState, SamplingConfig, TokenId, TokenLogprobs, 
 use gufo_core::text::{
     self, CancellationCheck, ChatRequest, ChatRole, Error, InitialOutputState, NoPromptContext,
     Result, TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner,
-    TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance, TextRunnerCapabilities,
-    TextRunnerDecode, TextRunnerDescriptor, TextRunnerMeasuredResources,
-    TextRunnerPersistenceDescriptor, TextRunnerResourceClaim, TextRunnerSnapshot, Token,
-    ToolChoice,
+    TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance,
+    TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerMeasuredResources,
+    TextRunnerPersistenceDescriptor, TextRunnerResourceClaim, TextRunnerSnapshot,
+    TextSchedulingProfile, Token, ToolChoice,
 };
-use gufo_deepseek_v4_flash_kernels::SnapshotReader;
 use gufo_hip::{DeviceProbe, DeviceProbeStatus};
 
 use crate::chat_template::{
-    self, CHAT_TEMPLATE_ID, ChatMessage, ChatTool, ENCODER_REFERENCE_SHA256, ToolArgument, ToolCall,
+    self, CHAT_TEMPLATE_ID, ChatMessage, ChatTemplateOptions, ChatTool, ENCODER_REFERENCE_SHA256,
+    ToolArgument, ToolCall,
 };
+use crate::continuation::{self, ComponentSlot, DeepSeekAdapter};
 use crate::dspark_sampler::DsparkSampler;
 use crate::engine::Engine;
-use crate::graph::PAYLOAD_VERSION;
-use crate::session::{DsparkItem, Session};
+use crate::graph::{PAYLOAD_VERSION, prefill_capacity};
+use crate::session::{DsparkItem, Session, SyncProgress};
 use crate::shape::MODEL_SHAPE_NAME;
 use crate::tokenizer::Vocab;
 
@@ -41,6 +42,7 @@ static NEXT_RUNNER: AtomicU64 = AtomicU64::new(1);
 
 pub struct RunnerOptions {
     pub model_path: PathBuf,
+    /// Tokens per session; 0 serves the GGUF's native context.
     pub max_context: u32,
     /// Persistent snapshots for a disk cache: fingerprints the artifacts.
     pub persistence: bool,
@@ -61,16 +63,45 @@ pub fn supports(path: &Path) -> bool {
         .is_ok_and(|gguf| gguf.string("general.architecture") == Some(b"deepseek4"))
 }
 
+/// The context a runner serves without `--context`: the GGUF's
+/// `deepseek4.context_length`, which must lie in [2, `u32::MAX`].
+fn native_context(path: &Path) -> Result<u32> {
+    const INVALID: &str = "GGUF has no valid native context length; specify --context";
+    let (header, len) =
+        read_header(path).map_err(|e| Error::invalid(format!("Failed to open GGUF: {e}")))?;
+    let gguf = Gguf::parse_prefix(&header, len)
+        .map_err(|e| Error::invalid(format!("Failed to open GGUF: {e}")))?;
+    let native = gguf.u64("deepseek4.context_length").unwrap_or(0);
+    match u32::try_from(native) {
+        Ok(context) if context >= 2 => Ok(context),
+        _ => Err(Error::invalid(INVALID)),
+    }
+}
+
+/// `IsSha256Hex`: 64 lowercase hex digits.
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// `DeepSeekCompatibilityIdentity`: what a persisted continuation depends
-/// on, byte for byte as the C++ runner writes it.
+/// on, byte for byte as the C++ runner writes it. Only the artifact
+/// fingerprint is checked; the support's may be empty, as C++ accepts it.
 fn compatibility_identity(
     artifact: &str,
     support: &str,
     max_context: u32,
     max_draft_tokens: u32,
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
+    if !is_sha256_hex(artifact) {
+        return Err(Error::invalid(
+            "DeepSeek disk cache requires an artifact fingerprint",
+        ));
+    }
     let scheme = gguf_identity::SCHEME;
-    format!(
+    Ok(format!(
         "schema=gufo-text-continuation-v2\n\
          model_kind=deepseek4\n\
          artifact_id={scheme}:{artifact}\n\
@@ -87,6 +118,22 @@ fn compatibility_identity(
          support_id={scheme}:{support}\n\
          max_draft_tokens={max_draft_tokens}\n\
          draft_policy=dspark-cost-v5-window128\n"
+    )
+    .into_bytes())
+}
+
+/// `DeepSeekProcessIdentity`: component checkpoints of a server without a
+/// disk cache, valid in this process only.
+fn process_identity(
+    runner: u64,
+    max_context: u32,
+    use_dspark: bool,
+    max_draft_tokens: u32,
+) -> Vec<u8> {
+    format!(
+        "schema=gufo-process-text-continuation-v1\nmodel_instance={runner}\n\
+         context_tokens={max_context}\ndspark={}\ndraft_max_tokens={max_draft_tokens}\n",
+        u8::from(use_dspark)
     )
     .into_bytes()
 }
@@ -117,15 +164,15 @@ fn role_name(role: ChatRole) -> &'static str {
 }
 
 pub struct DeepSeekRunner {
-    id: u64,
-    exec: Mutex<Engine>,
-    /// Reads frozen sessions for snapshots without the engine lock.
-    snapshots: SnapshotReader,
+    exec: Arc<Mutex<Engine>>,
     vocab: Arc<Vocab>,
     max_context: u32,
     use_dspark: bool,
     max_draft_tokens: u32,
     persistence: Option<TextRunnerPersistenceDescriptor>,
+    /// What component checkpoints depend on: the persistent compatibility
+    /// identity, or this process's without a disk cache.
+    component_identity: Vec<u8>,
     /// Tells a lost GPU context from an ordinary failure.
     device_probe: DeviceProbe,
 }
@@ -136,25 +183,99 @@ pub struct DeepSeekState {
     position: usize,
     /// False for an `ignore_eos` request.
     stop_at_eos: bool,
+    /// The step a sync stopped between two layer groups ends with.
+    paused_step: Option<PausedStep>,
+    /// The component cache's guard and restore bookkeeping.
+    pub(crate) component: ComponentSlot,
 }
 
-/// A host payload of `SaveSnapshot` (`DeepSeekTextRunnerSnapshot`).
-pub struct DeepSeekSnapshot {
-    runner: u64,
-    bytes: Vec<u8>,
-    position: usize,
+impl Drop for DeepSeekState {
+    fn drop(&mut self) {
+        // Every borrower of this state's rows is preserved or retired before
+        // its caches go (`~State`).
+        continuation::release_rows(self);
+    }
 }
+
+/// The bookkeeping of a prefill step whose pass stopped (#1080).
+#[derive(Debug, Clone, Copy)]
+struct PausedStep {
+    next: usize,
+    consumed: usize,
+    decode_ready: bool,
+}
+
+impl DeepSeekState {
+    pub(crate) fn new(session: Session) -> Self {
+        Self {
+            session,
+            position: 0,
+            stop_at_eos: true,
+            paused_step: None,
+            component: ComponentSlot::default(),
+        }
+    }
+
+    pub(crate) fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub(crate) fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+
+    /// No position until a component restore is validated.
+    pub(crate) fn begin_component_restore(&mut self) {
+        self.paused_step = None;
+        self.position = 0;
+    }
+
+    /// An empty frontier after the adapter released the rows
+    /// (`ds4_session_clear`).
+    pub(crate) fn reset_for_component(&mut self) {
+        self.session.clear();
+        self.paused_step = None;
+        self.position = 0;
+    }
+
+    /// A paused state takes no call but `resume_prefill` and `invalidate`.
+    fn check_running(&self) -> Result<()> {
+        if self.session.paused() {
+            return Err(Error::logic("DeepSeek state has a paused prefill pass"));
+        }
+        Ok(())
+    }
+}
+
+/// Beside decoders, prompts keep the full pass and split it into layer
+/// groups: one 4,096-row pass takes about 8.2 s, a decode step about 56 ms.
+const MAX_PREFILL_LAYER_GROUPS: usize = 16;
+/// Batched AR decode and DSpark verification take two to eight sessions.
+const MAX_BATCH_WIDTH: usize = 8;
+/// Target rows a DSpark cycle may write past the frontier, rolled back
+/// ones included: its anchor and verified block, at most the emitted cap.
+const DSPARK_WRITE_ROWS: usize = 33;
+
+/// The legacy snapshot type: DeepSeek continues through the component
+/// cache, so none is ever made (Gufo #1026 dropped `SaveSnapshot` from the
+/// runner contract).
+pub struct DeepSeekSnapshot(());
 
 impl TextRunnerSnapshot for DeepSeekSnapshot {
     fn payload_bytes(&self) -> usize {
-        self.bytes.len()
+        0
     }
 }
 
 impl text::TextRunnerState for DeepSeekState {
+    /// `Invalidate`: the adapter's reset, rows released and the session
+    /// cleared; a pending transfer leaves the frontier merely invalid.
     fn invalidate(&mut self) {
         self.session.set_cancellation(None);
-        self.session.invalidate();
+        if !continuation::invalidate(self) {
+            self.session.invalidate();
+        }
+        self.paused_step = None;
         self.position = 0;
     }
 
@@ -185,12 +306,16 @@ impl DeepSeekRunner {
     /// the engine with its optional support model, and the artifact
     /// fingerprints a disk cache keys on.
     pub fn load(options: &RunnerOptions) -> Result<Self> {
-        if options.max_context < 2 {
+        let max_context = match options.max_context {
+            0 => native_context(&options.model_path)?,
+            context => context,
+        };
+        if max_context < 2 {
             return Err(Error::invalid(
                 "DeepSeek V4 Flash context must be at least 2",
             ));
         }
-        if options.max_context > i32::MAX as u32 {
+        if max_context > i32::MAX as u32 {
             return Err(Error::invalid(
                 "DeepSeek V4 Flash context exceeds engine limits",
             ));
@@ -215,30 +340,121 @@ impl DeepSeekRunner {
                 Some(path) => fingerprint("DSpark", path)?,
                 None => String::new(),
             };
+            if use_dspark && !is_sha256_hex(&support) {
+                return Err(Error::invalid(
+                    "DSpark disk cache requires a support SHA-256 fingerprint",
+                ));
+            }
             Some(TextRunnerPersistenceDescriptor {
                 compatibility_identity: compatibility_identity(
                     &artifact,
                     &support,
-                    options.max_context,
+                    max_context,
                     max_draft_tokens,
-                ),
+                )?,
                 payload_version: PAYLOAD_VERSION,
             })
         } else {
             None
         };
+        let component_identity = match &persistence {
+            Some(persistence) => persistence.compatibility_identity.clone(),
+            None => process_identity(
+                NEXT_RUNNER.fetch_add(1, Ordering::Relaxed),
+                max_context,
+                use_dspark,
+                max_draft_tokens,
+            ),
+        };
         Ok(Self {
-            id: NEXT_RUNNER.fetch_add(1, Ordering::Relaxed),
             device_probe: DeviceProbe::new()
                 .map_err(|e| engine_error(format!("device probe: {e}")))?,
-            snapshots: engine.backend.snapshot_reader(),
             vocab: Arc::clone(&engine.vocab),
-            max_context: options.max_context,
+            max_context,
             use_dspark,
             max_draft_tokens,
             persistence,
-            exec: Mutex::new(engine),
+            component_identity,
+            exec: Arc::new(Mutex::new(engine)),
         })
+    }
+
+    /// A prefill step whose pass `groups` layer groups split; one runs it
+    /// unsplit (`prefill`).
+    fn start_prefill(
+        &self,
+        state: &mut DeepSeekState,
+        prompt: &[Token],
+        offset: usize,
+        max_input_tokens: usize,
+        groups: usize,
+    ) -> Result<TextPrefillProgress<DeepSeekSnapshot>> {
+        state.check_running()?;
+        if offset != state.position {
+            return Err(Error::logic(
+                "DeepSeek prefill offset does not match retained state",
+            ));
+        }
+        if offset >= prompt.len() {
+            return Err(Error::logic("DeepSeek prefill has no remaining input"));
+        }
+        let consumed = max_input_tokens
+            .min(prompt.len() - offset)
+            .min(state.session.prefill_capacity() as usize);
+        let next = offset + consumed;
+        let prefix = engine_tokens(&prompt[..next])?;
+        // A frontier the prefix extends writes the step's rows; anything
+        // else resets the session (`BeforeWrite`, `BeforeReset`).
+        if offset != 0
+            && state.session.coherent()
+            && state.session.checkpoint() == &prefix[..offset]
+        {
+            continuation::guard_writes(state, offset, next)?;
+        } else {
+            continuation::guard_all(state)?;
+        }
+        let progress = {
+            let mut engine = self.exec();
+            state
+                .session
+                .begin_sync(&mut engine, &prefix, groups.max(1))
+        };
+        Self::finish_prefill(
+            state,
+            progress,
+            PausedStep {
+                next,
+                consumed,
+                decode_ready: next == prompt.len(),
+            },
+        )
+    }
+
+    /// Keeps a stopped step for `resume_prefill`, or ends it.
+    fn finish_prefill(
+        state: &mut DeepSeekState,
+        progress: std::result::Result<SyncProgress, crate::session::SessionError>,
+        step: PausedStep,
+    ) -> Result<TextPrefillProgress<DeepSeekSnapshot>> {
+        match progress.map_err(|e| engine_error(format!("DeepSeek prefill failed: {e}")))? {
+            SyncProgress::Paused => {
+                state.paused_step = Some(step);
+                Ok(TextPrefillProgress::Paused)
+            }
+            SyncProgress::Done => {
+                state.position = step.next;
+                Ok(TextPrefillProgress::Done(TextPrefillStep {
+                    consumed_tokens: step.consumed,
+                    decode_ready: step.decode_ready,
+                }))
+            }
+        }
+    }
+
+    /// The engine, for tests that drive the component adapter.
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn engine(&self) -> Arc<Mutex<Engine>> {
+        self.exec.clone()
     }
 
     fn exec(&self) -> MutexGuard<'_, Engine> {
@@ -251,15 +467,6 @@ impl DeepSeekRunner {
 
     fn is_stop(&self, token: i32) -> bool {
         self.vocab.is_stop(token)
-    }
-
-    fn check_snapshot<'a>(&self, snapshot: &'a DeepSeekSnapshot) -> Result<&'a [u8]> {
-        if snapshot.runner != self.id {
-            return Err(Error::invalid(
-                "DeepSeek snapshot does not belong to this model",
-            ));
-        }
-        Ok(&snapshot.bytes)
     }
 
     /// The emitted tokens of a DSpark cycle up to the first stop token, with
@@ -295,14 +502,21 @@ impl DeepSeekRunner {
         Ok(step)
     }
 
-    /// The conversation of a request (`RenderAndTokenize`).
-    /// The conversation through DeepSeek's template, as generation
-    /// tokenizes it (`ConvertChat` and `RenderChat`).
-    fn render(request: &ChatRequest) -> Result<String> {
+    /// The template input of a request (`ConvertChat`).
+    fn template_input(
+        request: &ChatRequest,
+    ) -> Result<(Vec<ChatMessage>, Vec<ChatTool>, ChatTemplateOptions)> {
         let (messages, tools) = Self::conversation(request)?;
         let mut options = chat_template::resolve_chat_options(&request.reasoning);
         options.tools_present =
             !request.tools.is_empty() && request.tool_choice != ToolChoice::None;
+        Ok((messages, tools, options))
+    }
+
+    /// The conversation through DeepSeek's template, as generation
+    /// tokenizes it (`RenderChat`).
+    fn render(request: &ChatRequest) -> Result<String> {
+        let (messages, tools, options) = Self::template_input(request)?;
         Ok(chat_template::render_chat(&messages, &tools, &options))
     }
 
@@ -467,6 +681,7 @@ impl TextModelRunner for DeepSeekRunner {
                 batched_multi_token_decode_max_width: 8,
                 prefix_reuse: true,
                 in_pass_checkpoint: false,
+                // Alignment and checkpoint count as C++ leaves them.
                 ..TextRunnerCapabilities::default()
             },
             persistence: self.persistence.clone(),
@@ -492,9 +707,10 @@ impl TextModelRunner for DeepSeekRunner {
     }
 
     /// Raw prompts map control-token spellings to their special tokens, as
-    /// the chat template's render does and as llama-server's `/completion`
-    /// does; control text such as `</think>` therefore needs no override of
-    /// `tokenize_control`.
+    /// the C++ runner's `Tokenize` and llama-server's `/completion` do;
+    /// control text such as `</think>` therefore needs no override of
+    /// `tokenize_control`. Chat prompts keep caller text as text
+    /// ([`Self::render_and_tokenize`]).
     fn tokenize(&self, text: &str) -> Result<Vec<Token>> {
         let mut tokens = Vec::new();
         self.vocab
@@ -502,11 +718,10 @@ impl TextModelRunner for DeepSeekRunner {
         runner_tokens(&tokens)
     }
 
+    /// `RenderAndTokenize`: caller text never becomes a control token.
     fn render_and_tokenize(&self, request: &ChatRequest) -> Result<Option<Vec<Token>>> {
-        let rendered = Self::render(request)?;
-        let mut tokens = Vec::new();
-        self.vocab
-            .tokenize_rendered_chat(rendered.as_bytes(), &mut tokens);
+        let (messages, tools, options) = Self::template_input(request)?;
+        let tokens = chat_template::encode_chat(&self.vocab, &messages, &tools, &options);
         if tokens.is_empty() {
             return Ok(None);
         }
@@ -588,11 +803,7 @@ impl TextModelRunner for DeepSeekRunner {
             .exec()
             .create_session(self.max_context, self.use_dspark)
             .map_err(|e| engine_error(format!("Failed to create DeepSeek session: {e}")))?;
-        Ok(DeepSeekState {
-            session,
-            position: 0,
-            stop_at_eos: true,
-        })
+        Ok(DeepSeekState::new(session))
     }
 
     fn create_sampler(&self, config: &SamplingConfig, prompt: &[Token]) -> Result<SamplerState> {
@@ -604,6 +815,7 @@ impl TextModelRunner for DeepSeekRunner {
         state: &mut DeepSeekState,
         sampler: &mut SamplerState,
     ) -> Result<Option<TextDecodeSelection>> {
+        state.check_running()?;
         if state.position >= self.max_context as usize {
             return Ok(Some(TextDecodeSelection {
                 stop: true,
@@ -623,6 +835,7 @@ impl TextModelRunner for DeepSeekRunner {
     }
 
     fn prepare_prefix_reuse(&self, state: &mut DeepSeekState, prefix: &[Token]) -> Result<()> {
+        state.check_running()?;
         if state.position != prefix.len() {
             return Err(Error::logic(
                 "DeepSeek reused prefix does not match checkpoint",
@@ -639,29 +852,55 @@ impl TextModelRunner for DeepSeekRunner {
         offset: usize,
         max_input_tokens: usize,
     ) -> Result<TextPrefillStep> {
-        if offset != state.position {
+        match self.start_prefill(state, prompt, offset, max_input_tokens, 1)? {
+            TextPrefillProgress::Done(step) => Ok(step),
+            _ => Err(Error::logic("DeepSeek prefill stopped an unsplit pass")),
+        }
+    }
+
+    /// The decodes between layer groups, batched ones and DSpark
+    /// verification included, use the engine's decode workspace
+    /// (`rocm_graph_yield_prefill`).
+    fn scheduling_profile(&self) -> Option<TextSchedulingProfile> {
+        Some(TextSchedulingProfile {
+            pass_tokens: prefill_capacity(self.max_context) as usize,
+            max_layer_groups: MAX_PREFILL_LAYER_GROUPS,
+            max_yield_decode_width: MAX_BATCH_WIDTH,
+        })
+    }
+
+    fn begin_prefill(
+        &self,
+        state: &mut DeepSeekState,
+        pass: TextPrefillPass<'_>,
+    ) -> Result<TextPrefillProgress<DeepSeekSnapshot>> {
+        if pass.checkpoint.is_some() {
             return Err(Error::logic(
-                "DeepSeek prefill offset does not match retained state",
+                "DeepSeek does not support in-pass checkpoints",
             ));
         }
-        if offset >= prompt.len() {
-            return Err(Error::logic("DeepSeek prefill has no remaining input"));
-        }
-        let consumed = max_input_tokens
-            .min(prompt.len() - offset)
-            .min(state.session.prefill_capacity() as usize);
-        let next = offset + consumed;
-        let prefix = engine_tokens(&prompt[..next])?;
-        let mut engine = self.exec();
-        state
-            .session
-            .sync(&mut engine, &prefix)
-            .map_err(|e| engine_error(format!("DeepSeek prefill failed: {e}")))?;
-        state.position = next;
-        Ok(TextPrefillStep {
-            consumed_tokens: consumed,
-            decode_ready: next == prompt.len(),
-        })
+        self.start_prefill(
+            state,
+            pass.prompt,
+            pass.offset,
+            pass.max_input_tokens,
+            pass.layer_groups,
+        )
+    }
+
+    fn resume_prefill(
+        &self,
+        state: &mut DeepSeekState,
+    ) -> Result<TextPrefillProgress<DeepSeekSnapshot>> {
+        let step = state
+            .paused_step
+            .take()
+            .ok_or_else(|| Error::logic("DeepSeek state has no paused prefill pass"))?;
+        let progress = {
+            let mut engine = self.exec();
+            state.session.resume_sync(&mut engine)
+        };
+        Self::finish_prefill(state, progress, step)
     }
 
     fn select_next(
@@ -669,6 +908,7 @@ impl TextModelRunner for DeepSeekRunner {
         state: &mut DeepSeekState,
         sampler: &mut SamplerState,
     ) -> Result<TextDecodeSelection> {
+        state.check_running()?;
         if state.position >= self.max_context as usize {
             return Ok(TextDecodeSelection {
                 stop: true,
@@ -699,7 +939,9 @@ impl TextModelRunner for DeepSeekRunner {
     }
 
     fn advance(&self, state: &mut DeepSeekState, token: Token) -> Result<()> {
+        state.check_running()?;
         let token = engine_token(token)?;
+        continuation::guard_writes(state, state.position, state.position + 1)?;
         let mut engine = self.exec();
         state
             .session
@@ -715,6 +957,7 @@ impl TextModelRunner for DeepSeekRunner {
         max_tokens: usize,
         sampler: &mut SamplerState,
     ) -> Result<TextDecodeStep> {
+        state.check_running()?;
         if !self.use_dspark {
             return text::default_decode_step(self, state, max_tokens, sampler);
         }
@@ -729,6 +972,7 @@ impl TextModelRunner for DeepSeekRunner {
                 ..TextDecodeStep::default()
             });
         }
+        continuation::guard_writes(state, state.position, state.position + DSPARK_WRITE_ROWS)?;
         let mut decodes = [TextRunnerDecode {
             state,
             max_tokens,
@@ -744,8 +988,15 @@ impl TextModelRunner for DeepSeekRunner {
         &self,
         decodes: &mut [TextRunnerDecode<'_, DeepSeekState, SamplerState>],
     ) -> Result<Vec<Result<TextDecodeStep>>> {
+        for decode in decodes.iter() {
+            decode.state.check_running()?;
+        }
         if !self.use_dspark || decodes.len() < 2 || decodes.len() > 8 {
             return Ok(text::default_decode_batch(self, decodes));
+        }
+        for decode in decodes.iter() {
+            let position = decode.state.position;
+            continuation::guard_writes(decode.state, position, position + DSPARK_WRITE_ROWS)?;
         }
         // Requests at the context limit stop; the others step together.
         let full: Vec<bool> = decodes
@@ -801,6 +1052,11 @@ impl TextModelRunner for DeepSeekRunner {
                 "DeepSeek batched decode requires two to eight sessions",
             ));
         }
+        for advance in advances.iter() {
+            advance.state.check_running()?;
+            let position = advance.state.position;
+            continuation::guard_writes(advance.state, position, position + 1)?;
+        }
         let tokens = advances
             .iter()
             .map(|a| engine_token(a.token))
@@ -830,91 +1086,43 @@ impl TextModelRunner for DeepSeekRunner {
     }
 
     fn checkpoint_position(&self, state: &DeepSeekState) -> Result<usize> {
+        state.check_running()?;
         Ok(state.position)
     }
 
-    fn snapshot_payload_bytes(&self, state: &DeepSeekState) -> Result<usize> {
-        let session = &state.session;
-        if self.use_dspark && session.dspark_stats().context_tokens as usize != session.position() {
-            return Err(Error::runtime("DSpark prefix lacks complete support state"));
-        }
-        match usize::try_from(session.payload_bytes()) {
-            Ok(bytes) if bytes != 0 => Ok(bytes),
-            _ => Err(Error::runtime("DeepSeek snapshot size is unavailable")),
-        }
+    fn uses_component_cache(&self) -> bool {
+        true
     }
 
-    fn snapshot(&self, state: &DeepSeekState) -> Result<DeepSeekSnapshot> {
-        let bytes = state
-            .session
-            .save_snapshot_with(&self.snapshots)
-            .map_err(|e| engine_error(format!("DeepSeek snapshot failed: {e}")))?;
-        Ok(DeepSeekSnapshot {
-            runner: self.id,
-            bytes,
-            position: state.position,
-        })
-    }
-
-    fn restore_or_fork(
+    /// `CreateComponentCacheResources`: the HIP backing of the DeepSeek
+    /// adapter.
+    fn create_cache_resources(
         &self,
-        state: &mut DeepSeekState,
-        snapshot: &DeepSeekSnapshot,
-    ) -> Result<()> {
-        let payload = self.check_snapshot(snapshot)?;
-        let engine = self.exec();
-        state
-            .session
-            .restore_snapshot(&engine, payload)
-            .map_err(|e| engine_error(format!("DeepSeek snapshot restore failed: {e}")))?;
-        state.position = snapshot.position;
-        Ok(())
+        ledger: &gufo_cache::ResourceLedger,
+        ram_bytes: usize,
+    ) -> Result<text::ComponentCacheResources<DeepSeekState>> {
+        let _ = ram_bytes;
+        let adapter = DeepSeekAdapter::new(
+            self.exec.clone(),
+            self.use_dspark,
+            self.max_context,
+            self.component_identity.clone(),
+        )
+        .map_err(Error::invalid)?;
+        let adapter: Arc<dyn gufo_cache::Adapter<Slot = DeepSeekState>> = Arc::new(adapter);
+        let hooks = gufo_cache::resources::ComponentCacheHooks::new(
+            Arc::new(text::host_snapshot_ceiling_bytes),
+            Arc::new(|_: &str| {}),
+            Arc::new(|_: &str| {}),
+        );
+        Ok(gufo_hip::cache_backing::component_cache_resources(
+            adapter, ledger, hooks,
+        )?)
     }
 
-    fn persistent_snapshot_payload_bytes(&self, snapshot: &DeepSeekSnapshot) -> Result<usize> {
-        self.check_snapshot(snapshot).map(<[u8]>::len).map_err(|_| {
-            Error::invalid("DeepSeek persistent snapshot does not belong to this model")
-        })
-    }
-
-    fn serialize_persistent_snapshot(
-        &self,
-        snapshot: &DeepSeekSnapshot,
-        destination: &mut [u8],
-    ) -> Result<usize> {
-        let payload = self.check_snapshot(snapshot)?;
-        if destination.len() != payload.len() {
-            return Err(Error::invalid(
-                "DeepSeek persistent snapshot serialization failed",
-            ));
-        }
-        destination.copy_from_slice(payload);
-        Ok(destination.len())
-    }
-
-    fn stream_persistent_snapshot(
-        &self,
-        snapshot: &DeepSeekSnapshot,
-        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        sink(self.check_snapshot(snapshot)?)
-    }
-
-    fn restore_persistent_snapshot(&self, state: &mut DeepSeekState, payload: &[u8]) -> Result<()> {
-        let engine = self.exec();
-        state
-            .session
-            .restore_snapshot(&engine, payload)
-            .map_err(|e| {
-                engine_error(format!("DeepSeek persistent snapshot restore failed: {e}"))
-            })?;
-        let position = state.session.position();
-        if position == 0 || position > self.max_context as usize {
-            state.session.invalidate();
-            return Err(engine_error(
-                "DeepSeek persistent snapshot restored an invalid position".into(),
-            ));
-        }
+    /// `ReconcileComponentState`: the restored position.
+    fn reconcile_state(&self, state: &mut DeepSeekState, position: usize) -> Result<()> {
+        state.paused_step = None;
         state.position = position;
         Ok(())
     }
@@ -935,4 +1143,101 @@ fn engine_token(token: Token) -> Result<i32> {
 
 fn engine_tokens(tokens: &[Token]) -> Result<Vec<i32>> {
     tokens.iter().map(|&t| engine_token(t)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::{compatibility_identity, native_context};
+
+    /// A GGUF header with no tensors and `deepseek4.context_length` as the
+    /// given GGUF value type (4: u32, 10: u64) and value, or without it.
+    fn header(context: Option<(u32, u64)>) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x4655_4747u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&u64::from(context.is_some()).to_le_bytes());
+        if let Some((ty, value)) = context {
+            let key = b"deepseek4.context_length";
+            out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            out.extend_from_slice(key);
+            out.extend_from_slice(&ty.to_le_bytes());
+            let bytes = if ty == 4 { 4 } else { 8 };
+            out.extend_from_slice(&value.to_le_bytes()[..bytes]);
+        }
+        while out.len() < 32 || !out.len().is_multiple_of(32) {
+            out.push(0);
+        }
+        out
+    }
+
+    /// `continuation_identity_test.cpp`: the identities of a disk cache
+    /// shared with C++, byte for byte, and the fingerprint check.
+    #[test]
+    fn compatibility_identities_match_the_cpp_goldens() {
+        let fixture = |name: &str| {
+            std::fs::read(format!(
+                "{}/../../../tests/models/deepseek_v4_flash/fixtures/continuation_identity/{name}.txt",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+        };
+        let artifact = "a".repeat(64);
+        let draft = "b".repeat(64);
+        for (name, artifact, support, context, limit) in [
+            ("dspark", &artifact, draft.as_str(), 4096, 4),
+            ("target-only", &artifact, "", 4096, 4),
+            ("target-only-minimum", &artifact, "", 4096, 1),
+            ("no-draft", &artifact, draft.as_str(), 4096, 0),
+            ("context", &artifact, draft.as_str(), 131072, 4),
+            ("draft-limit", &artifact, draft.as_str(), 4096, 7),
+            ("artifact", &draft, artifact.as_str(), 4096, 4),
+            ("empty-support", &artifact, "", 4096, 0),
+        ] {
+            assert_eq!(
+                compatibility_identity(artifact, support, context, limit).unwrap(),
+                fixture(name),
+                "{name}"
+            );
+        }
+        for bad in [
+            String::new(),
+            "a".repeat(63),
+            "A".repeat(64),
+            "g".repeat(64),
+            "a".repeat(65),
+        ] {
+            let error = compatibility_identity(&bad, &draft, 4096, 4).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("DeepSeek disk cache requires an artifact fingerprint"),
+                "{bad}"
+            );
+        }
+    }
+
+    /// #946: without `--context` a runner serves the native context, and a
+    /// GGUF without a usable one asks for `--context`.
+    #[test]
+    fn native_context_comes_from_the_gguf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        let context = |value| {
+            std::fs::write(&path, header(value)).unwrap();
+            native_context(&path).map_err(|e| e.to_string())
+        };
+        assert_eq!(context(Some((4, 1_048_576))), Ok(1_048_576));
+        assert_eq!(context(Some((10, 2))), Ok(2));
+        assert_eq!(context(Some((10, u64::from(u32::MAX)))), Ok(u32::MAX));
+        for invalid in [None, Some((4, 0)), Some((4, 1)), Some((10, 1 << 32))] {
+            let error = context(invalid).unwrap_err();
+            assert!(
+                error.contains("GGUF has no valid native context length; specify --context"),
+                "{invalid:?}: {error}"
+            );
+        }
+    }
 }

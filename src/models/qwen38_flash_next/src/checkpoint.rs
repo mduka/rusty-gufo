@@ -1,18 +1,20 @@
-//! The checkpoint a prefill pass captures on its way (upstream
-//! `PrefillCheckpoint`): the frontier a pass ending after its
-//! first `tokens` rows would leave, taken inside the final pass instead of
-//! splitting it there. The pass writes the mutable state (each linear
-//! layer's convolution history and recurrent state, the PLE history, the
-//! draft block's kept trunk rows and the boundary logits) into executor
-//! storage; the append-only caches below the boundary stay in the live
-//! session, which the rest of the pass only appends to. A snapshot of both
-//! equals one of a pass ending at the boundary.
+//! The checkpoints a prefill pass captures on its way (upstream
+//! `PrefillCheckpoint`): the frontier a pass ending after its first `tokens`
+//! rows would leave, taken inside the pass instead of splitting it there, up
+//! to [`MAX_PASS_CHECKPOINTS`] per pass. The pass writes each checkpoint's
+//! mutable state (each linear layer's convolution history and recurrent
+//! state, the PLE history, the draft block's kept trunk rows and the
+//! boundary logits) into its slot of executor storage; the append-only
+//! caches below the boundary stay in the live session, which the rest of
+//! the pass only appends to (the raw indexer ring holds top_k + max_batch
+//! rows). A snapshot of both equals one of a pass ending at the boundary.
 
 use gufo_hip::{DeviceBuffer, DeviceSlice, DeviceSliceMut, HipError, Stream};
+pub use gufo_qwen38_flash_next_kernels::MAX_PASS_CHECKPOINTS;
 
 use crate::config::Config;
 use crate::ngram::{NgramHistory, hash_ngram_rows};
-use crate::state::{Session, VEC_BATCH};
+use crate::state::Session;
 
 /// Element offsets of the regions of [`CheckpointStorage`]: the payload
 /// order of a snapshot's mutable sections, then the kept trunk rows and the
@@ -77,25 +79,30 @@ impl Layout {
     }
 }
 
-/// Executor storage a checkpointed pass writes; shared scratch, consumed
-/// before the next forward.
+/// One checkpoint slot of executor storage a checkpointed pass writes;
+/// shared scratch, consumed before the next forward.
 pub(crate) struct CheckpointStorage {
     buffer: DeviceBuffer<f32>,
     layout: Layout,
 }
 
 impl CheckpointStorage {
+    /// Slot 0 lives as long as the executor (`persistent`); the others only
+    /// while a pass with several checkpoints runs.
     pub fn new(
         stream: &Stream,
         c: &Config,
         max_speculative: u32,
         has_mtp: bool,
+        persistent: bool,
     ) -> Result<Self, HipError> {
         let layout = Layout::new(c, max_speculative, has_mtp);
-        Ok(Self {
-            buffer: stream.alloc_persistent::<f32>(layout.len)?,
-            layout,
-        })
+        let buffer = if persistent {
+            stream.alloc_persistent::<f32>(layout.len)?
+        } else {
+            stream.alloc::<f32>(layout.len)?
+        };
+        Ok(Self { buffer, layout })
     }
 
     /// Device bytes the storage occupies once allocated.
@@ -179,7 +186,16 @@ pub(crate) struct Frontier {
 }
 
 impl Frontier {
-    pub fn new(c: &Config, session: &Session, position: u32, max_speculative: u32) -> Self {
+    /// The frontier at `position`, keeping the trunk rows a pass starting
+    /// at `pass_start` (the session's position, or the previous checkpoint
+    /// of the same pass) would keep.
+    pub fn new(
+        c: &Config,
+        session: &Session,
+        position: u32,
+        pass_start: u32,
+        max_speculative: u32,
+    ) -> Self {
         let pooled = |at: u32, current: u32| {
             if at > c.indexer_top_k {
                 at / c.compress_ratio
@@ -197,7 +213,7 @@ impl Frontier {
             blocks: pooled(position, session.blocks),
             mtp,
             hidden_rows: if mtp.is_some() {
-                (position - session.position).min(max_speculative)
+                (position - pass_start).min(max_speculative)
             } else {
                 0
             },
@@ -205,9 +221,11 @@ impl Frontier {
     }
 }
 
-/// A pass's checkpoint after its first `tokens` rows.
+/// A pass's checkpoint after its first `tokens` rows, in storage slot
+/// `slot`.
 pub struct PrefillCheckpoint {
     pub(crate) tokens: u32,
+    pub(crate) slot: usize,
     pub(crate) frontier: Frontier,
     /// The n-gram window past the boundary token.
     pub(crate) ngram: NgramHistory,
@@ -216,23 +234,34 @@ pub struct PrefillCheckpoint {
 }
 
 impl PrefillCheckpoint {
-    /// The checkpoint after `prefix` rows of the prefill chunk `chunk`; the
-    /// pass may take at most [`VEC_BATCH`] rows past it, from a text-only
-    /// session whose draft block has no residual to keep (`prefix >= 2`).
+    /// The checkpoint after `prefix` rows of the prefill chunk `chunk`, the
+    /// `slot`-th of its pass, whose previous checkpoint (if any) is at
+    /// `previous` rows: any prefix of a text-only pass. A one-row prefix
+    /// keeps the draft block's state from before the pass, which must hold
+    /// no residual (a pass continuing a prompt replays the draft first).
     pub(crate) fn new(
         c: &Config,
         session: &Session,
         chunk: &[i32],
         prefix: u32,
+        previous: u32,
+        slot: usize,
         max_speculative: u32,
     ) -> Result<Self, String> {
         let n = chunk.len() as u32;
-        if prefix < 2
+        if prefix == 0
             || prefix > n
-            || n - prefix > VEC_BATCH
+            || slot >= MAX_PASS_CHECKPOINTS
+            || previous >= prefix
             || !session.vision.layout().images.is_empty()
         {
-            return Err("prefill checkpoint must be in the text tail".into());
+            return Err("prefill checkpoint must be in a text pass".into());
+        }
+        if prefix == 1
+            && session.mtp_enabled
+            && session.mtp.as_ref().is_some_and(|m| m.residual_valid)
+        {
+            return Err("a one-row prefill checkpoint cannot keep the draft residual".into());
         }
         let mut ngram = session.ngram;
         if c.ple_layer.is_some() {
@@ -241,7 +270,14 @@ impl PrefillCheckpoint {
         }
         Ok(Self {
             tokens: prefix,
-            frontier: Frontier::new(c, session, session.position + prefix, max_speculative),
+            slot,
+            frontier: Frontier::new(
+                c,
+                session,
+                session.position + prefix,
+                session.position + previous,
+                max_speculative,
+            ),
             ngram,
             logits: vec![0.0; c.vocab_size as usize],
         })

@@ -7,14 +7,17 @@ use std::io::{Read, Seek, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use gufo_deepseek_v4_flash_kernels::{Backend, HashTable, Result as GpuResult};
+use gufo_deepseek_v4_flash_kernels::{
+    Backend, F16Rows, F16WeightCopy, HashTable, Model as Mapping, Result as GpuResult,
+};
 use rustix::fs::{FlockOperation, flock};
 
 use crate::config;
 use crate::dspark_model::DsparkModel;
-use crate::gguf::{Model, align_up};
+use crate::gguf::{Model, TensorInfo, align_up};
 use crate::graph::{BatchWorkspace, Target, WorkspaceLease};
 use crate::shape::N_HASH_LAYER;
 use crate::tokenizer::Vocab;
@@ -29,11 +32,11 @@ const SPAN_GAP: u64 = 65536;
 /// the sized tensors sorted by offset, neighbours at most 64 KiB apart
 /// joined while the span stays within 1 GiB, and each span cut into 1 GiB
 /// pieces.
-pub fn upload_spans(model: &Model) -> Vec<(u64, u64)> {
+pub fn upload_spans(model: &Model, f16_rows: &[F16Rows]) -> Vec<(u64, u64)> {
     let mut tensors: Vec<(u64, u64)> = model
         .tensors()
         .iter()
-        .filter(|t| t.bytes != 0)
+        .filter(|t| t.bytes != 0 && !f16_rows.iter().any(|r| r.offset == t.offset))
         .map(|t| (t.offset, t.offset + t.bytes))
         .collect();
     tensors.sort_unstable();
@@ -127,7 +130,20 @@ pub struct Engine {
     /// Batch workspaces, the largest first; sessions lease them, and the
     /// engine lends a session's for each call.
     pub workspaces: Vec<BatchWorkspace>,
+    /// The small workspace that stands in for a parked one
+    /// (`engine->decode_workspace`), allocated at the first stop.
+    decode_workspace: Option<BatchWorkspace>,
+    parked: Option<ParkedWorkspace>,
     _lock: InstanceLock,
+}
+
+/// The workspace of a prompt pass stopped between two layer groups, out of
+/// its place in `workspaces` while the decode workspace stands in for it.
+struct ParkedWorkspace {
+    index: usize,
+    workspace: BatchWorkspace,
+    /// The stopped pass; once it is gone, the workspace returns.
+    owner: Weak<()>,
 }
 
 impl Engine {
@@ -144,6 +160,7 @@ impl Engine {
     /// What the graph encoders read, and every batch workspace, lent to one
     /// call.
     pub fn lend_all(&mut self) -> (Target<'_>, &mut [BatchWorkspace]) {
+        self.settle_parked();
         let target = Target {
             b: &self.backend,
             weights: &self.weights,
@@ -151,6 +168,83 @@ impl Engine {
             dspark: self.dspark.as_ref(),
         };
         (target, &mut self.workspaces)
+    }
+
+    /// Parks the workspace `lease` names for a prompt pass stopped between
+    /// two layer groups, until `owner` resumes it or is dropped
+    /// (`rocm_graph_yield_prefill`): the pass keeps its rows there, and the
+    /// sessions that share it decode through the small decode workspace
+    /// meanwhile, batched and with DSpark too. One pass stops at a time.
+    pub(crate) fn park_workspace(
+        &mut self,
+        lease: &WorkspaceLease,
+        owner: Weak<()>,
+    ) -> GpuResult<()> {
+        self.settle_parked();
+        if self.parked.is_some() {
+            return Err(gufo_deepseek_v4_flash_kernels::Error {
+                op: "parked workspace",
+            });
+        }
+        let index = crate::graph::lent(&self.workspaces, lease)?;
+        let mut decode = match self.decode_workspace.take() {
+            Some(decode) => decode,
+            None => {
+                let decode = BatchWorkspace::alloc_decode(
+                    &self.backend,
+                    &self.weights,
+                    self.dspark.as_ref().map(|d| d.block_size),
+                )?;
+                eprintln!(
+                    "ds4: decodes between layer groups use a {}-row batch workspace",
+                    decode.prefill_cap
+                );
+                decode
+            }
+        };
+        decode.adopt_lease(&self.workspaces[index]);
+        let workspace = std::mem::replace(&mut self.workspaces[index], decode);
+        self.parked = Some(ParkedWorkspace {
+            index,
+            workspace,
+            owner,
+        });
+        Ok(())
+    }
+
+    /// Returns the workspace `owner` parked to its place; false when
+    /// `owner` parked none.
+    pub(crate) fn unpark_workspace(&mut self, owner: &Arc<()>) -> bool {
+        let owned = self
+            .parked
+            .as_ref()
+            .is_some_and(|p| std::ptr::eq(p.owner.as_ptr(), Arc::as_ptr(owner)));
+        if owned {
+            self.restore_parked();
+        }
+        owned
+    }
+
+    /// Returns a parked workspace whose pass is gone (an invalidated or
+    /// dropped session); true when a live pass still parks one.
+    pub(crate) fn settle_parked(&mut self) -> bool {
+        if self
+            .parked
+            .as_ref()
+            .is_some_and(|p| p.owner.strong_count() == 0)
+        {
+            self.restore_parked();
+        }
+        self.parked.is_some()
+    }
+
+    fn restore_parked(&mut self) {
+        if let Some(parked) = self.parked.take() {
+            let mut decode =
+                std::mem::replace(&mut self.workspaces[parked.index], parked.workspace);
+            decode.drop_lease();
+            self.decode_workspace = Some(decode);
+        }
     }
 
     /// What the graph encoders read, and the batch workspace `lease` names,
@@ -161,19 +255,15 @@ impl Engine {
         Ok((target, &mut workspaces[index]))
     }
 
-    /// `Model::EncodeChat` with messages: the rendered conversation, its
-    /// special tokens parsed.
+    /// `Model::EncodeChat` with messages
+    /// ([`crate::chat_template::encode_chat`]).
     pub fn encode_chat_messages(
         &self,
         messages: &[crate::chat_template::ChatMessage],
         tools: &[crate::chat_template::ChatTool],
         options: &crate::chat_template::ChatTemplateOptions,
     ) -> Vec<i32> {
-        let rendered = crate::chat_template::render_chat(messages, tools, options);
-        let mut tokens = Vec::new();
-        self.vocab
-            .tokenize_rendered_chat(rendered.as_bytes(), &mut tokens);
-        tokens
+        crate::chat_template::encode_chat(&self.vocab, messages, tools, options)
     }
 
     /// `ds4_engine_open`: refuses a second engine, parses and checks the
@@ -203,8 +293,9 @@ impl Engine {
             error.to_string()
         })?;
         let start = Instant::now();
+        let f16_rows = f16_rows(&weights);
         let cached = backend
-            .load_target_spans(&upload_spans(&model))
+            .load_target_spans(&upload_spans(&model, &f16_rows), &f16_rows)
             .map_err(|error| {
                 eprintln!("ds4: ROCm failed to prepare startup model cache");
                 error.to_string()
@@ -229,6 +320,27 @@ impl Engine {
                     })?,
             );
         }
+        // Attention output A and B and the shared-expert down projection run
+        // through hipBLAS at prompt width on F16 copies of their Q8 weights,
+        // with B read transposed. Registering every copy at load lets the
+        // backend build the whole set at once.
+        let copies: Vec<F16WeightCopy> = weights
+            .layers
+            .iter()
+            .flat_map(|l| {
+                [
+                    f16_weight_copy(&l.attn_output_a, false),
+                    f16_weight_copy(&l.attn_output_b, true),
+                    f16_weight_copy(&l.ffn_down_shexp, false),
+                ]
+            })
+            .collect();
+        backend
+            .register_q8_f16_weights(Mapping::Target, &copies)
+            .map_err(|error| {
+                eprintln!("ds4: ROCm failed to register F16 weight copies");
+                error.to_string()
+            })?;
         let dspark = match dspark_path {
             Some(path) => Some(load_dspark(&mut backend, path).inspect_err(|_| {
                 eprintln!(
@@ -246,13 +358,55 @@ impl Engine {
             hash_tables,
             dspark,
             workspaces: Vec::new(),
+            decode_workspace: None,
+            parked: None,
             _lock: lock,
         })
     }
 }
 
+/// `accelerator_f16_rows_tensors`: the F16 weights the GEMVs read row by
+/// row, which the backend keeps with padded rows: the hyper-connection
+/// mixes, the attention and indexer compressor projections, the indexer
+/// query projection and the indexer weights.
+fn f16_rows(weights: &Weights) -> Vec<F16Rows> {
+    weights
+        .layers
+        .iter()
+        .flat_map(|l| {
+            [
+                Some(&l.hc_attn_fn),
+                Some(&l.hc_ffn_fn),
+                l.attn_compressor_kv.as_ref(),
+                l.attn_compressor_gate.as_ref(),
+                l.indexer_compressor_kv.as_ref(),
+                l.indexer_compressor_gate.as_ref(),
+                l.indexer_attn_q_b.as_ref(),
+                l.indexer_proj.as_ref(),
+            ]
+        })
+        .flatten()
+        .map(|t| F16Rows {
+            offset: t.offset,
+            in_dim: t.dim[0],
+            out_dim: t.dim[1],
+        })
+        .collect()
+}
+
+/// `accelerator_f16_weight`: the F16 copy of a Q8_0 weight.
+fn f16_weight_copy(t: &TensorInfo, transposed: bool) -> F16WeightCopy {
+    F16WeightCopy {
+        offset: t.offset,
+        in_dim: t.dim[0],
+        out_dim: t.dim[1],
+        transposed,
+    }
+}
+
 /// `ds4_dspark_open`: binds the support model and copies every tensor into
-/// the backend's managed support arena, 256-byte aligned.
+/// the backend's managed support arena, 256-byte aligned, and registers the
+/// F16 copies of its shared experts.
 fn load_dspark(backend: &mut Backend, path: &Path) -> Result<DsparkModel, String> {
     let result = (|| {
         let support = DsparkModel::bind(Model::open(path)?)?;
@@ -278,6 +432,20 @@ fn load_dspark(backend: &mut Backend, path: &Path) -> Result<DsparkModel, String
                     "ds4: failed to reserve {:.2} GiB for the DSpark support model",
                     total as f64 / 1073741824.0
                 );
+                config::INVALID.to_owned()
+            })?;
+        // Support attention runs per session at block width, at most the
+        // support block's rows, which stays on the Q8 kernels. Only the
+        // shared expert, batched across sessions, reaches the F16 route.
+        let copies: Vec<F16WeightCopy> = support
+            .stages
+            .iter()
+            .map(|stage| f16_weight_copy(&stage.block.ffn_down_shexp, false))
+            .collect();
+        backend
+            .register_q8_f16_weights(Mapping::Support, &copies)
+            .map_err(|_| {
+                eprintln!("ds4: failed to register DSpark F16 weight copies");
                 config::INVALID.to_owned()
             })?;
         eprintln!(
