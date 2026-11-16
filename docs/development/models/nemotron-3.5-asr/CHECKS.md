@@ -55,6 +55,8 @@ separate processes gave the same bytes.
 | Prediction network's start state, joint logits of the first frame | Identical |
 | 16 transcriptions (both clips, two language settings, four lookaheads): token IDs and the prediction network's final output | Identical |
 | `gufo serve asr` against Gufo 0.34.0's: `english.wav` (JSON), `german.wav` with `language=de` (`verbose_json`) and `language=German` (text), `english.wav` streamed, a 48 kHz stereo copy of `english.wav` (mixing and resampling), an unknown language | Identical responses, streamed deltas and error |
+| `nemotron_asr_transcribe` against `examples/transcribe.rs`: both clips as WAV, FLAC, MP3 and Ogg Vorbis at 16 kHz (made with FFmpeg 8.0.1) | Identical text, language and token counts |
+| Upload decoding (`gufo-audio-decode`) against Gufo 0.34.0's `core::DecodeAudio` and `core::Resample`: every codec it reads, mixed down and resampled to 16 kHz ([`cpp_parity.rs`](../../../../src/core/audio_decode/tests/cpp_parity.rs)) | Identical samples |
 
 Speed: the extension's development driver (`nemotron_asr_transcribe`)
 against `examples/transcribe.rs` built with `--release`, the same model,
@@ -104,8 +106,8 @@ cargo run --release -p gufo-nemotron-asr --example transcribe -- \
 
 Live transcription is not ported (rusty-gufo has no live transcription API;
 realtime sessions are transcribed after the commit), so the extension's
-live runner checks and its streaming resampler are not compared. FLAC, MP3
-and Ogg uploads are refused rather than decoded. Concurrent requests were
+live runner checks and its streaming resampler are not compared. Ogg Opus
+uploads are refused rather than decoded (no libopus). Concurrent requests were
 not compared beyond the FIFO gate between their encoder passes. Gufo's
 functional ASR suite did not run against rusty-gufo.
 

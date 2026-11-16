@@ -118,13 +118,13 @@ pub struct ModelConfig {
 
 /// A number member stored into `output`, truncated to 32 bits like C++.
 fn parse_u32(object: &Value, name: &str, output: &mut u32) {
-    if let Some(value @ Value::Number(_)) = object.find(name) {
+    if let Some(value @ Value::Number(..)) = object.find(name) {
         *output = value.as_size(*output as usize) as u32;
     }
 }
 
 fn parse_f32(object: &Value, name: &str, output: &mut f32) {
-    if let Some(value @ Value::Number(_)) = object.find(name) {
+    if let Some(value @ Value::Number(..)) = object.find(name) {
         *output = value.as_double(f64::from(*output)) as f32;
     }
 }

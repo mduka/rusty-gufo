@@ -241,7 +241,7 @@ fn python_repr(v: &Value) -> String {
     match v {
         Value::Null => "None".into(),
         Value::Bool(b) => if *b { "True" } else { "False" }.into(),
-        Value::Number(n) => python_number(*n),
+        Value::Number(n, _) => python_number(*n),
         Value::String(s) => python_quote(s),
         Value::Array(items) => {
             let parts: Vec<String> = items.iter().map(python_repr).collect();

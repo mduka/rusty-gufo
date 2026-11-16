@@ -334,8 +334,11 @@ the budget is spent and the last token completes its UTF-8 character, the
 model's reasoning end is forced: `\n</think>` for Qwen, `</think>` for DeepSeek.
 For an ASCII Qwen response that reaches the cap, N generated reasoning tokens
 precede `</think>`. A natural end can use fewer tokens, and completing a UTF-8
-character can require more. A Qwen `<tool_call>` also ends reasoning. The budget
-covers the initial reasoning phase. Later `<think>` spellings remain literal
+character can require more. A Qwen `<tool_call>` also ends reasoning, and with
+structured output or tools so does the constraint grammar leaving reasoning (a
+reasoning end written in ordinary text tokens, or a native call header), after
+which the budget forces nothing into the answer. The budget covers the initial
+reasoning phase. Later `<think>` spellings remain literal
 answer or tool-argument data, consistent with the server's response framing.
 
 Chat and Responses also accept llama.cpp's older `thinking_budget_tokens`
@@ -417,8 +420,9 @@ A text server (`gufo serve llm`) answers:
 | `POST` | `/v1/completions`, `/completion` | Raw text completion (OpenAI legacy and llama.cpp forms) |
 | `POST` | `/v1/chat/completions/input_tokens`, `/v1/responses/input_tokens`, `/v1/messages/count_tokens` | Input token counts without generation ([token counts](#openai-input-token-counts)) |
 | `POST` | `/apply-template` | The rendered prompt of a Chat Completions body, as llama-server returns it |
+| `POST` | `/tokenize`, `/detokenize` | llama-server's token IDs of raw text, and the text of token IDs ([tokenizing](#tokenizing)) |
 | `GET` | `/props`, `/slots` (alias `/v1/slots`) | llama-server's server properties and per-session slots ([metrics](#metrics)) |
-| `GET` | `/health` (aliases `/v1/health`, `/healthz`) | Process liveness and GPU context |
+| `GET` | `/health` (aliases `/v1/health`, `/healthz`, `/`) | Process liveness and GPU context |
 | `GET` | `/ready` (aliases `/v1/ready`, `/readyz`) | Model and backend readiness |
 | `GET` | `/metrics` (alias `/v1/metrics`) | Prometheus-format operational metrics |
 | `POST` | `/infill`, `/v1/rerank`, `/v1/reranking`, `/rerank` | Not implemented: 501 |
@@ -436,6 +440,11 @@ A text server (`gufo serve llm`) answers:
 | `GET` | `/v1/audio/voices` | `gufo serve tts`: the voices a request may name |
 | `POST` | `/v1/images/generations`, `/v1/images/edits` | `gufo serve image` (Qwen-Image-2.1) |
 
+As in llama.cpp, vLLM, TEI and Ollama, these routes ignore request fields they
+do not know, so a client that adds one still works. Known fields whose behavior
+a route cannot provide, such as transcription timestamps or video image
+conditioning, are refused with 400 rather than dropped.
+
 Use `gufo serve image --model SNAPSHOT_DIR` for
 [Qwen-Image-2.1](models/qwen-image-2.1/README.md). Generation accepts JSON;
 editing accepts multipart PNG/JPEG references. Both return base64 PNG data
@@ -452,8 +461,8 @@ fields that are required:
 ```
 
 Start ASR separately with `gufo serve asr --model DIR`. Both speech
-commands accept `--model`, `--context`, and `--served-model-name`, plus the
-shared HTTP options. Context defaults are 4096 for TTS and 1024 per chunk
+commands accept `--model`, `--context`, and `--served-model-name` (repeatable;
+the first is primary), plus the shared HTTP options. Context defaults are 4096 for TTS and 1024 per chunk
 for ASR. Route separate model processes through llama-swap when one public
 API URL should offer both synthesis and transcription.
 
@@ -537,13 +546,14 @@ as well.
 `stream_format`, talker `temperature`/`top_k`/`top_p`/`repetition_penalty`, and
 predictor `subtalker_dosample`/`subtalker_temperature`/`subtalker_top_k`/`subtalker_top_p`.
 Base, OmniVoice and VoxCPM2 additionally accept `reference_audio`, `reference_text`, `voice_clone_mode`.
-Unknown fields are rejected. `response_format` supports buffered `wav` and
+Unknown fields are ignored. `response_format` supports buffered `wav` and
 streaming `pcm`; `stream_format: "sse"` emits OpenAI audio events with base64
 PCM. `speed` supports `1.0` only; input is capped at 16384 UTF-8 bytes and
 `max_new_tokens` at 8192 (default 3000). Output is mono 16-bit PCM at the
 model's sample rate (24 kHz for Qwen3-TTS and OmniVoice, 48 kHz for
 VoxCPM2), which the WebSocket's
-`audio.start` events report.
+`audio.start` events report. A synthesis result at another rate fails with
+500 `invalid_audio`, buffered or streamed.
 
 `GET /v1/audio/speech/stream` upgrades to the vLLM-Omni incremental-text
 WebSocket protocol. [TTS streaming examples](models/qwen3-tts/README.md#sampling-and-streaming)
@@ -565,7 +575,8 @@ Qwen3-ASR serving uses its own model process:
 `max_tokens`, and `stream`. The native route is deterministic (`temperature=0`)
 and supports `json`, `text`, and `verbose_json`. `stream=true` with JSON emits
 OpenAI transcript delta/done events. Long uploads are split within model
-capacity; `max_tokens` applies per chunk. Timestamp requests are rejected.
+capacity; `max_tokens` applies per chunk. Timestamp (`timestamp_granularities[]`)
+and logprobs (`include[]`) requests are rejected; unknown fields are ignored.
 
 `GET /v1/realtime?intent=transcription` upgrades to OpenAI's manual-commit
 transcription WebSocket interface. [ASR streaming examples](models/qwen3-asr/README.md#streaming)
@@ -580,8 +591,8 @@ when `--model` names its Hugging Face directory: model id
 `nemotron-3.5-asr-streaming-0.6b`, the same multipart fields and response
 formats, and the same realtime WebSocket. `language` also takes a locale or
 an English name and may be left out for automatic detection, which
-`verbose_json` reports. Uploads are WAV only (FLAC, MP3 and Ogg are
-refused), up to four hours of audio within `--max-request-bytes`; `prompt`
+`verbose_json` reports. Uploads may be WAV, FLAC, MP3 or Ogg Vorbis (Ogg
+Opus is refused), up to four hours of audio within `--max-request-bytes`; `prompt`
 and `max_tokens` have no effect and `--context` is unused. Realtime
 utterances are transcribed after the commit, not live.
 
@@ -627,16 +638,17 @@ The response holds one embedding per input in request order:
 - `dimensions` is optional and must be 128, 256, 512, or 768, which is the default.  Any other value returns 400 `invalid_dimensions`.  A smaller value keeps the leading components of the normalized vector, which is Matryoshka truncation, and renormalizes them to unit length.
 - `user` is accepted and ignored when it is a string, and a non-string `user` returns 400 `invalid_parameter_type`.
 - `prompt_name` is optional; see task prefixes below.
-- `video_options` optionally selects video FPS, frame cap, overflow strategy and timestamps; see [video inputs](models/embeddinggemma-2/README.md#video).
-- `mm_processor_kwargs` is optional, as in vLLM.  Its only key, `max_soft_tokens`, selects the image budget of the checkpoint's `Gemma4ImageProcessor` for every image of the request: 70, 140, 280 (the default), 560, or 1120 soft tokens.  Absent, null or empty `mm_processor_kwargs` keeps the default. Any other key or value returns 400 `invalid_mm_processor_kwargs`, and a non-object returns 400 `invalid_parameter_type`. Video frames retain their separate 140-token budget. The 32-image request cap is a server resource limit across all inputs, independent of the selected budget; see [image limits and memory](models/embeddinggemma-2/README.md#images).
-- `truncate` is optional and `false` by default; see the token limit below.  A non-boolean `truncate` returns 400 `invalid_parameter_type`.  The server rejects other members with 400 `unsupported_field`.
+- `video_options` optionally selects video FPS, frame cap, overflow strategy, timestamps and the per-frame vision budget (`max_soft_tokens`: 70, 140, 280, 560 or 1120; 140 is the default); see [video inputs](models/embeddinggemma-2/README.md#video).
+- `mm_processor_kwargs` is optional, as in vLLM.  Its only key, `max_soft_tokens`, selects the image budget of the checkpoint's `Gemma4ImageProcessor` for every image of the request: 70, 140, 280 (the default), 560, or 1120 soft tokens.  Absent, null or empty `mm_processor_kwargs` keeps the default. Any other key or value returns 400 `invalid_mm_processor_kwargs`, and a non-object returns 400 `invalid_parameter_type`. Video frames keep their separate budget, `video_options.max_soft_tokens`. The 32-image request cap is a server resource limit across all inputs, independent of the selected budget; see [image limits and memory](models/embeddinggemma-2/README.md#images).
+- `truncate` is optional and `false` by default; see the token limit below.  A non-boolean `truncate` returns 400 `invalid_parameter_type`.  As in llama.cpp, TEI and vLLM, the server ignores members it does not know.
+- As in llama.cpp, `embd_normalize` and `content` are accepted here too; see the native route below.  A request with `content` and no `input` gets the native response.
 - Every vector is mean-pooled and L2-normalized, so the dot product of two vectors is their cosine similarity.
 - Each input may hold at most 8192 tokens, counting the `<bos>` and `<eos>` markers the tokenizer adds.  By default the server refuses longer inputs instead of truncating them, with 400 `context_length_exceeded`, and the message names the input index.  With `"truncate": true` it keeps the first 8190 tokens of each longer input between the markers instead; only `--max-request-bytes` then limits a text input's length.  An input with images, video or audio is truncated only when all of its media tokens fit in the kept tokens; otherwise it is still refused.  `usage.prompt_tokens` and `usage.total_tokens` count every token embedded for every input, markers included.
 - Errors use the standard error object.  Other 400 codes are `too_many_videos`, `invalid_video_input`, `invalid_video_options`, `too_many_audio`, `invalid_audio_input`, `too_many_images`, `invalid_image_input`, `parse_error`, `invalid_request_body`, `missing_input`, `empty_input`, `too_many_inputs`, `invalid_encoding_format`, `invalid_mm_processor_kwargs`, and `invalid_parameter_type`.  A client disconnect returns 499 `cancelled`, and a request whose client disconnects before its next batch does not use the device again.  A failed encode returns 500 `embedding_failed` to every request with inputs in the failed batch.  A service that is not ready returns 503 `embedding_service_unavailable`.  A GPU failure that the device probe confirms returns 503 `device_lost` and shuts the server down as described under [Lifecycle and limits](#lifecycle-and-limits).  The usual authentication, `--max-request-bytes`, and request logging apply.
 
-Typed items follow llama.cpp's form: `{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}},{"type":"text","text":"\n"}]}`. Each item produces one vector in the same space as text. Text parts retain their order and whitespace. PNG, JPEG and WebP use the existing image reader, including public-HTTPS checks and the shared 20 MiB / 15-second budget. Embeddings accept at most 32 images per request, 32 megapixels per image, and 32,768 pixels on either side. Image soft tokens and their markers count toward context and usage. A request with images runs in its own device batch, in arrival order, and its soft tokens count toward the 8,192-token batch. The first image request loads the vision weights in that batch. See [image embeddings](models/embeddinggemma-2/README.md#images) for exact preprocessing and index migration. Audio uses typed `input_audio` parts with raw base64, audio data URLs or public HTTPS URLs; WAV, FLAC, MP3 and Ogg are supported. Up to 32 clips of 30 seconds each share the image read budget. Actual subsampled audio tokens and their boundary markers count toward context and usage. See [audio embeddings](models/embeddinggemma-2/README.md#audio) for decoding, preprocessing, bounds and examples. Video uses typed `input_video` parts with raw base64, video data URLs or public HTTPS URLs, producing one jointly encoded vector per input. MP4/MOV and WebM/Matroska share the same media read budget. Defaults sample 1 FPS, uniformly capped at 32 frames with 140 soft tokens per frame. See [video embeddings](models/embeddinggemma-2/README.md#video) for `video_options`, timestamp framing, audio-track treatment and decoding limits.
+Typed items follow llama.cpp's form: `{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}},{"type":"text","text":"\n"}]}`. Each item produces one vector in the same space as text. Text parts retain their order and whitespace. PNG, JPEG and WebP use the existing image reader, including public-HTTPS checks and the shared 20 MiB / 15-second budget. Embeddings accept at most 32 images per request, 32 megapixels per image, and 32,768 pixels on either side. Image soft tokens and their markers count toward context and usage. A request with images runs in its own device batch, in arrival order, and its soft tokens count toward the 8,192-token batch. The first image request loads the vision weights in that batch. See [image embeddings](models/embeddinggemma-2/README.md#images) for exact preprocessing and index migration. Audio uses typed `input_audio` parts with raw base64, audio data URLs or public HTTPS URLs; WAV, FLAC, MP3 and Ogg Vorbis are supported (Ogg Opus is not). Up to 32 clips of 30 seconds each share the image read budget. Actual subsampled audio tokens and their boundary markers count toward context and usage. See [audio embeddings](models/embeddinggemma-2/README.md#audio) for decoding, preprocessing, bounds and examples. Video uses typed `input_video` parts with raw base64, video data URLs or public HTTPS URLs, producing one jointly encoded vector per input. MP4/MOV and WebM/Matroska share the same media read budget. Defaults sample 1 FPS, uniformly capped at 32 frames with 140 soft tokens per frame; a request holds at most 64 selected frames and 8,960 video soft tokens. See [video embeddings](models/embeddinggemma-2/README.md#video) for `video_options`, timestamp framing, audio-track treatment and decoding limits.
 
-**llama.cpp's `POST /embeddings`.** Clients written for llama-server's non-OpenAI route, such as Frigate 0.18's semantic search, can use `POST /embeddings` (or its older alias `POST /embedding`) on the same process.  It shares the model, tokenization, image reader, pooling, limits and errors of `/v1/embeddings`, and differs in three ways:
+**llama.cpp's `POST /embeddings`.** Clients written for llama-server's non-OpenAI route, such as Frigate 0.18's semantic search, can use `POST /embeddings` (or its older alias `POST /embedding`) on the same process.  It shares the model, tokenization, image reader, pooling, limits and errors of `/v1/embeddings`, and differs in two ways:
 
 - The input is `input`, or llama.cpp's older `content` when `input` is absent.  Besides strings and typed content objects, an item may be `{"prompt_string": "...", "multimodal_data": ["<base64>", ...]}`: each `<__media__>` marker in the string stands for the next base64 file, in place.  As in llama.cpp, a file that starts like WAV, MP3 or FLAC is audio, as is Ogg here; anything else must be a PNG, JPEG or WebP image.  The number of markers must equal the number of files, or the request returns 400 `invalid_multimodal_data`.  The server always uses llama.cpp's default marker; it serves no `/props`, and clients such as Frigate fall back to that marker when `/props` is missing.
 - The response is llama.cpp's bare array, one item per input in request order, with the pooled vector nested in a one-element list and no `model` or `usage`:
@@ -645,9 +657,28 @@ Typed items follow llama.cpp's form: `{"content":[{"type":"image_url","image_url
   [{"index": 0, "embedding": [[0.0123, -0.0456, "..."]]}]
   ```
 
-- `embd_normalize` is accepted only as `2`, the Euclidean default that every EmbeddingGemma 2 vector already has; other values return 400 `unsupported_embd_normalize`.  As in llama.cpp, `encoding_format` is validated but the vectors are always floats.  `dimensions`, `mm_processor_kwargs`, `prompt_name`, `truncate` and `user` behave as on `/v1/embeddings`.  Token arrays and per-token (`--pooling none`) output stay unsupported, and other members return 400 `unsupported_field`.
+On both routes, `embd_normalize` is accepted only as `2`, the Euclidean default that every EmbeddingGemma 2 vector already has; other values return 400 `unsupported_embd_normalize`.  As in llama.cpp, the native form validates `encoding_format` but always returns floats.  `dimensions`, `mm_processor_kwargs`, `prompt_name`, `truncate` and `user` behave as on `/v1/embeddings`.  Token arrays and per-token (`--pooling none`) output stay unsupported, and unknown members are ignored.
 
 **Task prefixes.** EmbeddingGemma 2 was trained with short task prefixes, and by default the server does not add them, so clients must.  Queries use `task: search result | query: {text}`, and documents use `title: none | text: {text}`, or `title: {title} | text: {text}` when a title is known.  Omitting the prefixes still works but lowers retrieval quality.  Embed a query and its documents with matching conventions.  A client that cannot change its input can send `"prompt_name"` with a name from the checkpoint's `config_sentence_transformers.json` `prompts` (for example `query` or `document`), and `--default-prompt-name NAME` applies one to requests that name none.  As the model card advises, the default skips inputs without text, so images and audio alone embed unprefixed; a requested `prompt_name` prefixes every input, as in sentence-transformers.  An empty `prompt_name` applies none, even with a default.  An unknown name returns 400 `invalid_prompt_name`, and an unknown `--default-prompt-name` fails startup.  `usage` counts the prompt's tokens.
+
+## Tokenizing
+
+`POST /tokenize` takes llama-server's `{"content": "..."}` and returns
+`{"tokens": [...]}`, the loaded model's token IDs for raw text: control-token
+spellings become their special tokens and nothing is prepended, as `/completion`
+tokenizes a prompt and as llama-server's defaults do (`add_special` false,
+`parse_special` true). Those two fields are accepted only at their defaults;
+other values return 400. With `"with_pieces": true` each entry is
+`{"id": ID, "piece": TEXT}`, the piece an array of byte values when the token's
+bytes are not UTF-8. `POST /detokenize` takes `{"tokens": [...]}` and returns
+`{"content": "..."}`, the tokens' bytes with special tokens spelled out; bytes
+that are not UTF-8 become U+FFFD. Nothing is prefilled or cached.
+
+Tokenizing an `/apply-template` result counts the rendered text as a raw
+prompt. It may differ from the Chat request's token count: literal control-token
+spellings in message content stay text in Chat, and images expand to visual
+tokens. For the Chat count, send the original request to
+`/v1/chat/completions/input_tokens`.
 
 ## OpenAI input token counts
 
@@ -871,7 +902,15 @@ ordinary continuation.
 - shared top-k, min-p, repeat, frequency and presence sampling controls
 
 Streaming objects use `chat.completion.chunk` and end with the compatibility
-sentinel expected by common clients.
+sentinel expected by common clients. `usage` reports
+`completion_tokens_details.reasoning_tokens`, the generated reasoning tokens
+the completion count includes, beside `prompt_tokens_details.cached_tokens`.
+
+Generated tool-call arguments keep each number as the model wrote it, as
+llama.cpp returns them: `1.0`, `1e5` and integers above 2^53 reach the client
+unchanged. Replayed history arguments render into the prompt with the client's
+spelling too, so a replayed call matches the tokens the model generated and
+its cached turn is reused.
 
 ### Prompt progress
 
@@ -1077,10 +1116,16 @@ limits can leave it incomplete. `finish_reason: "stop"` includes matched stop
 sequences and does not guarantee complete JSON. Token limits return `"length"`
 in Chat or `status: "incomplete"` with reason `max_output_tokens` in Responses.
 
-Supported: objects, arrays, nullable types, `enum`/`const`, `anyOf`, recursive local
-`$ref`/`$defs`, numeric bounds/`multipleOf`, string patterns/lengths/formats and
-array length bounds. Formats include date/time, duration, email, hostname,
-IP addresses and UUID.
+Supported: objects, arrays, type unions (including nullable types), `enum`/`const`,
+`anyOf`, recursive local `$ref`/`$defs`, numeric bounds/`multipleOf`, string
+patterns/lengths/formats and array length bounds. Formats include date/time,
+duration, email, hostname, IP addresses and UUID. Annotations that do not
+constrain values (`$schema`, `$comment`, `title`, `description`, `default`,
+`examples`, `deprecated`, `readOnly` and `writeOnly`) are accepted and ignored,
+including in strict schemas. As in llama.cpp, a number has at most 16 digits
+before and 16 after its decimal point, and an exponent at most 16 digits
+without leading zeros; bounds and `multipleOf` values that need longer numbers
+widen the limit to one digit past their own.
 
 The root must resolve to an object. As in llama.cpp, an object that declares
 `properties` admits no other keys unless `additionalProperties` is `true` or a
@@ -1100,7 +1145,11 @@ Pattern_White_Space; scripts, blocks and other properties are rejected (the
 Gufo's C++ server resolves them through ICU).
 
 Function `strict:true` constrains tool arguments independently of the response
-schema. Chat Completions and Responses preserve the supplied parameter schema
+schema. As in llama.cpp, a nested tool object that declares `properties`
+without `additionalProperties` admits no other keys, and its members may come
+in schema order or llama.cpp's order (required ones first, then the optional
+ones in schema order). An array without `items` in a non-strict tool holds any
+values and keeps the rest of the tool's schema. Chat Completions and Responses preserve the supplied parameter schema
 when `strict` is omitted, `null` or `false`, matching llama.cpp's schema
 handling. Optional fields stay optional; the server does not add them to `required`
 or force the model to invent default values. To require every field, list them
@@ -1124,15 +1173,38 @@ Verify with `tests/functional/openai_sdk.py --suite tools`,
 ## Model Discovery
 
 `GET /v1/models` lists the configured text model and ready audio,
-image, and embedding services. Entries provide `id`, `object`, `created` and `owned_by`; the text
+image, and embedding services, one entry per served ID. Entries provide `id`, `object`, `created` and `owned_by`; the text
 entry also provides `context_length` and `architecture.input_modalities`: `["text"]`
 for text-only serving or `["text", "image"]` when a vision encoder is loaded.
 Image support reflects the loaded projector, not the model name; launching a
 vision-capable model without its projector advertises text only. Audio
 entries describe their capability. Send the returned model ID in requests.
-Repeat `--served-model-name` to list the text model under several IDs; the
-first is primary, and responses report the ID the request named. Text
-requests naming another model return 404.
+Every modality takes `--served-model-name` repeatedly: the first ID is
+primary and the others are accepted aliases, so llama-swap `aliases:` entries
+reach the process unchanged; a duplicate fails at startup. Text responses
+report the ID the request named, other services their primary ID. Requests
+naming another model get 404, except the audio routes, which answer 400
+`invalid_model`. Besides its IDs, a TTS server also accepts `qwen3-tts` and
+an ASR server `qwen3-asr` and `qwen3-asr-1.7b`.
+
+`GET /` answers like `/health`: 200 once the model is loaded, 503 while it
+loads or after the GPU context was lost. llama-swap's Load button and its
+`hooks.onStartup.preload` request the upstream root, and its readiness check
+can use `/ready`:
+
+```yaml
+models:
+  qwen:
+    cmd: gufo serve --port ${PORT} llm --model /models/qwen.gguf --served-model-name qwen
+    checkEndpoint: /ready
+    healthCheckTimeout: 600
+    aliases:
+      - gpt-4o-mini
+```
+
+`aliases:` names reach the server under the alias; repeat
+`--served-model-name` with them, or set `useModelName` so llama-swap sends the
+primary ID instead.
 
 ## Errors
 
@@ -1152,7 +1224,8 @@ Return an OpenAI-style error object:
 Use appropriate HTTP status codes:
 
 - `400` invalid request or unsupported field
-- `401` missing or invalid configured bearer token
+- `401` missing or invalid configured API key
+- `431` more than 100 request header fields
 - `404` unknown model or endpoint object
 - `409` incompatible session state
 - `413` request or prompt too large
@@ -1167,14 +1240,21 @@ length finish reason when either limit is reached.
 
 ## Authentication and Exposure
 
-The server binds to `127.0.0.1` by default. Set `--api-key` to require:
+The server binds to `127.0.0.1` by default. Set `--api-key` to require, as
+llama-server does:
 
 ```text
 Authorization: Bearer <local-token>
 ```
 
-Authentication covers every route, including health, metrics, audio, and images.
-CORS preflight (`OPTIONS`) does not require credentials. Select the listen
+or, for Anthropic clients, `X-Api-Key: <local-token>`. When both are sent,
+`Authorization` decides; each may appear once. A browser cannot set headers on
+a WebSocket, so an upgrade may carry the key as the subprotocol
+`openai-insecure-api-key.<local-token>` beside `realtime`, which the handshake
+selects. Authentication covers every route, metrics, audio and images included,
+except `GET /`, `/health`, `/v1/health` and `/healthz`, which stay public as in
+llama-server so health probes and llama-swap's preload work with a key. CORS
+preflight (`OPTIONS`) does not require credentials. Select the listen
 address with `--host`; it must be a numeric IPv4 or IPv6 address, not a host
 name. `--host ::` is dual-stack: it accepts IPv6 clients and IPv4 clients, and
 an IPv4 client keeps its IPv4 address as its client ID. `--host ::1` accepts

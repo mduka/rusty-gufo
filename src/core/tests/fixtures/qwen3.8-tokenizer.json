@@ -1,6 +1,6 @@
 {
  "description": "Token IDs of tokenizer_corpus.json from the C++ QwenTokenizer (upstream gufo-org/gufo bec9787, ICU 78.2), src/core/tests/reference/icu_tokenizer_check.cpp encode.",
- "model": "unsloth/Qwen3.8-27B-GGUF@4ca720788d1e01f1bff70c033e0d0028fd02e502 Qwen3.8-27B-UD-Q4_K_XL.gguf",
+ "model": "unsloth/Qwen3.8-27B-GGUF@ce331efc48d5722b4b8041f72793e530eae18d9b Qwen3.8-27B-UD-Q4_K_XL.gguf",
  "ids": [
   [9419, 11, 1814, 0, 353, 2688, 1532, 26, 488, 2224, 1017, 13, 1165, 3172, 1436, 67728, 4035, 2908, 3750, 13],
   [81720, 16813, 6232, 3531, 12887, 359, 51, 284, 25087, 123, 12887, 359, 3950, 359, 41197, 359, 762, 359, 44, 359, 35],

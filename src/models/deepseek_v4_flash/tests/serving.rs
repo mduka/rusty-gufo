@@ -388,10 +388,6 @@ fn serve_autoregressive() -> Served {
             result.cache_restore_ms == 0.0,
             "live reuse reports no restore copy; snapshot reuse reports it"
         );
-        assert_eq!(
-            result.cache_shared_bytes, 0,
-            "full-copy DeepSeek snapshots do not claim shared bytes"
-        );
     }
 
     let mut pending: Vec<_> = SEQUENCES

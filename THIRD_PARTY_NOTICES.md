@@ -29,9 +29,9 @@ the notices of the versions they actually ship.
 | ureq / rustls / ring | Compiled in; HTTPS for evaluation and `image_url`, with webpki-roots and Mozilla's root certificates | `MIT OR Apache-2.0` (ureq); `Apache-2.0 OR ISC OR MIT` (rustls); `Apache-2.0 AND ISC` (ring); `ISC` (rustls-webpki); `CDLA-Permissive-2.0` (webpki-roots, text in `licenses/webpki-roots.txt`) | ureq 3.4.2, rustls 0.23.46, ring 0.17.14, webpki-roots 1.0.11; Cargo.lock | [ureq](https://github.com/algesten/ureq), [rustls](https://github.com/rustls/rustls), [ring](https://github.com/briansmith/ring), [webpki-roots](https://github.com/rustls/webpki-roots) |
 | png / zune-jpeg / image-webp | Compiled in; image decoding and PNG encoding | `MIT OR Apache-2.0` (png, image-webp); `MIT OR Apache-2.0 OR Zlib` (zune-jpeg) | png 0.18.1, zune-jpeg 0.5.15, image-webp 0.2.4; Cargo.lock | [image-png](https://github.com/image-rs/image-png), [zune-image](https://github.com/etemesi254/zune-image), [image-webp](https://github.com/image-rs/image-webp) |
 | unicode-normalization / unicode-properties | Compiled in; tokenizer normalization | `MIT OR Apache-2.0` | 0.1.25 / 0.1.4; Cargo.lock | [unicode-rs](https://github.com/unicode-rs) |
-| hound / claxon / lewton / nanomp3 / rubato | Compiled in; WAV, FLAC, Ogg Vorbis and MP3 decoding and resampling of audio embedding input | `Apache-2.0` (hound, claxon); `MIT OR Apache-2.0` (lewton, nanomp3, rubato) | hound 3.5.1, claxon 0.4.3, lewton 0.10.2, nanomp3 0.2.0, rubato 5.0.1; Cargo.lock | [hound](https://github.com/ruuda/hound), [claxon](https://github.com/ruuda/claxon), [lewton](https://github.com/RustAudio/lewton), [nanomp3](https://crates.io/crates/nanomp3), [rubato](https://github.com/HEnquist/rubato) |
+| symphonia (Rust crates) | Compiled in, unmodified; audio decoding (WAV, FLAC, MP3, Ogg Vorbis) of embedding audio and ASR uploads through `gufo-audio-decode`; [license text and source](licenses/symphonia.txt) | `MPL-2.0` | 0.6.1; Cargo.lock | [pdeljanov/Symphonia](https://github.com/pdeljanov/Symphonia) |
 | sha2 / sha1_smol | Compiled in; artifact identities and the WebSocket handshake | `MIT OR Apache-2.0` (sha2); `BSD-3-Clause` (sha1_smol) | 0.10.9 / 1.0.1; Cargo.lock | [RustCrypto](https://github.com/RustCrypto/hashes), [sha1-smol](https://github.com/mitsuhiko/sha1-smol) |
-| Other Rust crates | Compiled in: serde, serde_json, chrono, libc, rustix, signal-hook, toml, jobserver | `MIT OR Apache-2.0` (rustix also `Apache-2.0 WITH LLVM-exception`) | Cargo.lock | [crates.io](https://crates.io) |
+| Other Rust crates | Compiled in: serde, serde_json, chrono, httparse, libc, rustix, signal-hook, toml, jobserver | `MIT OR Apache-2.0` (rustix also `Apache-2.0 WITH LLVM-exception`) | Cargo.lock | [crates.io](https://crates.io) |
 | FFmpeg | Loaded on the first video embedding (libavformat, libavcodec, libavutil, libswscale); headers compiled into `gufo-ffmpeg`'s field shim; not linked | `LGPL-2.1-or-later` (a build with GPL components: `GPL-2.0-or-later` or `GPL-3.0-or-later`) | installed FFmpeg, the major version of the build's headers (8.x qualified) | [FFmpeg](https://github.com/FFmpeg/FFmpeg) |
 | GNU C/C++/OpenMP runtimes | System runtime libraries; no source import | `LGPL-2.1-or-later AND (GPL-3.0-or-later WITH GCC-exception-3.1)` | glibc/GCC of the build host | [GNU](https://www.gnu.org/software/) |
 | llama.cpp / ggml | Adapted quantization, attention and model-private HIP kernels | `MIT` | `5c0e9468378eba6bf3cc1989ff5d62fbbe4d9e3a`; attention `e9fa0781f1c25fc4fe8c86be1edc6970661ad6f0` | [llama.cpp](https://github.com/ggml-org/llama.cpp) |
@@ -68,9 +68,12 @@ plan cache) keep Gufo's MIT license (`LICENSE-MIT`).
 The Nemotron 3.5 ASR rows' license texts are
 `licenses/nemotron-asr-extension.txt`, `licenses/transformers.txt`,
 `licenses/NeMo.txt` (NeMo and ESPnet) and `licenses/librosa.txt`; the
-extension's safetensors reader, adapted from Gufo, and Gufo 0.34.0's WAV
-reader and resampler (`src/core/wav_decode`, `src/core/resample`) keep
-Gufo's MIT license (`LICENSE-MIT`).
+extension's safetensors reader, adapted from Gufo, keeps Gufo's MIT license
+(`LICENSE-MIT`).
+The symphonia row's license text is `licenses/symphonia.txt`. Gufo 0.34.0's
+audio decoder (`src/core/audio_decode`), which compiles symphonia in, and the
+WAV reader and resampler it uses (`src/core/wav_decode`, `src/core/resample`)
+keep Gufo's MIT license (`LICENSE-MIT`).
 The Gemma 4 row's license text is `licenses/gemma4-extension.txt`; the parts
 it copied from Gufo keep Gufo's MIT license (`LICENSE-MIT`).
 The Qwen3.6 35B-A3B row's license text is `licenses/qwen35moe-extension.txt`;

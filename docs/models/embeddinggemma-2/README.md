@@ -59,7 +59,8 @@ per image by default; the actual count depends on aspect ratio. A request can
 pick the processor's other budgets with
 `"mm_processor_kwargs": {"max_soft_tokens": N}`, where N is 70, 140, 280, 560
 or 1120, as in vLLM; one budget applies to every image of the request, including
-mixed batches. Video frames retain their separate 140-token budget. At 1120
+mixed batches. Video frames keep their separate budget
+(`video_options.max_soft_tokens`, default 140; see [Video](#video)). At 1120
 the 8,192-token limit fits at most seven images that use the whole budget. These tokens and their
 boundary markers count toward the 8,192-token input limit and reported usage.
 The 32-image request cap is a deliberate server resource limit, not a model
@@ -99,14 +100,24 @@ The contract follows llama.cpp at `68d9053afd4f4d0752ced6187585f862355a40be`:
 Raw base64, base64 audio data URLs and public HTTPS URLs are supported. Local
 files and private network destinations are refused. Audio data URL media types
 are `audio/wav`, `audio/x-wav`, `audio/mpeg`, `audio/mp3`, `audio/flac`, and
-`audio/ogg`. Supported containers are WAV (PCM or float), FLAC, MP3, and Ogg.
+`audio/ogg`. Supported formats are WAV (integer PCM, float, A-law, mu-law,
+IMA or Microsoft ADPCM), FLAC, MP3 (MPEG audio layers I to III), and Ogg
+Vorbis. Ogg Opus, which Gufo 0.34.0 decodes through libopus, is refused.
 Audio and images share the request's 20 MiB encoded-byte and 15-second read
 budgets. At most 32 clips are accepted, each at most 30 seconds, 8 channels,
 and 8–192 kHz; decoding also has a 15-second deadline. The HTTP body limit applies.
 
-The decoder pins the official processor's `librosa` backend: libsndfile float32,
-arithmetic channel mean, SOXR HQ resampling to 16 kHz, then zero padding to the
-ceil sample length. There is no waveform amplitude normalization. The model
+The decoder follows the official processor's `librosa` backend: libsndfile
+float32, arithmetic channel mean, SOXR HQ resampling to 16 kHz, then zero
+padding to the ceil sample length. As in Gufo 0.34.0, it decodes in Rust
+(symphonia 0.6.1 with libsndfile's float scale, the channels mixed block by
+block as they arrive) and resamples with Gufo's resampler, which has SOXR HQ's
+response (linear phase, flat to 0.913 of the lower Nyquist frequency, stopband
+from it, 130 dB) but not its taps; every supported format decodes to Gufo's
+samples bit for bit. On the official fixtures the 16 kHz waveform equals
+librosa's within 2e-6, and resampled inputs are within -57 dB of error energy
+(the first sample of an abruptly starting stream within 0.02). There is no
+waveform amplitude normalization. The model
 frontend uses 320-sample periodic Hann windows and a 160-sample hop, a 512-point
 magnitude FFT, 128 HTK mel filters and `log(mel + 0.001)`. Semicausal left padding,
 128-sample waveform padding, full-frame masks and two stride-2 subsampling masks
@@ -139,7 +150,8 @@ Typed `input_video` parts accept the llama.cpp `data`/`url` contract:
     {"type": "text", "text": " near the entrance"}
   ]}],
   "video_options": {"fps": 1, "max_frames": 32,
-                    "overflow_strategy": "uniform", "add_timestamps": false}
+                    "overflow_strategy": "uniform", "add_timestamps": false,
+                    "max_soft_tokens": 140}
 }
 ```
 
@@ -156,8 +168,10 @@ Defaults match the pinned processor: 1 FPS, at most 32 frames, uniform overflow,
 140 soft-token budget per frame, and timestamps disabled. `video_options` applies
 to every video in the request. `fps` is a finite number in `(0, 120]`,
 `max_frames` an integer in `[1, 32]`, `overflow_strategy` is `uniform` or
-`truncate`, and `add_timestamps` is boolean. Other processor controls, including
-vision budgets, remain tracked in [Gufo #763](https://github.com/gufo-org/gufo/issues/763).
+`truncate`, and `add_timestamps` is boolean. `max_soft_tokens` selects the
+per-frame vision budget, one of the image budgets 70, 140, 280, 560 or 1120;
+each frame is resized like an image at that budget. It is independent of
+`mm_processor_kwargs.max_soft_tokens`, which applies only to images.
 
 Sampling uses the decoded frame count and average source FPS: select
 `max(1, floor(duration * requested_fps))` indices by flooring source-frame
@@ -185,8 +199,11 @@ soundtrack and explicit text/video/image/audio interleaving.
 
 Limits per clip are 300 seconds, 4,096 decoded frames, 4 megapixels per frame,
 512 megapixels of decoded work across two passes, eight container streams and a
-15-second decode/processing deadline. A request accepts at most 32 clips and
-64 selected frames. Decoding first counts frames, then retains only the selected
+15-second decode/processing deadline. A request accepts at most 32 clips,
+64 selected frames and 8,960 video soft tokens (64 frames at the default
+budget), so a 1120-token budget admits at most eight full-budget frames per
+request. The soft-token limit is checked frame by frame, before a frame's
+patches are kept. Decoding first counts frames, then retains only the selected
 frames' unpadded patches; it never stores the entire decoded clip. Cancellation
 is checked during decoding, preprocessing and between GPU frame passes.
 Malformed or over-budget clips return 400 `invalid_video_input`.
@@ -228,7 +245,7 @@ Clients that speak the OpenAI embeddings API work with two settings to check:
   )
   ```
 
-- **Match the model ID.**  A request for any other model returns 404 `model_not_found`.  Configure the client with the served ID, or start the server with `--served-model-name` set to the name the client sends.  paperless-ngx's OpenAI-compatible backend sends `text-embedding-3-small` unless `PAPERLESS_AI_LLM_EMBEDDING_MODEL` is set:
+- **Match the model ID.**  A request for any other model returns 404 `model_not_found`.  Configure the client with the served ID, or start the server with `--served-model-name` set to the name the client sends; repeat the option to accept several names.  paperless-ngx's OpenAI-compatible backend sends `text-embedding-3-small` unless `PAPERLESS_AI_LLM_EMBEDDING_MODEL` is set:
 
   ```sh
   PAPERLESS_AI_LLM_EMBEDDING_BACKEND=openai-like

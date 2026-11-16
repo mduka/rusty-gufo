@@ -351,9 +351,14 @@ impl<'a> Compiler<'a> {
         low: &[u8],
         high: Option<&[u8]>,
     ) -> Result<u32, SchemaError> {
+        // An open end stops at llama.cpp's 16 digits, or at the bound's
+        // length.
+        let top = match high {
+            Some(high) => high.to_vec(),
+            None => vec![b'9'; lexeme::MAX_JSON_NUMBER_DIGITS.max(low.len())],
+        };
         let mut choices = Vec::new();
-        let last = high.map_or(low.len(), <[u8]>::len);
-        for length in low.len()..=last {
+        for length in low.len()..=top.len() {
             let first = if length == low.len() {
                 low.to_vec()
             } else {
@@ -361,21 +366,14 @@ impl<'a> Compiler<'a> {
                 first[0] = b'1';
                 first
             };
-            let end = match high {
-                Some(high) if length == high.len() => high.to_vec(),
-                _ => vec![b'9'; length],
+            let end = if length == top.len() {
+                top.clone()
+            } else {
+                vec![b'9'; length]
             };
             if first <= end {
                 choices.push(self.digits_between(&first, &end)?);
             }
-        }
-        if high.is_none() {
-            let mut longer = vec![self.range(b'1', b'9')];
-            let digit = self.range(b'0', b'9');
-            longer.extend(std::iter::repeat_n(digit, low.len()));
-            let digit = self.range(b'0', b'9');
-            longer.push(self.repeat(digit)?);
-            choices.push(self.seq(longer)?);
         }
         if choices.is_empty() {
             return Err(SchemaError::empty(

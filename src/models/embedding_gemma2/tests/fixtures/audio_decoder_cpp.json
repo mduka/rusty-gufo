@@ -1,0 +1,14 @@
+{
+  "source": "Gufo v0.34.0 embedding_gemma2::DecodeAudio, tests/reference/cpp_audio_decoder.cpp",
+  "cases": [
+    {"name": "WAV_16000_1_801", "samples": 801, "sha256": "8fc84ea91eb8c8cae0449bf45b94bf9a8b09cf429e8f739f8f1bdde767e70f22"},
+    {"name": "WAV_8000_1_401", "samples": 802, "sha256": "c50c446e1995d40196e99697e15d248a67ff95054f56e1b3f08aa9f59d017d10"},
+    {"name": "WAV_24000_2_1201", "samples": 801, "sha256": "4b82bb72e73eea629156d20b191f63299451e5eb235f0bcbd430c6eac237307a"},
+    {"name": "WAV_44100_2_2209", "samples": 802, "sha256": "c38c7e69cc79f8353b1ea4feff21539ed33f98e47751c99ebbd43fd63f33d732"},
+    {"name": "WAV_48000_2_2401", "samples": 801, "sha256": "38a48a56884c884b5c4e36a3fc5f2a1cdda999a50a7a4f7b25725956344f8f34"},
+    {"name": "FLAC_16000_1_801", "samples": 801, "sha256": "8fc84ea91eb8c8cae0449bf45b94bf9a8b09cf429e8f739f8f1bdde767e70f22"},
+    {"name": "MP3_16000_1_16001", "samples": 16001, "sha256": "494f6936748873eaa7b498463fde841de3b4d2e765fbe3fdcc5a563c75ae92ec"},
+    {"name": "OGG_16000_2_16001", "samples": 16001, "sha256": "98eb671b9ebc4ec85520974cfb202d2eac27d0c5f1bc23e9932bbd94fcec7cbd"},
+    {"name": "id3-cbr-without-xing.mp3", "samples": 9216, "sha256": "abea5764a5c8448bb4dd085b0c1c24fa482ecfa195cb402436268ff32448ebcf"}
+  ]
+}

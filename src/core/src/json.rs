@@ -9,15 +9,44 @@ use crate::text::{Error, Result};
 
 const MAX_DEPTH: usize = 128;
 
-#[derive(Debug, Clone, Default, PartialEq)]
+/// How [`Value::dump_with`] and [`Value::tojson_with`] write numbers that
+/// [`parse`] read (`Value::Numbers`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Numbers {
+    /// Every number spelled from its `f64`.
+    #[default]
+    Canonical,
+    /// The token `parse` read, as llama.cpp returns tool-call arguments:
+    /// `9007199254740993`, `1.0`, `1e5` and `-0.0` round-trip unchanged.
+    AsParsed,
+}
+
+#[derive(Debug, Clone, Default)]
 pub enum Value {
     #[default]
     Null,
     Bool(bool),
-    Number(f64),
+    /// A number, and the token [`parse`] read it from where the canonical
+    /// spelling would differ. Numbers built from Rust values have none;
+    /// equality compares the `f64` only.
+    Number(f64, Option<Box<str>>),
     String(String),
     Array(Vec<Value>),
     Object(Vec<(String, Value)>),
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Number(a, _), Self::Number(b, _)) => a == b,
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Array(a), Self::Array(b)) => a == b,
+            (Self::Object(a), Self::Object(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 impl From<bool> for Value {
@@ -28,13 +57,13 @@ impl From<bool> for Value {
 
 impl From<f64> for Value {
     fn from(v: f64) -> Self {
-        Self::Number(v)
+        Self::Number(v, None)
     }
 }
 
 impl From<f32> for Value {
     fn from(v: f32) -> Self {
-        Self::Number(f64::from(v))
+        Self::Number(f64::from(v), None)
     }
 }
 
@@ -42,7 +71,7 @@ macro_rules! from_integer {
     ($($t:ty),*) => {$(
         impl From<$t> for Value {
             fn from(v: $t) -> Self {
-                Self::Number(v as f64)
+                Self::Number(v as f64, None)
             }
         }
     )*};
@@ -91,7 +120,7 @@ impl Value {
     }
 
     pub fn is_number(&self) -> bool {
-        matches!(self, Self::Number(_))
+        matches!(self, Self::Number(..))
     }
 
     pub fn is_string(&self) -> bool {
@@ -176,14 +205,14 @@ impl Value {
 
     pub fn member_size(&self, key: &str, default: usize) -> usize {
         match self.find(key) {
-            Some(v @ Self::Number(_)) => v.as_size(default),
+            Some(v @ Self::Number(..)) => v.as_size(default),
             _ => default,
         }
     }
 
     pub fn member_double(&self, key: &str, default: f64) -> f64 {
         match self.find(key) {
-            Some(Self::Number(n)) => *n,
+            Some(Self::Number(n, _)) => *n,
             _ => default,
         }
     }
@@ -228,7 +257,7 @@ impl Value {
 
     pub fn as_double(&self, default: f64) -> f64 {
         match self {
-            Self::Number(n) => *n,
+            Self::Number(n, _) => *n,
             _ => default,
         }
     }
@@ -236,7 +265,7 @@ impl Value {
     /// A nonnegative integral number below 2^64, else `default`.
     pub fn as_size(&self, default: usize) -> usize {
         match self {
-            Self::Number(n)
+            Self::Number(n, _)
                 if n.is_finite()
                     && *n >= 0.0
                     && n.floor() == *n
@@ -265,8 +294,13 @@ impl Value {
 
     /// Serialises compactly; fails on non-finite numbers.
     pub fn dump(&self) -> Result<String> {
+        self.dump_with(Numbers::Canonical)
+    }
+
+    /// [`Value::dump`] with parsed numbers written as `numbers` says.
+    pub fn dump_with(&self, numbers: Numbers) -> Result<String> {
         let mut out = String::new();
-        self.dump_to(&mut out, false)?;
+        self.dump_to(&mut out, false, numbers)?;
         Ok(out)
     }
 
@@ -274,16 +308,22 @@ impl Value {
     /// writes it: ", " between items and ": " after keys. Chat templates
     /// render non-string tool arguments this way, so models generate it.
     pub fn tojson(&self) -> Result<String> {
+        self.tojson_with(Numbers::Canonical)
+    }
+
+    /// [`Value::tojson`] with parsed numbers written as `numbers` says.
+    pub fn tojson_with(&self, numbers: Numbers) -> Result<String> {
         let mut out = String::new();
-        self.dump_to(&mut out, true)?;
+        self.dump_to(&mut out, true, numbers)?;
         Ok(out)
     }
 
-    fn dump_to(&self, out: &mut String, spaced: bool) -> Result<()> {
+    fn dump_to(&self, out: &mut String, spaced: bool, numbers: Numbers) -> Result<()> {
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Self::Number(n) => {
+            Self::Number(_, Some(token)) if numbers == Numbers::AsParsed => out.push_str(token),
+            Self::Number(n, _) => {
                 if !n.is_finite() {
                     return Err(Error::invalid("JSON numbers must be finite"));
                 }
@@ -313,7 +353,7 @@ impl Value {
                     if i > 0 {
                         out.push_str(if spaced { ", " } else { "," });
                     }
-                    item.dump_to(out, spaced)?;
+                    item.dump_to(out, spaced, numbers)?;
                 }
                 out.push(']');
             }
@@ -326,7 +366,7 @@ impl Value {
                     out.push('"');
                     escape_into(key, out);
                     out.push_str(if spaced { "\": " } else { "\":" });
-                    value.dump_to(out, spaced)?;
+                    value.dump_to(out, spaced, numbers)?;
                 }
                 out.push('}');
             }
@@ -713,7 +753,12 @@ impl Parser<'_> {
         if !value.is_finite() || (value == 0.0 && nonzero_mantissa) {
             return Err(parse_error("bad number"));
         }
-        Ok(Value::Number(value))
+        // Integers of at most 15 digits are exact and spelled canonically
+        // as read; only other tokens are kept, so arrays of token IDs
+        // allocate nothing per number.
+        let digits = token.strip_prefix('-').unwrap_or(token);
+        let canonical = digits.len() <= 15 && digits.bytes().all(|c| c.is_ascii_digit());
+        Ok(Value::Number(value, (!canonical).then(|| token.into())))
     }
 }
 
@@ -756,6 +801,57 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::InvalidArgument);
         }
         assert_eq!(Value::from(1.25).dump().expect("dump"), "1.25");
+    }
+
+    #[test]
+    fn parsed_numbers_keep_their_spelling() {
+        // `AsParsed` writes the token parse read; an f64 would change it.
+        let as_parsed = |value: &Value| value.dump_with(Numbers::AsParsed).expect("dump");
+        for input in [
+            "9007199254740993",
+            "1.0",
+            "1e5",
+            "1E+05",
+            "-0.0",
+            "-0",
+            "2.50",
+            "1e-7",
+            "0.1234567",
+            "18446744073709551615",
+            "100000",
+        ] {
+            let value = parse_str(input).expect("parse");
+            assert_eq!(as_parsed(&value), input);
+            assert_eq!(value.tojson_with(Numbers::AsParsed).expect("tojson"), input);
+        }
+        let nested = parse_str(r#"{"a":[1.0, {"b":1e5}],"c":-0.0}"#).expect("parse");
+        assert_eq!(as_parsed(&nested), r#"{"a":[1.0,{"b":1e5}],"c":-0.0}"#);
+        assert_eq!(
+            nested.dump().expect("dump"),
+            r#"{"a":[1,{"b":100000}],"c":-0}"#
+        );
+        assert_eq!(
+            parse_str(r#"{"a":[1.0,{"b":1e5}]}"#)
+                .expect("parse")
+                .tojson_with(Numbers::AsParsed)
+                .expect("tojson"),
+            r#"{"a": [1.0, {"b": 1e5}]}"#
+        );
+        assert_eq!(
+            parse_str("9007199254740993").expect("parse").as_double(0.0),
+            9_007_199_254_740_992.0
+        );
+        // Equality compares values, not spellings.
+        assert_eq!(parse_str("1.0").expect("parse"), Value::from(1));
+        // Numbers built from Rust values, or replacing a parsed one, are
+        // canonical.
+        assert_eq!(as_parsed(&Value::from(1.0)), "1");
+        let mut edited = parse_str(r#"{"n":1.0}"#).expect("parse");
+        edited.set("n", 2.0);
+        assert_eq!(as_parsed(&edited), r#"{"n":2}"#);
+        let mut renamed = parse_str(r#"{"n":"text"}"#).expect("parse");
+        renamed.set("n", 1.0);
+        assert_eq!(as_parsed(&renamed), r#"{"n":1}"#);
     }
 
     #[test]

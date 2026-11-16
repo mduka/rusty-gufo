@@ -17,7 +17,7 @@ Server:
                          Maximum simultaneous HTTP connections (default: 16)
       --max-request-bytes <N>
                          Maximum HTTP request body bytes (default: 8388608)
-      --api-key <KEY>    Require Bearer authorization for requests
+      --api-key <KEY>    Require Bearer or X-Api-Key authorization outside health routes
       --sse-ping-interval <N>
                          Seconds a stream may stay silent before a ping (-1 disables) (default: 15)
 

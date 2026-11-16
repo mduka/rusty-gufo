@@ -14,6 +14,7 @@ include = ["Cargo.toml", "build.rs", "src/**/*.rs", "tests/*.rs"]
 gpu = []
 
 [dependencies]
+gufo-audio-decode.workspace = true
 gufo-core.workspace = true
 gufo-hip.workspace = true
 gufo-qwen3-asr-kernels = { path = "kernels" }

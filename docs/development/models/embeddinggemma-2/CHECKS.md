@@ -8,7 +8,7 @@ cargo test --profile gpu-test -p gufo-embedding-gemma2 --features gpu,models
 cargo test --profile gpu-test -p gufo-serve --test embeddings_api --test embeddings_http
 ```
 
-The tests are in [`src/models/embedding_gemma2/tests`](../../../../src/models/embedding_gemma2/tests): `config`, `loader`, `tokenizer`, `encoder` (against the float32 CPU reference in `tests/common/reference.rs`, packing and device turns), `batch_scheduler`, `embedding_golden`, `image` (every resized patch byte), `audio` (decoder probes, and features bit for bit against C++ v0.27.0) and `media` (image and audio embeddings on the GPU); the kernels crate checks the attention kernel against a float64 evaluation and every launcher's declared extents.
+The tests are in [`src/models/embedding_gemma2/tests`](../../../../src/models/embedding_gemma2/tests): `config`, `loader`, `tokenizer`, `encoder` (against the float32 CPU reference in `tests/common/reference.rs`, packing and device turns), `batch_scheduler`, `embedding_golden`, `image` (every resized patch byte), `audio` (the decoded waveforms bit for bit against the C++ v0.34.0 decoder and within its bounds against librosa, and features bit for bit against C++ v0.27.0), `video` (sampling and every frame's patch bytes, also at the per-request budgets of Gufo #888) and `media` (image and audio embeddings on the GPU); the kernels crate checks the attention kernel against a float64 evaluation and every launcher's declared extents.
 
 The image, boundary and video fixtures come from the official processor and
 model in float32 at transformers commit
@@ -35,9 +35,13 @@ That transformers source needs Hugging Face Hub 1.31.0 or later, newer than
 fixtures and records their SHA256 values; `--case NAME` generates one probe
 for a focused investigation, which is not a full qualification.
 
-Audio is decoded and resampled by Rust crates, which differ from the C++
-engine's decoders; features agree bit for bit from the PCM samples on
-([relation to Gufo](../../PARITY.md#implemented-differently)).
+Audio is decoded and resampled by Gufo 0.34.0's Rust decoder and resampler
+(`gufo-audio-decode`), so the decoded samples equal the C++ engine's for
+every format but Ogg Opus, which is refused
+([relation to Gufo](../../PARITY.md#not-carried-over)).
+[`cpp_audio_decoder.cpp`](../../../../src/models/embedding_gemma2/tests/reference/cpp_audio_decoder.cpp)
+records the C++ decoder's samples of every case of `audio_decoder_golden.json`
+in `audio_decoder_cpp.json`; its header gives the build command.
 
 This engine has not been benchmarked yet. Gufo's
 [benchmarks](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/embeddinggemma-2/BENCHMARKS.md) measured the C++ engine, whose

@@ -19,6 +19,9 @@ allow = [
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
+    # symphonia (audio decoding), compiled in unmodified; its source is
+    # available as licenses/symphonia.txt says.
+    "MPL-2.0",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",

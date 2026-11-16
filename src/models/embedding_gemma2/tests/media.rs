@@ -16,7 +16,9 @@ use gufo_embedding_gemma2::audio_decoder::decode_audio;
 use gufo_embedding_gemma2::audio_processor::{SequenceAudio, process_audio};
 use gufo_embedding_gemma2::config::{AUDIO_TOKEN_ID, IMAGE_TOKEN_ID, VIDEO_TOKEN_ID};
 use gufo_embedding_gemma2::image_processor::{DEFAULT_IMAGE_SOFT_TOKENS, process_image};
-use gufo_embedding_gemma2::video_processor::{VideoOptions, process_video};
+use gufo_embedding_gemma2::video_processor::{
+    DEFAULT_VIDEO_SOFT_TOKENS, VideoOptions, process_video,
+};
 use gufo_embedding_gemma2::{EncoderRuntime, EncoderSequence, SequenceImage};
 
 fn fixture(name: &str) -> Value {
@@ -142,8 +144,9 @@ fn video_embeddings_match_the_reference_model() {
     let runtime = EncoderRuntime::create(&root).unwrap_or_else(|e| panic!("{e}"));
     for case in fixture("video_golden.json").find("cases").unwrap().items() {
         let name = case.member_str("name", "");
-        // Its image and audio parts are the functional suite's inputs.
-        if name == "mixed" {
+        // The image and audio parts of the mixed cases are the functional
+        // suite's inputs.
+        if name == "mixed" || name == "budget_mixed" {
             continue;
         }
         let settings = case.find("options").unwrap();
@@ -154,6 +157,9 @@ fn video_embeddings_match_the_reference_model() {
                 .is_some_and(|v| v.as_bool(false)),
             max_frames: settings.member_size("max_frames", 32),
             truncate_overflow: settings.member_str("overflow_strategy", "") == "truncate",
+            max_soft_tokens: settings
+                .member_size("max_soft_tokens", DEFAULT_VIDEO_SOFT_TOKENS as usize)
+                as u32,
         };
         let tokens: Vec<u32> = case
             .find("token_ids")
@@ -163,11 +169,14 @@ fn video_embeddings_match_the_reference_model() {
             .map(|id| id.as_size(0) as u32)
             .collect();
         let mut sequence = EncoderSequence::text(tokens);
-        let (mut cursor, mut sampled) = (0, 0);
+        // The request-wide bounds of the embedding service: 64 frames and
+        // 64 frames' worth of soft tokens at the default budget.
+        let (mut cursor, mut sampled, mut soft_tokens) = (0, 0, 0);
         for video in case.find("videos").unwrap().items() {
             let path = common::fixture(&video.member_str("path", ""));
             let bytes = std::fs::read(&path).unwrap();
-            for frame in process_video(&bytes, &options, None, 64 - sampled).unwrap() {
+            let budget = 64 * DEFAULT_VIDEO_SOFT_TOKENS as usize - soft_tokens;
+            for frame in process_video(&bytes, &options, None, 64 - sampled, budget).unwrap() {
                 while sequence.tokens[cursor] != VIDEO_TOKEN_ID {
                     cursor += 1;
                 }
@@ -179,6 +188,7 @@ fn video_embeddings_match_the_reference_model() {
                 });
                 cursor += count;
                 sampled += 1;
+                soft_tokens += count;
             }
         }
         let vectors = runtime

@@ -11,7 +11,7 @@ use gufo_core::text::Result;
 use crate::audio_stream::{encode_audio_base64, encode_pcm16};
 use crate::http::{BodyWriter, HttpRequest, HttpResponse, StreamLog};
 use crate::tts_model::{self, AudioBuffer, ConditioningMode, SamplingOptions, SynthesisRequest};
-use crate::tts_service::TtsService;
+use crate::tts_service::{INVALID_SYNTHESIS_RESULT_ERROR, TtsService};
 
 pub const AUDIO_TTS_API_SCHEMA: &str = "gufo.audio-tts-api.v1";
 
@@ -29,30 +29,6 @@ fn audio_duration_ms(samples: usize, sample_rate: u32) -> u64 {
 
 const MAXIMUM_INPUT_BYTES: usize = 16 << 10;
 const MAXIMUM_NEW_TOKENS: usize = 8192;
-const ALLOWED_FIELDS: [&str; 22] = [
-    "model",
-    "input",
-    "voice",
-    "response_format",
-    "speed",
-    "language",
-    "instructions",
-    "seed",
-    "max_new_tokens",
-    "greedy",
-    "reference_audio",
-    "reference_text",
-    "voice_clone_mode",
-    "temperature",
-    "top_k",
-    "top_p",
-    "repetition_penalty",
-    "subtalker_dosample",
-    "subtalker_temperature",
-    "subtalker_top_k",
-    "subtalker_top_p",
-    "stream_format",
-];
 
 fn dump(value: &Value) -> String {
     value.dump().unwrap_or_default()
@@ -172,17 +148,14 @@ pub(crate) fn prepare_speech(
             "parse_error",
         )));
     };
-    if !body.is_object()
-        || !body
-            .members()
-            .iter()
-            .all(|(name, _)| ALLOWED_FIELDS.contains(&name.as_str()))
-    {
+    // As in vLLM and the other OpenAI-compatible servers, unknown members
+    // are ignored.
+    if !body.is_object() {
         return Err(Box::new(error(
             400,
             "Bad Request",
-            "request contains unsupported audio speech fields",
-            "unsupported_field",
+            "request body must be a JSON object",
+            "invalid_body",
         )));
     }
     let model = body.find("model");
@@ -197,7 +170,7 @@ pub(crate) fn prepare_speech(
     if voice.is_some_and(|v| !v.is_string()) {
         return Err(Box::new(invalid_types()));
     }
-    if model.str() != service.model_id() && model.str() != "qwen3-tts" {
+    if !service.serves_model(model.str()) {
         return Err(Box::new(error(
             400,
             "Bad Request",
@@ -575,7 +548,8 @@ pub(crate) fn stream_speech(
     let mut log = StreamLog::default();
     match outcome {
         Err(mut message) => {
-            log.error_code = if invalid_audio.get() {
+            let invalid_result = message == INVALID_SYNTHESIS_RESULT_ERROR;
+            log.error_code = if invalid_audio.get() || invalid_result {
                 "invalid_audio"
             } else if check() {
                 "cancelled"
@@ -627,7 +601,12 @@ pub(crate) fn buffered_speech(
                     "cancelled",
                 );
             }
-            return error(500, "Internal Server Error", &message, "generation_failed");
+            let code = if message == INVALID_SYNTHESIS_RESULT_ERROR {
+                "invalid_audio"
+            } else {
+                "generation_failed"
+            };
+            return error(500, "Internal Server Error", &message, code);
         }
     };
     let wav = encode_wav(&result.samples, result.sample_rate);

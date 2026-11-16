@@ -382,6 +382,10 @@ struct Bound {
     exclusive: bool,
 }
 
+/// llama.cpp's integral and decimal parts: at most 16 digits each, so a
+/// number cannot grow until the token limit (`kMaxJsonNumberDigits`).
+pub(crate) const MAX_JSON_NUMBER_DIGITS: usize = 16;
+
 /// A number under bounds and `multipleOf` (`NumberLexeme`); the state is the
 /// number's text.
 #[derive(Debug)]
@@ -390,6 +394,9 @@ pub(crate) struct NumberLexeme {
     lower: Option<Bound>,
     upper: Option<Bound>,
     multiple: Option<Decimal>,
+    /// The digit caps, widened for schema numbers that need longer values.
+    integral_digits: i32,
+    fraction_digits: i32,
 }
 
 impl NumberLexeme {
@@ -399,6 +406,8 @@ impl NumberLexeme {
             lower: None,
             upper: None,
             multiple: None,
+            integral_digits: MAX_JSON_NUMBER_DIGITS as i32,
+            fraction_digits: MAX_JSON_NUMBER_DIGITS as i32,
         };
         for key in [
             "minimum",
@@ -476,6 +485,26 @@ impl NumberLexeme {
                 "JSON Schema: numeric constraints contain no multipleOf value",
             ));
         }
+        // Widen the digit caps only for schema numbers that need longer
+        // values.
+        let numbers = [
+            lexeme.lower.as_ref().map(|bound| &bound.value),
+            lexeme.upper.as_ref().map(|bound| &bound.value),
+            lexeme.multiple.as_ref(),
+        ];
+        let (mut integral_digits, mut fraction_digits) =
+            (lexeme.integral_digits, lexeme.fraction_digits);
+        for value in numbers.into_iter().flatten() {
+            let integral = value.digits.len() as i32 - value.scale;
+            if integral >= integral_digits {
+                integral_digits = integral + 1;
+            }
+            if value.scale >= fraction_digits {
+                fraction_digits = value.scale + 1;
+            }
+        }
+        lexeme.integral_digits = integral_digits;
+        lexeme.fraction_digits = fraction_digits;
         Ok(lexeme)
     }
 
@@ -514,14 +543,20 @@ impl NumberLexeme {
         {
             return Match::REJECT;
         }
+        let integral = dot.unwrap_or(text.len()) as i32;
+        let places = dot.map_or(0, |dot| (text.len() - dot - 1) as i32);
+        if integral > self.integral_digits || places > self.fraction_digits {
+            return Match::REJECT;
+        }
         // Digits, one inner dot and a sign parse without an exponent.
         let Ok(value) = Decimal::parse(bytes) else {
             return Match::REJECT;
         };
         let complete = text.last() != Some(&b'.') && self.valid(&value);
-        // At the scalar budget there is no room for a completing digit. Do
-        // not admit an unfinished prefix which would fail on the next step.
-        if bytes.len() == 4096 {
+        // At the scalar budget or the decimal cap there is no room for
+        // another digit. Do not admit an unfinished prefix which would fail
+        // on the next step.
+        if bytes.len() == 4096 || places == self.fraction_digits {
             return Match::new(complete, complete);
         }
         // Decimal prefixes cover an interval. Before the decimal point,
@@ -529,10 +564,9 @@ impl NumberLexeme {
         // ten.
         let mut low = value;
         low.negative = false;
-        let places = dot.map_or(0, |dot| (text.len() - dot - 1) as i32);
         let mut high = add_unit(&low, places);
         let extend_integer = dot.is_none() && text[0] != b'0';
-        for _ in 0..=1024 {
+        for shift in 0..=1024 {
             let mut first = if negative { high.clone() } else { low.clone() };
             let mut last = if negative { low.clone() } else { high.clone() };
             first.negative = negative && !first.is_zero();
@@ -571,6 +605,7 @@ impl NumberLexeme {
                 }
             }
             if !extend_integer
+                || integral + shift + 1 > self.integral_digits
                 || (negative && !intersects_lower)
                 || (!negative && !intersects_upper)
             {

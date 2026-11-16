@@ -102,13 +102,6 @@ impl SpeculativeBackend {
     }
 }
 
-/// `speculative::DFlashDraftPolicy`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DFlashDraftPolicy {
-    Fixed,
-    Adaptive,
-}
-
 /// The Gemma 4 provider options (the extension's `extension.json`); an
 /// option that was not given keeps Gemma's default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -171,15 +164,16 @@ pub struct LlmOptions {
     /// The DSpark, MTP or (for every other backend) DFlash2 path.
     pub draft_model_path: String,
     pub max_draft_tokens: u32,
-    /// `--draft-tokens` was given; otherwise the drafter's default applies
-    /// (7, Gemma 4 MTP 15).
+    /// Always false: the drafter's default applies (7, Gemma 4 MTP 15).
     pub draft_tokens_supplied: bool,
     pub min_draft_tokens: u32,
-    pub dflash_policy: DFlashDraftPolicy,
-    /// `--draft-policy` as given: DFlash2 takes fixed or adaptive
-    /// ([`Self::dflash_policy`]), Gemma 4 MTP calibrated, confidence or
-    /// fixed; empty selects the drafter's default.
+    /// Empty: the drafter's default policy (DFlash2 adaptive, Gemma 4 MTP
+    /// calibrated).
     pub draft_policy: String,
+    /// The deprecated draft options the command line gave. Each model sets
+    /// its draft settings, as Gufo's providers do, so they are ignored with
+    /// a warning.
+    pub ignored_draft_options: Vec<&'static str>,
     /// Gemma 4 only.
     pub gemma4: Gemma4Options,
     pub prefill: TextPrefillPolicy,
@@ -199,7 +193,9 @@ pub struct LlmOptions {
 pub struct SpeechOptions {
     pub model: PathBuf,
     pub context: usize,
-    pub served_model_name: String,
+    /// `--served-model-name` in command-line order, the first primary; empty
+    /// keeps the model's own ID.
+    pub served_model_names: Vec<String>,
     /// `--voice NAME=PATH` in command-line order.
     pub voice_specs: Vec<(String, String)>,
     pub voice_text_specs: BTreeMap<String, String>,
@@ -211,7 +207,7 @@ impl SpeechOptions {
         Self {
             model: PathBuf::new(),
             context: if tts { 4096 } else { 1024 },
-            served_model_name: String::new(),
+            served_model_names: Vec::new(),
             voice_specs: Vec::new(),
             voice_text_specs: BTreeMap::new(),
             voice_lang_specs: BTreeMap::new(),
@@ -226,11 +222,13 @@ pub enum Modality {
     Asr(SpeechOptions),
     Image {
         model: PathBuf,
-        served_model_name: String,
+        /// The first is primary; empty serves `Qwen-Image-2.1`.
+        served_model_names: Vec<String>,
     },
     Embedding {
         model: PathBuf,
-        served_model_name: String,
+        /// The first is primary; empty serves `embeddinggemma-2`.
+        served_model_names: Vec<String>,
         /// Checkpoint prompt for text inputs without `prompt_name`; empty
         /// applies none.
         default_prompt_name: String,
@@ -331,6 +329,33 @@ fn add_server_options<'a>(
         .add_flag("-v", "--verbose", VERBOSE_HELP, "Logging", verbose);
 }
 
+/// Draft options Gufo deprecated: each model sets its draft settings, so
+/// they are accepted and ignored with a warning.
+pub const DEPRECATED_DRAFT_OPTIONS: [&str; 3] =
+    ["--draft-tokens", "--min-draft-tokens", "--draft-policy"];
+
+/// `--served-model-name`, repeatable in every modality: the first ID is
+/// primary and the rest are accepted aliases, so llama-swap `aliases:`
+/// entries reach the process unchanged.
+fn add_served_model_names<'a>(parser: &mut ArgParser<'a>, names: &'a mut Vec<String>) {
+    parser.add_custom_option(
+        "",
+        "--served-model-name",
+        "NAME",
+        "Public API model ID (repeatable; the first is primary)",
+        "Model",
+        move |_, value| {
+            if names.iter().any(|name| name == value) {
+                return Err("duplicate --served-model-name".into());
+            }
+            if !value.is_empty() {
+                names.push(value.to_owned());
+            }
+            Ok(())
+        },
+    );
+}
+
 /// `SplitNameValue`: `NAME=VALUE` with both sides non-empty.
 fn split_name_value(spec: &str, flag: &str) -> Result<(String, String), String> {
     match spec.find('=') {
@@ -346,7 +371,7 @@ fn add_speech_options<'a>(parser: &mut ArgParser<'a>, tts: bool, options: &'a mu
     let SpeechOptions {
         model,
         context,
-        served_model_name,
+        served_model_names,
         voice_specs,
         voice_text_specs,
         voice_lang_specs,
@@ -375,15 +400,8 @@ fn add_speech_options<'a>(parser: &mut ArgParser<'a>, tts: bool, options: &'a mu
             },
             "Model",
             context,
-        )
-        .add_option(
-            "",
-            "--served-model-name",
-            "NAME",
-            "Public API model ID",
-            "Model",
-            served_model_name,
         );
+    add_served_model_names(parser, served_model_names);
     if !tts {
         return;
     }
@@ -434,37 +452,29 @@ fn add_speech_options<'a>(parser: &mut ArgParser<'a>, tts: bool, options: &'a mu
 
 fn image_parser<'a>(
     model: &'a mut PathBuf,
-    name: &'a mut String,
+    names: &'a mut Vec<String>,
     server: &'a mut ServerOptions,
 ) -> ArgParser<'a> {
     let mut parser = ArgParser::new(
         "gufo serve image",
         "Serve Qwen-Image-2.1 generation and editing.",
     );
-    parser
-        .add_option(
-            "-m",
-            "--model",
-            "DIR",
-            "Qwen-Image-2.1 safetensors directory",
-            "Model",
-            model,
-        )
-        .add_option(
-            "",
-            "--served-model-name",
-            "NAME",
-            "Public API model ID",
-            "Model",
-            name,
-        );
+    parser.add_option(
+        "-m",
+        "--model",
+        "DIR",
+        "Qwen-Image-2.1 safetensors directory",
+        "Model",
+        model,
+    );
+    add_served_model_names(&mut parser, names);
     add_server_options(&mut parser, server, false);
     parser
 }
 
 fn embedding_parser<'a>(
     model: &'a mut PathBuf,
-    name: &'a mut String,
+    names: &'a mut Vec<String>,
     default_prompt_name: &'a mut String,
     server: &'a mut ServerOptions,
 ) -> ArgParser<'a> {
@@ -472,37 +482,26 @@ fn embedding_parser<'a>(
         "gufo serve embedding",
         "Serve EmbeddingGemma 2 text, image and audio embeddings.",
     );
-    parser
-        .add_option(
-            "-m",
-            "--model",
-            "DIR",
-            "EmbeddingGemma 2 model directory",
-            "Model",
-            model,
-        )
-        .add_option(
-            "",
-            "--served-model-name",
-            "NAME",
-            "Public API model ID (default: embeddinggemma-2)",
-            "Model",
-            name,
-        )
-        .add_option(
-            "",
-            "--default-prompt-name",
-            "NAME",
-            "Checkpoint prompt for text inputs without prompt_name (default: none)",
-            "Model",
-            default_prompt_name,
-        );
+    parser.add_option(
+        "-m",
+        "--model",
+        "DIR",
+        "EmbeddingGemma 2 model directory",
+        "Model",
+        model,
+    );
+    add_served_model_names(&mut parser, names);
+    parser.add_option(
+        "",
+        "--default-prompt-name",
+        "NAME",
+        "Checkpoint prompt for text inputs without prompt_name (default: none)",
+        "Model",
+        default_prompt_name,
+    );
     add_server_options(&mut parser, server, false);
     parser
 }
-
-/// The default `--served-model-name` of `serve embedding`.
-const EMBEDDING_MODEL_ID: &str = "embeddinggemma-2";
 
 fn speech_parser<'a>(
     tts: bool,
@@ -552,7 +551,8 @@ struct LlmCli {
     vision_model_path: String,
     draft_tokens: usize,
     /// Set after parsing.
-    draft_tokens_supplied: bool,
+    /// The deprecated draft options given ([`LlmOptions::ignored_draft_options`]).
+    ignored_draft_options: Vec<&'static str>,
     min_draft_tokens: usize,
     gemma4: Gemma4Options,
     /// `--image-tokens` before its presence check; see [`Gemma4Options`].
@@ -595,7 +595,7 @@ impl LlmCli {
             mtp_model_path: String::new(),
             vision_model_path: String::new(),
             draft_tokens: 7,
-            draft_tokens_supplied: false,
+            ignored_draft_options: Vec::new(),
             min_draft_tokens: 1,
             gemma4: Gemma4Options::default(),
             image_tokens: 0,
@@ -640,7 +640,7 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
         mtp_model_path,
         vision_model_path,
         draft_tokens,
-        draft_tokens_supplied: _,
+        ignored_draft_options: _,
         min_draft_tokens,
         gemma4:
             Gemma4Options {
@@ -787,8 +787,7 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
             "",
             "--draft-policy",
             "POLICY",
-            "DFlash2 block length: fixed or adaptive (default: adaptive); Gemma 4 MTP: \
-             calibrated, confidence, or fixed (default: calibrated)",
+            "Deprecated and ignored: each model sets its draft length",
             "Speculative",
             draft_policy,
         )
@@ -813,7 +812,7 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
             "-d",
             "--draft-tokens",
             "N",
-            "Maximum speculative draft tokens evaluated per step (default: 7; Gemma 4 MTP: 15)",
+            "Deprecated and ignored: each model sets its draft length",
             "Speculative",
             draft_tokens,
         )
@@ -821,7 +820,7 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
             "",
             "--min-draft-tokens",
             "N",
-            "Adaptive draft floor (default: 1)",
+            "Deprecated and ignored: each model sets its draft length",
             "Speculative",
             min_draft_tokens,
         )
@@ -986,18 +985,23 @@ pub fn serve_help(program_name: &str, subcommand: &str) -> String {
     let mut server = ServerOptions::default();
     match subcommand {
         "image" => {
-            let (mut model, mut name) = (PathBuf::new(), "Qwen-Image-2.1".to_owned());
+            let (mut model, mut names) = (PathBuf::new(), Vec::new());
             rename(
-                image_parser(&mut model, &mut name, &mut server),
+                image_parser(&mut model, &mut names, &mut server),
                 program_name,
                 "image",
             )
         }
         "embedding" => {
-            let (mut model, mut name) = (PathBuf::new(), EMBEDDING_MODEL_ID.to_owned());
+            let (mut model, mut names) = (PathBuf::new(), Vec::new());
             let mut default_prompt_name = String::new();
             rename(
-                embedding_parser(&mut model, &mut name, &mut default_prompt_name, &mut server),
+                embedding_parser(
+                    &mut model,
+                    &mut names,
+                    &mut default_prompt_name,
+                    &mut server,
+                ),
                 program_name,
                 "embedding",
             )
@@ -1032,7 +1036,7 @@ pub fn serve_help(program_name: &str, subcommand: &str) -> String {
              Maximum simultaneous HTTP connections (default: 16)\n      \
              --max-request-bytes <N>\n                         \
              Maximum HTTP request body bytes (default: 8388608)\n      \
-             --api-key <KEY>    Require Bearer authorization for requests\n      \
+             --api-key <KEY>    Require Bearer or X-Api-Key authorization outside health routes\n      \
              --sse-ping-interval <N>\n                         \
              Seconds a stream may stay silent before a ping (-1 disables) (default: 15)\n\n\
              Logging:\n      \
@@ -1224,9 +1228,9 @@ pub fn parse_serve_with(
     };
     match subcommand.as_str() {
         "image" => {
-            let (mut model, mut name) = (PathBuf::new(), "Qwen-Image-2.1".to_owned());
+            let (mut model, mut names) = (PathBuf::new(), Vec::new());
             let (parsed, help_requested) = {
-                let mut parser = image_parser(&mut model, &mut name, &mut server);
+                let mut parser = image_parser(&mut model, &mut names, &mut server);
                 (parser.parse(&sub_args), parser.is_help_requested())
             };
             if let Err(message) = parsed {
@@ -1248,16 +1252,20 @@ pub fn parse_serve_with(
                 server,
                 Modality::Image {
                     model,
-                    served_model_name: name,
+                    served_model_names: names,
                 },
             )
         }
         "embedding" => {
-            let (mut model, mut name) = (PathBuf::new(), EMBEDDING_MODEL_ID.to_owned());
+            let (mut model, mut names) = (PathBuf::new(), Vec::new());
             let mut default_prompt_name = String::new();
             let (parsed, help_requested) = {
-                let mut parser =
-                    embedding_parser(&mut model, &mut name, &mut default_prompt_name, &mut server);
+                let mut parser = embedding_parser(
+                    &mut model,
+                    &mut names,
+                    &mut default_prompt_name,
+                    &mut server,
+                );
                 (parser.parse(&sub_args), parser.is_help_requested())
             };
             if let Err(message) = parsed {
@@ -1279,7 +1287,7 @@ pub fn parse_serve_with(
                 server,
                 Modality::Embedding {
                     model,
-                    served_model_name: name,
+                    served_model_names: names,
                     default_prompt_name,
                 },
             )
@@ -1325,7 +1333,7 @@ pub fn parse_serve_with(
         }
         _ => {
             let mut cli = LlmCli::new();
-            let (parsed, help_requested, supplied, per_client_supplied, draft, image) = {
+            let (parsed, help_requested, supplied, per_client_supplied, ignored, image) = {
                 let mut parser = llm_parser(&mut cli, &mut server);
                 let parsed = parser.parse(&sub_args);
                 (
@@ -1333,12 +1341,21 @@ pub fn parse_serve_with(
                     parser.is_help_requested(),
                     sampling_options_supplied(&parser),
                     parser.was_supplied("--max-pending-per-client"),
-                    parser.was_supplied("--draft-tokens"),
+                    DEPRECATED_DRAFT_OPTIONS
+                        .into_iter()
+                        .filter(|option| parser.was_supplied(option))
+                        .collect::<Vec<_>>(),
                     parser.was_supplied("--image-tokens"),
                 )
             };
             cli.sampling_supplied = supplied;
-            cli.draft_tokens_supplied = draft;
+            // Each model sets its draft settings: the deprecated options
+            // keep their defaults.
+            let defaults = LlmCli::new();
+            cli.draft_tokens = defaults.draft_tokens;
+            cli.min_draft_tokens = defaults.min_draft_tokens;
+            cli.draft_policy = defaults.draft_policy;
+            cli.ignored_draft_options = ignored;
             cli.gemma4.image_tokens = image.then_some(cli.image_tokens);
             // The per-client cap defaults to the whole queue; an explicit value stays bounded by it.
             if !per_client_supplied {
@@ -1397,13 +1414,6 @@ fn resolve_llm(mut cli: LlmCli) -> Result<LlmOptions, String> {
     {
         return Err("sampling and scheduling limits are invalid".into());
     }
-    if cli.draft_tokens == 0
-        || cli.min_draft_tokens == 0
-        || cli.min_draft_tokens > cli.draft_tokens
-        || cli.draft_tokens > u32::MAX as usize
-    {
-        return Err("speculative draft limits are invalid".into());
-    }
     let mut reasoning = resolve_reasoning_defaults(
         &cli.reasoning_mode,
         &cli.reasoning_effort,
@@ -1432,41 +1442,8 @@ fn resolve_llm(mut cli: LlmCli) -> Result<LlmOptions, String> {
             ));
         }
     };
-    if !cli.draft_policy.is_empty()
-        && !matches!(
-            speculative,
-            SpeculativeBackend::DFlash | SpeculativeBackend::Mtp
-        )
-    {
-        return Err("--draft-policy requires DFlash2 or Gemma 4 MTP".into());
-    }
-    let dflash_policy = if speculative != SpeculativeBackend::DFlash {
-        DFlashDraftPolicy::Adaptive
-    } else {
-        match cli.draft_policy.as_str() {
-            "fixed" => DFlashDraftPolicy::Fixed,
-            "" | "adaptive" => DFlashDraftPolicy::Adaptive,
-            _ => return Err("DFlash2 draft policy must be fixed or adaptive".into()),
-        }
-    };
-    // Gemma 4's policies; only its runner takes one (the provider's
-    // `draft_policies`).
-    if speculative == SpeculativeBackend::Mtp
-        && !matches!(
-            cli.draft_policy.as_str(),
-            "" | "calibrated" | "confidence" | "fixed"
-        )
-    {
-        return Err("Gemma 4 MTP draft policy must be calibrated, confidence, or fixed".into());
-    }
-    if speculative == SpeculativeBackend::DFlash
-        && (cli.dflash_model_path.is_empty() || cli.min_draft_tokens != 1)
-    {
-        return Err(
-            "DFlash2 requires --dflash-model and --min-draft-tokens 1; bound blocks \
-                    with --draft-tokens"
-                .into(),
-        );
+    if speculative == SpeculativeBackend::DFlash && cli.dflash_model_path.is_empty() {
+        return Err("DFlash2 requires --dflash-model".into());
     }
     let draft_model_path = match speculative {
         SpeculativeBackend::DSpark => cli.dspark_model_path,
@@ -1491,10 +1468,10 @@ fn resolve_llm(mut cli: LlmCli) -> Result<LlmOptions, String> {
         speculative,
         draft_model_path,
         max_draft_tokens: cli.draft_tokens as u32,
-        draft_tokens_supplied: cli.draft_tokens_supplied,
+        draft_tokens_supplied: false,
         min_draft_tokens: cli.min_draft_tokens as u32,
-        dflash_policy,
         draft_policy: cli.draft_policy,
+        ignored_draft_options: cli.ignored_draft_options,
         gemma4: cli.gemma4,
         prefill: TextPrefillPolicy {
             decode_active_tokens: cli.prefill_chunk_tokens,
@@ -1998,8 +1975,13 @@ mod tests {
         assert_eq!(options.speculative, SpeculativeBackend::DFlash);
         assert_eq!(options.speculative.name(), "dflash2");
         assert_eq!(options.draft_model_path, "draft.gguf");
-        assert_eq!((options.max_draft_tokens, options.min_draft_tokens), (5, 1));
-        assert_eq!(options.dflash_policy, DFlashDraftPolicy::Fixed);
+        // The deprecated draft options are ignored: the model's defaults
+        // apply.
+        assert_eq!((options.max_draft_tokens, options.min_draft_tokens), (7, 1));
+        assert_eq!(
+            options.ignored_draft_options,
+            ["--draft-tokens", "--draft-policy"]
+        );
         assert_eq!(options.prefill.decode_active_tokens, 256);
         assert_eq!(options.scheduler.max_pending_requests, 8);
         assert_eq!(options.scheduler.max_pending_requests_per_client, 2);
@@ -2023,7 +2005,6 @@ mod tests {
         assert_eq!(options.model, "m.gguf");
         assert_eq!(options.speculative, SpeculativeBackend::DSpark);
         assert_eq!(options.draft_model_path, "s.gguf");
-        assert_eq!(options.dflash_policy, DFlashDraftPolicy::Adaptive);
         // The per-client cap defaults to the whole queue.
         assert_eq!(
             options.scheduler,
@@ -2052,9 +2033,9 @@ mod tests {
         assert_eq!(options.draft_model_path, "d.gguf");
     }
 
-    /// Gemma 4's provider options parse into [`Gemma4Options`]; its MTP
-    /// draft policies need `--speculative mtp`, and `--draft-tokens` keeps
-    /// whether it was given (Gemma 4 MTP drafts 15 by default).
+    /// Gemma 4's provider options parse into [`Gemma4Options`]; the
+    /// deprecated draft options are accepted and ignored, so Gemma 4 MTP
+    /// keeps its own defaults (15 tokens, calibrated).
     #[test]
     fn gemma4_options_parse() {
         let Modality::Llm(options) = run_request(
@@ -2085,7 +2066,8 @@ mod tests {
         };
         assert_eq!(options.speculative, SpeculativeBackend::Mtp);
         assert_eq!(options.draft_model_path, "mtp.gguf");
-        assert_eq!(options.draft_policy, "confidence");
+        assert_eq!(options.draft_policy, "");
+        assert_eq!(options.ignored_draft_options, ["--draft-policy"]);
         assert!(!options.draft_tokens_supplied);
         assert_eq!(
             options.gemma4,
@@ -2097,11 +2079,20 @@ mod tests {
             }
         );
         assert_eq!(options.gemma4.first_given(), Some("--draft-calibration"));
-        let Modality::Llm(options) = run_request(&["llm", "-m", "m.gguf", "-d", "7"], &[]).modality
+        let Modality::Llm(options) = run_request(
+            &["llm", "-m", "m.gguf", "-d", "3", "--min-draft-tokens", "2"],
+            &[],
+        )
+        .modality
         else {
             panic!("llm");
         };
-        assert!(options.draft_tokens_supplied);
+        assert!(!options.draft_tokens_supplied);
+        assert_eq!((options.max_draft_tokens, options.min_draft_tokens), (7, 1));
+        assert_eq!(
+            options.ignored_draft_options,
+            ["--draft-tokens", "--min-draft-tokens"]
+        );
         assert_eq!(options.gemma4, Gemma4Options::default());
         assert_eq!(options.gemma4.first_given(), None);
         // An explicit budget is kept for the runner to check, zero included.
@@ -2114,11 +2105,12 @@ mod tests {
         for (extra, message) in [
             (
                 &["--speculative", "mtp", "--draft-policy", "adaptive"][..],
-                "Gemma 4 MTP draft policy must be calibrated, confidence, or fixed",
+                "",
             ),
+            (&["--draft-policy", "calibrated"], ""),
             (
-                &["--draft-policy", "calibrated"],
-                "--draft-policy requires DFlash2 or Gemma 4 MTP",
+                &["--speculative", "dflash2", "--min-draft-tokens", "2"],
+                "DFlash2 requires --dflash-model",
             ),
             (
                 &[
@@ -2177,7 +2169,7 @@ mod tests {
             request.modality,
             Modality::Embedding {
                 model: "eg2".into(),
-                served_model_name: "embeddinggemma-2".into(),
+                served_model_names: Vec::new(),
                 default_prompt_name: String::new(),
             }
         );
@@ -2190,12 +2182,20 @@ mod tests {
             Modality::Embedding { default_prompt_name, .. } if default_prompt_name == "query"
         ));
         let request = run_request(
-            &["embedding", "-m", "eg2", "--served-model-name", "vectors"],
+            &[
+                "embedding",
+                "-m",
+                "eg2",
+                "--served-model-name",
+                "vectors",
+                "--served-model-name=text-embedding-3-small",
+            ],
             &[],
         );
         assert!(matches!(
             request.modality,
-            Modality::Embedding { served_model_name, .. } if served_model_name == "vectors"
+            Modality::Embedding { served_model_names, .. }
+                if served_model_names == ["vectors", "text-embedding-3-small"]
         ));
         for (args, message) in [
             (
@@ -2227,9 +2227,43 @@ mod tests {
             request.modality,
             Modality::Image {
                 model: "img".into(),
-                served_model_name: "pic".into(),
+                served_model_names: vec!["pic".into()],
             }
         );
+        // Every modality takes aliases after the primary ID, each once.
+        for modality in ["image", "tts", "asr", "embedding"] {
+            let (parsed, _, err) = parse(
+                &[
+                    modality,
+                    "-m",
+                    "x",
+                    "--served-model-name",
+                    "a",
+                    "--served-model-name",
+                    "a",
+                ],
+                &[],
+            );
+            assert_eq!(parsed, ServeParse::Exit(2), "{modality}");
+            assert_eq!(err, "Error: duplicate --served-model-name\n", "{modality}");
+        }
+        let request = run_request(
+            &[
+                "asr",
+                "-m",
+                "asr",
+                "--served-model-name",
+                "whisper-1",
+                "--served-model-name",
+                "gpt-4o-transcribe",
+            ],
+            &[],
+        );
+        assert!(matches!(
+            request.modality,
+            Modality::Asr(SpeechOptions { served_model_names, .. })
+                if served_model_names == ["whisper-1", "gpt-4o-transcribe"]
+        ));
         let request = run_request(
             &[
                 "tts",
@@ -2331,7 +2365,7 @@ mod tests {
         assert_eq!(
             build_voice_presets(&missing),
             Err(format!(
-                "{}: Qwen3-TTS reference audio must be a RIFF WAV",
+                "{}: reference audio must be a RIFF WAV",
                 bad.display()
             ))
         );

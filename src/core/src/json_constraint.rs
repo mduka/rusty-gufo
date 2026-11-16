@@ -185,6 +185,10 @@ pub struct JsonConstraint {
     ///, and the rule its tool name continues with.
     reasoning_tool_prefix: String,
     reasoning_tool_root: u32,
+    /// [`JsonConstraint::with_reasoning`]'s rules and lexemes are numbered
+    /// from these on.
+    reasoning_rules: u32,
+    reasoning_lexemes: u32,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -226,6 +230,8 @@ impl JsonConstraint {
             automatic_tools: false,
             reasoning_tool_prefix: String::new(),
             reasoning_tool_root: 0,
+            reasoning_rules: u32::MAX,
+            reasoning_lexemes: u32::MAX,
         }
     }
 
@@ -307,17 +313,7 @@ impl JsonConstraint {
         // an optional one; tool_choice only decides whether a call must
         // happen. Validation only on native models; JSON models keep it.
         let gemma = format == ToolFormat::Gemma4;
-        // Gemma 4 takes Gufo #1012 (an array without items holds any values in
-        // best effort) ahead of the other formats.
-        let validator = || {
-            Compiler::new(&normalized, strict, true).map(|compiler| {
-                if gemma {
-                    compiler.with_untyped_arrays()
-                } else {
-                    compiler
-                }
-            })
-        };
+        let validator = || Compiler::new(&normalized, strict, true);
         let mut grammar = match validator().and_then(|compiler| compiler.compile(false, false)) {
             Ok(grammar) => Some(Arc::new(grammar)),
             Err(error) if strict || !catchable(&error) => return Err(error),
@@ -535,6 +531,8 @@ impl JsonConstraint {
             return found.clone();
         }
         let mut grammar = (*answer).clone();
+        grammar.reasoning_rules = answer.rules.len() as u32;
+        grammar.reasoning_lexemes = answer.lexemes.len() as u32;
         if !answer.reasoning_tool_prefix.is_empty() {
             // A native call header may also end the reasoning: a lexeme
             // keeps quoted and fenced mentions of either boundary text.
@@ -1066,6 +1064,21 @@ impl JsonConstraint {
     /// Whether the output so far is a complete value (`Complete`).
     pub fn complete(&self, state: &State) -> bool {
         state.iter().any(|stack| stack.symbols.is_empty())
+    }
+
+    /// Whether `state` is still in the [`JsonConstraint::with_reasoning`]
+    /// phase, or before its opener (`InReasoning`). Until the close or a call
+    /// header completes, some stack still holds a reasoning rule or lexeme,
+    /// even where another reads the close's last byte.
+    pub fn in_reasoning(&self, state: &State) -> bool {
+        state.iter().any(|stack| {
+            stack.symbols.iter().any(|&symbol| {
+                if symbol & LEXEME != 0 {
+                    return symbol & !LEXEME >= self.reasoning_lexemes;
+                }
+                symbol & (TERMINAL | ARGUMENTS) == 0 && symbol >= self.reasoning_rules
+            })
+        })
     }
 
     /// The instruction that describes the constraint to the model.

@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 
 use gufo_core::sampling::SamplingConfig;
 use gufo_core::text::{
-    CancellationCheck, Error, PromptContext, Result, Sampler, TextDecodeSelection, TextDecodeStep,
-    TextExecutionPlan, TextExecutionPlanKind, TextModelRunner, TextPrefillStep, TextRunnerAdvance,
-    TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerResourceClaim,
-    TextRunnerSnapshot, TextRunnerState, Token,
+    CancellationCheck, Error, HOST_SNAPSHOT_HEADROOM_BYTES, PromptContext, Result, Sampler,
+    TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextExecutionPlanKind, TextModelRunner,
+    TextPrefillStep, TextRunnerAdvance, TextRunnerCapabilities, TextRunnerDecode,
+    TextRunnerDescriptor, TextRunnerResourceClaim, TextRunnerSnapshot, TextRunnerState, Token,
 };
 
 use crate::continuation_cache::{
@@ -184,6 +184,29 @@ struct Validated<R> {
     descriptor: TextRunnerDescriptor,
     resources: TextRunnerResourceClaim,
     plans: Vec<TextExecutionPlan>,
+}
+
+/// Why a load with the RAM cache on is refused when the sessions leave the
+/// cache nothing above the host reserve (`HostReserveMessage`).
+fn host_reserve_message(sessions: usize, requested: usize, available: usize) -> String {
+    const MIB: usize = 1 << 20;
+    format!(
+        "{sessions} {} {} MiB for the RAM cache above the {} MiB host reserve{}. Use fewer \
+         --sessions, a smaller --context, or --cache-ram-bytes off to serve without RAM \
+         checkpoints",
+        if sessions == 1 {
+            "session leaves"
+        } else {
+            "sessions leave"
+        },
+        available / MIB,
+        HOST_SNAPSHOT_HEADROOM_BYTES / MIB as u64,
+        if requested == 0 {
+            String::new()
+        } else {
+            format!(" ({} MiB requested)", requested / MIB)
+        }
+    )
 }
 
 /// The retained-snapshot limits selected after session allocation: the
@@ -440,6 +463,39 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             support,
             TextRunnerRamCacheOptions::MAX_ENTRIES,
         )?;
+        // The budget is measured after the sessions allocated. When they
+        // leave no RAM for the cache above the host reserve, the load is
+        // refused with the remedies instead of serving without the cache the
+        // user expects; an explicit budget the host cannot hold is trimmed,
+        // and said so.
+        if capabilities.snapshot
+            && capabilities.fork
+            && ram_cache.enabled
+            && validated
+                .runner
+                .resource_claim()
+                .retained_snapshot_capacity_bytes
+                .is_some()
+        {
+            let granted = cache.snapshot_capacity_bytes();
+            let requested = ram_cache.capacity_bytes;
+            if granted == 0 {
+                return Err(Error::runtime(host_reserve_message(
+                    state_count,
+                    requested,
+                    limits.max_bytes.load(Ordering::Relaxed),
+                )));
+            }
+            if requested != 0 && granted < requested {
+                logging::warn(
+                    "cache",
+                    &format!(
+                        "event=ram_cache_trimmed requested_bytes={requested} \
+                         capacity_bytes={granted}"
+                    ),
+                );
+            }
+        }
         if capabilities.snapshot {
             // The same post-allocation limits that selected the capacity.
             logging::info(

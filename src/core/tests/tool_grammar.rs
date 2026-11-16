@@ -379,8 +379,8 @@ fn open_native_tools() {
 
 #[test]
 fn non_strict_agent_tools() {
-    // An ordinary agent edit schema leaves nested objects open: neither the
-    // tool set nor the model's chat template switches to JSON.
+    // An ordinary agent edit schema omits nested additionalProperties:
+    // neither the tool set nor the model's chat template switches to JSON.
     let schema = parse(
         r#"{"type":"object","properties":{
             "path":{"type":"string"},
@@ -438,7 +438,7 @@ fn non_strict_agent_tools() {
                 &grammar,
                 replaced("[{\"oldText\":\"a,\n  b\",\"newText\":\"a,\n\tJSX,\n  b\"}]")
             ));
-            assert!(accepts(
+            assert!(!accepts(
                 &grammar,
                 replaced(r#"[{"oldText":"a","newText":"b","note":{"line":3}}]"#)
             ));
@@ -681,6 +681,53 @@ fn untyped_non_strict_tools() {
             assert!(accepts(&json, r#"{"value":"alpha"}"#), "{text}");
             assert!(!accepts(&json, r#"{"value":42}"#), "{text}");
         }
+    }
+    // Best effort reads an array without items as any values, so the rest of
+    // the tool's schema still holds instead of falling back to any object.
+    let untyped_array = parse(
+        r#"{"type":"object","properties":{
+            "text":{"type":"string","const":"alpha"},"values":{"type":"array"}},
+          "required":["text","values"],"additionalProperties":false}"#,
+    );
+    let json = tool(&untyped_array, false, ToolFormat::Json).unwrap();
+    assert!(accepts(
+        &json,
+        r#"{"text":"alpha","values":[1,"x",null,{"k":[]}]}"#
+    ));
+    assert!(!accepts(&json, r#"{"text":"beta","values":[]}"#));
+    assert!(!accepts(&json, r#"{"values":[]}"#));
+    assert!(!accepts(&json, r#"{"text":"alpha","values":[],"other":1}"#));
+    assert!(matches!(
+        JsonConstraint::tool_parameters(&untyped_array, true, ToolFormat::Json),
+        Err(SchemaError::Invalid(_))
+    ));
+    for format in NATIVE {
+        let native = with_tools(
+            None,
+            "record",
+            tool(&untyped_array, false, format).unwrap(),
+            true,
+            false,
+            format,
+        );
+        assert!(accepts(
+            &native,
+            record_call(format, "text", "alpha", true).replace(
+                if format == ToolFormat::Qwen {
+                    "</function>"
+                } else {
+                    "</｜DSML｜invoke>"
+                },
+                &if format == ToolFormat::Qwen {
+                    "<parameter=values>\n[1,\"x\"]\n</parameter>\n</function>".to_owned()
+                } else {
+                    "<｜DSML｜parameter name=\"values\" string=\"false\">[1,\"x\"]\
+                     </｜DSML｜parameter>\n</｜DSML｜invoke>"
+                        .to_owned()
+                }
+            )
+        ));
+        assert!(!accepts(&native, record_call(format, "text", "beta", true)));
     }
 }
 
@@ -1432,7 +1479,7 @@ fn native_tool_schema_matrix() {
 }
 
 /// Verdicts of llama.cpp's own Qwen3-Coder and DeepSeek tool grammars (GBNF
-/// engine, tool_choice required) for 86 schemas x 4 outputs, every
+/// engine, tool_choice required) for 99 schemas x 4 outputs, every
 /// difference recorded with its reason (upstream's `tools/llama_parity`
 /// regenerates `fixtures/llama_cpp_tool_grammar.json`).
 #[test]
@@ -1474,5 +1521,205 @@ fn llama_cpp_tool_grammar_goldens() {
         rows += 1;
         differences += usize::from(explained);
     }
-    assert!(rows == 688 && differences < rows / 5);
+    assert!(rows == 792 && differences < rows / 5);
+}
+
+/// An argument value in `format`: `files` after `revision` `abc`.
+fn revision_arguments(format: ToolFormat, files: &str) -> String {
+    match format {
+        ToolFormat::Qwen => format!(
+            "<parameter=revision>\nabc\n</parameter>\n<parameter=files>\n{files}\n</parameter>\n"
+        ),
+        ToolFormat::DeepSeek => format!(
+            "<｜DSML｜parameter name=\"revision\" string=\"true\">abc</｜DSML｜parameter>\n\
+             <｜DSML｜parameter name=\"files\" string=\"false\">{files}</｜DSML｜parameter>\n"
+        ),
+        _ => format!(r#"{{"revision":"abc","files":{files}}}"#),
+    }
+}
+
+/// An escaped quote in a hallucinated extra key let repeated `}]` remain
+/// viable string contents until max_tokens (Gufo #1126). Objects with
+/// declared properties follow llama.cpp's default, inside native parameters
+/// too.
+#[test]
+fn nested_tool_object_defaults() {
+    let schema = parse(
+        r#"{"type":"object","properties":{
+            "revision":{"type":"string"},
+            "files":{"type":"array","items":{"type":"object","properties":{
+              "end_line":{"type":"integer"},"path":{"type":"string"},
+              "start_line":{"type":"integer"}},"required":["path"]}}},
+          "required":["revision","files"]}"#,
+    );
+    for format in ALL {
+        for extras in [false, true] {
+            let mut parameters = schema.clone();
+            if extras {
+                parameters
+                    .member_mut("properties")
+                    .member_mut("files")
+                    .member_mut("items")
+                    .set("additionalProperties", true);
+            }
+            let grammar = tool(&parameters, false, format).unwrap();
+            let argument = |files: &str| revision_arguments(format, files);
+            assert!(accepts(&grammar, argument(r#"[{"path":"a"}]"#)));
+            assert!(accepts(
+                &grammar,
+                argument(r#"[{"end_line":100,"path":"a","start_line":1}]"#)
+            ));
+            assert_eq!(
+                accepts(&grammar, argument(r#"[{"path":"a","note":1}]"#)),
+                extras
+            );
+            // Schema order and llama.cpp's order (required first, then
+            // optional properties in schema order) are both accepted; other
+            // orders are not.
+            assert!(accepts(
+                &grammar,
+                argument(r#"[{"path":"a","end_line":100,"start_line":1}]"#)
+            ));
+            assert!(!accepts(
+                &grammar,
+                argument(r#"[{"path":"a","start_line":1,"end_line":100}]"#)
+            ));
+            assert!(!accepts(
+                &grammar,
+                argument(r#"[{"start_line":1,"path":"a"}]"#)
+            ));
+            // The failing key follows path/start_line, after the optional
+            // end_line slot. It must be rejected before an unbounded string
+            // begins.
+            let broken = r#"[{"path":"a","start_line":1,"end_line\":100}]}]}])"#;
+            let mut malformed = argument(broken);
+            malformed.truncate(malformed.find(broken).unwrap() + broken.len());
+            let mut state = grammar.start().unwrap();
+            for &byte in malformed.as_bytes() {
+                state = grammar.advance(&state, byte).unwrap();
+            }
+            assert_eq!(state.is_empty(), !extras, "{format:?}");
+        }
+    }
+}
+
+/// Whether `keys` follow `order` as a subsequence that leaves out no
+/// required member.
+fn in_order(keys: &[usize], order: &[usize], required: &[bool]) -> bool {
+    let mut i = 0;
+    for &key in keys {
+        while i < order.len() && order[i] != key {
+            if required[order[i]] {
+                return false;
+            }
+            i += 1;
+        }
+        if i == order.len() {
+            return false;
+        }
+        i += 1;
+    }
+    order[i..].iter().all(|&member| !required[member])
+}
+
+/// All permutations of `items` in lexicographic order.
+fn permutations(items: &[usize]) -> Vec<Vec<usize>> {
+    if items.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut result = Vec::new();
+    for (i, &first) in items.iter().enumerate() {
+        let mut rest = items.to_vec();
+        rest.remove(i);
+        for mut tail in permutations(&rest) {
+            tail.insert(0, first);
+            result.push(tail);
+        }
+    }
+    result
+}
+
+/// Nested objects accept schema order and llama.cpp's order (required
+/// members first, then optional ones in schema order), and no other order.
+#[test]
+fn object_member_orders() {
+    const N: usize = 4;
+    for pattern in 0..1usize << N {
+        let required: Vec<bool> = (0..N).map(|i| pattern >> i & 1 != 0).collect();
+        let mut item = parse(r#"{"type":"object","properties":{},"required":[]}"#);
+        let schema_order: Vec<usize> = (0..N).collect();
+        let mut llama_order: Vec<usize> = (0..N).filter(|&i| required[i]).collect();
+        llama_order.extend((0..N).filter(|&i| !required[i]));
+        for (i, &is_required) in required.iter().enumerate() {
+            let name = format!("k{i}");
+            item.member_mut("properties")
+                .set(&name, parse(r#"{"type":"integer"}"#));
+            if is_required {
+                item.member_mut("required").push(name.as_str());
+            }
+        }
+        let mut schema = parse(r#"{"type":"object","properties":{},"required":["o"]}"#);
+        schema.member_mut("properties").set("o", item);
+        for format in ALL {
+            let grammar = tool(&schema, false, format).unwrap();
+            for subset in 0..1usize << N {
+                let keys: Vec<usize> = (0..N).filter(|&i| subset >> i & 1 != 0).collect();
+                for keys in permutations(&keys) {
+                    let members: Vec<String> =
+                        keys.iter().map(|key| format!("\"k{key}\":1")).collect();
+                    let object = format!("{{{}}}", members.join(","));
+                    let text = match format {
+                        ToolFormat::Qwen => format!("<parameter=o>\n{object}\n</parameter>\n"),
+                        ToolFormat::DeepSeek => format!(
+                            "<｜DSML｜parameter name=\"o\" string=\"false\">{object}</｜DSML｜parameter>\n"
+                        ),
+                        _ => format!(r#"{{"o":{object}}}"#),
+                    };
+                    assert_eq!(
+                        accepts(&grammar, &text),
+                        in_order(&keys, &schema_order, &required)
+                            || in_order(&keys, &llama_order, &required),
+                        "{format:?} {text}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// After a canonical header the frame newline does not also begin the
+/// closer, as in llama.cpp's grammar: `<parameter=v>\n</parameter>\n` starts
+/// a value, and the single-call grammar ends at the value's real closer, so
+/// the parser reads the same bytes as one call (Gufo #1096).
+#[test]
+fn qwen_frame_newline_is_not_a_closer() {
+    for name in ["v", " value "] {
+        let mut schema = parse(r#"{"type":"object","properties":{},"additionalProperties":false}"#);
+        schema
+            .member_mut("properties")
+            .set(name, parse(r#"{"type":"string"}"#));
+        schema.set("required", Value::array());
+        schema.member_mut("required").push(name);
+        let grammar = with_tools(
+            None,
+            "record",
+            tool(&schema, true, ToolFormat::Qwen).unwrap(),
+            true,
+            false,
+            ToolFormat::Qwen,
+        );
+        let open = format!("<tool_call>\n<function=record>\n<parameter={name}>\n");
+        let close = "\n</parameter>\n</function>\n</tool_call>";
+        let compact = format!("{open}{}", &close[1..]);
+        assert!(!accepts(&grammar, &compact));
+        assert!(accepts(&grammar, format!("{open}{close}")));
+        assert!(accepts(&grammar, format!("{open}\n{close}")));
+        assert!(!accepts(&grammar, format!("{open}\n{close}</think>")));
+        assert!(accepts(
+            &grammar,
+            format!(
+                "{compact}</think><tool_call>\n<function=record>\n<parameter=value>\nalpha{close}"
+            )
+        ));
+    }
 }

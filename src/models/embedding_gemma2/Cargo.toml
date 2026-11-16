@@ -16,15 +16,11 @@ gpu = []
 models = []
 
 [dependencies]
-claxon.workspace = true
+gufo-audio-decode.workspace = true
 gufo-core.workspace = true
 gufo-ffmpeg.workspace = true
 gufo-hip.workspace = true
 gufo-embedding-gemma2-kernels = { path = "kernels" }
-hound.workspace = true
-lewton.workspace = true
-nanomp3.workspace = true
-rubato.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true

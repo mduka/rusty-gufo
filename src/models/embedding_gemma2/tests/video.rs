@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use gufo_core::json;
 use gufo_embedding_gemma2::video_processor::{
-    VideoError, VideoOptions, frame_video, process_video, sample_video_frames,
+    DEFAULT_VIDEO_SOFT_TOKENS, VideoError, VideoOptions, frame_video, process_video,
+    sample_video_frames,
 };
 use sha2::{Digest, Sha256};
 
@@ -45,11 +46,14 @@ fn frames_match_the_reference_processor() {
                 .is_some_and(|v| v.as_bool(false)),
             max_frames: settings.member_size("max_frames", 32),
             truncate_overflow: settings.member_str("overflow_strategy", "") == "truncate",
+            max_soft_tokens: settings
+                .member_size("max_soft_tokens", DEFAULT_VIDEO_SOFT_TOKENS as usize)
+                as u32,
         };
         for video in probe.find("videos").unwrap().items() {
             let bytes = std::fs::read(fixtures().join(video.member_str("path", ""))).unwrap();
             assert_eq!(sha256(&bytes), video.member_str("sha256", ""), "media hash");
-            let frames = process_video(&bytes, &options, None, 32).unwrap();
+            let frames = process_video(&bytes, &options, None, 32, usize::MAX).unwrap();
             let indices = video.find("indices").unwrap().items();
             let expected = video.find("patches").unwrap().items();
             assert_eq!(frames.len(), indices.len(), "{name} sampled frame count");
@@ -81,8 +85,20 @@ fn frames_match_the_reference_processor() {
                 );
             }
             refused(
-                process_video(&bytes, &options, None, 0),
+                process_video(&bytes, &options, None, 0, usize::MAX),
                 "request frame budget",
+            );
+            let soft_tokens: usize = frames.iter().map(|f| f.patches.soft_tokens()).sum();
+            assert_eq!(
+                process_video(&bytes, &options, None, 32, soft_tokens)
+                    .unwrap()
+                    .len(),
+                frames.len(),
+                "{name} exact request soft-token budget"
+            );
+            refused(
+                process_video(&bytes, &options, None, 32, soft_tokens - 1),
+                "request soft-token budget",
             );
             let framed = frame_video(&frames, &options);
             assert!(
@@ -91,7 +107,13 @@ fn frames_match_the_reference_processor() {
             );
             let cancelled = || true;
             refused(
-                process_video(&bytes, &VideoOptions::default(), Some(&cancelled), 32),
+                process_video(
+                    &bytes,
+                    &VideoOptions::default(),
+                    Some(&cancelled),
+                    32,
+                    usize::MAX,
+                ),
                 "cancelled decoder",
             );
         }
@@ -105,16 +127,22 @@ fn resource_bounds_refuse_videos() {
         let bytes = std::fs::read(fixtures().join("video").join(name))
             .unwrap_or_else(|e| panic!("missing resource fixture {name}: {e}"));
         refused(
-            process_video(&bytes, &VideoOptions::default(), None, 32),
+            process_video(&bytes, &VideoOptions::default(), None, 32, usize::MAX),
             name,
         );
     }
     refused(
-        process_video(&[], &VideoOptions::default(), None, 32),
+        process_video(&[], &VideoOptions::default(), None, 32, usize::MAX),
         "empty video",
     );
     refused(
-        process_video(&[1, 2, 3, 4], &VideoOptions::default(), None, 32),
+        process_video(
+            &[1, 2, 3, 4],
+            &VideoOptions::default(),
+            None,
+            32,
+            usize::MAX,
+        ),
         "malformed video",
     );
     refused(
@@ -123,8 +151,18 @@ fn resource_bounds_refuse_videos() {
             &VideoOptions::default(),
             None,
             32,
+            usize::MAX,
         ),
         "encoded video bound",
+    );
+    let short = std::fs::read(fixtures().join("video/short.mp4")).unwrap();
+    let unsupported = VideoOptions {
+        max_soft_tokens: 100,
+        ..VideoOptions::default()
+    };
+    refused(
+        process_video(&short, &unsupported, None, 32, usize::MAX),
+        "unsupported video max_soft_tokens",
     );
 }
 
@@ -180,7 +218,7 @@ fn timestamps_frame_each_video_frame() {
         timestamps: true,
         ..VideoOptions::default()
     };
-    let frames = process_video(&bytes, &options, None, 32).unwrap();
+    let frames = process_video(&bytes, &options, None, 32, usize::MAX).unwrap();
     let framed = frame_video(&frames, &options);
     let soft_tokens = frames[0].patches.soft_tokens();
     let frame = |time: &str| format!("{time} <|image>{}<image|>", "<|video|>".repeat(soft_tokens));

@@ -66,6 +66,11 @@ pub fn upgrade_websocket(request: &HttpRequest, handler: WebSocketHandler) -> Ht
             "Sec-WebSocket-Accept",
             encode_audio_base64(&digest.digest().bytes()),
         );
+    // Browser Realtime clients offer "realtime" (and may carry their API key
+    // as a second protocol); the handshake must select one they offered.
+    if has_token(&request.header("Sec-WebSocket-Protocol"), "realtime") {
+        response = response.with_header("Sec-WebSocket-Protocol", "realtime");
+    }
     response.websocket = Some(handler);
     response
 }

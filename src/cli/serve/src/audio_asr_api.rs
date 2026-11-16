@@ -19,17 +19,6 @@ pub const AUDIO_ASR_API_SCHEMA: &str = "gufo.audio-asr-api.v1";
 const TRANSCRIPTIONS_PATH: &str = "/v1/audio/transcriptions";
 const MAXIMUM_TEXT_FIELD_BYTES: usize = 16 << 10;
 const MAXIMUM_NEW_TOKENS: usize = 512;
-const KNOWN_FIELDS: [&str; 9] = [
-    "file",
-    "model",
-    "language",
-    "prompt",
-    "response_format",
-    "temperature",
-    "max_tokens",
-    "stream",
-    "timestamp_granularities[]",
-];
 
 fn dump(value: &Value) -> String {
     value.dump().unwrap_or_default()
@@ -131,17 +120,8 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
         Ok(parts) => parts,
         Err(message) => return Ok(error(400, "Bad Request", &message, "invalid_multipart")),
     };
-    if let Some(name) = parts
-        .keys()
-        .find(|name| !KNOWN_FIELDS.contains(&name.as_str()))
-    {
-        return Ok(error(
-            400,
-            "Bad Request",
-            &format!("unsupported transcription field: {name}"),
-            "unsupported_field",
-        ));
-    }
+    // As in vLLM and the other OpenAI-compatible servers, unknown fields are
+    // ignored.
     let Some(file) = parts.get("file").filter(|f| !f.body.is_empty()) else {
         return Ok(error(
             400,
@@ -150,19 +130,15 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
             "missing_file",
         ));
     };
-    if let Some(model) = parts.get("model") {
-        let model = model.body.as_slice();
-        if model != service.model_id().as_bytes()
-            && model != b"qwen3-asr"
-            && model != b"qwen3-asr-1.7b"
-        {
-            return Ok(error(
-                400,
-                "Bad Request",
-                "unsupported transcription model",
-                "invalid_model",
-            ));
-        }
+    if let Some(model) = parts.get("model")
+        && !std::str::from_utf8(&model.body).is_ok_and(|model| service.serves_model(model))
+    {
+        return Ok(error(
+            400,
+            "Bad Request",
+            "unsupported transcription model",
+            "invalid_model",
+        ));
     }
     let language = parts.get("language");
     let prompt = parts.get("prompt");
@@ -203,6 +179,15 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
             400,
             "Bad Request",
             "timestamp granularities are not supported",
+            "unsupported_option",
+        ));
+    }
+    // `include[]` only requests logprobs, which this server cannot return.
+    if parts.contains_key("include[]") {
+        return Ok(error(
+            400,
+            "Bad Request",
+            "transcription logprobs are not supported",
             "unsupported_option",
         ));
     }

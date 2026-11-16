@@ -71,7 +71,6 @@ pub struct GenerationResult {
     pub cache_snapshot_bytes: usize,
     /// Bytes admitted to background persistence; the cache logs completion.
     pub cache_disk_queued_bytes: usize,
-    pub cache_shared_bytes: usize,
     /// Shared-prefix snapshots queued while prefilling this request.
     pub cache_shared_prefix_snapshots: usize,
     pub cache_shared_prefix_bytes: usize,
@@ -139,7 +138,6 @@ impl Default for GenerationResult {
             cache_restore_bytes: 0,
             cache_snapshot_bytes: 0,
             cache_disk_queued_bytes: 0,
-            cache_shared_bytes: 0,
             cache_shared_prefix_snapshots: 0,
             cache_shared_prefix_bytes: 0,
             completion_tokens: 0,
@@ -430,6 +428,19 @@ pub trait TextGenerationBackend: Send + Sync + 'static {
     /// template, before tokenization (`render_chat_prompt`); `None` when
     /// the backend cannot tell.
     fn render_chat_prompt(&self, _request: &ChatRequest) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// The token IDs of raw text as a raw prompt tokenizes: control-token
+    /// spellings become their special tokens and nothing is prepended
+    /// (`tokenize`); `None` when the backend cannot tell.
+    fn tokenize(&self, _text: &str) -> Result<Option<Vec<Token>>> {
+        Ok(None)
+    }
+
+    /// The bytes of each token, special tokens spelled out, which need not
+    /// be valid UTF-8; `None` when the backend cannot tell.
+    fn token_pieces(&self, _tokens: &[Token]) -> Result<Option<Vec<Vec<u8>>>> {
         Ok(None)
     }
 }

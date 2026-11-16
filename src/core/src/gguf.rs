@@ -318,19 +318,26 @@ impl<'a> Gguf<'a> {
             });
         }
 
-        let data_base = (c.at as u64).next_multiple_of(alignment);
-        let data_base = usize::try_from(data_base)
-            .ok()
-            .filter(|&b| b <= file_len)
-            .ok_or("GGUF data section lies outside the file")?;
-        for (tensor, offset) in tensors.iter_mut().zip(relative) {
-            let start = usize::try_from(offset)
+        // The data payload starts at the alignment boundary. A tensorless
+        // file, such as a metadata-only first split shard, may end unpadded
+        // after its header.
+        if !tensors.is_empty() {
+            let data_base = (c.at as u64).next_multiple_of(alignment);
+            let data_base = usize::try_from(data_base)
                 .ok()
-                .filter(|_| offset % alignment == 0)
-                .and_then(|o| o.checked_add(data_base))
-                .filter(|&s| s <= file_len && tensor.bytes <= file_len - s)
-                .ok_or_else(|| format!("tensor extent or alignment is invalid: {}", tensor.name))?;
-            tensor.offset = start;
+                .filter(|&b| b <= file_len)
+                .ok_or("GGUF data section is truncated before its alignment")?;
+            for (tensor, offset) in tensors.iter_mut().zip(relative) {
+                let start = usize::try_from(offset)
+                    .ok()
+                    .filter(|_| offset % alignment == 0)
+                    .and_then(|o| o.checked_add(data_base))
+                    .filter(|&s| s <= file_len && tensor.bytes <= file_len - s)
+                    .ok_or_else(|| {
+                        format!("tensor extent or alignment is invalid: {}", tensor.name)
+                    })?;
+                tensor.offset = start;
+            }
         }
         Ok(Self {
             version,
@@ -650,6 +657,80 @@ pub(crate) mod tests {
         assert!(Gguf::parse(&boolean).unwrap_err().contains("boolean"));
         let truncated = &good()[..40];
         assert!(Gguf::parse(truncated).is_err());
+        // A file with tensors needs its data section, alignment included:
+        // this one ends right after its 57-byte header.
+        let cut = &good()[..57];
+        assert!(
+            Gguf::parse(cut)
+                .unwrap_err()
+                .contains("truncated before its alignment")
+        );
+    }
+
+    #[test]
+    fn iq_tensors_open() {
+        // llama.cpp's IQ formats open with their block geometry, so a model
+        // loader can refuse them by name.
+        let tensors: [(&str, &[u64], u32, u64); 5] = [
+            ("a", &[256], 17, 0),
+            ("b", &[256], 18, 96),
+            ("c", &[256], 19, 224),
+            ("d", &[256], 22, 288),
+            ("e", &[256], 29, 384),
+        ];
+        let bytes = image(&[], &tensors, 384 + 56);
+        let g = Gguf::parse(&bytes).unwrap();
+        let geometry: Vec<_> = g.tensors().iter().map(|t| (t.ty.name(), t.bytes)).collect();
+        assert_eq!(
+            geometry,
+            [
+                ("IQ2_XS", 74),
+                ("IQ3_XXS", 98),
+                ("IQ1_S", 50),
+                ("IQ2_S", 82),
+                ("IQ1_M", 56)
+            ]
+        );
+    }
+
+    #[test]
+    fn tensorless_shards_may_end_unpadded() {
+        // A metadata-only first split shard (Unsloth's engram repack) ends
+        // right after its header, without padding to the data alignment.
+        let mut first = image(
+            &[
+                ("split.no", 4, 0u32.to_le_bytes().to_vec()),
+                ("split.count", 4, 2u32.to_le_bytes().to_vec()),
+                ("split.tensors.count", 5, 1i32.to_le_bytes().to_vec()),
+                (
+                    "general.architecture",
+                    8,
+                    [&6u64.to_le_bytes()[..], b"qwen35"].concat(),
+                ),
+            ],
+            &[],
+            0,
+        );
+        while first.last() == Some(&0) {
+            first.pop();
+        }
+        assert_ne!(first.len() % 32, 0, "the shard ends unaligned");
+        let second = image(
+            &[
+                ("split.no", 4, 1u32.to_le_bytes().to_vec()),
+                ("split.count", 4, 2u32.to_le_bytes().to_vec()),
+                ("split.tensors.count", 5, 1i32.to_le_bytes().to_vec()),
+            ],
+            &[("token_embd.weight", &[32, 4], 8, 0)],
+            136,
+        );
+        let shards = [Gguf::parse(&first).unwrap(), Gguf::parse(&second).unwrap()];
+        assert!(shards[0].tensors().is_empty());
+        assert_eq!(
+            shards[0].string("general.architecture"),
+            Some(&b"qwen35"[..])
+        );
+        check_split(&shards).unwrap();
     }
 
     #[test]

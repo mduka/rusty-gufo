@@ -11,7 +11,9 @@ include = ["Cargo.toml", "src/**/*.rs", "tests/**/*.rs", "examples/*.rs"]
 
 [dependencies]
 chrono.workspace = true
+gufo-audio-decode.workspace = true
 gufo-core.workspace = true
+httparse.workspace = true
 rustix.workspace = true
 sha1_smol.workspace = true
 sha2.workspace = true

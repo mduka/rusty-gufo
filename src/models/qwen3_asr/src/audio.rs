@@ -1,9 +1,12 @@
-//! CPU audio frontend: WAV decoding, mono 16 kHz resampling, log-mel features
-//! and chunking. Every floating-point operation keeps the order and precision
-//! of the C++ frontend (`audio.cpp`), so features are bit-identical.
+//! CPU audio frontend: WAV decoding (Gufo's strict WAV reader), mono 16 kHz
+//! resampling, log-mel features and chunking. Every floating-point operation
+//! keeps the order and precision of the C++ frontend (`audio.cpp`), so
+//! features are bit-identical.
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
+
+use gufo_audio_decode::{AudioLimits, Error, Formats, decode_audio};
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const MEL_BINS: usize = 128;
@@ -41,107 +44,42 @@ pub struct AudioChunk {
     pub samples: usize,
 }
 
-fn u16_at(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+/// What the strict WAV reader accepts for uploads (`kWavLimits`).
+const WAV_LIMITS: AudioLimits = AudioLimits {
+    formats: Formats::PcmWav,
+    max_channels: MAXIMUM_CHANNELS,
+    min_sample_rate: 1,
+    max_sample_rate: MAXIMUM_SAMPLE_RATE,
+    max_seconds: MAXIMUM_SECONDS,
+    max_pcm_bits: 32,
+    downmix_mono: false,
+};
+
+/// The message of a rejected upload (`WavMessage`).
+fn wav_message(error: Error) -> &'static str {
+    match error {
+        Error::Unrecognized => "Qwen3-ASR input must be a RIFF WAV",
+        Error::MalformedHeader => "Qwen3-ASR WAV fmt chunk is invalid",
+        Error::UnsupportedCodec | Error::OutOfBounds | Error::NoAudio => {
+            "Qwen3-ASR WAV format is unsupported"
+        }
+        Error::UnsupportedLayout => "Qwen3-ASR supports PCM16/24/32 or float32 interleaved WAV",
+        Error::TooLong => "Qwen3-ASR WAV must be at most 30 minutes",
+        Error::Truncated => "Qwen3-ASR WAV is truncated",
+        Error::NonFinite => "Qwen3-ASR WAV contains non-finite samples",
+        Error::Stopped => "Qwen3-ASR WAV could not be decoded",
+    }
 }
 
-fn u32_at(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
-}
-
-/// Decodes a RIFF WAV with PCM16/24/32 or float32 interleaved samples.
+/// Decodes a RIFF WAV with PCM16/24/32 or float32 interleaved samples
+/// through Gufo's strict WAV reader; floats are clamped to [-1, 1].
 pub fn decode_wav(bytes: &[u8]) -> Result<AudioBuffer, String> {
-    if bytes.len() < 44 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err("Qwen3-ASR input must be a RIFF WAV".into());
-    }
-    let (mut format, mut channels, mut sample_rate) = (0u16, 0u16, 0u32);
-    let (mut block_align, mut bits_per_sample) = (0u16, 0u16);
-    let mut data: &[u8] = &[];
-    let mut offset = 12usize;
-    while offset + 8 <= bytes.len() {
-        let chunk_size = u32_at(bytes, offset + 4) as usize;
-        let data_offset = offset + 8;
-        if chunk_size > bytes.len() - data_offset {
-            return Err("Qwen3-ASR WAV is truncated".into());
-        }
-        match &bytes[offset..offset + 4] {
-            b"fmt " => {
-                if chunk_size < 16 {
-                    return Err("Qwen3-ASR WAV fmt chunk is invalid".into());
-                }
-                format = u16_at(bytes, data_offset);
-                channels = u16_at(bytes, data_offset + 2);
-                sample_rate = u32_at(bytes, data_offset + 4);
-                block_align = u16_at(bytes, data_offset + 12);
-                bits_per_sample = u16_at(bytes, data_offset + 14);
-            }
-            b"data" => data = &bytes[data_offset..data_offset + chunk_size],
-            _ => {}
-        }
-        let padded = chunk_size + (chunk_size & 1);
-        if padded > bytes.len() - data_offset {
-            break;
-        }
-        offset = data_offset + padded;
-    }
-
-    if (format != 1 && format != 3)
-        || channels == 0
-        || u32::from(channels) > MAXIMUM_CHANNELS
-        || sample_rate == 0
-        || sample_rate > MAXIMUM_SAMPLE_RATE
-        || data.is_empty()
-    {
-        return Err("Qwen3-ASR WAV format is unsupported".into());
-    }
-    let bytes_per_sample = usize::from(bits_per_sample / 8);
-    if (format == 1 && !matches!(bits_per_sample, 16 | 24 | 32))
-        || (format == 3 && bits_per_sample != 32)
-        || usize::from(block_align) != usize::from(channels) * bytes_per_sample
-        || !data.len().is_multiple_of(usize::from(block_align))
-    {
-        return Err("Qwen3-ASR supports PCM16/24/32 or float32 interleaved WAV".into());
-    }
-    let frames = (data.len() / usize::from(block_align)) as u64;
-    if frames == 0 || frames > MAXIMUM_SECONDS * u64::from(sample_rate) {
-        return Err("Qwen3-ASR WAV must be at most 30 minutes".into());
-    }
-
-    let count = frames as usize * usize::from(channels);
-    let mut samples = Vec::with_capacity(count);
-    for index in 0..count {
-        let at = index * bytes_per_sample;
-        let value = match (format, bits_per_sample) {
-            (1, 16) => f32::from(u16_at(data, at) as i16) / 32768.0f32,
-            (1, 24) => {
-                let mut pcm = i32::from(data[at])
-                    | (i32::from(data[at + 1]) << 8)
-                    | (i32::from(data[at + 2]) << 16);
-                if pcm & 0x0080_0000 != 0 {
-                    pcm |= 0xFF00_0000u32 as i32;
-                }
-                pcm as f32 / 8_388_608.0f32
-            }
-            (1, _) => u32_at(data, at) as i32 as f32 / 2_147_483_648.0f32,
-            _ => {
-                let value = f32::from_bits(u32_at(data, at));
-                if !value.is_finite() {
-                    return Err("Qwen3-ASR WAV contains non-finite samples".into());
-                }
-                value.clamp(-1.0, 1.0)
-            }
-        };
-        samples.push(value);
-    }
+    let wav = decode_audio(bytes, &WAV_LIMITS, &mut || false)
+        .map_err(|error| wav_message(error).to_string())?;
     Ok(AudioBuffer {
-        sample_rate,
-        channels: u32::from(channels),
-        samples,
+        sample_rate: wav.sample_rate,
+        channels: wav.channels,
+        samples: wav.samples,
     })
 }
 

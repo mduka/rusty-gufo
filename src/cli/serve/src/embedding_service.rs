@@ -28,6 +28,12 @@ pub const MAX_AUDIO: usize = 32;
 pub const MAX_VIDEOS: usize = 32;
 /// Most sampled frames over every video of one request.
 pub const MAX_VIDEO_FRAMES: usize = 64;
+/// The pinned video processor's per-frame `max_soft_tokens`; frames accept
+/// the image budgets.
+pub const DEFAULT_VIDEO_SOFT_TOKENS: u32 = 140;
+/// Video soft tokens per request: 64 frames at the default budget, so a
+/// larger budget accepts proportionally fewer frames.
+pub const MAX_VIDEO_SOFT_TOKENS: usize = MAX_VIDEO_FRAMES * DEFAULT_VIDEO_SOFT_TOKENS as usize;
 
 /// `Gemma4ImageProcessor`'s supported `max_soft_tokens` values and the
 /// checkpoint's default (`image_processor.hpp`); the binary checks them
@@ -109,6 +115,8 @@ pub struct EmbeddingVideoOptions {
     pub max_frames: usize,
     pub timestamps: bool,
     pub truncate_overflow: bool,
+    /// Per-frame vision budget, one of [`IMAGE_SOFT_TOKEN_BUDGETS`].
+    pub max_soft_tokens: u32,
 }
 
 impl Default for EmbeddingVideoOptions {
@@ -118,6 +126,7 @@ impl Default for EmbeddingVideoOptions {
             max_frames: 32,
             timestamps: false,
             truncate_overflow: false,
+            max_soft_tokens: DEFAULT_VIDEO_SOFT_TOKENS,
         }
     }
 }
@@ -238,13 +247,15 @@ pub trait EmbeddingEngine: Send + Sync {
     /// [`IMAGE_SOFT_TOKEN_BUDGETS`].
     fn process_image(&self, bytes: &[u8], max_soft_tokens: u32) -> Result<EngineMedia, String>;
     /// Decodes an encoded video and preprocesses at most `frame_budget`
-    /// sampled frames.
+    /// sampled frames holding at most `soft_token_budget` soft tokens,
+    /// repeats included.
     fn process_video(
         &self,
         bytes: &[u8],
         options: &EmbeddingVideoOptions,
         is_cancelled: Option<&CancellationCheck>,
         frame_budget: usize,
+        soft_token_budget: usize,
     ) -> Result<EngineVideo, EngineVideoError>;
     /// Decodes and preprocesses an encoded audio clip; `Ok` with no soft
     /// tokens for a clip too short to embed.
@@ -283,6 +294,9 @@ pub struct EmbeddingServiceOptions {
     pub model_validator: Option<ModelValidator>,
     /// Empty: `embeddinggemma-2`.
     pub model_id: String,
+    /// Further IDs requests may name; `model_id` stays primary in listings
+    /// and responses.
+    pub model_aliases: Vec<String>,
     /// Named input prefixes, as in a checkpoint's
     /// config_sentence_transformers.json `prompts`.
     pub prompts: BTreeMap<String, String>,
@@ -303,6 +317,7 @@ impl Default for EmbeddingServiceOptions {
             validate_model: true,
             model_validator: None,
             model_id: String::new(),
+            model_aliases: Vec::new(),
             prompts: BTreeMap::new(),
             default_prompt_name: String::new(),
             runner: None,
@@ -378,6 +393,7 @@ pub fn load_sentence_transformer_prompts(
 /// service.
 pub struct EmbeddingService {
     model_id: String,
+    model_aliases: Vec<String>,
     prompts: BTreeMap<String, String>,
     default_prompt_name: String,
     runner: Option<EmbeddingRunner>,
@@ -399,6 +415,7 @@ impl EmbeddingService {
             validate_model,
             model_validator,
             mut model_id,
+            model_aliases,
             prompts,
             default_prompt_name,
             runner,
@@ -409,6 +426,7 @@ impl EmbeddingService {
         }
         let mut service = Self {
             model_id,
+            model_aliases,
             prompts,
             default_prompt_name,
             runner: None,
@@ -505,6 +523,17 @@ impl EmbeddingService {
         self.model_id.clone()
     }
 
+    /// Whether requests may name `name`: the primary ID or a configured
+    /// alias.
+    pub fn serves_model(&self, name: &str) -> bool {
+        name == self.model_id || self.model_aliases.iter().any(|alias| alias == name)
+    }
+
+    /// The configured aliases after the primary ID.
+    pub fn model_aliases(&self) -> &[String] {
+        &self.model_aliases
+    }
+
     pub fn backend_name(&self) -> String {
         "native-hip".into()
     }
@@ -589,6 +618,7 @@ impl EmbeddingService {
         let mut audio_count = 0;
         let mut video_count = 0;
         let mut video_frames = 0;
+        let mut video_soft_tokens = 0;
         for (index, input) in inputs.iter().enumerate() {
             if cancelled() {
                 return EmbeddingStatus::Cancelled;
@@ -627,6 +657,7 @@ impl EmbeddingService {
                                 &request.video,
                                 is_cancelled.as_ref(),
                                 MAX_VIDEO_FRAMES - video_frames,
+                                MAX_VIDEO_SOFT_TOKENS - video_soft_tokens,
                             )?;
                             video_frames += video.frames.len();
                             if video_frames > MAX_VIDEO_FRAMES {
@@ -635,6 +666,11 @@ impl EmbeddingService {
                                         .into(),
                                 ));
                             }
+                            video_soft_tokens += video
+                                .frames
+                                .iter()
+                                .map(|frame| frame.soft_tokens)
+                                .sum::<usize>();
                             Ok(video)
                         })();
                         match processed {

@@ -536,12 +536,6 @@ fn input_validation() {
             "invalid_parameter_type",
             "non-string user",
         ),
-        (
-            r#"{"input":"x","normalize":true}"#,
-            400,
-            "unsupported_field",
-            "unknown member",
-        ),
     ] {
         expect_error(&send(&service, body), status, code, what);
     }
@@ -572,6 +566,11 @@ fn input_validation() {
         runner.calls.load(Ordering::SeqCst),
         1,
         "rejected requests never reach the encoder"
+    );
+    assert_eq!(
+        send(&service, r#"{"input":"x","normalize":true}"#).status,
+        200,
+        "unknown members are ignored, as in llama.cpp, TEI and vLLM"
     );
 }
 
@@ -884,6 +883,7 @@ impl EmbeddingEngine for FakeEngine {
         _: &EmbeddingVideoOptions,
         _: Option<&CancellationCheck>,
         _: usize,
+        _: usize,
     ) -> Result<EngineVideo, EngineVideoError> {
         Err(self
             .video
@@ -972,9 +972,15 @@ fn native_service_with(
             options: &EmbeddingVideoOptions,
             is_cancelled: Option<&CancellationCheck>,
             frame_budget: usize,
+            soft_token_budget: usize,
         ) -> Result<EngineVideo, EngineVideoError> {
-            self.0
-                .process_video(bytes, options, is_cancelled, frame_budget)
+            self.0.process_video(
+                bytes,
+                options,
+                is_cancelled,
+                frame_budget,
+                soft_token_budget,
+            )
         }
         fn process_audio(
             &self,
@@ -1435,33 +1441,23 @@ fn native_embeddings() {
         "invalid_encoding_format",
         "encoding_format is validated",
     );
-    expect_error(
-        &send_to(
-            &service,
-            "/embeddings",
-            r#"{"content":"y","pooling":"none"}"#,
-        ),
-        400,
-        "unsupported_field",
-        "unknown native fields are rejected",
-    );
     assert_eq!(
         calls.load(Ordering::SeqCst),
         before,
         "rejected native requests never reach the runner"
     );
-    // The OpenAI route keeps its own field set.
+    // As in llama.cpp, both routes take `content` and `embd_normalize`, and
+    // `content` without `input` selects the native response.
     expect_error(
-        &send(&service, r#"{"content":"y"}"#),
+        &send(&service, r#"{"input":"y","embd_normalize":0}"#),
         400,
-        "unsupported_field",
-        "no content",
+        "unsupported_embd_normalize",
+        "/v1/embeddings validates embd_normalize",
     );
-    expect_error(
-        &send(&service, r#"{"input":"y","embd_normalize":2}"#),
-        400,
-        "unsupported_field",
-        "no embd_normalize",
+    let content = send(&service, r#"{"content":"y"}"#);
+    assert!(
+        content.status == 200 && parse(&content).is_array(),
+        "/v1/embeddings content returns the native form"
     );
     expect_error(
         &send(&service, r#"{"input":[{"prompt_string":"y"}]}"#),
@@ -1806,7 +1802,7 @@ fn typed_video_input() {
     }));
     let response = send(
         &service,
-        r#"{"input":[{"content":[{"type":"text","text":"before"},{"type":"input_video","input_video":{"data":"AAAA","url":"ignored"}},{"type":"text","text":"after"}]}],"video_options":{"fps":0.5,"max_frames":3,"add_timestamps":true,"overflow_strategy":"truncate"}}"#,
+        r#"{"input":[{"content":[{"type":"text","text":"before"},{"type":"input_video","input_video":{"data":"AAAA","url":"ignored"}},{"type":"text","text":"after"}]}],"video_options":{"fps":0.5,"max_frames":3,"add_timestamps":true,"overflow_strategy":"truncate","max_soft_tokens":560}}"#,
     );
     assert_eq!(response.status, 200, "video content and controls accepted");
     {
@@ -1827,8 +1823,13 @@ fn typed_video_input() {
                 max_frames: 3,
                 timestamps: true,
                 truncate_overflow: true,
+                max_soft_tokens: 560,
             },
             "video controls reach runtime"
+        );
+        assert_eq!(
+            options.image_soft_tokens, 280,
+            "the video budget leaves the image budget"
         );
     }
     for body in [
@@ -1851,6 +1852,11 @@ fn typed_video_input() {
         r#"{"max_frames":1.5}"#,
         r#"{"add_timestamps":1}"#,
         r#"{"overflow_strategy":"other"}"#,
+        r#"{"max_soft_tokens":100}"#,
+        r#"{"max_soft_tokens":0}"#,
+        r#"{"max_soft_tokens":280.5}"#,
+        r#"{"max_soft_tokens":"280"}"#,
+        r#"{"max_soft_tokens":2240}"#,
         r#"{"unknown":true}"#,
     ] {
         expect_error(
@@ -1962,6 +1968,20 @@ fn image_soft_tokens() {
         "image and video processor options coexist"
     );
     assert_eq!(last(), 70, "video options do not override the image budget");
+    assert_eq!(
+        send(
+            &service,
+            r#"{"input":"a","video_options":{"max_soft_tokens":1120}}"#
+        )
+        .status,
+        200,
+        "a video budget alone is accepted"
+    );
+    assert_eq!(
+        last(),
+        280,
+        "a video budget does not change the image default"
+    );
 }
 
 /// The native service refuses video without the model's support, reports a

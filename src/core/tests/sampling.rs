@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gufo_core::json_constraint::{ConstraintVocabulary, JsonConstraint, Piece, TokenConstraint};
 use gufo_core::sampling::{
     LogitCandidate, Probability, ReasoningBudget, SamplerState, SamplingConfig,
-    SamplingDistribution, TokenId, build_distribution, collect_logprobs, next_random,
+    SamplingDistribution, TokenId, TokenPenalty, build_distribution, collect_logprobs, next_random,
     sample_logits, uniform,
 };
 use gufo_core::text::ErrorKind;
@@ -1219,6 +1219,322 @@ fn block_skipped_top_k_against_full_sort() {
         assert_eq!(actual.entries().len(), expected.entries().len());
         for entry in expected.entries() {
             assert!((actual.probability(entry.token) - entry.value).abs() < 1e-12);
+        }
+    }
+}
+
+/// `IsBetterProbability` for the definitions below.
+fn better(a: &Probability, b: &Probability) -> std::cmp::Ordering {
+    if a.value == b.value {
+        a.token.cmp(&b.token)
+    } else if a.value > b.value {
+        std::cmp::Ordering::Less
+    } else {
+        std::cmp::Ordering::Greater
+    }
+}
+
+/// The top-p filter over a large vocabulary equals the definition: sort the
+/// finite penalized logits, find the shortest prefix whose softmax mass
+/// reaches top-p times the token-order sum over every token, and normalize
+/// that prefix. The rows cover a wide nucleus, a penalized maximum and
+/// non-finite logits (`TestTopPOverLargeVocabularyMatchesDefinition`).
+#[test]
+fn top_p_over_a_large_vocabulary_matches_the_definition() {
+    const VOCABULARY: usize = 5000;
+    let mut lcg: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_uniform = || {
+        lcg = lcg
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (lcg >> 40) as f32 / 16_777_216.0
+    };
+    for nucleus in [3usize, 900] {
+        let mut logits: Vec<f32> = (0..VOCABULARY)
+            .map(|_| 6.0 * next_uniform() - 3.0)
+            .collect();
+        for i in 0..nucleus {
+            logits[(i * 7919 + 13) % VOCABULARY] = 8.0 + 0.5 * next_uniform();
+        }
+        logits[17] = f32::NAN;
+        logits[18] = f32::INFINITY;
+        logits[19] = f32::NEG_INFINITY;
+        for temperature in [0.8f32, 1.0] {
+            let config = SamplingConfig {
+                temperature,
+                top_p: 0.9,
+                frequency_penalty: 0.37,
+                ..SamplingConfig::default()
+            };
+            let mut state = SamplerState::new(config.clone(), &[]).expect("sampler");
+            let mut strongest = 20;
+            for (index, &logit) in logits.iter().enumerate().skip(20) {
+                if logit > logits[strongest] {
+                    strongest = index;
+                }
+            }
+            state.accept(strongest as TokenId).expect("accept");
+            state.accept(strongest as TokenId).expect("accept");
+            let actual = state.distribution(&logits).expect("distribution");
+
+            let penalized = |index: usize| {
+                let value = f64::from(logits[index]);
+                if index == strongest {
+                    value - f64::from(config.frequency_penalty) * 2.0
+                } else {
+                    value
+                }
+            };
+            let mut sorted: Vec<Probability> = (0..VOCABULARY)
+                .filter(|&index| logits[index].is_finite())
+                .map(|index| Probability {
+                    token: index as TokenId,
+                    value: penalized(index),
+                })
+                .collect();
+            sorted.sort_by(better);
+            let maximum = sorted[0].value;
+            let temperature = f64::from(temperature);
+            let terms: Vec<f64> = sorted
+                .iter()
+                .map(|entry| ((entry.value - maximum) / temperature).exp())
+                .collect();
+            let mut sum = 0.0;
+            for index in (0..VOCABULARY).filter(|&index| logits[index].is_finite()) {
+                sum += ((penalized(index) - maximum) / temperature).exp();
+            }
+            let target = f64::from(config.top_p) * sum;
+            let mut cumulative = 0.0;
+            let mut keep = 0;
+            while keep < terms.len() {
+                cumulative += terms[keep];
+                keep += 1;
+                if cumulative >= target {
+                    break;
+                }
+            }
+            let mut total = 0.0;
+            for term in &terms[..keep] {
+                total += term;
+            }
+            let entries = actual.entries();
+            assert_eq!(entries.len(), keep, "top-p keeps the defined prefix");
+            for ((entry, expected), term) in entries.iter().zip(&sorted).zip(&terms) {
+                assert!(
+                    entry.token == expected.token
+                        && entry.value.to_bits() == (term / total).to_bits(),
+                    "top-p probabilities are bit-exact"
+                );
+            }
+        }
+    }
+}
+
+/// Top-p, then min-p, by definition over a sampler's penalty counts: the
+/// shortest prefix of the sorted finite penalized logits, at least
+/// `min_keep`, whose softmax mass reaches top-p times the token-order sum
+/// over every token; normalized in that order.
+fn top_p_by_definition(
+    logits: &[f32],
+    config: &SamplingConfig,
+    penalties: &[TokenPenalty],
+) -> Vec<Probability> {
+    let mut values = Vec::new();
+    for (index, &logit) in logits.iter().enumerate() {
+        if !logit.is_finite() {
+            continue;
+        }
+        let token = index as TokenId;
+        let mut value = f64::from(logit);
+        if let Ok(found) = penalties.binary_search_by_key(&token, |p| p.token) {
+            let penalty = penalties[found];
+            if penalty.repeated != 0 && config.repeat_penalty != 1.0 {
+                let repeat = f64::from(config.repeat_penalty);
+                value = if value <= 0.0 {
+                    value * repeat
+                } else {
+                    value / repeat
+                };
+            }
+            value -= f64::from(config.frequency_penalty) * f64::from(penalty.generated_count);
+            if penalty.generated_count != 0 {
+                value -= f64::from(config.presence_penalty);
+            }
+        }
+        values.push(Probability { token, value });
+    }
+    let mut sorted = values.clone();
+    sorted.sort_by(better);
+    let maximum = sorted[0].value;
+    let temperature = f64::from(config.temperature);
+    let term = |entry: &Probability| ((entry.value - maximum) / temperature).exp();
+    let mut sum = 0.0;
+    for entry in &values {
+        sum += term(entry);
+    }
+    let target = f64::from(config.top_p) * sum;
+    let minimum = sorted.len().min(config.min_keep.max(1));
+    let mut cumulative = 0.0;
+    let mut keep = 0;
+    while keep < sorted.len() {
+        cumulative += term(&sorted[keep]);
+        keep += 1;
+        if keep >= minimum && cumulative >= target {
+            break;
+        }
+    }
+    if config.min_p > 0.0 && keep > 1 {
+        let threshold = maximum + temperature * f64::from(config.min_p).ln();
+        let above = sorted[..keep]
+            .iter()
+            .take_while(|entry| entry.value >= threshold)
+            .count();
+        keep = keep.min(above.max(minimum));
+    }
+    sorted.truncate(keep);
+    let mut total = 0.0;
+    for entry in &mut sorted {
+        entry.value = term(entry);
+        total += entry.value;
+    }
+    for entry in &mut sorted {
+        entry.value /= total;
+    }
+    sorted.retain(|entry| entry.value != 0.0);
+    sorted
+}
+
+/// Rows for the full-row top-p path: a narrow and a wide nucleus with ties,
+/// quantized ties everywhere, equal logits, and non-finite values (a NaN
+/// block, a -inf block, +inf beside finite values, signed zeros and
+/// subnormals).
+fn top_p_rows(size: usize) -> Vec<(&'static str, Vec<f32>)> {
+    let base = row(size as u64 * 31 + 7, size, 0.75);
+    let mut narrow = base.clone();
+    for i in 0..3 {
+        narrow[(i * 7919 + 13) % size] = 8.0 + 0.25 * i as f32;
+    }
+    let mut wide = base.clone();
+    for i in 0..900 {
+        wide[(i * 7919 + 13) % size] = 8.0 + (i % 7) as f32 * 0.0625;
+    }
+    let ties = (0..size)
+        .map(|i| ((i as f32 * 0.37).sin() * 8.0).floor())
+        .collect();
+    let mut odd = base;
+    odd[64..128].fill(f32::NAN);
+    odd[128..192].fill(f32::NEG_INFINITY);
+    odd[200] = f32::INFINITY;
+    odd[201] = 0.0;
+    odd[202] = -0.0;
+    odd[203] = f32::from_bits(1);
+    odd[204] = -f32::from_bits(1);
+    odd[size - 1] = 3.0;
+    odd[size - 2] = 3.0;
+    vec![
+        ("narrow", narrow),
+        ("wide", wide),
+        ("ties", ties),
+        ("flat", vec![0.5; size]),
+        ("odd", odd),
+    ]
+}
+
+/// The full-row top-p path, whichever way its keep count is decided (the
+/// bracketed approximate sum or the exact one), gives the definition's
+/// distribution bit for bit: with ties at the boundary, non-finite logits,
+/// penalties that raise, lower and lift the maximum, `min_keep` floors,
+/// min-p, top-p at both ends and temperatures inside and outside the
+/// bracket's range.
+#[test]
+fn top_p_matches_the_definition_on_adversarial_rows() {
+    let configs = [
+        SamplingConfig {
+            temperature: 0.7,
+            top_p: 0.9,
+            ..SamplingConfig::default()
+        },
+        SamplingConfig {
+            temperature: 0.05,
+            top_p: 0.5,
+            repeat_penalty: 0.8,
+            frequency_penalty: 0.37,
+            ..SamplingConfig::default()
+        },
+        SamplingConfig {
+            temperature: 1.0,
+            top_p: 0.95,
+            min_keep: 100,
+            presence_penalty: -4.0,
+            ..SamplingConfig::default()
+        },
+        SamplingConfig {
+            temperature: 1.5,
+            top_p: 0.0,
+            min_keep: 2,
+            ..SamplingConfig::default()
+        },
+        SamplingConfig {
+            temperature: 1.0,
+            top_p: 1.0 - f32::EPSILON / 2.0,
+            repeat_penalty: 1.3,
+            ..SamplingConfig::default()
+        },
+        SamplingConfig {
+            temperature: 1e4,
+            top_p: 0.9,
+            min_p: 0.05,
+            min_keep: 3,
+            ..SamplingConfig::default()
+        },
+        SamplingConfig {
+            temperature: 3e4,
+            top_p: 0.8,
+            ..SamplingConfig::default()
+        },
+        SamplingConfig {
+            temperature: 1e-4,
+            top_p: 0.9,
+            repeat_penalty: 0.9,
+            ..SamplingConfig::default()
+        },
+    ];
+    for size in [1025, 4099, 151_936] {
+        for (name, logits) in top_p_rows(size) {
+            let mut strongest = logits
+                .iter()
+                .position(|logit| logit.is_finite())
+                .expect("finite");
+            for (index, &logit) in logits.iter().enumerate() {
+                if logit.is_finite() && logit > logits[strongest] {
+                    strongest = index;
+                }
+            }
+            let strongest = strongest as TokenId;
+            let history = [strongest, 5, 6, 300];
+            let generated = [strongest, strongest, 6, 1000, 1024];
+            let count = if size > 10_000 { 3 } else { configs.len() };
+            for config in &configs[..count] {
+                let mut sampler = SamplerState::new(config.clone(), &history).expect("sampler");
+                sampler.accept_tokens(&generated).expect("accept");
+                let expected = top_p_by_definition(&logits, config, sampler.penalties());
+                let actual = sampler.distribution(&logits).expect("distribution");
+                let case = format!(
+                    "{name}/{size}: T {} top-p {} min-keep {}",
+                    config.temperature, config.top_p, config.min_keep
+                );
+                assert_eq!(actual.entries().len(), expected.len(), "{case}");
+                for (entry, want) in actual.entries().iter().zip(&expected) {
+                    assert!(
+                        entry.token == want.token && entry.value.to_bits() == want.value.to_bits(),
+                        "{case}: token {} {} against {} {}",
+                        entry.token,
+                        entry.value,
+                        want.token,
+                        want.value
+                    );
+                }
+            }
         }
     }
 }

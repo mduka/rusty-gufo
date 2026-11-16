@@ -872,6 +872,20 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
         let request = constrained.as_ref().map_or(request, |c| &c.request);
         self.scheduler.runner().render_prompt(request)
     }
+
+    fn tokenize(&self, text: &str) -> Result<Option<Vec<Token>>> {
+        // As complete() tokenizes a prompt.
+        self.scheduler.runner().tokenize(text).map(Some)
+    }
+
+    fn token_pieces(&self, tokens: &[Token]) -> Result<Option<Vec<Vec<u8>>>> {
+        let runner = self.scheduler.runner();
+        tokens
+            .iter()
+            .map(|&token| runner.decode(&[token]))
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
 }
 
 #[cfg(test)]

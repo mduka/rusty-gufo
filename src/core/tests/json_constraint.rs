@@ -179,6 +179,103 @@ fn schema_language() {
     assert!(!accepts(&referenced, "{\"x\":\"b\"}"));
 }
 
+/// Grist's strict `query_document` schema (Gufo #1051), also used inside
+/// native tags.
+#[test]
+fn type_unions() {
+    let _serial = serial();
+    let schema = parse(
+        r#"{"type":"object","properties":{
+            "query":{"type":"string"},
+            "args":{"type":["array","null"],"items":{
+              "type":["string","number","boolean","null"]}}},
+          "required":["query","args"],"additionalProperties":false}"#,
+    );
+    let response = JsonConstraint::compile(&schema, true).unwrap();
+    assert!(accepts(
+        &response,
+        r#"{"query":"SELECT ?","args":["a",1,2.5,true,false,null]}"#
+    ));
+    for strict in [false, true] {
+        for format in [ToolFormat::Json, ToolFormat::Qwen, ToolFormat::DeepSeek] {
+            let grammar = JsonConstraint::tool_parameters(&schema, strict, format)
+                .unwrap()
+                .unwrap();
+            let arguments = |value: &str| match format {
+                ToolFormat::Json => format!(r#"{{"query":"SELECT ?","args":{value}}}"#),
+                ToolFormat::Qwen => format!(
+                    "<parameter=query>\nSELECT ?\n</parameter>\n<parameter=args>\n{value}\n</parameter>\n"
+                ),
+                _ => format!(
+                    "<｜DSML｜parameter name=\"query\" string=\"true\">SELECT ?</｜DSML｜parameter>\n\
+                     <｜DSML｜parameter name=\"args\" string=\"false\">{value}</｜DSML｜parameter>\n"
+                ),
+            };
+            for valid in [r#"["a",1,2.5,true,false,null]"#, "[]", "null"] {
+                assert!(accepts(&grammar, arguments(valid)), "{format:?} {valid}");
+            }
+            for invalid in ["[{}]", "[[]]", "1", r#""text""#, "[1,]"] {
+                assert!(
+                    !accepts(&grammar, arguments(invalid)),
+                    "{format:?} {invalid}"
+                );
+            }
+            assert!(!accepts(&grammar, "{}"));
+        }
+    }
+    // Constraints apply to their own type; adding alternatives must not drop
+    // them.
+    let bounded = property(
+        r#"{"type":["string","integer","boolean","null"],
+            "minLength":2,"maxLength":3,"minimum":2,"maximum":4}"#,
+    );
+    for valid in [r#""ab""#, "2", "4", "true", "null"] {
+        assert!(accepts(&bounded, x(valid)), "{valid}");
+    }
+    for invalid in [r#""a""#, r#""abcd""#, "1", "5", "2.5", "[]", "{}"] {
+        assert!(!accepts(&bounded, x(invalid)), "{invalid}");
+    }
+    let finite =
+        property(r#"{"type":["string","number","boolean","null"],"enum":["a",2,true,null]}"#);
+    for valid in [r#""a""#, "2", "true", "null"] {
+        assert!(accepts(&finite, x(valid)), "{valid}");
+    }
+    for invalid in [r#""b""#, "3", "false"] {
+        assert!(!accepts(&finite, x(invalid)), "{invalid}");
+    }
+    // An impossible branch leaves the others.
+    let partly_empty = property(r#"{"type":["string","integer"],"minimum":5,"maximum":2}"#);
+    assert!(accepts(&partly_empty, x(r#""a""#)));
+    assert!(!accepts(&partly_empty, x("3")));
+    // Overlapping types intersect once.
+    let overlap = property(
+        r#"{"type":["number","integer","string"],
+            "anyOf":[{"type":["integer","number"]},{"type":"string"}]}"#,
+    );
+    for valid in ["0", "-1", "1.5", r#""a""#] {
+        assert!(accepts(&overlap, x(valid)), "{valid}");
+    }
+    assert!(!accepts(&overlap, x("true")));
+    for invalid in [
+        r#"{"type":[]}"#,
+        r#"{"type":["string",1]}"#,
+        r#"{"type":["string","bogus"]}"#,
+        r#"{"type":["string","string"]}"#,
+    ] {
+        let error = JsonConstraint::compile(
+            &parse(&format!(
+                r#"{{"type":"object","properties":{{"x":{invalid}}},"required":["x"],"additionalProperties":false}}"#
+            )),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, SchemaError::Invalid(_)),
+            "{invalid}: {error:?}"
+        );
+    }
+}
+
 #[test]
 fn rejected_schemas() {
     let _serial = serial();
@@ -222,6 +319,71 @@ fn rejected_schemas() {
         unsupported,
         SchemaError::Invalid("JSON Schema: unsupported keyword: oneOf".into())
     );
+}
+
+/// Annotations describe a schema without constraining values, so even strict
+/// schemas accept them and compile to the same language as without them
+/// (the Vercel AI SDK always sends `$schema`).
+#[test]
+fn schema_annotations() {
+    let _serial = serial();
+    let annotated = parse(
+        r##"{
+        "$schema":"https://json-schema.org/draft/2020-12/schema",
+        "$comment":"generated","type":"object","title":"Out",
+        "properties":{
+          "greeting":{"type":"string","default":"hi","examples":["hello"]},
+          "sentiment":{"$ref":"#/$defs/S","deprecated":false,"readOnly":true},
+          "score":{"anyOf":[{"type":"integer"},{"type":"null"}],"writeOnly":false,
+                   "$comment":"nullable"}},
+        "required":["greeting","sentiment","score"],"additionalProperties":false,
+        "$defs":{"S":{"type":"string","enum":["positive","negative","neutral"],
+                      "description":"label"}}}"##,
+    );
+    let plain = parse(
+        r##"{
+        "type":"object",
+        "properties":{
+          "greeting":{"type":"string"},
+          "sentiment":{"$ref":"#/$defs/S"},
+          "score":{"anyOf":[{"type":"integer"},{"type":"null"}]}},
+        "required":["greeting","sentiment","score"],"additionalProperties":false,
+        "$defs":{"S":{"type":"string","enum":["positive","negative","neutral"]}}}"##,
+    );
+    for open in [false, true] {
+        let compile = |schema: &Value| {
+            if open {
+                JsonConstraint::compile_response(schema, true).unwrap()
+            } else {
+                JsonConstraint::compile(schema, true).unwrap()
+            }
+        };
+        let (expected, actual) = (compile(&plain), compile(&annotated));
+        for text in [
+            r#"{"greeting":"hi","sentiment":"neutral","score":null}"#,
+            r#"{"greeting":"hi","sentiment":"positive","score":3}"#,
+            r#"{"greeting":"hi","sentiment":"happy","score":3}"#,
+            r#"{"greeting":"hi","sentiment":"neutral"}"#,
+            r#"{"greeting":"hi","sentiment":"neutral","score":"x"}"#,
+            r#"{"greeting":"hi","sentiment":"neutral","score":1,"x":0}"#,
+        ] {
+            assert_eq!(accepts(&actual, text), accepts(&expected, text), "{text}");
+        }
+        assert!(accepts(
+            &actual,
+            r#"{"greeting":"hi","sentiment":"neutral","score":null}"#
+        ));
+    }
+    for invalid in [
+        r#"{"$schema":1,"type":"object","properties":{},"additionalProperties":false}"#,
+        r#"{"$comment":[],"type":"object","properties":{},"additionalProperties":false}"#,
+    ] {
+        let error = JsonConstraint::compile(&parse(invalid), true).unwrap_err();
+        assert!(
+            matches!(error, SchemaError::Invalid(_)),
+            "{invalid}: {error:?}"
+        );
+    }
 }
 
 #[test]
@@ -461,8 +623,9 @@ fn primitive_constraints() {
     let _serial = serial();
     let pattern = property(r#"{"type":"string","pattern":"^@[a-zA-Z0-9_]+$","maxLength":6}"#);
     let positive = property(r#"{"type":"number","exclusiveMinimum":0}"#);
+    // The 16th decimal is the last one: it must complete the number.
     let mut number_state = positive.start().unwrap();
-    for byte in format!("{{\"x\":0.{}", "0".repeat(4093)).bytes() {
+    for byte in format!("{{\"x\":0.{}", "0".repeat(15)).bytes() {
         number_state = positive.advance(&number_state, byte).unwrap();
     }
     assert!(!number_state.is_empty());
@@ -674,10 +837,13 @@ fn integer_bounds_and_recursion() {
     let large = scalar(r#""exclusiveMinimum":9007199254740992"#);
     assert!(!accepts(&large, "{\"x\":9007199254740992}"));
     assert!(accepts(&large, "{\"x\":9007199254740993}"));
-    assert!(accepts(
-        &large,
-        "{\"x\":1000000000000000000000000000000000}"
-    ));
+    // An open upper end stops at llama.cpp's 16 digits.
+    assert!(accepts(&large, "{\"x\":9999999999999999}"));
+    assert!(!accepts(&large, "{\"x\":10000000000000000}"));
+    let huge = scalar(r#""minimum":1e20"#);
+    assert!(accepts(&huge, "{\"x\":100000000000000000000}"));
+    assert!(!accepts(&huge, "{\"x\":99999999999999999999}"));
+    assert!(!accepts(&huge, "{\"x\":1000000000000000000000}"));
     let negative = scalar(r#""exclusiveMaximum":-9007199254740992"#);
     assert!(!accepts(&negative, "{\"x\":-9007199254740992}"));
     assert!(accepts(&negative, "{\"x\":-9007199254740993}"));
@@ -1550,4 +1716,85 @@ fn wide_native_argument_order() {
             );
         }
     }
+}
+
+/// Flash-Next wrote `"start_line": 114000...` until the token limit (Gufo
+/// #1166). llama.cpp's integral and decimal parts allow at most 16 digits.
+#[test]
+fn number_digit_limits() {
+    let _serial = serial();
+    let digits = |count: usize| format!("1{}", "0".repeat(count - 1));
+    let fraction = |count: usize| format!("0.{}", "1".repeat(count));
+    for schema in [
+        r#"{"type":"integer"}"#,
+        r#"{"type":"number"}"#,
+        r#"{"type":"integer","minimum":1}"#,
+        r#"{"type":"number","minimum":0}"#,
+        r#"{"type":"integer","maximum":0}"#,
+        r#"{"type":"integer","multipleOf":1}"#,
+    ] {
+        let grammar = property(schema);
+        let sign = if schema.contains("maximum") { "-" } else { "" };
+        assert!(
+            accepts(&grammar, x(&format!("{sign}{}", digits(16)))),
+            "{schema}"
+        );
+        assert!(
+            !accepts(&grammar, x(&format!("{sign}{}", digits(17)))),
+            "{schema}"
+        );
+        if schema.contains("integer") {
+            continue;
+        }
+        assert!(accepts(&grammar, x(&fraction(16))), "{schema}");
+        assert!(!accepts(&grammar, x(&fraction(17))), "{schema}");
+    }
+    // Untyped tool values use the same number rule.
+    let untyped = JsonConstraint::tool_parameters(
+        &parse(r#"{"type":"object","properties":{"x":{}},"required":["x"]}"#),
+        false,
+        ToolFormat::Json,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(accepts(&untyped, x(&digits(16))));
+    assert!(!accepts(&untyped, x(&digits(17))));
+    assert!(accepts(&untyped, x(&fraction(16))));
+    assert!(!accepts(&untyped, x(&fraction(17))));
+    let number = property(r#"{"type":"number"}"#);
+    assert!(accepts(&number, x("1e0")));
+    assert!(accepts(&number, x(&format!("1E-{}", "9".repeat(16)))));
+    assert!(!accepts(&number, x(&format!("1e{}", "9".repeat(17)))));
+    assert!(!accepts(&number, x("1e05")));
+    // Bounds and multipleOf that need longer values widen the lexeme's caps
+    // by one digit past the bound, which leaves room for exclusive bounds.
+    let tiny = property(r#"{"type":"number","exclusiveMinimum":0,"maximum":1e-20}"#);
+    assert!(accepts(&tiny, x("0.00000000000000000001")));
+    assert!(accepts(&tiny, x("0.000000000000000000005")));
+    assert!(!accepts(&tiny, x("0.0000000000000000000005")));
+    let big = property(r#"{"type":"number","minimum":1e20}"#);
+    assert!(accepts(&big, x(&digits(21))));
+    assert!(accepts(&big, x(&digits(22))));
+    assert!(!accepts(&big, x(&digits(23))));
+
+    let parameters = parse(
+        r#"{"type":"object","properties":{
+            "files":{"type":"array","items":{"type":"object","properties":{
+              "end_line":{"type":"integer"},"path":{"type":"string"},
+              "start_line":{"type":"integer"}},"required":["path"]}},
+            "revision":{"type":"string"}},"required":["revision","files"]}"#,
+    );
+    let tool = JsonConstraint::tool_parameters(&parameters, false, ToolFormat::Qwen)
+        .unwrap()
+        .unwrap();
+    let prefix = "<parameter=revision>\n866b7e81f59cc7f2597d29295bc9c487f3e3a9b9\n\
+                  </parameter>\n<parameter=files>\n\
+                  [{\"path\": \"static/index.html\", \"start_line\": ";
+    let mut state = tool.start().unwrap();
+    for byte in format!("{prefix}{}", digits(16)).bytes() {
+        state = tool.advance(&state, byte).unwrap();
+    }
+    assert!(!state.is_empty());
+    assert!(tool.advance(&state, b'0').unwrap().is_empty());
+    assert!(accepts(&tool, format!("{prefix}1140}}]\n</parameter>\n")));
 }

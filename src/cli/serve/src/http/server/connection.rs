@@ -133,7 +133,7 @@ pub(super) fn serve_loading(listener: &TcpListener, stopped: &AtomicBool) {
         };
         let head_deadline = Instant::now() + REQUEST_WAIT;
         let mut head = Vec::new();
-        while !head.windows(4).any(|w| w == b"\r\n\r\n")
+        while head_end(&head, 0).is_none()
             && head.len() < 8192
             && receive_until(&mut client, stopped, head_deadline, Some(&mut head))
         {}
@@ -210,10 +210,13 @@ pub(super) fn client_address(peer: IpAddr) -> String {
 pub(super) enum Parsed {
     Complete,
     Malformed,
+    /// More than [`MAXIMUM_FIELDS`] header fields (431, as llama-server).
+    TooManyFields,
     TooLarge,
 }
 
-/// Reads and parses one request into `request`.
+/// Reads and parses one request into `request`: the head per RFC 9112 by
+/// httparse, then the body its Content-Length declares.
 pub(super) fn read_request(
     shared: &Shared,
     stream: &mut TcpStream,
@@ -222,10 +225,8 @@ pub(super) fn read_request(
 ) -> Parsed {
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
-    let delimiter = loop {
-        if let Some(position) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-            break position;
-        }
+    let mut known_partial = 0;
+    let (len, content_length, expect_continue) = loop {
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => return Parsed::Malformed,
             Ok(count) => buffer.extend_from_slice(&chunk[..count]),
@@ -233,55 +234,35 @@ pub(super) fn read_request(
         if buffer.len() > MAX_HEADER_BYTES {
             return Parsed::Malformed;
         }
-    };
-    let headers = String::from_utf8_lossy(&buffer[..delimiter]).into_owned();
-    let mut body = buffer[delimiter + 4..].to_vec();
-    let mut lines = headers.split("\r\n");
-    let line = lines.next().unwrap_or("");
-    let tokens: Vec<&str> = line
-        .split(|c: char| c.is_ascii_whitespace() || c == '\u{b}')
-        .filter(|t| !t.is_empty())
-        .collect();
-    let (method, target, version) = match tokens.as_slice() {
-        [method, target] => (*method, *target, ""),
-        [method, target, version, ..] => (*method, *target, *version),
-        [method] => (*method, "", ""),
-        [] => ("", "", ""),
-    };
-    request.method = method.to_owned();
-    *http11 = version == "HTTP/1.1";
-    let mut valid_headers = !request.method.is_empty()
-        && target.starts_with('/')
-        && (version == "HTTP/1.0" || version == "HTTP/1.1")
-        && tokens.len() == 3;
-    match target.find('?') {
-        Some(q) => {
-            request.query = target[q + 1..].to_owned();
-            request.path = target[..q].to_owned();
-        }
-        None => request.path = target.to_owned(),
-    }
-    // RFC 9112 5.1: whitespace before the colon and obsolete line folding
-    // are rejected instead of storing a name no lookup would match.
-    let token = |c: u8| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c);
-    for header_line in lines {
-        match header_line.find(':') {
-            Some(colon) if colon > 0 && header_line.bytes().take(colon).all(token) => {
-                let value = header_line[colon + 1..]
-                    .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
-                request
+        match parse_head(&buffer, known_partial) {
+            HeadParse::Partial => known_partial = buffer.len(),
+            HeadParse::Malformed => return Parsed::Malformed,
+            HeadParse::TooManyFields => return Parsed::TooManyFields,
+            HeadParse::Complete(head) => {
+                request.method = head.method.to_owned();
+                request.path = head.path.to_owned();
+                request.query = head.query.to_owned();
+                request.headers = head
                     .headers
-                    .push((header_line[..colon].to_owned(), value.to_owned()));
+                    .iter()
+                    .map(|field| {
+                        (
+                            field.name.to_owned(),
+                            String::from_utf8_lossy(field.value).into_owned(),
+                        )
+                    })
+                    .collect();
+                *http11 = head.http11;
+                break (head.len, head.content_length, head.expect_continue);
             }
-            _ => valid_headers = false,
         }
-    }
-    let parsed_length = parse_content_length(request);
-    let content_length = parsed_length.unwrap_or(0);
-    let remaining = content_length.saturating_sub(body.len());
-    if !valid_headers || parsed_length.is_none() {
+    };
+    let mut body = buffer.split_off(len);
+    let Some(content_length) = content_length.and_then(|length| usize::try_from(length).ok())
+    else {
         return Parsed::Malformed;
-    }
+    };
+    let remaining = content_length.saturating_sub(body.len());
     if content_length > shared.options.max_request_body_bytes {
         return Parsed::TooLarge;
     }
@@ -291,10 +272,7 @@ pub(super) fn read_request(
             // (curl does for bodies over 1 MiB) waits for the interim
             // response before the body; HTTP/1.0 expectations are ignored.
             if *http11
-                && request.headers.iter().any(|(name, value)| {
-                    name.eq_ignore_ascii_case("expect")
-                        && value.eq_ignore_ascii_case("100-continue")
-                })
+                && expect_continue
                 && stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err()
             {
                 return Parsed::Malformed;
@@ -429,6 +407,13 @@ pub(super) fn serve_connection(shared: &Shared, mut stream: TcpStream, response_
             "malformed request",
             "invalid_request_error",
             "bad_request",
+        )),
+        Parsed::TooManyFields => Ok(err(
+            431,
+            "Request Header Fields Too Large",
+            &format!("request has more than {MAXIMUM_FIELDS} header fields"),
+            "invalid_request_error",
+            "request_header_fields_too_large",
         )),
         Parsed::Complete if request.method == "OPTIONS" => {
             Ok(HttpResponse::new(204, "No Content", Vec::new()))

@@ -29,7 +29,7 @@ quality report](https://github.com/gufo-extensions/nemotron_asr/blob/c256b69/doc
 
 | Model ID | Files | Inputs |
 | --- | --- | --- |
-| `nemotron-3.5-asr-streaming-0.6b` | The Hugging Face directory [`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/tree/ea30d66debe3740a08b573244286791d423d6b3e) | WAV uploads, PCM from the realtime WebSocket |
+| `nemotron-3.5-asr-streaming-0.6b` | The Hugging Face directory [`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/tree/ea30d66debe3740a08b573244286791d423d6b3e) | WAV, FLAC, MP3 and Ogg Vorbis uploads, PCM from the realtime WebSocket |
 
 | File | Repository | Size | Checked |
 | --- | --- | --- | --- |
@@ -57,14 +57,16 @@ transcribe` runs Qwen3-ASR only.
 - `language` takes a code (`de`), a locale (`de-DE`), an English name
   (`German`) or nothing for automatic detection; other values are rejected.
   `verbose_json` reports the detected language.
-- Uploads are WAV files with 16-, 24- or 32-bit integer PCM or 32-bit float
-  samples, at any sample rate and with up to eight channels; the server
-  mixes them to mono and resamples them to 16 kHz as Gufo does. They are
-  transcribed at the widest lookahead (1.12 s), the most accurate, in passes
-  of up to 16 chunks (18 s of audio). A request may hold up to four hours of
-  audio, but the server accepts request bodies up to 8 MiB by default, about
-  4.4 minutes of 16 kHz mono 16-bit WAV; raise `--max-request-bytes` for
-  longer recordings.
+- Uploads are WAV (integer PCM, float, A-law, µ-law, IMA or Microsoft
+  ADPCM), FLAC, MP3 (MPEG audio layers I to III) or Ogg Vorbis, at any sample
+  rate and with up to eight channels; the server decodes them with Gufo
+  0.34.0's audio decoder, mixes them to mono and resamples them to 16 kHz
+  with Gufo's resampler, as the extension does. Ogg Opus is refused. They
+  are transcribed at the widest lookahead (1.12 s), the most accurate, in
+  passes of up to 16 chunks (18 s of audio). A request may hold up to four
+  hours of audio, but the server accepts request bodies up to 8 MiB by
+  default, about 4.4 minutes of 16 kHz mono 16-bit WAV; raise
+  `--max-request-bytes` for longer recordings.
 - `stream=true` sends the text pass by pass, in passes of about 4.5 s of
   audio.
 - `prompt` is ignored: the model has no text context. `max_tokens` has no
@@ -79,11 +81,9 @@ transcribe` runs Qwen3-ASR only.
 
 ## Known limits
 
-- **Formats:** FLAC, MP3 and Ogg uploads are refused, as are 8-bit,
-  A-law, µ-law and ADPCM WAV files. The extension reads them through Gufo
-  0.34.0's audio decoder, which needs the symphonia crate; rusty-gufo reads
-  WAV through Gufo's strict WAV reader, which also clamps float samples to
-  [-1, 1].
+- **Ogg Opus:** refused. Gufo 0.34.0 decodes it through libopus, which
+  rusty-gufo does not link; every other format decodes to the extension's
+  samples.
 - **No live transcription:** rusty-gufo transcribes a realtime session's
   utterance after its commit, at lookahead 13. Gufo 0.34.0 transcribes
   English and automatic-detection sessions live while audio arrives, at
@@ -103,7 +103,9 @@ clips, the encoder's chunks, the prediction and joint networks, and 16
 offline transcriptions (two clips, the clip's language and automatic
 detection, four lookaheads). Over HTTP, rusty-gufo and Gufo 0.34.0 with the
 extension answer WAV uploads identically, buffered and streamed, also for a
-48 kHz stereo recording. Against transformers in float32, the tests keep the
+48 kHz stereo recording; both clips as FLAC, MP3 and Ogg Vorbis transcribe
+to the extension's text, and the decoder gives Gufo's samples bit for bit for
+every format it reads. Against transformers in float32, the tests keep the
 extension's limits and its 16/16 identical transcriptions. The speed matches
 the C++ build's. The checks are listed in
 [Nemotron 3.5 ASR checks](../../development/models/nemotron-3.5-asr/CHECKS.md).

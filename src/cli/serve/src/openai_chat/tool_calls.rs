@@ -3,7 +3,16 @@
 
 use super::*;
 
+/// `arguments` as a JSON object. Numbers keep the spelling the model
+/// generated, as llama.cpp returns them: above 2^53, and 1.0 or 1e5, an
+/// `f64` would change the client's arguments and the replayed turn.
 pub(super) fn arguments_json(arguments: &[ToolArgument]) -> String {
+    arguments_json_with(arguments, json::Numbers::AsParsed)
+}
+
+/// [`arguments_json`] with numbers written as `numbers` says; schema checks
+/// take canonical numbers, which the number grammar reads.
+fn arguments_json_with(arguments: &[ToolArgument], numbers: json::Numbers) -> String {
     let mut object = Value::object();
     for argument in arguments {
         if argument.is_string {
@@ -15,7 +24,7 @@ pub(super) fn arguments_json(arguments: &[ToolArgument]) -> String {
             Err(_) => object.set(&argument.name, argument.value.as_str()),
         }
     }
-    object.dump().unwrap_or_default()
+    object.dump_with(numbers).unwrap_or_default()
 }
 
 /// Qwen's XML-like arguments carry no type marker; the advertised schema
@@ -332,9 +341,19 @@ pub(super) fn parse_qwen_calls(
                     // a line such as "</parameter> is literal" is data.
                     // Compact legacy headers also admit compact closers; a
                     // canonical header needs the complete delimiter, as in
-                    // llama.cpp.
+                    // llama.cpp. After a canonical header, the opening frame
+                    // newline cannot also begin the closer: as in llama.cpp's
+                    // tool grammar and parser, the value runs to the first
+                    // "\n</parameter>\n" after it. Reading
+                    // "<parameter=v>\n</parameter>\n" as an empty value
+                    // would split one constrained call into several.
                     const FRAMED_CLOSE: &str = "\n</parameter>";
-                    let mut framed_close = body.find(FRAMED_CLOSE);
+                    let frame = match (canonical_parameters, body.starts_with("\r\n")) {
+                        (false, _) => 0,
+                        (true, true) => 2,
+                        (true, false) => 1,
+                    };
+                    let mut framed_close = body[frame..].find(FRAMED_CLOSE).map(|at| frame + at);
                     while let Some(at) = framed_close {
                         let tail = &body[at + FRAMED_CLOSE.len()..];
                         if tail.starts_with('\n')
@@ -452,7 +471,9 @@ pub(super) fn parse_qwen_calls(
                                 name: name.clone(),
                                 value: match value {
                                     Value::String(s) => s.clone(),
-                                    other => other.dump().unwrap_or_default(),
+                                    other => {
+                                        other.dump_with(json::Numbers::AsParsed).unwrap_or_default()
+                                    }
                                 },
                                 is_string: value.is_string(),
                             });
@@ -507,7 +528,7 @@ pub(super) fn arguments_satisfy(parameters_json: &str, arguments: &[ToolArgument
     let Ok(mut state) = grammar.start() else {
         return false;
     };
-    for byte in arguments_json(arguments).bytes() {
+    for byte in arguments_json_with(arguments, json::Numbers::Canonical).bytes() {
         match grammar.advance(&state, byte) {
             Ok(next) => state = next,
             Err(_) => return false,

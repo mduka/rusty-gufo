@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
-use gufo_core::json_constraint::{ConstraintVocabulary, JsonConstraint, Piece, TokenConstraint};
+use gufo_core::json_constraint::{
+    ConstraintVocabulary, JsonConstraint, Piece, TokenConstraint, ToolFormat,
+};
 use gufo_core::sampling::{
     ReasoningBudget, SamplerState, SamplingConfig, TokenId, build_distribution,
 };
@@ -287,6 +289,120 @@ fn reasoning_budget_with_grammar() {
         sampler.forced_token().is_none()
             && sampler.sample(&[5.0, 0.0, 1.0, 0.0, 4.0, 0.0]).unwrap() == 2,
         "after the forced end the answer still follows the grammar"
+    );
+}
+
+/// Samples `preferred` greedily after accepting `reasoning` under `grammar`
+/// with a budget of `tokens` whose forced end and end token is 1; returns the
+/// text, with an error in brackets.
+fn generate(
+    grammar: Arc<JsonConstraint>,
+    pieces: &[&str],
+    tokens: usize,
+    reasoning: &[TokenId],
+    preferred: &[TokenId],
+) -> String {
+    let owned: Vec<Vec<u8>> = pieces
+        .iter()
+        .map(|piece| piece.as_bytes().to_vec())
+        .collect();
+    let vocabulary = Arc::new(
+        ConstraintVocabulary::new(pieces.len() as u32, |i| {
+            Ok(Piece {
+                text: owned[i as usize].clone(),
+                stop: owned[i as usize].is_empty(),
+            })
+        })
+        .expect("vocabulary"),
+    );
+    let config = SamplingConfig {
+        constraint: Some(Arc::new(TokenConstraint::new(grammar, vocabulary))),
+        reasoning_budget: Some(Arc::new(ReasoningBudget {
+            tokens,
+            forced: vec![1],
+            ends: vec![1],
+            ..ReasoningBudget::default()
+        })),
+        ..SamplingConfig::default()
+    };
+    let mut sampler = SamplerState::new(config, &[]).expect("sampler");
+    let mut text = String::new();
+    let mut run = || -> gufo_core::text::Result<()> {
+        sampler.accept_tokens(reasoning)?;
+        for &token in reasoning {
+            text += pieces[token as usize];
+        }
+        for &token in preferred {
+            let mut logits = vec![0.0f32; pieces.len()];
+            logits[token as usize] = 5.0;
+            let sampled = sampler.sample(&logits)?;
+            sampler.accept(sampled)?;
+            text += pieces[sampled as usize];
+        }
+        Ok(())
+    };
+    if let Err(error) = run() {
+        text += &format!("[{error}]");
+    }
+    text
+}
+
+/// The grammar decides when reasoning ends: the close spelled as ordinary
+/// text, or a native call header, ends it before the budget runs out, and
+/// the budget must not force its close into the answer afterwards.
+#[test]
+fn reasoning_budget_follows_grammar_end() {
+    let json = JsonConstraint::with_reasoning(JsonConstraint::object().unwrap());
+    let pieces = [
+        "thinking", "</think>", "</", "think>", "{\"x\":", "true}", "",
+    ];
+    let spelled = generate(json.clone(), &pieces, 4, &[0, 2, 3, 4], &[5, 6]);
+    assert_eq!(
+        spelled, "thinking</think>{\"x\":true}",
+        "a close spelled as text ends the budget too"
+    );
+    let spent = generate(json, &pieces, 4, &[0, 0, 0, 2], &[4, 4, 5, 6]);
+    assert_eq!(
+        spent, "thinkingthinkingthinking</</think>{\"x\":true}",
+        "a partial close still reasons and the budget forces the end"
+    );
+
+    let arguments = JsonConstraint::tool_parameters(
+        &gufo_core::json::parse_str(
+            r#"{"type":"object",
+                "properties":{"value":{"type":"string","const":"42"}},
+                "required":["value"],"additionalProperties":false}"#,
+        )
+        .unwrap(),
+        true,
+        ToolFormat::DeepSeek,
+    )
+    .unwrap()
+    .unwrap();
+    let tools = JsonConstraint::with_reasoning(
+        JsonConstraint::with_tools(
+            None,
+            vec![("record".into(), arguments)],
+            true,
+            false,
+            ToolFormat::DeepSeek,
+        )
+        .unwrap()
+        .unwrap(),
+    );
+    let native = [
+        "thinking",
+        "</think>",
+        "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"record\">\n",
+        "<｜DSML｜parameter name=\"value\" string=\"true\">42\
+         </｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
+        "",
+    ];
+    let called = generate(tools, &native, 2, &[0, 2], &[3, 4]);
+    assert_eq!(
+        called,
+        format!("{}{}{}", native[0], native[2], native[3]),
+        "a native call header ends the budget too"
     );
 }
 

@@ -16,7 +16,14 @@ into the same prompt and sampling structures used by `/v1/responses`.
 
 The Rust runtime uses bounded HTTP/1.1 requests, one connection worker per
 request, and a separate inference scheduler. Connections close after each
-response. Chat Completions and Responses support Server-Sent Events; socket closure
+response. Request heads are parsed by httparse as RFC 9112 defines them: a
+token method, single spaces in the request line, an origin-form target without
+control bytes in UTF-8, HTTP/1.0 or HTTP/1.1, and header fields without control
+bytes. A bare LF ends a line, and one empty line before the request line is
+ignored. Other heads, `Transfer-Encoding` (chunked bodies are not implemented),
+and `Content-Length` values that are not decimal digits or disagree get 400;
+more than 100 header fields, llama-server's limit too, get 431. Chat
+Completions and Responses support Server-Sent Events; socket closure
 propagates cancellation to the scheduler. JSON parsing rejects duplicate keys,
 invalid numbers and nesting beyond 128 containers.
 
@@ -27,7 +34,9 @@ not be required to serve requests.
 
 The [functional suite](../../tests/functional/README.md) with
 `--suite sampling-defaults --sampling-preset qwen38` (or
-`deepseek4`) compares omitted and explicit settings, including C2 replay.
+`deepseek4`, or `provider` for a model with its own defaults, which the
+suite reads from `/props`) compares omitted and explicit settings, including
+C2 replay.
 
 ## Cancellation and continuation check
 

@@ -40,6 +40,35 @@ fn byte(value: u8) -> u32 {
     TERMINAL | u32::from(value)
 }
 
+/// Keywords that describe a schema without constraining its values (JSON
+/// Schema 2020-12 core 8.1.1/8.3 and meta-data vocabulary 9), accepted even
+/// in strict mode (`Annotation`). The Vercel AI SDK always sends `$schema`.
+fn annotation(key: &str) -> bool {
+    matches!(
+        key,
+        "title"
+            | "description"
+            | "$schema"
+            | "$comment"
+            | "default"
+            | "examples"
+            | "deprecated"
+            | "readOnly"
+            | "writeOnly"
+    )
+}
+
+/// `schema` without its annotations (`Constraints`).
+fn constraints(schema: &Value) -> Value {
+    let mut result = Value::object();
+    for (key, value) in schema.members() {
+        if !annotation(key) {
+            result.append_member(key.clone(), value.clone());
+        }
+    }
+    result
+}
+
 /// Whether an unsupported applicator admits fields outside `properties`
 /// (`HasPropertySchemas`): ignoring it must not close a best-effort tool.
 pub(super) fn has_property_schemas(schema: &Value) -> bool {
@@ -176,7 +205,7 @@ fn matches_type(value: &Value, ty: &str) -> bool {
 /// Structural equality with numbers compared by value (`EqualValue`).
 fn equal_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => x == y,
+        (Value::Number(x, _), Value::Number(y, _)) => x == y,
         (Value::Object(x), Value::Object(_)) => {
             a.len() == b.len()
                 && x.iter()
@@ -231,9 +260,9 @@ pub(super) struct Compiler<'a> {
     properties: usize,
     enum_values: usize,
     string_characters: usize,
-    /// Non-strict tool parameters: objects without
-    /// `additionalProperties: false` stay open and untyped leaves admit any
-    /// value.
+    /// Non-strict tool parameters: objects with `additionalProperties: true`
+    /// or a schema, or without declared properties, stay open (as for
+    /// response formats), and untyped leaves admit any value.
     open_objects: bool,
     /// Response formats, as in llama.cpp: an object admits undeclared keys
     /// when `additionalProperties` is `true` or a schema, or when it declares
@@ -244,14 +273,11 @@ pub(super) struct Compiler<'a> {
     /// Values in Gemma 4's call-argument syntax instead of JSON
     /// ([`Compiler::gemma4`]).
     gemma: bool,
-    /// Best effort reads an array without `items` as one of any values
-    /// (Gufo #1012, taken for Gemma 4 only).
-    untyped_arrays: bool,
 }
 
 impl<'a> Compiler<'a> {
     /// With `tool`, a non-strict schema compiles as tool parameters, whose
-    /// nested objects may stay open.
+    /// nested objects may explicitly allow extra properties.
     pub(super) fn new(schema: &'a Value, strict: bool, tool: bool) -> Result<Self, SchemaError> {
         let mut grammar = JsonConstraint::empty();
         // Literal bytes occupy the first 256 terminal classes.
@@ -282,7 +308,6 @@ impl<'a> Compiler<'a> {
             open_response_objects: false,
             ignore_unknown_keys: false,
             gemma: false,
-            untyped_arrays: false,
         };
         let whitespace = c.lexeme(JsonSchemaLexeme::whitespace());
         c.ws = c.optional(whitespace)?;
@@ -335,24 +360,26 @@ impl<'a> Compiler<'a> {
         let characters = c.repeat(character)?;
         c.string = c.seq(vec![byte(b'"'), characters, byte(b'"')])?;
         c.key = c.string;
+        // As in llama.cpp, at most 16 digits per part; the exponent is also
+        // an integral part.
+        let more_digits = lexeme::MAX_JSON_NUMBER_DIGITS - 1;
         let positive = {
             let first = c.range(b'1', b'9');
-            let rest = c.repeat(digits)?;
+            let rest = c.at_most(digits, more_digits)?;
             let many = c.seq(vec![first, rest])?;
             c.alt(vec![byte(b'0'), many])?
         };
         let minus = c.optional(byte(b'-'))?;
         c.integer = c.seq(vec![minus, positive])?;
         let fraction = {
-            let rest = c.repeat(digits)?;
+            let rest = c.at_most(digits, more_digits)?;
             c.seq(vec![byte(b'.'), digits, rest])?
         };
         let exponent = {
             let e = c.class(b"eE");
             let sign = c.class(b"+-");
             let sign = c.optional(sign)?;
-            let rest = c.repeat(digits)?;
-            c.seq(vec![e, sign, digits, rest])?
+            c.seq(vec![e, sign, positive])?
         };
         let fraction = c.optional(fraction)?;
         let exponent = c.optional(exponent)?;
@@ -371,18 +398,10 @@ impl<'a> Compiler<'a> {
     /// compact (the extension's `ToolGrammarSyntax`).
     pub(super) fn gemma4(mut self) -> Result<Self, SchemaError> {
         self.gemma = true;
-        self.untyped_arrays = true;
         self.ws = self.seq(vec![])?;
         self.string = self.gemma_string(&Value::object())?;
         self.key = self.gemma_key(&BTreeSet::new())?;
         Ok(self)
-    }
-
-    /// Best effort reads an array without `items` as one of any values, so a
-    /// single untyped array keeps its siblings' schemas (Gufo #1012).
-    pub(super) fn with_untyped_arrays(mut self) -> Self {
-        self.untyped_arrays = true;
-        self
     }
 
     /// Compiles a response format: objects follow llama.cpp's open rules

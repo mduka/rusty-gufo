@@ -749,6 +749,17 @@ fn resource_claims_are_validated_before_allocation() {
         matches!(result, Err(ref e) if e.kind() == ErrorKind::InvalidArgument),
         "aggregate request-state claim must fit capacity"
     );
+    let message = result
+        .err()
+        .map(|e| e.message().to_owned())
+        .unwrap_or_default();
+    assert!(
+        message.contains("2 sessions at 64-token context")
+            && message.contains("need 80 bytes")
+            && message.contains("only 159 bytes")
+            && message.contains("at most 1 session fits"),
+        "capacity rejection reports the claim and the sessions that fit: {message}"
+    );
     assert_eq!(
         lock(&stats).states_created,
         0,

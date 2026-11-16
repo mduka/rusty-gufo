@@ -335,7 +335,10 @@ fn queued_cancellation() {
                 calls.fetch_add(1, Ordering::SeqCst);
                 entered.release();
                 release.acquire();
-                Ok(SynthesisResult::default())
+                Ok(SynthesisResult {
+                    sample_rate: 24000,
+                    ..SynthesisResult::default()
+                })
             })),
             ..TtsServiceOptions::default()
         })
@@ -415,18 +418,19 @@ fn validation_and_voices() {
         "fractional seed fails closed"
     );
     assert_eq!(
+        fake.lock().expect("fake").calls,
+        0,
+        "invalid requests never invoke inference"
+    );
+    assert!(
         speech(
             &service,
             r#"{"model":"qwen3-tts","input":"x","voice":"vivian","typo":true}"#
         )
-        .status,
-        400,
-        "unknown fields fail closed"
-    );
-    assert_eq!(
-        fake.lock().expect("fake").calls,
-        0,
-        "invalid requests never invoke inference"
+        .status
+            == 200
+            && fake.lock().expect("fake").calls == 1,
+        "unknown fields are ignored"
     );
 }
 
@@ -760,5 +764,112 @@ fn conditioning_capabilities() {
         ),
     ] {
         assert_eq!(speech(&hybrid, &body).status, 400, "{message}");
+    }
+}
+
+/// The output sample rate (Gufo #983): durations and the WAV header use the
+/// service's rate, and a result at another rate fails closed as
+/// `invalid_audio`, buffered and streamed (`TestSampleRateAndDuration`).
+#[test]
+fn sample_rate_and_duration() {
+    for bad_rate in [0, 192_001] {
+        let invalid = TtsService::new(TtsServiceOptions {
+            validate_model: false,
+            sample_rate: bad_rate,
+            voices: vec!["vivian".into()],
+            runner: Some(Box::new(|_, _, _| Ok(SynthesisResult::default()))),
+            ..TtsServiceOptions::default()
+        });
+        assert!(
+            !invalid.ready(),
+            "invalid output sample rate rejected at startup"
+        );
+        assert!(
+            invalid
+                .synthesize(&SynthesisRequest::default(), None, &|| false)
+                .is_err_and(|error| !error.is_empty()),
+            "unready service rejects synthesis"
+        );
+    }
+
+    let service_at = |service_rate: u32, result_rate: u32, samples: usize| {
+        Arc::new(TtsService::new(TtsServiceOptions {
+            validate_model: false,
+            sample_rate: service_rate,
+            model_id: "test-tts".into(),
+            voices: vec!["default".into()],
+            runner: Some(Box::new(move |_, on_audio, _| {
+                let result = SynthesisResult {
+                    sample_rate: result_rate,
+                    code_groups: 10,
+                    codes: vec![0; 100],
+                    samples: vec![0.25; samples],
+                    ..SynthesisResult::default()
+                };
+                if let Some(sink) = on_audio
+                    && !sink(&result.samples)
+                {
+                    return Err("cancelled".into());
+                }
+                Ok(result)
+            })),
+            ..TtsServiceOptions::default()
+        }))
+    };
+    let streamed = |service: &Arc<TtsService>, format: &str| {
+        speech(
+            service,
+            &format!(
+                r#"{{"model":"test-tts","input":"half second","voice":"default","response_format":"pcm","stream_format":"{format}"}}"#
+            ),
+        )
+    };
+    for (rate, half_second) in [(24_000u32, 12_000usize), (44_100, 22_050)] {
+        let service = service_at(rate, rate, half_second);
+        assert!(service.ready() && service.sample_rate() == rate);
+        let wav = speech(
+            &service,
+            r#"{"model":"test-tts","input":"half second","voice":"default"}"#,
+        );
+        assert!(
+            wav.status == 200 && wav.log_details.contains("audio_ms=500"),
+            "buffered WAV duration uses the exact sample rate"
+        );
+        let header_rate =
+            u32::from_le_bytes([wav.body[24], wav.body[25], wav.body[26], wav.body[27]]);
+        assert_eq!(header_rate, rate, "the WAV header carries the sample rate");
+        for format in ["audio", "sse"] {
+            let response = streamed(&service, format);
+            let log = response.stream_log.clone().expect("stream log");
+            let (_, code) = consume(response);
+            assert!(
+                code.is_empty() && log.lock().expect("log").details.contains("audio_ms=500"),
+                "streaming duration uses the exact sample rate"
+            );
+        }
+    }
+
+    let mismatched = service_at(44_100, 24_000, 2);
+    let wav = speech(
+        &mismatched,
+        r#"{"model":"test-tts","input":"x","voice":"default"}"#,
+    );
+    assert!(
+        wav.status == 500 && body_text(&wav).contains("invalid_audio"),
+        "a mismatched result sample rate fails closed for buffered WAV"
+    );
+    for format in ["audio", "sse"] {
+        let (body, code) = consume(streamed(&mismatched, format));
+        assert_eq!(
+            code, "invalid_audio",
+            "a mismatched result sample rate marks the streaming log invalid_audio"
+        );
+        let body = String::from_utf8_lossy(&body);
+        if format == "sse" {
+            assert!(
+                body.contains("event: error") && !body.contains("speech.audio.done"),
+                "SSE reports an error instead of speech.audio.done"
+            );
+        }
     }
 }

@@ -4,7 +4,7 @@ Serve Qwen-Image-2.1 generation and editing.
 
 Model:
   -m, --model <DIR>          Qwen-Image-2.1 safetensors directory
-      --served-model-name <NAME> Public API model ID
+      --served-model-name <NAME> Public API model ID (repeatable; the first is primary)
 
 Server:
   -i, --host <IP>            Bind address

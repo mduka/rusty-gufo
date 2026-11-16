@@ -49,6 +49,8 @@ struct Config {
     /// reasoning selects.
     initial: Option<InitialOutputState>,
     image_support: bool,
+    /// The reasoning tokens generations report.
+    reasoning_tokens: usize,
 }
 
 #[derive(Default)]
@@ -93,6 +95,7 @@ impl FakeBackend {
                 reasoning_markup: ReasoningMarkup::default(),
                 initial: None,
                 image_support: true,
+                reasoning_tokens: 0,
             }),
             observed: Mutex::new(Observed::default()),
             completed: AtomicBool::new(false),
@@ -194,7 +197,7 @@ impl TextGenerationBackend for FakeBackend {
             observed.last_max_tokens = max_tokens;
             observed.last_sampling = sampling.clone();
         }
-        let (pieces, logprob_pieces, miss, finish, stop_sequence, block) = {
+        let (pieces, logprob_pieces, miss, finish, stop_sequence, block, reasoning_tokens) = {
             let config = self.config();
             (
                 config.pieces.clone(),
@@ -203,6 +206,7 @@ impl TextGenerationBackend for FakeBackend {
                 config.finish_reason,
                 config.stop_sequence.clone(),
                 config.block_after_first_piece,
+                config.reasoning_tokens,
             )
         };
         let mut result = GenerationResult {
@@ -224,6 +228,7 @@ impl TextGenerationBackend for FakeBackend {
             execution_plan: "serial-fallback".into(),
             cache_hit: miss.is_empty(),
             cache_miss_reason: miss,
+            reasoning_tokens,
             ..GenerationResult::default()
         };
         if !result.cache_hit {
@@ -714,6 +719,8 @@ fn structured_response_format() {
     for format in [
         r#"{"type":"json_object"}"#,
         r#"{"type":"json_schema","json_schema":{"name":"Reply","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}}"#,
+        // The Vercel AI SDK always declares the dialect.
+        r#"{"type":"json_schema","json_schema":{"name":"Reply","strict":true,"schema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"ok":{"type":"boolean","default":false}},"required":["ok"],"additionalProperties":false}}}"#,
     ] {
         body.set("response_format", json::parse_str(format).expect("json"));
         let response = chat(&backend, &body.dump().expect("dump"));
@@ -1880,7 +1887,7 @@ fn qwen_tool_boundaries_and_schema() {
             "tools":[{"type":"function","function":{"name":"f","parameters":{
               "type":"object","properties":{"text":{"type":"string"},"count":{"type":"integer"},
               "flag":{"type":"boolean"},"limit":{"type":["integer","null"]},
-              "tags":{"type":"array"}}}}}]}"#,
+              "tags":{"type":"array"},"ratio":{"type":"number"}}}}}]}"#,
     )
     .expect("json");
     let good = "<tool_call><function=f><parameter=text>42</parameter>\
@@ -1993,6 +2000,23 @@ fn qwen_tool_boundaries_and_schema() {
             1,
             r#"{"text":"<|not_a_vocab_entry|>"}"#,
         ),
+        // Every number keeps the model's spelling, as in llama.cpp: an f64
+        // would change 2^53 + 1, 1.0, 1e5 and -0.0.
+        (
+            "<tool_call><function=f><parameter=count>9007199254740993</parameter>\
+             <parameter=ratio>1.0</parameter><parameter=limit>1e5</parameter>\
+             <parameter=tags>[-0.0, 1E-7, 2.50]</parameter></function></tool_call>"
+                .into(),
+            1,
+            r#"{"count":9007199254740993,"ratio":1.0,"limit":1e5,"tags":[-0.0,1E-7,2.50]}"#,
+        ),
+        (
+            "<tool_call>{\"name\":\"f\",\"arguments\":{\"count\":9007199254740993,\
+             \"ratio\":1.0,\"tags\":[1e5]}}</tool_call>"
+                .into(),
+            1,
+            r#"{"count":9007199254740993,"ratio":1.0,"tags":[1e5]}"#,
+        ),
     ];
     for (text, expected_calls, argument) in &cases {
         for reasoning in [false, true] {
@@ -2032,6 +2056,80 @@ fn qwen_tool_boundaries_and_schema() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// A required call's opener may start with whitespace: a reply cut right
+/// after DeepSeek's "\n\n" withholds it from the content.
+#[test]
+fn structured_required_holds_call_separator() {
+    let cases: [(ToolFormat, &[&str], &str, &str); 5] = [
+        (ToolFormat::DeepSeek, &["\n\n"], "required", ""),
+        (ToolFormat::DeepSeek, &["\n", "\n"], "required", ""),
+        (ToolFormat::DeepSeek, &["\n\n"], "auto", "\n\n"),
+        (ToolFormat::DeepSeek, &["Plain."], "required", "Plain."),
+        (ToolFormat::Qwen, &["\n\n"], "required", "\n\n"),
+    ];
+    for (format, pieces, choice, expected) in cases {
+        for stream in [false, true] {
+            let mut body = json::parse_str(
+                r#"{"model":"test-model",
+                "reasoning_effort":"none","max_completion_tokens":1,
+                "messages":[{"role":"user","content":"Return the object."}],
+                "response_format":{"type":"json_schema","json_schema":{"name":"o",
+                  "strict":true,"schema":{"type":"object","properties":{
+                    "text":{"type":"string"}},"required":["text"],
+                    "additionalProperties":false}}},
+                "tools":[{"type":"function","function":{"name":"echo","strict":true,
+                  "parameters":{"type":"object","properties":{
+                    "text":{"type":"string"}},"required":["text"],
+                    "additionalProperties":false}}}]}"#,
+            )
+            .expect("json");
+            body.set("tool_choice", choice);
+            body.set("stream", stream);
+            let backend = FakeBackend::new();
+            backend.config().tool_format = Some(format);
+            backend.config().finish_reason = FinishReason::Length;
+            backend.set_pieces(pieces);
+            let mut response = chat(&backend, &body.dump().expect("dump"));
+            assert_eq!(response.status, 200, "limited structured tool request runs");
+            let mut output = body_text(&response);
+            let content = if stream {
+                output += &drain(&mut response);
+                output
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .take_while(|data| *data != "[DONE]")
+                    .map(|data| json::parse_str(data).expect("event"))
+                    .flat_map(|event| event.find("choices").map(|c| c.items().to_vec()))
+                    .flatten()
+                    .filter_map(|choice| {
+                        choice
+                            .find("delta")
+                            .map(|delta| delta.member_str("content", ""))
+                    })
+                    .collect::<String>()
+            } else {
+                json::parse_str(&output)
+                    .expect("json")
+                    .find("choices")
+                    .expect("choices")
+                    .items()[0]
+                    .find("message")
+                    .expect("message")
+                    .member_str("content", "")
+            };
+            assert_eq!(
+                content, expected,
+                "only a held call opener is withheld: {format:?} {choice} stream={stream}"
+            );
+            assert!(
+                !output.contains("\"tool_calls\":")
+                    && output.contains(r#""finish_reason":"length""#),
+                "a held call opener is not a call"
+            );
         }
     }
 }
@@ -2626,6 +2724,94 @@ fn historical_typed_arguments_use_tojson() {
             ("n", "2", false),
         ]
     );
+    // Numbers replay as the client sent them back: the spelling this server
+    // returned from the model's tokens, not an f64's.
+    let spelled = r#"{"model":"test-model","messages":[{"role":"user","content":"read"},
+        {"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read",
+          "arguments":"{\"id\":9007199254740993,\"ratio\":1.0,\"scale\":1e5,\"zero\":-0.0,\"pair\":[1.0,{\"x\":2.50}]}"}}]},
+        {"role":"tool","tool_call_id":"call_1","content":"ok"}]}"#;
+    assert_eq!(chat(&backend, spelled).status, 200);
+    let arguments = backend.last_request().messages[1].tool_calls[0]
+        .arguments
+        .clone();
+    let values: Vec<&str> = arguments.iter().map(|a| a.value.as_str()).collect();
+    assert_eq!(
+        values,
+        [
+            "9007199254740993",
+            "1.0",
+            "1e5",
+            "-0.0",
+            r#"[1.0, {"x": 2.50}]"#
+        ]
+    );
+}
+
+/// The schema check after an unfinished quote reads the canonical spelling,
+/// which the number grammar accepts; the client still receives the model's
+/// spelling.
+#[test]
+fn schema_checked_numbers_keep_spelling() {
+    let call = "<tool_call><function=f><parameter=count>1.0</parameter>\
+                <parameter=id>9007199254740993</parameter><parameter=ratio>1e5\
+                </parameter></function></tool_call>";
+    let body = json::parse_str(
+        r#"{"tools":[{"type":"function","name":"f","parameters":{"type":"object",
+            "properties":{"count":{"type":"integer"},"id":{"type":"integer"},"ratio":{"type":"number"}},
+            "required":["count","id","ratio"],"additionalProperties":false}}]}"#,
+    )
+    .expect("json");
+    for prefix in ["", "Check `foo then\n"] {
+        for stream in [false, true] {
+            let mut chat = ChatRequest::default();
+            chat.reasoning.enabled = Some(true);
+            parse_tool_controls(&body, &mut chat, true).expect("valid controls");
+            chat.constrained_tools = false;
+            let backend = FakeBackend::new();
+            backend.config().tool_format = Some(ToolFormat::Qwen);
+            let piece = format!(
+                "{prefix}{}{call}",
+                if prefix.is_empty() { "</think>" } else { "" }
+            );
+            backend.set_pieces(&[&piece]);
+            let dynamic: Arc<dyn TextGenerationBackend> = backend.clone();
+            let mut response = create_openai_response(
+                &request("{}"),
+                &dynamic,
+                &chat,
+                512,
+                &SamplingConfig::default(),
+                stream,
+                ResponsesReasoningTarget::default(),
+                "",
+            )
+            .expect("response");
+            let output = events(&mut response, stream)
+                .into_iter()
+                .find_map(|event| {
+                    if !stream {
+                        return Some(event);
+                    }
+                    (event.member_str("type", "") == "response.completed")
+                        .then(|| event.find("response").cloned())
+                        .flatten()
+                })
+                .expect("response output");
+            let arguments: Vec<String> = output
+                .find("output")
+                .expect("output")
+                .items()
+                .iter()
+                .filter(|part| part.member_str("type", "") == "function_call")
+                .map(|part| part.member_str("arguments", ""))
+                .collect();
+            assert_eq!(
+                arguments,
+                [r#"{"count":1.0,"id":9007199254740993,"ratio":1e5}"#],
+                "prefix={prefix:?} stream={stream}"
+            );
+        }
+    }
 }
 
 /// Qwen parameters whose union admits other types than strings try those
@@ -3936,6 +4122,14 @@ fn native_argument_typing_matrix() {
             r#"{"type":"string"}"#,
             "line\n</parameter> </function>literal\nend",
             r#""line\n</parameter> </function>literal\nend""#,
+        ),
+        // The frame newline does not also begin the closer: as in llama.cpp,
+        // this is one call whose value holds the apparent second.
+        (
+            r#"{"type":"string"}"#,
+            "</parameter>\n</function>\n</tool_call></think><tool_call>\n\
+             <function=record>\n<parameter=other>\nalpha",
+            r#""</parameter>\n</function>\n</tool_call></think><tool_call>\n<function=record>\n<parameter=other>\nalpha""#,
         ),
     ];
     let canonical = |text: &str| {
@@ -7116,6 +7310,29 @@ struct ResponsesLogprobFixture {
 /// position: only visible tokens score, each once and in order, buffered
 /// and streamed alike, with the part and event schemas, without changing
 /// the visible text or usage (`TestResponsesLogprobs`).
+#[test]
+fn chat_usage_reports_reasoning_tokens() {
+    for reasoning in [0, 3] {
+        let backend = FakeBackend::new();
+        backend.set_pieces(&["Answer"]);
+        backend.config().reasoning_tokens = reasoning;
+        let response = chat(
+            &backend,
+            r#"{"model":"test-model","messages":[{"role":"user","content":"hello"}]}"#,
+        );
+        assert_eq!(response.status, 200, "Chat completion succeeds");
+        let body = json::parse(&response.body).expect("json");
+        let details = body
+            .find("usage")
+            .and_then(|usage| usage.find("completion_tokens_details"));
+        assert_eq!(
+            details.map(|details| details.member_size("reasoning_tokens", usize::MAX)),
+            Some(reasoning),
+            "Chat usage reports the reasoning split"
+        );
+    }
+}
+
 #[test]
 fn responses_logprobs() {
     let call = "<tool_call>\n<function=record>\n<parameter=value>repeat\n</parameter>\n</function>\n</tool_call>";

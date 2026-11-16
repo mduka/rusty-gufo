@@ -1,7 +1,7 @@
 //! The EmbeddingGemma 2 video processor (`video_processor.cpp`): frames
 //! sampled at a requested rate from an in-memory clip, each resized like an
-//! image at a 140-soft-token budget and framed by the image markers around
-//! video placeholders.
+//! image at the request's soft-token budget (140 by default) and framed by
+//! the image markers around video placeholders.
 
 use std::path::Path;
 
@@ -11,12 +11,13 @@ pub use gufo_ffmpeg::Error as VideoError;
 use gufo_ffmpeg::{Budget, Decoder};
 
 use crate::config::{BEGIN_IMAGE_TOKEN, END_IMAGE_TOKEN, VIDEO_TOKEN};
-use crate::image_processor::{ImagePatches, process_image};
+use crate::image_processor::{ImagePatches, process_image, supported_image_soft_tokens};
 
 /// The most bytes of one encoded video.
 const MAX_VIDEO_BYTES: usize = 20 * 1024 * 1024;
-/// The soft-token budget of every video frame.
-const FRAME_SOFT_TOKENS: u32 = 140;
+/// The pinned video processor's per-frame `max_soft_tokens`; frames accept
+/// the same budgets as images (`kDefaultVideoSoftTokens`).
+pub const DEFAULT_VIDEO_SOFT_TOKENS: u32 = 140;
 
 /// The processor controls of one request (`VideoOptions`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,6 +26,8 @@ pub struct VideoOptions {
     pub max_frames: usize,
     pub timestamps: bool,
     pub truncate_overflow: bool,
+    /// The per-frame soft-token budget, one of the image budgets.
+    pub max_soft_tokens: u32,
 }
 
 impl Default for VideoOptions {
@@ -34,6 +37,7 @@ impl Default for VideoOptions {
             max_frames: 32,
             timestamps: false,
             truncate_overflow: false,
+            max_soft_tokens: DEFAULT_VIDEO_SOFT_TOKENS,
         }
     }
 }
@@ -134,16 +138,24 @@ pub fn validate_video_processor(model_dir: &Path) -> Result<(), String> {
 /// reference path), and returns the sampled frames. Bounds: 20 MiB, 300
 /// seconds, 4096 decoded frames, 4M pixels per frame, 512M decoded pixels
 /// over both passes, 15 seconds including conversion, and at most
-/// `frame_budget` sampled frames.
+/// `frame_budget` sampled frames. Each frame is resized to at most
+/// `options.max_soft_tokens`; the selected frames, repeats included, may hold
+/// at most `soft_token_budget` soft tokens.
 pub fn process_video(
     bytes: &[u8],
     options: &VideoOptions,
     is_cancelled: Option<&dyn Fn() -> bool>,
     frame_budget: usize,
+    soft_token_budget: usize,
 ) -> Result<Vec<VideoFrame>, VideoError> {
     let invalid = |message: &str| VideoError::Invalid(message.into());
     if bytes.is_empty() || bytes.len() > MAX_VIDEO_BYTES {
         return Err(invalid("embedding video is empty or exceeds 20 MiB"));
+    }
+    if !supported_image_soft_tokens(options.max_soft_tokens) {
+        return Err(invalid(
+            "video max_soft_tokens must be one of 70, 140, 280, 560, or 1120",
+        ));
     }
     let budget = Budget::new(is_cancelled);
     budget.check()?;
@@ -167,6 +179,7 @@ pub fn process_video(
     }
     let mut decoder = Decoder::open(bytes, &budget)?;
     let mut frames: Vec<VideoFrame> = Vec::with_capacity(selected.len());
+    let mut soft_tokens = 0;
     decoder.decode(|index, frame| {
         if frames.len() >= selected.len() || index != selected[frames.len()] {
             return Ok(());
@@ -175,8 +188,17 @@ pub fn process_video(
         // The decoder bounded the dimensions to positive values.
         let image = Image::new(frame.width() as u32, frame.height() as u32, pixels)
             .map_err(|e| VideoError::Invalid(e.message().to_owned()))?;
-        let patches = process_image(&image, FRAME_SOFT_TOKENS).map_err(VideoError::Invalid)?;
+        let patches =
+            process_image(&image, options.max_soft_tokens).map_err(VideoError::Invalid)?;
         loop {
+            // Checked before each copy, so larger budgets cannot hold more
+            // host memory than the request's soft-token budget.
+            if patches.soft_tokens() > soft_token_budget - soft_tokens {
+                return Err(invalid(
+                    "embedding request video soft-token budget exhausted",
+                ));
+            }
+            soft_tokens += patches.soft_tokens();
             frames.push(VideoFrame {
                 index,
                 timestamp: index as f64 / fps,

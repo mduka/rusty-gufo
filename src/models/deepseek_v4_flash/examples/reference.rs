@@ -73,7 +73,7 @@ fn number(value: f64) -> String {
 /// six.
 fn write_score(value: &Value, out: &mut String) -> Result<()> {
     match value {
-        Value::Number(v) => {
+        Value::Number(v, _) => {
             require(v.is_finite(), "non-finite score output")?;
             out.push_str(&number(*v));
         }

@@ -475,10 +475,7 @@ impl AsrSession<'_> {
                         if !value.is_string() {
                             return Err(format!("{name} must be a string"));
                         }
-                        if name == "model"
-                            && value.str() != self.service.model_id()
-                            && value.str() != "qwen3-asr"
-                        {
+                        if name == "model" && !self.service.serves_model(value.str()) {
                             return Err("unsupported transcription model".into());
                         }
                         if name == "language" {
@@ -708,7 +705,7 @@ pub fn handle_asr_websocket(
 ) -> Result<HttpResponse> {
     let model = request.query_param("model");
     let intent = request.query_param("intent");
-    if (!model.is_empty() && model != service.model_id() && model != "qwen3-asr")
+    if (!model.is_empty() && !service.serves_model(&model))
         || (!intent.is_empty() && intent != "transcription")
     {
         return Ok(HttpResponse::new(

@@ -39,6 +39,7 @@ mod qwen35moe;
 use crate::arg_parser::ArgParser;
 use crate::bench::cpp_double;
 use crate::sampling_options::{register_sampling_options, sampling_options_supplied};
+use crate::serve_cli::DEPRECATED_DRAFT_OPTIONS;
 
 /// `kDefaultContext`, the context `QwenGpuExecutor::CreateFromGguf` takes.
 const CONTEXT: u32 = 4096;
@@ -68,9 +69,10 @@ struct PromptOptions {
     dflash_model_path: String,
     draft_policy: String,
     dspark_model_path: String,
+    /// The drafter's default (7; Gemma 4 MTP takes its own 15): the
+    /// deprecated draft options are ignored.
     draft_tokens: u32,
-    /// `--draft-tokens` was given; otherwise the drafter's default applies
-    /// (7, Gemma 4 MTP 15).
+    /// Always false: the drafter's default applies.
     draft_tokens_supplied: bool,
     min_draft_tokens: u32,
     /// Gemma 4's provider options; empty or `None` keeps Gemma's default.
@@ -115,12 +117,12 @@ impl Default for PromptOptions {
     }
 }
 
-/// `std::from_chars` for a positive count.
-fn positive_count(value: &str) -> Option<u32> {
+/// `std::from_chars` for a count.
+fn count(value: &str) -> Option<u32> {
     if value.starts_with('+') {
         return None;
     }
-    value.parse().ok().filter(|&count| count != 0)
+    value.parse().ok()
 }
 
 /// `RegisterTextOptions`.
@@ -155,7 +157,7 @@ fn register<'a>(
         draft_policy,
         dspark_model_path,
         draft_tokens,
-        draft_tokens_supplied,
+        draft_tokens_supplied: _,
         min_draft_tokens,
         draft_calibration,
         draft_trace,
@@ -311,8 +313,7 @@ fn register<'a>(
             "",
             "--draft-policy",
             "POLICY",
-            "DFlash2 block length: fixed or adaptive (default: adaptive); Gemma 4 MTP: \
-             calibrated, confidence, or fixed (default: calibrated)",
+            "Deprecated and ignored: each model sets its draft length",
             "Speculative",
             draft_policy,
         )
@@ -337,12 +338,11 @@ fn register<'a>(
             "-d",
             "--draft-tokens",
             "N",
-            "Maximum speculative draft tokens evaluated per step (default: 7; Gemma 4 MTP: 15)",
+            "Deprecated and ignored: each model sets its draft length",
             "Speculative",
             move |_, value| {
-                *draft_tokens = positive_count(value)
+                *draft_tokens = count(value)
                     .ok_or_else(|| format!("Invalid integer for draft-tokens: {value}"))?;
-                *draft_tokens_supplied = true;
                 Ok(())
             },
         )
@@ -350,10 +350,10 @@ fn register<'a>(
             "",
             "--min-draft-tokens",
             "N",
-            "Adaptive draft floor (default: 1)",
+            "Deprecated and ignored: each model sets its draft length",
             "Speculative",
             move |_, value| {
-                *min_draft_tokens = positive_count(value)
+                *min_draft_tokens = count(value)
                     .ok_or_else(|| format!("Invalid integer for min-draft-tokens: {value}"))?;
                 Ok(())
             },
@@ -496,7 +496,17 @@ fn parse(args: &[String], command: &str) -> Result<Option<PromptOptions>, String
             return Ok(None);
         }
         supplied = sampling_options_supplied(&parser);
+        // Each model sets its draft settings, as Gufo's providers do.
+        for option in DEPRECATED_DRAFT_OPTIONS {
+            if parser.was_supplied(option) {
+                eprintln!("Warning: {option} is deprecated and ignored");
+            }
+        }
     }
+    let defaults = PromptOptions::default();
+    o.draft_tokens = defaults.draft_tokens;
+    o.min_draft_tokens = defaults.min_draft_tokens;
+    o.draft_policy = defaults.draft_policy;
     o.sampling_supplied = supplied;
     o.prompt_text = text.into_inner();
     o.sampling.validate().map_err(|e| e.message().to_owned())?;
@@ -511,30 +521,6 @@ fn parse(args: &[String], command: &str) -> Result<Option<PromptOptions>, String
     }
     if o.speculative_backend == "mtp" && o.mtp_model_path.is_empty() {
         return Err("MTP requires --mtp-model".into());
-    }
-    if o.draft_tokens == 0 || o.min_draft_tokens == 0 || o.min_draft_tokens > o.draft_tokens {
-        return Err("min-draft-tokens cannot exceed draft-tokens".into());
-    }
-    let valid_policy = match o.speculative_backend.as_str() {
-        "dflash2" => matches!(o.draft_policy.as_str(), "fixed" | "adaptive"),
-        // Gemma 4's policies; only its driver takes one.
-        "mtp" => matches!(
-            o.draft_policy.as_str(),
-            "calibrated" | "confidence" | "fixed"
-        ),
-        _ => false,
-    };
-    if !o.draft_policy.is_empty() && !valid_policy {
-        return Err(
-            "--draft-policy requires DFlash2 (fixed or adaptive) or Gemma 4 MTP (calibrated, \
-             confidence, or fixed)"
-                .into(),
-        );
-    }
-    if o.min_draft_tokens != 1 && o.speculative_backend == "dflash2" {
-        return Err(
-            "DFlash2 requires --min-draft-tokens 1; bound blocks with --draft-tokens".into(),
-        );
     }
     if !matches!(o.reasoning_mode.as_str(), "on" | "off" | "auto") {
         return Err("--think must be on, off, or auto".into());
@@ -1003,8 +989,7 @@ fn respond(
     Ok(())
 }
 
-/// The other engines refuse Gemma 4's provider options and its MTP draft
-/// policies.
+/// The other engines refuse Gemma 4's provider options.
 fn refuse_gemma4_options(o: &PromptOptions) -> Option<ExitCode> {
     let flag = if !o.draft_calibration.is_empty() {
         "--draft-calibration"
@@ -1014,9 +999,6 @@ fn refuse_gemma4_options(o: &PromptOptions) -> Option<ExitCode> {
         "--prefill-weights"
     } else if o.image_tokens.is_some() {
         "--image-tokens"
-    } else if o.speculative_backend == "mtp" && !o.draft_policy.is_empty() {
-        eprintln!("Error: --draft-policy applies to DFlash2 and Gemma 4 MTP");
-        return Some(ExitCode::from(2));
     } else {
         return None;
     };
@@ -1495,7 +1477,19 @@ mod tests {
             assert_eq!(o.speculative_backend, backend, "{args:?}");
             assert_eq!(o.dspark_model_path, "support.gguf", "{args:?}");
         }
-        let o = parse_prompt(&["--dspark-model", "support.gguf", "--draft-tokens", "3"]);
-        assert_eq!(o.draft_tokens, 3);
+        // The deprecated draft options are accepted and ignored: each model
+        // sets its draft settings.
+        let o = parse_prompt(&[
+            "--dspark-model",
+            "support.gguf",
+            "--draft-tokens",
+            "3",
+            "--min-draft-tokens",
+            "0",
+            "--draft-policy",
+            "bogus",
+        ]);
+        assert_eq!((o.draft_tokens, o.min_draft_tokens), (7, 1));
+        assert!(o.draft_policy.is_empty() && !o.draft_tokens_supplied);
     }
 }

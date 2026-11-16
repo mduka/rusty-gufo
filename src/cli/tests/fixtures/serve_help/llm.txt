@@ -32,11 +32,11 @@ Reasoning Defaults:
 Speculative:
       --speculative <MODE>   HTTP draft backend: dspark, dflash2, mtp, or off
       --dflash-model <PATH>  Path to Qwen DFlash2 GGUF file
-      --draft-policy <POLICY> DFlash2 block length: fixed or adaptive (default: adaptive); Gemma 4 MTP: calibrated, confidence, or fixed (default: calibrated)
+      --draft-policy <POLICY> Deprecated and ignored: each model sets its draft length
       --dspark-model <PATH>  Path to DeepSeek V4 Flash DSpark support GGUF file
       --mtp-model <PATH>     Path to the MTP draft GGUF (Qwen3.8-Flash-Next: the mtp-...-shared-*.gguf sidecar; Gemma 4: its gemma4-assistant drafter)
-  -d, --draft-tokens <N>     Maximum speculative draft tokens evaluated per step (default: 7; Gemma 4 MTP: 15)
-      --min-draft-tokens <N> Adaptive draft floor (default: 1)
+  -d, --draft-tokens <N>     Deprecated and ignored: each model sets its draft length
+      --min-draft-tokens <N> Deprecated and ignored: each model sets its draft length
 
 Gemma 4:
       --draft-calibration <SCOPE> Gemma 4 MTP: where the calibrated policy learns, shared or request (exact seeded replay; default: shared)

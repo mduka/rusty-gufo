@@ -2,19 +2,19 @@
 //! the Nemotron ASR extension): uploads and PCM requests transcribed in
 //! cache-aware streaming passes on the Rust engine.
 //!
-//! WAV uploads go through Gufo 0.34.0's strict WAV reader (integer PCM of
-//! 16, 24 or 32 bits and 32-bit float, any rate and up to 8 channels, mixed
-//! to mono as Gufo does) and Gufo 0.34.0's resampler: the samples the
-//! extension decodes from such files. FLAC, MP3 and Ogg, which the
-//! extension reads through Gufo's symphonia-based decoder, are refused.
-//! Realtime sessions are transcribed after the commit, as Gufo does for the
-//! languages it does not transcribe live; this server has no live
-//! transcription.
+//! Uploads go through Gufo 0.34.0's audio decoder and resampler, as the
+//! extension decodes them (`core::DecodeAudio` with all formats, mixed to
+//! mono, then `core::Resample` to 16 kHz): WAV, FLAC, MP3 and Ogg Vorbis at
+//! any rate with up to 8 channels decode to the extension's samples. Ogg
+//! Opus, which Gufo decodes through libopus, is refused. Realtime sessions
+//! are transcribed after the commit, as Gufo does for the languages it does
+//! not transcribe live; this server has no live transcription.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use gufo_audio_decode::{AudioLimits, Formats, decode_audio, resample};
 use gufo_nemotron_asr::config::Config;
 use gufo_nemotron_asr::language::{language_name, resolve_language};
 use gufo_nemotron_asr::model::{Error, MAX_PASS_FRAMES, Model, Utterance};
@@ -61,61 +61,18 @@ fn reported_language(text: &TextDecoder, config: &Config, prompt: usize) -> Stri
         .unwrap_or_default()
 }
 
-/// What `gufo::core::DecodeAudio` names a rejected WAV (`Describe`).
-fn wav_error(error: gufo_wav_decode::Error) -> String {
-    use gufo_wav_decode::Error as Wav;
-    match error {
-        Wav::NotRiff => {
-            "Nemotron ASR reads WAV uploads; FLAC, MP3 and Ogg are not supported in this build"
-        }
-        Wav::Truncated => "audio is truncated or fails to decode",
-        Wav::InvalidFmt => "audio header is malformed",
-        Wav::UnsupportedFormat => "audio codec is not supported",
-        Wav::OutOfBounds => "audio channels or sample rate are out of bounds",
-        Wav::NoData => "audio has no samples",
-        Wav::UnsupportedLayout => "audio sample layout is not supported",
-        Wav::TooLong => "audio is too long",
-        Wav::NonFinite => "audio has non-finite samples",
-    }
-    .into()
-}
-
-/// Frames of WAV decoded between two cancellation checks.
-const WAV_BLOCK_FRAMES: usize = 4096;
-
-/// Mono samples and their rate: each frame's channels summed in order from
-/// zero and divided by the channel count in float32, as `DecodeAudio` with
-/// `downmix_mono` mixes them (`Mix`).
-fn decode_wav(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<(Vec<f32>, u32), String> {
-    let limits = gufo_wav_decode::Limits {
-        max_channels: 8,
-        min_sample_rate: 1,
-        max_sample_rate: 192_000,
+/// Mono samples and their rate (`core::DecodeAudio` with `kAll` and
+/// `downmix_mono`); a rejected upload fails with the decoder's description
+/// (`AudioError::what`).
+fn decode_upload(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<(Vec<f32>, u32), String> {
+    let limits = AudioLimits {
+        formats: Formats::All,
         max_seconds: MAX_SECONDS,
-        max_pcm_bits: 32,
+        downmix_mono: true,
+        ..AudioLimits::default()
     };
-    let wav = gufo_wav_decode::parse(bytes, &limits).map_err(wav_error)?;
-    let channels = wav.channels as usize;
-    let total = wav.samples();
-    let mut mono = Vec::with_capacity(total / channels);
-    let mut block = vec![0.0f32; total.min(WAV_BLOCK_FRAMES * channels)];
-    let mut first = 0;
-    while first < total {
-        if cancelled() {
-            return Err("audio decoding was stopped".into());
-        }
-        let len = block.len().min(total - first);
-        wav.decode(first, &mut block[..len]).map_err(wav_error)?;
-        for frame in block[..len].chunks_exact(channels) {
-            let mut sum = 0.0f32;
-            for &sample in frame {
-                sum += sample;
-            }
-            mono.push(sum / channels as f32);
-        }
-        first += len;
-    }
-    Ok((mono, wav.sample_rate))
+    let audio = decode_audio(bytes, &limits, &mut || cancelled()).map_err(|e| e.to_string())?;
+    Ok((audio.samples, audio.sample_rate))
 }
 
 fn message(error: Error) -> String {
@@ -140,13 +97,13 @@ fn transcribe(
     let (mut samples, rate) = if request.wav.is_empty() {
         (request.pcm16k.clone(), RATE)
     } else {
-        decode_wav(&request.wav, is_cancelled)?
+        decode_upload(&request.wav, is_cancelled)?
     };
     if samples.iter().any(|sample| !sample.is_finite()) {
         return Err("audio samples must be finite".into());
     }
     if rate != RATE {
-        samples = gufo_resample::resample(&samples, rate, RATE)
+        samples = resample(&samples, rate, RATE)
             .map_err(|_| "Resample: a rate is 0 or more than 64 times the other".to_string())?;
     }
     let decode_audio_ms = since(decode);

@@ -1,9 +1,10 @@
 //! The bounded HTTP/1.1 server for trusted-LAN model serving
 //! (`src/cli/serve/http_server.cpp`): one blocking thread per connection up
 //! to `max_connections` (503 beyond), exactly one request per connection,
-//! bearer authentication on every route except `OPTIONS`, `Content-Length`
-//! framing only (`Transfer-Encoding` is rejected), chunked streaming for
-//! HTTP/1.1 and close-delimited streaming for HTTP/1.0.
+//! API-key authentication on every route except `OPTIONS` and the health
+//! probes, `Content-Length` framing only (`Transfer-Encoding` is rejected),
+//! chunked streaming for HTTP/1.1 and close-delimited streaming for
+//! HTTP/1.0.
 
 use std::io::{Read, Write};
 use std::net::{
@@ -20,7 +21,7 @@ use gufo_core::json::{self, Value};
 use gufo_core::sampling::SamplingConfig;
 use gufo_core::text::{
     CancellationCheck, ChatMessage, ChatRequest, ChatRole, Error, ErrorKind as TextErrorKind,
-    GenerationErrorCode, ReasoningOptions, Result,
+    GenerationErrorCode, ReasoningOptions, Result, Token,
 };
 use gufo_core::utf8::Utf8Decoder;
 use rustix::event::{PollFd, PollFlags};
@@ -78,11 +79,13 @@ macro_rules! try_response {
 
 mod completions;
 mod connection;
+mod head;
 mod llama;
 mod requests;
 
 use completions::*;
 pub use connection::*;
+use head::{HeadParse, MAXIMUM_FIELDS, head_end, parse_head};
 use llama::*;
 use requests::*;
 
@@ -172,54 +175,66 @@ fn is_peer_disconnected(stream: &TcpStream) -> bool {
     }
 }
 
-/// `Content-Length`: `Some(0)` when absent, `None` for `Transfer-Encoding`,
-/// a malformed value or disagreeing duplicates.
-fn parse_content_length(request: &HttpRequest) -> Option<usize> {
-    let mut length: Option<usize> = None;
-    for (name, value) in &request.headers {
-        let lowered = name.to_ascii_lowercase();
-        // Chunked transfer is not implemented; never interpret its encoded
-        // bytes as an empty or partial inference request.
-        if lowered == "transfer-encoding" {
-            return None;
-        }
-        if lowered != "content-length" {
-            continue;
-        }
-        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let parsed: usize = value.parse().ok()?;
-        if length.is_some_and(|l| l != parsed) {
-            return None;
-        }
-        length = Some(parsed);
-    }
-    Some(length.unwrap_or(0))
+/// Routes that answer without the API key, as llama-server's public
+/// endpoints: the health probes and the root, which llama-swap requests to
+/// preload a model.
+fn is_public_path(path: &str) -> bool {
+    matches!(path, "/" | "/health" | "/v1/health" | "/healthz")
 }
 
-fn is_authorized(request: &HttpRequest, key_hash: &str) -> bool {
-    if key_hash.is_empty() {
-        return true;
-    }
-    let mut credential: Option<&str> = None;
-    for (name, value) in &request.headers {
-        if name.eq_ignore_ascii_case("authorization") {
-            if credential.is_some() {
-                return false;
+/// The only value of header `name`: `Ok(None)` when absent, `Err` when
+/// repeated.
+fn single_header<'r>(
+    request: &'r HttpRequest,
+    name: &str,
+) -> std::result::Result<Option<&'r str>, ()> {
+    let mut found = None;
+    for (header, value) in &request.headers {
+        if header.eq_ignore_ascii_case(name) {
+            if found.is_some() {
+                return Err(());
             }
-            credential = Some(value);
+            found = Some(value.as_str());
         }
     }
-    let credential = credential.unwrap_or("");
-    let Some(space) = credential.find(' ') else {
-        return false;
-    };
-    if !credential[..space].eq_ignore_ascii_case("bearer") {
-        return false;
+    Ok(found)
+}
+
+/// Whether `request` may use the server: no key is configured, the route is
+/// public, or it carries the key as `Authorization: Bearer KEY`, else as
+/// `X-Api-Key: KEY` (Anthropic clients, as llama-server accepts), else, on a
+/// WebSocket upgrade, as the `openai-insecure-api-key.KEY` subprotocol
+/// browsers use because they cannot set headers.
+fn is_authorized(request: &HttpRequest, key_hash: &str) -> bool {
+    if key_hash.is_empty() || is_public_path(&request.path) {
+        return true;
     }
     // Comparing digests does not disclose matching prefixes of the key.
-    sha256_hex(credential[space + 1..].trim_start_matches(' ').as_bytes()) == key_hash
+    let matches = |key: &str| sha256_hex(key.as_bytes()) == key_hash;
+    match single_header(request, "authorization") {
+        Err(()) => return false,
+        Ok(Some(credential)) => {
+            let Some(space) = credential.find(' ') else {
+                return false;
+            };
+            return credential[..space].eq_ignore_ascii_case("bearer")
+                && matches(credential[space + 1..].trim_start_matches(' '));
+        }
+        Ok(None) => {}
+    }
+    match single_header(request, "x-api-key") {
+        Err(()) => return false,
+        Ok(Some(key)) => return matches(key.trim_matches(' ')),
+        Ok(None) => {}
+    }
+    const SUBPROTOCOL: &str = "openai-insecure-api-key.";
+    is_websocket_upgrade(request)
+        && request
+            .header("Sec-WebSocket-Protocol")
+            .split(',')
+            .map(|protocol| protocol.trim_matches([' ', '\t']))
+            .find_map(|protocol| protocol.strip_prefix(SUBPROTOCOL))
+            .is_some_and(matches)
 }
 
 fn build_response_head(response: &HttpResponse, content_length: Option<usize>) -> Vec<u8> {
@@ -232,7 +247,7 @@ fn build_response_head(response: &HttpResponse, content_length: Option<usize>) -
     }
     out.push_str("Access-Control-Allow-Origin: *\r\n");
     out.push_str("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n");
-    out.push_str("Access-Control-Allow-Headers: Content-Type, Authorization, Range\r\n");
+    out.push_str("Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key, Range\r\n");
     for (name, value) in &response.headers {
         out.push_str(name);
         out.push_str(": ");
@@ -503,6 +518,8 @@ impl HttpServer {
         self.add_fn("POST", "/infill", not_implemented);
         self.add_fn("POST", "/completion", llama_completion);
         self.add_fn("POST", "/apply-template", handle_apply_template);
+        self.add_fn("POST", "/tokenize", llama_tokenize);
+        self.add_fn("POST", "/detokenize", llama_detokenize);
         self.add_fn("GET", "/props", llama_props);
         self.add_fn("GET", "/slots", llama_slots);
         self.add_fn("GET", "/v1/slots", llama_slots);
@@ -737,8 +754,10 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
     let method = request.method.as_str();
     let path = request.path.as_str();
     // `/health` and `/ready` are native and match llama-server; `/healthz`
-    // and `/readyz` serve Kubernetes-style probes unmodified.
-    if method == "GET" && matches!(path, "/health" | "/v1/health" | "/healthz") {
+    // and `/readyz` serve Kubernetes-style probes unmodified. `GET /`
+    // answers like `/health`, so llama-swap's Load button and startup
+    // preload, which request the upstream root, succeed once loading ends.
+    if method == "GET" && matches!(path, "/" | "/health" | "/v1/health" | "/healthz") {
         if let Some(code) = fatal_failure(shared) {
             return Ok(fatal_failure_response(code));
         }
@@ -912,46 +931,4 @@ fn bind_listener(address: &SocketAddr) -> std::result::Result<TcpListener, &'sta
     rustix::net::bind(&socket, address).map_err(|_| "bind()")?;
     rustix::net::listen(&socket, LISTEN_BACKLOG).map_err(|_| "listen()")?;
     Ok(TcpListener::from(socket))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn request_with(headers: &[(&str, &str)]) -> HttpRequest {
-        HttpRequest {
-            headers: headers
-                .iter()
-                .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
-                .collect(),
-            ..HttpRequest::default()
-        }
-    }
-
-    #[test]
-    fn content_length_framing() {
-        assert_eq!(parse_content_length(&request_with(&[])), Some(0));
-        assert_eq!(
-            parse_content_length(&request_with(&[("Content-Length", "12")])),
-            Some(12)
-        );
-        for bad in ["nope", "-1", "+1", "4junk", "18446744073709551616", ""] {
-            assert_eq!(
-                parse_content_length(&request_with(&[("Content-Length", bad)])),
-                None,
-                "{bad}"
-            );
-        }
-        assert_eq!(
-            parse_content_length(&request_with(&[
-                ("Content-Length", "4"),
-                ("content-length", "3")
-            ])),
-            None
-        );
-        assert_eq!(
-            parse_content_length(&request_with(&[("Transfer-Encoding", "chunked")])),
-            None
-        );
-    }
 }

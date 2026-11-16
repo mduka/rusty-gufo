@@ -5,7 +5,7 @@ Serve Qwen3-ASR transcription.
 Model:
   -m, --model <DIR>          Qwen3-ASR 1.7B model directory
   -c, --context <N>          Context capacity per audio chunk (default: 1024)
-      --served-model-name <NAME> Public API model ID
+      --served-model-name <NAME> Public API model ID (repeatable; the first is primary)
 
 Server:
   -i, --host <IP>            Bind address

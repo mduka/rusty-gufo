@@ -130,7 +130,7 @@ fn truthy(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => *n != 0.0,
+        Some(Value::Number(n, _)) => *n != 0.0,
         Some(Value::String(s)) => !s.is_empty(),
         Some(other) => !other.is_empty(),
     }
@@ -243,7 +243,7 @@ fn py_str(v: &Value) -> String {
     match v {
         Value::Null => "None".into(),
         Value::Bool(b) => if *b { "True" } else { "False" }.into(),
-        Value::Number(n) => py_number(*n),
+        Value::Number(n, _) => py_number(*n),
         Value::String(s) => s.clone(),
         other => py_repr(other),
     }
@@ -362,7 +362,7 @@ fn format_argument(v: &Value, escape_keys: bool, out: &mut String) {
             }
             out.push(']');
         }
-        Value::Number(_) => out.push_str(&py_str(v)),
+        Value::Number(..) => out.push_str(&py_str(v)),
     }
 }
 

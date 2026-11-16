@@ -21,7 +21,7 @@ gufo-hip.workspace = true
 gufo-nemotron-asr-kernels = { path = "kernels" }
 
 [dev-dependencies]
-gufo-wav-decode.workspace = true
+gufo-audio-decode.workspace = true
 
 [build-dependencies]
 gufo-kernel-build.workspace = true

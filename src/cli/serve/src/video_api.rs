@@ -181,20 +181,15 @@ fn create_video(request: &HttpRequest, service: &VideoJobService) -> HttpRespons
             "invalid_body",
         );
     }
+    // Unknown members are ignored, as in the other OpenAI-compatible
+    // servers; known conditioning fields are refused rather than silently
+    // dropped.
     if is_unsupported_conditioning(&body) {
         return error(
             400,
             "Bad Request",
             "image and ordered-reference conditioning are not supported",
             "unsupported_input_reference",
-        );
-    }
-    if !has_only_members(&body, &["model", "prompt", "size", "seconds", "gufo"]) {
-        return error(
-            400,
-            "Bad Request",
-            "request contains an unsupported video field",
-            "unsupported_field",
         );
     }
     let (model_value, prompt_value, size_value) =
@@ -215,7 +210,7 @@ fn create_video(request: &HttpRequest, service: &VideoJobService) -> HttpRespons
     let size = body.member_str("size", "512x512");
     let seconds = match body.find("seconds") {
         Some(Value::String(s)) => s.clone(),
-        Some(value @ Value::Number(_)) => value.dump().unwrap_or_default(),
+        Some(value @ Value::Number(..)) => value.dump().unwrap_or_default(),
         _ => String::new(),
     };
     if model.is_empty() || prompt.is_empty() || seconds.is_empty() {

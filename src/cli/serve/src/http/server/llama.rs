@@ -1,5 +1,5 @@
-//! The llama.cpp routes (`/completion`, `/props`, `/slots`, `/metrics`) and
-//! the model list.
+//! The llama.cpp routes (`/completion`, `/tokenize`, `/detokenize`,
+//! `/props`, `/slots`, `/metrics`) and the model list.
 
 use super::*;
 
@@ -59,6 +59,113 @@ pub(super) fn llama_completion(
             .with("usage", usage_json(&result))
             .with("cache_persist", cache_persist);
         Ok(with_timing(ok(&response), &result))
+    })())
+}
+
+/// A token's bytes as llama-server's `with_pieces` spells them: a string
+/// when they are valid UTF-8, else an array of byte values.
+fn piece_json(piece: &[u8]) -> Value {
+    match std::str::from_utf8(piece) {
+        Ok(text) => Value::from(text),
+        Err(_) => Value::from(
+            piece
+                .iter()
+                .map(|&byte| Value::from(u32::from(byte)))
+                .collect::<Vec<_>>(),
+        ),
+    }
+}
+
+/// llama-server's `/tokenize`: raw text, control-token spellings parsed and
+/// nothing prepended, as `/completion` tokenizes a prompt. The options that
+/// would change that are refused rather than ignored; `with_pieces` adds each
+/// token's text.
+pub(super) fn llama_tokenize(
+    request: &HttpRequest,
+    backend: &Arc<dyn TextGenerationBackend>,
+) -> Result<HttpResponse> {
+    compatibility_errors((|| {
+        let body = try_response!(parse_body(request));
+        let Some(Value::String(content)) = body.find("content") else {
+            return Ok(invalid_compatibility_request("'content' must be a string"));
+        };
+        let mut with_pieces = false;
+        for (field, supported) in [
+            ("add_special", Some(false)),
+            ("parse_special", Some(true)),
+            ("with_pieces", None),
+        ] {
+            let Some(value) = body.find(field).filter(|value| !value.is_null()) else {
+                continue;
+            };
+            let Value::Bool(value) = *value else {
+                return Ok(invalid_compatibility_request(&format!(
+                    "'{field}' must be a boolean"
+                )));
+            };
+            match supported {
+                Some(supported) if value != supported => {
+                    return Ok(invalid_compatibility_request(&format!(
+                        "'{field}' is supported only as {supported}"
+                    )));
+                }
+                Some(_) => {}
+                None => with_pieces = value,
+            }
+        }
+        let Some(tokens) = backend.tokenize(content)? else {
+            return not_implemented(request, backend);
+        };
+        let tokens: Vec<Value> = if with_pieces {
+            let Some(pieces) = backend.token_pieces(&tokens)? else {
+                return not_implemented(request, backend);
+            };
+            tokens
+                .iter()
+                .zip(&pieces)
+                .map(|(&token, piece)| {
+                    Value::object()
+                        .with("id", token)
+                        .with("piece", piece_json(piece))
+                })
+                .collect()
+        } else {
+            tokens.into_iter().map(Value::from).collect()
+        };
+        Ok(ok(&Value::object().with("tokens", tokens)))
+    })())
+}
+
+/// llama-server's `/detokenize`: the text of `tokens`, each token's bytes
+/// with special tokens spelled out; bytes that are not UTF-8 become U+FFFD.
+pub(super) fn llama_detokenize(
+    request: &HttpRequest,
+    backend: &Arc<dyn TextGenerationBackend>,
+) -> Result<HttpResponse> {
+    compatibility_errors((|| {
+        let body = try_response!(parse_body(request));
+        let mut tokens = Vec::new();
+        if let Some(values) = body.find("tokens") {
+            let Value::Array(values) = values else {
+                return Ok(invalid_compatibility_request(
+                    "'tokens' must be an array of token IDs",
+                ));
+            };
+            for value in values {
+                let id = value.as_double(-1.0);
+                if !value.is_number() || id < 0.0 || id.floor() != id || id > f64::from(u32::MAX) {
+                    return Ok(invalid_compatibility_request(
+                        "'tokens' must be an array of token IDs",
+                    ));
+                }
+                tokens.push(id as Token);
+            }
+        }
+        let Some(pieces) = backend.token_pieces(&tokens)? else {
+            return not_implemented(request, backend);
+        };
+        let content = String::from_utf8_lossy(&pieces.concat()).into_owned();
+        Ok(ok(&Value::object().with("content", content)))
     })())
 }
 
@@ -266,25 +373,43 @@ pub(super) fn list_models(
             );
         }
     }
+    // One entry per served ID of each other modality: the primary, then its
+    // `--served-model-name` aliases.
+    let mut served = |primary: &str, aliases: &[String], owned_by: &str, capability: &str| {
+        for id in std::iter::once(primary).chain(aliases.iter().map(String::as_str)) {
+            data.push(model_entry(id, owned_by).with("capability", capability));
+        }
+    };
     if let Some(tts) = services.tts.as_ref().filter(|t| t.ready()) {
-        data.push(
-            model_entry(&tts.model_id(), "operator-supplied-qwen").with("capability", "audio_tts"),
+        served(
+            &tts.model_id(),
+            tts.model_aliases(),
+            "operator-supplied-qwen",
+            "audio_tts",
         );
     }
     if let Some(asr) = services.asr.as_ref().filter(|a| a.ready()) {
-        data.push(
-            model_entry(&asr.model_id(), "operator-supplied-qwen").with("capability", "audio_asr"),
+        served(
+            &asr.model_id(),
+            asr.model_aliases(),
+            "operator-supplied-qwen",
+            "audio_asr",
         );
     }
     if let Some(images) = &services.images {
-        data.push(
-            model_entry(images.model_id(), "operator-supplied-qwen").with("capability", "image"),
+        served(
+            images.model_id(),
+            images.model_aliases(),
+            "operator-supplied-qwen",
+            "image",
         );
     }
     if let Some(embeddings) = services.embeddings.as_ref().filter(|e| e.ready()) {
-        data.push(
-            model_entry(&embeddings.model_id(), "operator-supplied-gemma")
-                .with("capability", "embedding"),
+        served(
+            &embeddings.model_id(),
+            embeddings.model_aliases(),
+            "operator-supplied-gemma",
+            "embedding",
         );
     }
     ok(&Value::object().with("object", "list").with("data", data))

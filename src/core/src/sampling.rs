@@ -6,11 +6,15 @@
 //! token sequences. A JSON grammar (`constraint`) masks the logits before
 //! every filter.
 
+mod logit_row;
+
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use crate::json_constraint::{State as ConstraintState, TokenConstraint};
 use crate::text::{Error, Result};
+
+use logit_row::LogitRow;
 
 #[derive(Debug, Clone)]
 pub struct SamplingConfig {
@@ -40,7 +44,8 @@ pub struct SamplingConfig {
 /// the reasoning start, reasoning text already in the prompt included. Once
 /// the budget is spent and the last token completed its UTF-8 character,
 /// `forced` is emitted token by token; any token of `ends` closes reasoning
-/// early. Later tokens are answer content, literal reasoning tags included.
+/// early, as does the request's constraint grammar leaving its reasoning
+/// phase. Later tokens are answer content, literal reasoning tags included.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReasoningBudget {
     pub tokens: usize,
@@ -578,6 +583,26 @@ impl<'a> PenaltyWalk<'a> {
         self.at(begin);
         self.rest.first().is_none_or(|p| p.token as usize >= end)
     }
+}
+
+/// The penalized value of the finite `logit` at `index`, the walk supplying
+/// its penalty; fails on a non-finite result.
+fn adjusted_logit(
+    config: &SamplingConfig,
+    walk: &mut PenaltyWalk<'_>,
+    index: usize,
+    logit: f32,
+) -> Result<f64> {
+    let Some(penalty) = walk.at(index) else {
+        return Ok(f64::from(logit));
+    };
+    let adjusted = penalize(f64::from(logit), config, penalty);
+    if !adjusted.is_finite() {
+        return Err(Error::runtime(
+            "sampling penalties produced a non-finite logit",
+        ));
+    }
+    Ok(adjusted)
 }
 
 /// The vocabulary block the samplers test as a whole before visiting its
@@ -1302,22 +1327,29 @@ impl SamplerState {
     }
 
     pub fn accept_tokens(&mut self, tokens: &[TokenId]) -> Result<()> {
-        if self.reasoning.phase != ReasoningPhase::Off {
-            for &token in tokens {
-                self.advance_reasoning(token);
-            }
-        }
-        if let Some(constraint) = &self.config.constraint {
-            let mut next = self.constraint_state.clone();
-            for &token in tokens {
+        let mut next = self.constraint_state.clone();
+        for &token in tokens {
+            if let Some(constraint) = &self.config.constraint {
                 next = constraint
                     .vocabulary()
                     .accept(constraint.grammar(), &next, token)?;
             }
-            if next != self.constraint_state {
-                self.constraint_state = next;
-                self.constraint_mask = MaskCache::default();
+            if self.reasoning.phase == ReasoningPhase::Off {
+                continue;
             }
+            self.advance_reasoning(token);
+            // A grammar also ends reasoning on a close spelled as text or a
+            // call header; the budget must not force its end into the answer
+            // after that.
+            if let Some(constraint) = &self.config.constraint
+                && !constraint.grammar().in_reasoning(&next)
+            {
+                self.reasoning.phase = ReasoningPhase::Off;
+            }
+        }
+        if next != self.constraint_state {
+            self.constraint_state = next;
+            self.constraint_mask = MaskCache::default();
         }
         if self.config.frequency_penalty != 0.0 || self.config.presence_penalty != 0.0 {
             for &token in tokens {
@@ -1449,7 +1481,7 @@ impl SamplerState {
             .min((self.config.top_k as usize).max(self.config.min_keep.max(1)));
         candidates.sort_unstable_by(better_first);
         candidates.truncate(keep);
-        self.filter_selected(&mut candidates, 0.0, false);
+        self.filter_selected(&mut candidates, None);
         self.selected_distribution(candidates)
     }
 
@@ -1645,16 +1677,7 @@ impl SamplerState {
     /// The penalized value of the finite `logit` at `index`, the walk
     /// supplying its penalty; fails on a non-finite result.
     fn walk_adjusted(&self, walk: &mut PenaltyWalk<'_>, index: usize, logit: f32) -> Result<f64> {
-        let Some(penalty) = walk.at(index) else {
-            return Ok(f64::from(logit));
-        };
-        let adjusted = penalize(f64::from(logit), &self.config, penalty);
-        if !adjusted.is_finite() {
-            return Err(Error::runtime(
-                "sampling penalties produced a non-finite logit",
-            ));
-        }
-        Ok(adjusted)
+        adjusted_logit(&self.config, walk, index, logit)
     }
 
     /// Visits every finite logit with its penalized value, in token order.
@@ -1666,45 +1689,6 @@ impl SamplerState {
             }
         }
         Ok(())
-    }
-
-    /// The best `limit` finite candidates with penalties, better-first, from
-    /// one pass with a bounded heap. Once the heap is full, an unpenalized
-    /// block whose largest logit cannot beat the weakest kept entry is
-    /// skipped: every kept entry has a lower token ID, so an equal later
-    /// value loses the tie as well (`select_best` of `PrepareSelected`).
-    fn select_best_penalized(&self, logits: &[f32], limit: usize) -> Result<Vec<Candidate>> {
-        let mut walk = PenaltyWalk::new(&self.penalty_counts);
-        let mut kept: std::collections::BinaryHeap<Kept> =
-            std::collections::BinaryHeap::with_capacity(limit + 1);
-        for (block_index, block) in logits.chunks(SKIP_BLOCK).enumerate() {
-            let begin = block_index * SKIP_BLOCK;
-            if kept.len() == limit
-                && walk.none_in(begin, begin + block.len())
-                && let Some(worst) = kept.peek()
-                && f64::from(block_maximum(block)) <= worst.0.value
-            {
-                continue;
-            }
-            for (offset, &logit) in block.iter().enumerate() {
-                if !logit.is_finite() {
-                    continue;
-                }
-                let index = begin + offset;
-                let candidate = Candidate {
-                    token: index as TokenId,
-                    value: self.walk_adjusted(&mut walk, index, logit)?,
-                };
-                if kept.len() < limit {
-                    kept.push(Kept(candidate));
-                } else if let Some(mut worst) = kept.peek_mut()
-                    && better_first(&candidate, &worst.0) == std::cmp::Ordering::Less
-                {
-                    *worst = Kept(candidate);
-                }
-            }
-        }
-        Ok(into_sorted(kept))
     }
 
     /// The greedy token among those the grammar admits, reading the mask
@@ -1825,111 +1809,63 @@ impl SamplerState {
     /// The filtered candidates better-first, their values still penalized
     /// logits (`PrepareSelected`).
     fn prepare_selected(&self, logits: &[f32]) -> Result<Vec<Candidate>> {
-        let temperature = f64::from(self.config.temperature);
-        let select_all = || -> Result<Vec<Candidate>> {
-            let mut candidates = Vec::with_capacity(logits.len());
-            self.for_each_adjusted(logits, |index, value| {
-                candidates.push(Candidate {
-                    token: index as TokenId,
-                    value,
-                });
-            })?;
-            candidates.sort_unstable_by(better_first);
-            Ok(candidates)
-        };
-        let select_best = |limit: usize| {
-            if self.penalty_counts.is_empty() {
-                Ok(select_best_plain(logits, limit))
-            } else {
-                self.select_best_penalized(logits, limit)
-            }
-        };
-
-        let mut full_softmax_sum = 0.0;
-        let mut has_full_softmax_sum = false;
-        let mut candidates;
+        let mut row = LogitRow::new(logits, &self.config, &self.penalty_counts)?;
+        let minimum_keep = self.config.min_keep.max(1);
+        let mut candidates = Vec::new();
+        let mut top_p_keep = None;
         if self.config.top_k > 0 {
-            let keep = logits
+            let limit = logits
                 .len()
-                .min((self.config.top_k as usize).max(self.config.min_keep.max(1)));
-            candidates = select_best(keep)?;
+                .min((self.config.top_k as usize).max(minimum_keep));
+            row.collect(limit, &mut candidates, true)?;
         } else if self.config.top_p < 1.0 && logits.len() > 1024 {
-            let mut maximum = f64::NEG_INFINITY;
-            let mut found = false;
-            self.for_each_adjusted(logits, |_, value| {
-                maximum = maximum.max(value);
-                found = true;
-            })?;
-            if !found {
-                return Err(Error::runtime(
-                    "logit distribution contains no finite values",
-                ));
-            }
-            self.for_each_adjusted(logits, |_, value| {
-                full_softmax_sum += ((value - maximum) / temperature).exp();
-            })?;
-            if !positive_finite(full_softmax_sum) {
-                return Err(Error::runtime("logit softmax normalization failed"));
-            }
-            has_full_softmax_sum = true;
-            const INITIAL_TOP_P_CANDIDATES: usize = 256;
-            let initial_keep = logits
-                .len()
-                .min(INITIAL_TOP_P_CANDIDATES.max(self.config.min_keep.max(1)));
-            candidates = select_best(initial_keep)?;
-            let mut selected_mass = 0.0;
-            for candidate in &candidates {
-                selected_mass += ((candidate.value - maximum) / temperature).exp();
-            }
-            if selected_mass < f64::from(self.config.top_p) * full_softmax_sum {
-                candidates = select_all()?;
-            }
+            top_p_keep = Some(logit_row::select_top_p(
+                &mut row,
+                &self.config,
+                &mut candidates,
+            )?);
         } else {
-            candidates = select_all()?;
+            row.collect(logits.len(), &mut candidates, true)?;
         }
         if candidates.is_empty() {
             return Err(Error::runtime(
                 "logit distribution contains no finite values",
             ));
         }
-        self.filter_selected(&mut candidates, full_softmax_sum, has_full_softmax_sum);
+        self.filter_selected(&mut candidates, top_p_keep);
         Ok(candidates)
     }
 
-    /// Top-p and min-p over better-first candidates (`FilterSelected`);
-    /// `full_softmax_sum` normalizes top-p when the candidates are a prefix
-    /// of the vocabulary.
-    fn filter_selected(
-        &self,
-        candidates: &mut Vec<Candidate>,
-        full_softmax_sum: f64,
-        has_full_softmax_sum: bool,
-    ) {
+    /// Top-p and min-p over better-first candidates (`FilterSelected`).
+    /// `top_p_keep` is the top-p keep count when the caller already knows
+    /// it; only that many leading candidates need to be sorted then.
+    fn filter_selected(&self, candidates: &mut Vec<Candidate>, top_p_keep: Option<usize>) {
         let temperature = f64::from(self.config.temperature);
         let mut keep = candidates.len();
         let minimum = minimum_kept(&self.config, candidates.len());
         if self.config.top_p < 1.0 && keep > 1 {
-            let maximum = candidates[0].value;
-            let sum = if has_full_softmax_sum {
-                full_softmax_sum
-            } else {
-                let mut sum = 0.0;
-                for candidate in candidates.iter() {
-                    sum += ((candidate.value - maximum) / temperature).exp();
+            keep = match top_p_keep {
+                Some(top_p_keep) => top_p_keep,
+                None => {
+                    let maximum = candidates[0].value;
+                    let mut sum = 0.0;
+                    for candidate in candidates.iter() {
+                        sum += ((candidate.value - maximum) / temperature).exp();
+                    }
+                    let target = f64::from(self.config.top_p) * sum;
+                    let mut cumulative = 0.0;
+                    let mut top_p_keep = 0;
+                    while top_p_keep < keep {
+                        cumulative +=
+                            ((candidates[top_p_keep].value - maximum) / temperature).exp();
+                        top_p_keep += 1;
+                        if top_p_keep >= minimum && cumulative >= target {
+                            break;
+                        }
+                    }
+                    top_p_keep
                 }
-                sum
             };
-            let target = f64::from(self.config.top_p) * sum;
-            let mut cumulative = 0.0;
-            let mut top_p_keep = 0;
-            while top_p_keep < keep {
-                cumulative += ((candidates[top_p_keep].value - maximum) / temperature).exp();
-                top_p_keep += 1;
-                if top_p_keep >= minimum && cumulative >= target {
-                    break;
-                }
-            }
-            keep = top_p_keep;
         }
         if self.config.min_p > 0.0 && keep > 1 {
             let threshold = candidates[0].value + temperature * f64::from(self.config.min_p).ln();
@@ -1941,70 +1877,6 @@ impl SamplerState {
         }
         candidates.truncate(keep);
     }
-}
-
-/// A kept candidate; the worst one is the heap's greatest.
-struct Kept(Candidate);
-
-impl PartialEq for Kept {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == std::cmp::Ordering::Equal
-    }
-}
-
-impl Eq for Kept {}
-
-impl PartialOrd for Kept {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Kept {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        better_first(&self.0, &other.0)
-    }
-}
-
-fn into_sorted(kept: std::collections::BinaryHeap<Kept>) -> Vec<Candidate> {
-    let mut candidates: Vec<Candidate> = kept.into_iter().map(|k| k.0).collect();
-    candidates.sort_unstable_by(better_first);
-    candidates
-}
-
-/// [`SamplerState::select_best_penalized`] without penalties: the adjusted logit is the logit, so
-/// one comparison with the worst kept value rejects most tokens. A later
-/// token with the kept minimum's value is worse (ties go to lower IDs), so
-/// a full heap only takes strictly greater logits.
-fn select_best_plain(logits: &[f32], limit: usize) -> Vec<Candidate> {
-    let mut kept = std::collections::BinaryHeap::with_capacity(limit + 1);
-    let mut threshold = f32::NEG_INFINITY;
-    for (block_index, block) in logits.chunks(SKIP_BLOCK).enumerate() {
-        // A full heap skips a block that cannot beat its weakest entry.
-        if kept.len() == limit && block_maximum(block) <= threshold {
-            continue;
-        }
-        for (offset, &logit) in block.iter().enumerate() {
-            if logit <= threshold || !logit.is_finite() {
-                continue;
-            }
-            let candidate = Candidate {
-                token: (block_index * SKIP_BLOCK + offset) as TokenId,
-                value: f64::from(logit),
-            };
-            if kept.len() < limit {
-                kept.push(Kept(candidate));
-            } else if let Some(mut worst) = kept.peek_mut() {
-                *worst = Kept(candidate);
-            }
-            if kept.len() == limit
-                && let Some(worst) = kept.peek()
-            {
-                threshold = worst.0.value as f32;
-            }
-        }
-    }
-    into_sorted(kept)
 }
 
 /// The first index of the largest finite logit, as the scan `logit > best &&

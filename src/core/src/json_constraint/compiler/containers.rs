@@ -22,8 +22,6 @@ impl<'a> Compiler<'a> {
             "anyOf",
             "$defs",
             "$ref",
-            "title",
-            "description",
             "minimum",
             "maximum",
             "exclusiveMinimum",
@@ -35,10 +33,14 @@ impl<'a> Compiler<'a> {
             "maxLength",
         ];
         for (key, value) in schema.members() {
-            if !ALLOWED.contains(&key.as_str()) && !self.ignore_unknown_keys {
+            if !ALLOWED.contains(&key.as_str()) && !annotation(key) && !self.ignore_unknown_keys {
                 return Err(invalid(&format!("unsupported keyword: {key}")));
             }
-            if (key == "title" || key == "description") && !value.is_string() {
+            if matches!(
+                key.as_str(),
+                "title" | "description" | "$schema" | "$comment"
+            ) && !value.is_string()
+            {
                 return Err(invalid(&format!("{key} must be a string")));
             }
             if key == "anyOf" && (!value.is_array() || value.is_empty()) {
@@ -107,7 +109,7 @@ impl<'a> Compiler<'a> {
             }
         }
         if let Some(reference) = schema.find("$ref") {
-            let siblings = without(schema, &["$ref", "$defs", "title", "description"]);
+            let siblings = constraints(&without(schema, &["$ref", "$defs"]));
             let target = self.reference(reference)?;
             if siblings.is_empty() {
                 return self.visit(target, depth);
@@ -120,7 +122,7 @@ impl<'a> Compiler<'a> {
             if !any.is_array() || any.is_empty() {
                 return Err(invalid("anyOf needs at least one branch"));
             }
-            let siblings = without(schema, &["anyOf", "$defs", "title", "description"]);
+            let siblings = constraints(&without(schema, &["anyOf", "$defs"]));
             let mut branches = Vec::new();
             for value in any.items() {
                 let branch = if siblings.is_empty() {
@@ -145,28 +147,34 @@ impl<'a> Compiler<'a> {
         let ty = schema.find("type");
         // An unconstrained leaf is a valid schema, not a reason to discard
         // the requirements on its containing array or object.
-        if ty.is_none()
-            && self.open_objects
-            && without(schema, &["title", "description", "default", "examples"]).is_empty()
-        {
+        if ty.is_none() && self.open_objects && constraints(schema).is_empty() {
             return self.generic_value(MAX_DEPTH - depth);
         }
         let mut types: Vec<String> = Vec::new();
         match ty {
             Some(Value::String(name)) => types.push(name.clone()),
-            Some(Value::Array(items)) if (1..=2).contains(&items.len()) => {
+            Some(Value::Array(items)) if !items.is_empty() => {
+                // Like llama.cpp, each listed type contributes an
+                // alternative. Names are validated here so malformed arrays
+                // cannot grow the union beyond 7 types.
+                const NAMES: [&str; 7] = [
+                    "object", "array", "string", "integer", "number", "boolean", "null",
+                ];
                 for value in items {
                     let Value::String(name) = value else {
                         return Err(invalid("type members must be strings"));
                     };
+                    if !NAMES.contains(&name.as_str()) {
+                        return Err(invalid("unsupported or missing type"));
+                    }
+                    if types.contains(name) {
+                        return Err(invalid("type members must be unique"));
+                    }
                     types.push(name.clone());
-                }
-                if types.len() == 2 && types.iter().filter(|t| *t == "null").count() != 1 {
-                    return Err(invalid("type unions must be nullable; use anyOf otherwise"));
                 }
             }
             _ => {
-                return Err(invalid("type must be a string or nullable type array"));
+                return Err(invalid("type must be a string or nonempty type array"));
             }
         }
         let has = |name: &str| types.iter().any(|t| t == name);
@@ -199,43 +207,58 @@ impl<'a> Compiler<'a> {
         }
         let mut alternatives = Vec::new();
         for name in &types {
-            let alternative = match name.as_str() {
-                "object" => self.object(schema, depth)?,
-                "array" => self.array(schema, depth)?,
-                "integer" if schema.contains("multipleOf") => {
-                    self.lexeme(JsonSchemaLexeme::number(schema, true)?)
-                }
-                "number"
-                    if [
-                        "minimum",
-                        "maximum",
-                        "exclusiveMinimum",
-                        "exclusiveMaximum",
-                        "multipleOf",
-                    ]
-                    .iter()
-                    .any(|key| schema.contains(key)) =>
-                {
-                    self.lexeme(JsonSchemaLexeme::number(schema, false)?)
-                }
-                "string"
-                    if ["pattern", "format", "minLength", "maxLength"]
-                        .iter()
-                        .any(|key| schema.contains(key)) =>
-                {
-                    let predicate = self.string_predicate(schema);
-                    if self.gemma {
-                        self.gemma_string(&predicate)?
-                    } else {
-                        self.lexeme(JsonSchemaLexeme::string(&predicate)?)
-                    }
-                }
-                "integer" => self.integer_bounds(schema)?,
-                other => self.primitive(other)?,
-            };
-            alternatives.push(alternative);
+            match self.type_alternative(schema, depth, name) {
+                Ok(alternative) => alternatives.push(alternative),
+                // An impossible type branch must not discard the other
+                // alternatives.
+                Err(SchemaError::Empty(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         self.alt(alternatives)
+    }
+
+    /// The values of one listed `type` under the schema's other keywords.
+    fn type_alternative(
+        &mut self,
+        schema: &Value,
+        depth: usize,
+        name: &str,
+    ) -> Result<u32, SchemaError> {
+        Ok(match name {
+            "object" => self.object(schema, depth)?,
+            "array" => self.array(schema, depth)?,
+            "integer" if schema.contains("multipleOf") => {
+                self.lexeme(JsonSchemaLexeme::number(schema, true)?)
+            }
+            "number"
+                if [
+                    "minimum",
+                    "maximum",
+                    "exclusiveMinimum",
+                    "exclusiveMaximum",
+                    "multipleOf",
+                ]
+                .iter()
+                .any(|key| schema.contains(key)) =>
+            {
+                self.lexeme(JsonSchemaLexeme::number(schema, false)?)
+            }
+            "string"
+                if ["pattern", "format", "minLength", "maxLength"]
+                    .iter()
+                    .any(|key| schema.contains(key)) =>
+            {
+                let predicate = self.string_predicate(schema);
+                if self.gemma {
+                    self.gemma_string(&predicate)?
+                } else {
+                    self.lexeme(JsonSchemaLexeme::string(&predicate)?)
+                }
+            }
+            "integer" => self.integer_bounds(schema)?,
+            other => self.primitive(other)?,
+        })
     }
 
     /// The choices of an `enum` or `const` that satisfy the rest of the
@@ -304,13 +327,15 @@ impl<'a> Compiler<'a> {
     pub(super) fn object(&mut self, schema: &Value, depth: usize) -> Result<u32, SchemaError> {
         let properties = schema.find("properties").unwrap_or(&EMPTY_OBJECT);
         let additional = schema.find("additionalProperties");
-        // As in llama.cpp `common/json-schema.cpp` at 23b0202a1, a response
-        // object that declares properties without additionalProperties
-        // stays closed.
+        // As in llama.cpp `common/json-schema.cpp`, an object declaring
+        // properties without additionalProperties stays closed, nested tool
+        // values included. Otherwise a misspelled key can become an
+        // unbounded string.
         let closed = closed_properties(schema, self.ignore_unknown_keys)
-            || (self.open_response_objects
+            || ((self.open_objects || self.open_response_objects)
                 && additional.is_none()
-                && schema.find("properties").is_some());
+                && schema.find("properties").is_some()
+                && !(self.ignore_unknown_keys && admits_extra_properties(schema)));
         if !properties.is_object()
             || additional.is_some_and(|additional| !additional.is_bool() && !additional.is_object())
         {
@@ -383,36 +408,127 @@ impl<'a> Compiler<'a> {
             let first = self.seq(vec![member, tail])?;
             suffix = [self.optional(first)?, tail];
         }
-        for (key, value) in self.members(properties).into_iter().rev() {
+        let mut members = Vec::new();
+        let mut required_at = Vec::new();
+        for (key, value) in self.members(properties) {
             self.count_strings(key)?;
+            if required.contains(key) {
+                required_at.push(members.len());
+            }
             let name = self.key_literal(key)?;
             let body = self.visit(value, depth + 1)?;
-            let member = self.seq(vec![name, self.ws, byte(b':'), self.ws, body])?;
-            let mut next = [0u32; 2];
-            for (comma, slot) in next.iter_mut().enumerate() {
-                let mut sequence = if comma != 0 {
-                    vec![self.ws, byte(b','), self.ws]
-                } else {
-                    Vec::new()
-                };
-                sequence.extend([member, suffix[1]]);
-                let mut rule: Rule = vec![sequence];
-                if !required.contains(key) {
-                    rule.push(vec![suffix[comma]]);
-                }
-                *slot = self.new_rule(rule)?;
-            }
-            suffix = next;
+            members.push(self.seq(vec![name, self.ws, byte(b':'), self.ws, body])?);
         }
-        self.seq(vec![byte(b'{'), self.ws, suffix[0], self.ws, byte(b'}')])
+        self.object_members(&members, &required_at, suffix)
+    }
+
+    /// The members of an object after its `{`, then `suffix`: index 0 of a
+    /// pair starts the object, index 1 follows a member and needs a comma.
+    /// Optional members keep schema order without enumerating every subset.
+    #[allow(clippy::needless_range_loop)] // `comma` selects one state in several tables
+    fn object_members(
+        &mut self,
+        members: &[u32],
+        required_at: &[usize],
+        suffix: [u32; 2],
+    ) -> Result<u32, SchemaError> {
+        type Next = [u32; 2];
+        let ws = self.ws;
+        let step = |comma: usize, member: u32, next: u32| -> Sequence {
+            let mut sequence = if comma != 0 {
+                vec![ws, byte(b','), ws]
+            } else {
+                Vec::new()
+            };
+            sequence.extend([member, next]);
+            sequence
+        };
+        let is_required = |p: usize| required_at.binary_search(&p).is_ok();
+        // after[p]: members from p onwards in schema order, then extra keys.
+        let mut after: Vec<Next> = vec![[0; 2]; members.len() + 1];
+        after[members.len()] = suffix;
+        for p in (0..members.len()).rev() {
+            for comma in 0..2 {
+                let mut rule: Rule = vec![step(comma, members[p], after[p + 1][1])];
+                if !is_required(p) {
+                    rule.push(vec![after[p + 1][comma]]);
+                }
+                after[p][comma] = self.new_rule(rule)?;
+            }
+        }
+        // llama.cpp `common/json-schema-to-grammar.cpp` `_build_object_rule`
+        // writes required properties first, then optional ones in schema
+        // order. Both orders are accepted. They differ only when optional
+        // "early" members precede the last required one: after every
+        // required member, one of those selects llama.cpp's order. Each
+        // choice depends on the next key, so a value is never matched twice
+        // and the rules stay linear in the member count.
+        let last = required_at.last().copied().unwrap_or(0);
+        if required_at.is_empty() || last + 1 == required_at.len() {
+            return self.seq(vec![byte(b'{'), self.ws, after[0][0], self.ws, byte(b'}')]);
+        }
+        let early: Vec<usize> = (0..last).filter(|&p| !is_required(p)).collect();
+        // any_early[j]: early members from j onwards in order, then the
+        // members after `last`; some_early[j] reads at least one early member.
+        let mut any_early: Vec<Next> = vec![[0; 2]; early.len() + 1];
+        let mut some_early: Vec<Next> = vec![[0; 2]; early.len()];
+        any_early[early.len()] = after[last + 1];
+        for j in (0..early.len()).rev() {
+            for comma in 0..2 {
+                let read = step(comma, members[early[j]], any_early[j + 1][1]);
+                any_early[j][comma] =
+                    self.new_rule(vec![read.clone(), vec![any_early[j + 1][comma]]])?;
+                let mut rule: Rule = vec![read];
+                if j + 1 < early.len() {
+                    rule.push(vec![some_early[j + 1][comma]]);
+                }
+                some_early[j][comma] = self.new_rule(rule)?;
+            }
+        }
+        // spine: the required members read so far, with no optional member
+        // yet.
+        let mut spine: Next = [0; 2];
+        for comma in 0..2 {
+            spine[comma] = self.new_rule(vec![
+                vec![after[last + 1][comma]],
+                vec![some_early[0][comma]],
+            ])?;
+        }
+        for i in (0..required_at.len()).rev() {
+            // Optional members between the previous required member and this
+            // one continue in schema order once at least one of them is read.
+            let begin = if i == 0 { 0 } else { required_at[i - 1] + 1 };
+            let end = required_at[i];
+            let mut block: Vec<Next> = vec![[0; 2]; end - begin];
+            for q in (begin..end).rev() {
+                for comma in 0..2 {
+                    let mut rule: Rule = vec![step(comma, members[q], after[q + 1][1])];
+                    if q + 1 < end {
+                        rule.push(vec![block[q + 1 - begin][comma]]);
+                    }
+                    block[q - begin][comma] = self.new_rule(rule)?;
+                }
+            }
+            let mut next: Next = [0; 2];
+            for comma in 0..2 {
+                let mut rule: Rule = vec![step(comma, members[end], spine[1])];
+                if begin < end {
+                    rule.push(vec![block[0][comma]]);
+                }
+                next[comma] = self.new_rule(rule)?;
+            }
+            spine = next;
+        }
+        self.seq(vec![byte(b'{'), self.ws, spine[0], self.ws, byte(b'}')])
     }
 
     pub(super) fn array(&mut self, schema: &Value, depth: usize) -> Result<u32, SchemaError> {
-        // Best effort may read a missing items schema as any value, like
-        // `items: {}` (`untyped_arrays`).
+        // Best effort reads a missing items schema as any value, like
+        // `items: {}`: one untyped array must not drop the rest of a tool's
+        // arguments.
         let items = match schema.find("items") {
             Some(items) => items,
-            None if self.untyped_arrays && self.ignore_unknown_keys => &EMPTY_OBJECT,
+            None if self.ignore_unknown_keys => &EMPTY_OBJECT,
             None => return Err(invalid("arrays require an items schema")),
         };
         let bound = |name: &str, fallback: usize| -> Result<usize, SchemaError> {

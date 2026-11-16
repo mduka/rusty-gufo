@@ -5,8 +5,10 @@
 //! path, which follow Pillow's `convert("RGB")`: palettes and low bit depths
 //! expand, 16-bit samples keep their high byte (16-bit grayscale saturates
 //! instead), gray repeats into three channels, alpha is dropped without
-//! compositing, and gamma and ICC metadata are ignored. The decoded pixels
-//! equal libpng's. JPEG goes through `zune-jpeg` in strict mode; its pixels
+//! compositing, and gamma and ICC metadata are ignored. As in Gufo 0.34.0,
+//! APNG animation chunks are skipped, text and ICC chunks are not read, and
+//! a palette whose length is not a multiple of 3 is refused. The decoded
+//! pixels equal libpng's. JPEG goes through `zune-jpeg` in strict mode; its pixels
 //! may differ from libjpeg-turbo's by a few levels (a different IDCT and
 //! upsampling), so comparisons with the C++ engine use PNG inputs. EXIF
 //! orientation (JPEG APP1, PNG eXIf) applies to both. WebP, lossy or
@@ -14,6 +16,7 @@
 //! than blended, an animation is refused as libwebp's simple decoder does,
 //! and orientation metadata is ignored, as in C++.
 
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::path::Path;
 
@@ -118,18 +121,68 @@ pub fn read_image_file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Wider or taller PNGs are invalid, even when they fit the pixel limit
+/// (`MAX_DIMENSION` of `src/core/png_decode`).
+const MAX_PNG_DIMENSION: u32 = 1_000_000;
+
+/// Returns the bytes without acTL, fcTL and fdAT chunks. libpng does not know
+/// APNG and skips them as unknown ancillary chunks, while the png crate
+/// validates them even after the default image. Only animated files pay for
+/// the copy. A malformed chunk structure stops the walk and is left for the
+/// decoder to reject (`without_animation` of `src/core/png_decode`).
+fn without_animation(bytes: &[u8]) -> Cow<'_, [u8]> {
+    const SIGNATURE_LEN: usize = 8;
+    let mut kept: Option<Vec<u8>> = None;
+    let mut copied = 0;
+    let mut offset = SIGNATURE_LEN;
+    while let Some(&[l0, l1, l2, l3, t0, t1, t2, t3]) = bytes.get(offset..offset + 8) {
+        let length = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
+        let Some(end) = length
+            .checked_add(12)
+            .and_then(|size| offset.checked_add(size))
+            .filter(|&end| end <= bytes.len())
+        else {
+            break;
+        };
+        match &[t0, t1, t2, t3] {
+            b"acTL" | b"fcTL" | b"fdAT" => {
+                kept.get_or_insert_with(|| Vec::with_capacity(bytes.len()))
+                    .extend_from_slice(&bytes[copied..offset]);
+                copied = end;
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        offset = end;
+    }
+    match kept {
+        None => Cow::Borrowed(bytes),
+        Some(mut kept) => {
+            kept.extend_from_slice(&bytes[copied..]);
+            Cow::Owned(kept)
+        }
+    }
+}
+
 fn decode_png(bytes: &[u8]) -> Result<Image> {
     use png::{BitDepth, ColorType, Transformations};
     let invalid = |_| Error::invalid("invalid PNG image");
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    let mut decoder = png::Decoder::new(Cursor::new(without_animation(bytes)));
     // libpng verifies the zlib Adler-32 as well as the chunk CRCs.
     decoder.ignore_checksums(false);
+    // Text and ICC profiles do not change the pixels; like libpng, a broken
+    // one does not fail the image.
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
     // The largest output buffer: RGBA8 after expansion and 16-bit stripping.
     decoder.set_limits(png::Limits {
         bytes: MAX_IMAGE_PIXELS * 4 + (16 << 20),
     });
     let info = decoder.read_header_info().map_err(invalid)?;
     let (width, height) = (info.width, info.height);
+    if width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION {
+        return Err(Error::invalid("invalid PNG image"));
+    }
     validate_dimensions(u64::from(width), u64::from(height))?;
     let gray16 = info.color_type == ColorType::Grayscale && info.bit_depth == BitDepth::Sixteen;
     decoder.set_transformations(if gray16 {
@@ -138,6 +191,17 @@ fn decode_png(bytes: &[u8]) -> Result<Image> {
         Transformations::EXPAND | Transformations::STRIP_16
     });
     let mut reader = decoder.read_info().map_err(invalid)?;
+    // png 0.18.1 panics while expanding a palette whose length is not a
+    // multiple of 3; libpng rejects it too.
+    if reader.info().color_type == ColorType::Indexed
+        && reader
+            .info()
+            .palette
+            .as_ref()
+            .is_some_and(|palette| !palette.len().is_multiple_of(3))
+    {
+        return Err(Error::invalid("invalid PNG image"));
+    }
     let size = reader
         .output_buffer_size()
         .ok_or_else(|| Error::invalid("invalid PNG image"))?;
@@ -340,31 +404,35 @@ fn orient(image: Image, orientation: u32) -> Image {
 mod tests {
     use super::*;
 
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    0xedb8_8320 ^ (crc >> 1)
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// Appends a chunk with its CRC.
+    fn chunk(out: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
     /// An uncompressed PNG with the given IHDR fields and raw scanlines
     /// (filter byte included), stored in zlib blocks without compression.
+    /// `extra` goes between IHDR and IDAT.
     fn png(width: u32, height: u32, depth: u8, color: u8, rows: &[u8], extra: &[u8]) -> Vec<u8> {
-        fn chunk(out: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
-            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            let start = out.len();
-            out.extend_from_slice(name);
-            out.extend_from_slice(data);
-            let crc = crc32(&out[start..]);
-            out.extend_from_slice(&crc.to_be_bytes());
-        }
-        fn crc32(data: &[u8]) -> u32 {
-            let mut crc = !0u32;
-            for &byte in data {
-                crc ^= u32::from(byte);
-                for _ in 0..8 {
-                    crc = if crc & 1 != 0 {
-                        0xedb8_8320 ^ (crc >> 1)
-                    } else {
-                        crc >> 1
-                    };
-                }
-            }
-            !crc
-        }
         let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut header = Vec::new();
         header.extend_from_slice(&width.to_be_bytes());
@@ -444,5 +512,54 @@ mod tests {
             "image dimensions exceed the decoded pixel limit"
         );
         assert!(decode_image(&[0xff, 0xd8, 0xff, 0xd9]).is_err());
+        // Wider than libpng's and Gufo's 1,000,000 columns.
+        assert_eq!(
+            decode_image(&png(1_000_001, 1, 8, 0, &[0], &[]))
+                .unwrap_err()
+                .message(),
+            "invalid PNG image"
+        );
+    }
+
+    /// Gufo 0.34.0's deltas from the png crate's defaults (`png_decode_test.cpp`).
+    #[test]
+    fn png_robustness_matches_gufo() {
+        let rows = [0, 1, 2, 3, 4, 5, 6];
+        // APNG chunks are skipped, also when they would be invalid: an acTL
+        // and a first fcTL narrower than the image.
+        let mut animation = Vec::new();
+        chunk(&mut animation, b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0]);
+        let mut fctl = Vec::new();
+        for value in [0u32, 1, 1, 0, 0] {
+            fctl.extend_from_slice(&value.to_be_bytes());
+        }
+        fctl.extend_from_slice(&[0, 1, 0, 10, 0, 0]);
+        chunk(&mut animation, b"fcTL", &fctl);
+        let apng = decode_image(&png(2, 1, 8, 2, &rows, &animation)).unwrap();
+        assert_eq!(apng.pixels, [1, 2, 3, 4, 5, 6]);
+        // Broken text and ICC chunks are not read.
+        for (name, data) in [
+            (b"zTXt", &b"Comment\0\0not zlib"[..]),
+            (b"iCCP", &b"profile\0\0not zlib"[..]),
+            (b"tEXt", &b"no separator"[..]),
+        ] {
+            let mut extra = Vec::new();
+            chunk(&mut extra, name, data);
+            let image = decode_image(&png(2, 1, 8, 2, &rows, &extra)).unwrap();
+            assert_eq!(image.pixels, [1, 2, 3, 4, 5, 6]);
+        }
+        // A palette of 7 bytes is refused rather than expanded.
+        let mut plte = Vec::new();
+        chunk(&mut plte, b"PLTE", &[0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            decode_image(&png(8, 1, 8, 3, &[0; 9], &plte))
+                .unwrap_err()
+                .message(),
+            "invalid PNG image"
+        );
+        let mut plte = Vec::new();
+        chunk(&mut plte, b"PLTE", &[0, 1, 2, 3, 4, 5]);
+        let indexed = decode_image(&png(2, 1, 8, 3, &[0, 0, 1], &plte)).unwrap();
+        assert_eq!(indexed.pixels, [0, 1, 2, 3, 4, 5]);
     }
 }

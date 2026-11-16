@@ -456,7 +456,19 @@ pub(super) fn parse_structured_generation(
             raw = after_reasoning_separator(&raw[end + reasoning.end.len()..], qwen);
         }
     }
-    let content = if tool_only { raw } else { trim(raw) };
+    // A required call's opener may begin with whitespace (DeepSeek's
+    // "\n\n<｜DSML｜tool_calls>"): a reply cut right after it holds that
+    // separator back instead of returning it as content.
+    let trimmed = trim(raw);
+    let held_opener = choice == ToolChoice::Required
+        && trimmed.is_empty()
+        && !raw.is_empty()
+        && tool_marker_prefix(raw, markers);
+    let content = if tool_only || held_opener {
+        raw
+    } else {
+        trimmed
+    };
     let mut quotes = QuoteTracker::default();
     quotes.reset(content, 0);
     // A native call in another dialect is parsed as free-form markup.
@@ -661,7 +673,9 @@ pub(super) fn usage(result: &GenerationResult) -> Value {
         .with("cache_restore_bytes", result.cache_restore_bytes)
         .with("cache_snapshot_bytes", result.cache_snapshot_bytes)
         .with("cache_disk_queued_bytes", result.cache_disk_queued_bytes)
-        .with("cache_shared_bytes", result.cache_shared_bytes)
+        // Deprecated: it never had a producer and is always zero; kept for
+        // client compatibility until a breaking release.
+        .with("cache_shared_bytes", 0)
         .with("cache_restore_ms", result.cache_restore_ms)
         .with("cache_snapshot_ms", result.cache_snapshot_ms)
         .with("cache_disk_enqueue_ms", result.cache_disk_enqueue_ms)
@@ -715,6 +729,10 @@ pub(super) fn usage(result: &GenerationResult) -> Value {
         .with(
             "prompt_tokens_details",
             Value::object().with("cached_tokens", result.cached_prompt_tokens),
+        )
+        .with(
+            "completion_tokens_details",
+            Value::object().with("reasoning_tokens", result.reasoning_tokens),
         )
         .with("cached_tokens", result.cached_prompt_tokens)
         .with(

@@ -24,6 +24,9 @@ pub struct AsrServiceOptions {
     pub validate_model: bool,
     pub model_validator: Option<ModelValidator>,
     pub model_id: String,
+    /// Further IDs requests may name; `model_id` stays primary in listings
+    /// and responses.
+    pub model_aliases: Vec<String>,
     /// The transcription runtime. Without one, `runtime_factory` creates the
     /// native runtime after validation, as C++ does; this crate has no GPU
     /// code, so one of the two is required. The native runtime admits work
@@ -42,6 +45,7 @@ impl Default for AsrServiceOptions {
             validate_model: true,
             model_validator: None,
             model_id: String::new(),
+            model_aliases: Vec::new(),
             runner: None,
             runtime_factory: None,
         }
@@ -50,6 +54,7 @@ impl Default for AsrServiceOptions {
 
 pub struct AsrService {
     model_id: String,
+    model_aliases: Vec<String>,
     runner: Option<AsrRunner>,
     /// The runner is the native runtime, which admits per chunk.
     native: bool,
@@ -66,11 +71,13 @@ impl AsrService {
             validate_model,
             model_validator,
             mut model_id,
+            model_aliases,
             runner,
             runtime_factory,
         } = options;
         let unready = |model_id: String, error: &str| Self {
             model_id,
+            model_aliases: Vec::new(),
             runner: None,
             native: false,
             initialization_error: error.into(),
@@ -102,6 +109,7 @@ impl AsrService {
         };
         Self {
             model_id,
+            model_aliases,
             runner: Some(runner),
             native,
             initialization_error: String::new(),
@@ -120,6 +128,20 @@ impl AsrService {
 
     pub fn model_id(&self) -> String {
         self.model_id.clone()
+    }
+
+    /// Whether requests may name `name`: the primary ID, the built-in
+    /// `qwen3-asr` and `qwen3-asr-1.7b`, or a configured alias.
+    pub fn serves_model(&self, name: &str) -> bool {
+        name == self.model_id
+            || name == "qwen3-asr"
+            || name == "qwen3-asr-1.7b"
+            || self.model_aliases.iter().any(|alias| alias == name)
+    }
+
+    /// The configured aliases after the primary ID.
+    pub fn model_aliases(&self) -> &[String] {
+        &self.model_aliases
     }
 
     pub fn backend_name(&self) -> String {

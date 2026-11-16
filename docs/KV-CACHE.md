@@ -316,6 +316,13 @@ The actual selected limits are reported at startup:
 event=snapshot_cache_configured sessions=1 snapshot_entries=128 capacity_bytes=8589934592 automatic_bytes=8589934592 max_bytes=12884901888 ram_cache=on
 ```
 
+When the sessions leave no RAM for the cache above the 4 GiB host reserve,
+the server refuses to load with that reason and the remedies: fewer
+`--sessions`, a smaller `--context`, or `--cache-ram-bytes off`. When an
+explicit value is only partly available, the server loads with what the host
+allows and logs `event=ram_cache_trimmed` with the requested and the granted
+bytes; the same remedies restore the full budget.
+
 ## Limits
 
 Independent limits can each bind first. Payload memory is allocated only when
@@ -509,6 +516,7 @@ a top-level `cache_persist`; see [the server guide](SERVER.md).
 | Log line | Meaning |
 | --- | --- |
 | `event=snapshot_cache_configured` | retained capacity at startup, with the automatic budget and the most an explicit `--cache-ram-bytes` may claim; `ram_cache=on` or `ram_cache=off` at the end of the line |
+| `event=ram_cache_trimmed` | an explicit `--cache-ram-bytes` exceeds what the host keeps above its 4 GiB reserve after the sessions allocated; reports `requested_bytes` and the granted `capacity_bytes` |
 | `event=disk_cache_configured` | disk and staging capacity at startup |
 | `event=snapshot action=removed reason=entry_capacity` | a retained prefix was evicted because every entry was taken |
 | `event=snapshot action=skipped reason=entry_capacity` | no checkpoint record could be replaced safely for this capture |

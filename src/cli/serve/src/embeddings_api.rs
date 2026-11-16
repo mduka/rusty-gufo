@@ -207,21 +207,6 @@ fn looks_like_audio(base64: &str) -> bool {
         || starts(0, b"OggS")
 }
 
-fn is_known_field(name: &str, native: bool) -> bool {
-    matches!(
-        name,
-        "input"
-            | "model"
-            | "encoding_format"
-            | "dimensions"
-            | "user"
-            | "truncate"
-            | "prompt_name"
-            | "video_options"
-            | "mm_processor_kwargs"
-    ) || (native && matches!(name, "content" | "embd_normalize"))
-}
-
 /// Counts of the media parts parsed so far in one request.
 #[derive(Default)]
 struct MediaCounts {
@@ -440,7 +425,7 @@ fn parse_item(
                 "empty_input",
             ));
         }
-    } else if matches!(item, Value::Number(_) | Value::Array(_)) {
+    } else if matches!(item, Value::Number(..) | Value::Array(_)) {
         return Err(refuse(
             "token-array input is not supported; send strings",
             "unsupported_input",
@@ -458,7 +443,7 @@ fn optional<'a>(root: &'a Value, name: &str) -> Option<&'a Value> {
 
 /// `native` selects llama.cpp's `POST /embeddings` request and response
 /// form.
-fn embed(request: &HttpRequest, service: &EmbeddingService, native: bool) -> HttpResponse {
+fn embed(request: &HttpRequest, service: &EmbeddingService, mut native: bool) -> HttpResponse {
     let root = match json::parse(&request.body) {
         Ok(root) => root,
         Err(e) => return bad_request(e.message(), "parse_error"),
@@ -466,22 +451,13 @@ fn embed(request: &HttpRequest, service: &EmbeddingService, native: bool) -> Htt
     if !root.is_object() {
         return bad_request("request body must be a JSON object", "invalid_request_body");
     }
-    if let Some((name, _)) = root
-        .members()
-        .iter()
-        .find(|(name, _)| !is_known_field(name, native))
-    {
-        return bad_request(
-            &format!("unsupported embeddings parameter: {name}"),
-            "unsupported_field",
-        );
-    }
+    // As in llama.cpp, TEI, vLLM and Ollama, unknown members are ignored.
 
     if let Some(model) = optional(&root, "model") {
         if !model.is_string() {
             return bad_request("'model' must be a string", "invalid_parameter_type");
         }
-        if model.str() != service.model_id() {
+        if !service.serves_model(model.str()) {
             return error(
                 404,
                 "requested embedding model is not loaded",
@@ -490,18 +466,15 @@ fn embed(request: &HttpRequest, service: &EmbeddingService, native: bool) -> Htt
         }
     }
 
-    // As in llama.cpp, `input` takes precedence over the legacy `content`.
-    let input =
-        optional(&root, "input").or_else(|| native.then(|| optional(&root, "content")).flatten());
+    // As in llama.cpp, `input` takes precedence over the legacy `content`,
+    // and `content` selects the native form on either route.
+    let input = optional(&root, "input").or_else(|| {
+        let content = optional(&root, "content");
+        native |= content.is_some();
+        content
+    });
     let Some(input) = input else {
-        return bad_request(
-            if native {
-                "'input' or 'content' is required"
-            } else {
-                "'input' is required"
-            },
-            "missing_input",
-        );
+        return bad_request("'input' or 'content' is required", "missing_input");
     };
     let mut inputs: Vec<EmbeddingInput> = Vec::new();
     let mut counts = MediaCounts::default();
@@ -639,6 +612,18 @@ fn embed(request: &HttpRequest, service: &EmbeddingService, native: bool) -> Htt
                         return refused("video overflow_strategy must be uniform or truncate");
                     }
                     options.video.truncate_overflow = value.str() == "truncate";
+                }
+                "max_soft_tokens" => {
+                    let budget = value.as_size(0);
+                    if !value.is_number()
+                        || value.as_double(0.0) != budget as f64
+                        || !matches!(budget, 70 | 140 | 280 | 560 | 1120)
+                    {
+                        return refused(
+                            "video max_soft_tokens must be one of 70, 140, 280, 560, or 1120",
+                        );
+                    }
+                    options.video.max_soft_tokens = budget as u32;
                 }
                 _ => return refused(&format!("unsupported video option: {key}")),
             }

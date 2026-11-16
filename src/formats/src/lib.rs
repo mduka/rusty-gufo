@@ -28,10 +28,15 @@ pub enum GgmlType {
     Q6K,
     Q8K,
     Iq2Xxs,
+    Iq2Xs,
+    Iq3Xxs,
+    Iq1S,
     Iq4Nl,
     Iq3S,
+    Iq2S,
     Iq4Xs,
     I32,
+    Iq1M,
     Bf16,
     /// llama.cpp's NVFP4 (64 E2M1 values with four E4M3 scales per block),
     /// which the C++ core leaves unsized and the Nemotron extension sizes.
@@ -56,10 +61,15 @@ impl GgmlType {
             14 => Self::Q6K,
             15 => Self::Q8K,
             16 => Self::Iq2Xxs,
+            17 => Self::Iq2Xs,
+            18 => Self::Iq3Xxs,
+            19 => Self::Iq1S,
             20 => Self::Iq4Nl,
             21 => Self::Iq3S,
+            22 => Self::Iq2S,
             23 => Self::Iq4Xs,
             26 => Self::I32,
+            29 => Self::Iq1M,
             30 => Self::Bf16,
             40 => Self::Nvfp4,
             _ => return None,
@@ -83,10 +93,15 @@ impl GgmlType {
             Self::Q6K => 14,
             Self::Q8K => 15,
             Self::Iq2Xxs => 16,
+            Self::Iq2Xs => 17,
+            Self::Iq3Xxs => 18,
+            Self::Iq1S => 19,
             Self::Iq4Nl => 20,
             Self::Iq3S => 21,
+            Self::Iq2S => 22,
             Self::Iq4Xs => 23,
             Self::I32 => 26,
+            Self::Iq1M => 29,
             Self::Bf16 => 30,
             Self::Nvfp4 => 40,
         }
@@ -109,10 +124,15 @@ impl GgmlType {
             Self::Q6K => "Q6_K",
             Self::Q8K => "Q8_K",
             Self::Iq2Xxs => "IQ2_XXS",
+            Self::Iq2Xs => "IQ2_XS",
+            Self::Iq3Xxs => "IQ3_XXS",
+            Self::Iq1S => "IQ1_S",
             Self::Iq4Nl => "IQ4_NL",
             Self::Iq3S => "IQ3_S",
+            Self::Iq2S => "IQ2_S",
             Self::Iq4Xs => "IQ4_XS",
             Self::I32 => "I32",
+            Self::Iq1M => "IQ1_M",
             Self::Bf16 => "BF16",
             Self::Nvfp4 => "NVFP4",
         }
@@ -142,6 +162,11 @@ impl GgmlType {
             Self::Q6K => (256, 210),
             Self::Q8K => (256, 292),
             Self::Iq2Xxs => (256, 66),
+            Self::Iq2Xs => (256, 74),
+            Self::Iq2S => (256, 82),
+            Self::Iq3Xxs => (256, 98),
+            Self::Iq1S => (256, 50),
+            Self::Iq1M => (256, 56),
             Self::Iq3S => (256, 110),
             Self::Iq4Xs => (256, 136),
             Self::Nvfp4 => (64, 36),
@@ -173,6 +198,17 @@ mod tests {
         assert_eq!(GgmlType::from_name("IQ4_XS"), Some(GgmlType::Iq4Xs));
         assert_eq!(GgmlType::from_name("Q4"), None);
         assert_eq!(GgmlType::from_id(40), Some(GgmlType::Nvfp4));
+        // The IQ formats llama.cpp writes open, so loaders can name them.
+        for (id, name, bytes) in [
+            (17, "IQ2_XS", 74),
+            (18, "IQ3_XXS", 98),
+            (19, "IQ1_S", 50),
+            (22, "IQ2_S", 82),
+            (29, "IQ1_M", 56),
+        ] {
+            let ty = GgmlType::from_id(id).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!((ty.name(), ty.block()), (name, (256, bytes)));
+        }
         assert_eq!(GgmlType::Nvfp4.encoded_bytes(128), Some(72));
         assert_eq!(GgmlType::Q4K.encoded_bytes(5120), Some(20 * 144));
         assert_eq!(GgmlType::Q8_0.encoded_bytes(64), Some(68));

@@ -83,7 +83,8 @@ fn image_service_contracts() {
         method: "POST".into(),
         path: "/v1/images/generations".into(),
         headers: vec![("Content-Type".into(), "application/json".into())],
-        body: br#"{"model":"image-test","prompt":"a red cube","size":"256x256","n":2,"seed":41}"#
+        // Unknown members such as DALL-E 3's `style` are ignored.
+        body: br#"{"model":"image-test","prompt":"a red cube","size":"256x256","n":2,"seed":41,"style":"vivid"}"#
             .to_vec(),
         ..HttpRequest::default()
     };
@@ -99,7 +100,6 @@ fn image_service_contracts() {
         r#"{"prompt":"a red cube","output_format":"webp"}"#,
         r#"{"prompt":"a red cube","stream":true}"#,
         r#"{"prompt":"a red cube","size":"256x256junk"}"#,
-        r#"{"prompt":"a red cube","unknown":true}"#,
     ] {
         http.body = body.as_bytes().to_vec();
         assert_eq!(
@@ -199,5 +199,37 @@ fn methods_and_failures() {
             Arc::new(FakeCodec)
         )
         .is_err()
+    );
+}
+
+/// Gufo 0.34.0's wording for a refused background (Gufo #1050).
+#[test]
+fn background_error_uses_gufo_wording() {
+    let service = Arc::new(
+        ImageService::new(
+            "image-test",
+            Box::new(|_, _| {
+                Ok(ImageResult {
+                    image: image(),
+                    ..ImageResult::default()
+                })
+            }),
+            Arc::new(FakeCodec),
+        )
+        .expect("service"),
+    );
+    let http = HttpRequest {
+        method: "POST".into(),
+        path: "/v1/images/generations".into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: br#"{"prompt":"x","size":"256x256","background":"sepia"}"#.to_vec(),
+        ..HttpRequest::default()
+    };
+    let response = handle_image_api_request(&http, &service).expect("handler");
+    assert_eq!(response.status, 400);
+    let json = gufo_core::json::parse(&response.body).expect("JSON");
+    assert_eq!(
+        json.find("error").expect("error").member_str("message", ""),
+        "background must be auto, opaque or transparent"
     );
 }

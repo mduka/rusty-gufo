@@ -186,8 +186,8 @@ pub fn run(args: &[String]) -> u8 {
     match request.modality {
         Modality::Image {
             model,
-            served_model_name,
-        } => match load_image(&model, &served_model_name) {
+            served_model_names,
+        } => match load_image(&model, &served_model_names) {
             Ok(service) => services.images = Some(Arc::new(service)),
             Err(code) => return code,
         },
@@ -201,13 +201,22 @@ pub fn run(args: &[String]) -> u8 {
         },
         Modality::Embedding {
             model,
-            served_model_name,
+            served_model_names,
             default_prompt_name,
-        } => match embedding::load(&model, &served_model_name, &default_prompt_name) {
+        } => match embedding::load(&model, &served_model_names, &default_prompt_name) {
             Ok(service) => services.embeddings = Some(Arc::new(service)),
             Err(code) => return code,
         },
         Modality::Llm(mut options) => {
+            // Each model sets its draft settings, as Gufo's providers do.
+            for option in &options.ignored_draft_options {
+                logging::warn(
+                    "speculative",
+                    &format!(
+                        "event=deprecated_option option={option} action=ignored reason=model_owned"
+                    ),
+                );
+            }
             options.scheduler.gpu_share = gpu_share.clone();
             // Loading, the disk snapshot tier included, can take minutes:
             // the port answers 503 `Loading model` meanwhile, as
@@ -349,7 +358,22 @@ fn shutdown_for_restart(code: GenerationErrorCode) {
     let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM);
 }
 
-fn load_image(model: &Path, name: &str) -> std::result::Result<ImageService, u8> {
+/// The primary served ID (empty when none was given, so the model's default
+/// applies) and the accepted aliases after it.
+fn served_ids(names: &[String]) -> (String, Vec<String>) {
+    match names.split_first() {
+        Some((primary, aliases)) => (primary.clone(), aliases.to_vec()),
+        None => (String::new(), Vec::new()),
+    }
+}
+
+fn load_image(model: &Path, names: &[String]) -> std::result::Result<ImageService, u8> {
+    let (name, aliases) = served_ids(names);
+    let name = if name.is_empty() {
+        "Qwen-Image-2.1"
+    } else {
+        name.as_str()
+    };
     let mut load_log = ModelLoadLog::new("qwen_image_21", model);
     // C++ checks the ID before loading the model; the placeholder runner is
     // never called because construction fails.
@@ -362,6 +386,7 @@ fn load_image(model: &Path, name: &str) -> std::result::Result<ImageService, u8>
     } else {
         image_runner(model)
             .and_then(|runner| ImageService::new(name, runner, Arc::new(QwenImageCodec)))
+            .map(|service| service.with_model_aliases(aliases))
     };
     match service {
         Ok(service) => {
@@ -460,6 +485,7 @@ fn load_tts(
             return Err(2);
         }
     };
+    let (model_id, model_aliases) = served_ids(&options.served_model_names);
     let native = if omnivoice::probe(&options.model) {
         Some(NativeTts {
             name: "OmniVoice",
@@ -489,10 +515,10 @@ fn load_tts(
                 return Err(1);
             }
         };
-        let model_id = if options.served_model_name.is_empty() {
+        let model_id = if model_id.is_empty() {
             native.model_id.to_string()
         } else {
-            options.served_model_name.clone()
+            model_id
         };
         TtsService::new(TtsServiceOptions {
             model_root: options.model.clone(),
@@ -502,6 +528,7 @@ fn load_tts(
             variant: TtsVariant::Base,
             conditioning: Some(native.conditioning),
             model_id,
+            model_aliases,
             voices: native.voices.map(str::to_string).to_vec(),
             voice_presets,
             runtime_factory: Some(native.factory),
@@ -513,7 +540,8 @@ fn load_tts(
             model_root: options.model.clone(),
             native_context_tokens: options.context,
             validate_model: true,
-            model_id: options.served_model_name.clone(),
+            model_id,
+            model_aliases,
             voice_presets,
             runtime_factory: Some(Box::new(tts_runtime)),
             playback,
@@ -601,11 +629,12 @@ fn tts_runtime(
 fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
     let mut load_log = ModelLoadLog::new("asr", &options.model);
     let nemotron = nemotron_asr::probe(&options.model);
+    let (model_id, model_aliases) = served_ids(&options.served_model_names);
     let service = if nemotron {
-        let model_id = if options.served_model_name.is_empty() {
+        let model_id = if model_id.is_empty() {
             nemotron_asr::MODEL_ID.to_string()
         } else {
-            options.served_model_name.clone()
+            model_id
         };
         AsrService::new(AsrServiceOptions {
             model_root: options.model.clone(),
@@ -613,6 +642,7 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
             validate_model: false,
             model_validator: None,
             model_id,
+            model_aliases,
             runner: None,
             runtime_factory: Some(Box::new(|root: &Path, _| nemotron_asr::runtime(root))),
         })
@@ -624,7 +654,8 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
             model_validator: Some(Box::new(|root| {
                 gufo_qwen3_asr::config::ModelConfig::load(root).is_ok_and(|c| c.is_supported())
             })),
-            model_id: options.served_model_name.clone(),
+            model_id,
+            model_aliases,
             runner: None,
             runtime_factory: Some(Box::new(asr_runtime)),
         })
@@ -775,10 +806,8 @@ fn start_text(
             model_path: options.draft_model_path.clone().into(),
             max_draft_tokens: options.max_draft_tokens,
             min_draft_tokens: options.min_draft_tokens,
-            policy: match options.dflash_policy {
-                serve_cli::DFlashDraftPolicy::Fixed => DraftPolicy::Fixed,
-                serve_cli::DFlashDraftPolicy::Adaptive => DraftPolicy::Adaptive,
-            },
+            // Each model sets its draft policy: the 27B adapts its blocks.
+            policy: DraftPolicy::Adaptive,
         }),
         serve_cli::SpeculativeBackend::DSpark => {
             return Err(Error::invalid(
@@ -835,10 +864,7 @@ fn start_qwen35moe(
                 model_path: options.draft_model_path.clone().into(),
                 max_draft_tokens: options.max_draft_tokens,
                 min_draft_tokens: options.min_draft_tokens,
-                policy: match options.dflash_policy {
-                    serve_cli::DFlashDraftPolicy::Fixed => DraftPolicy::Fixed,
-                    serve_cli::DFlashDraftPolicy::Adaptive => DraftPolicy::Adaptive,
-                },
+                policy: DraftPolicy::Adaptive,
             }),
             None,
         ),

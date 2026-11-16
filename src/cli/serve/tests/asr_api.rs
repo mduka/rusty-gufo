@@ -70,7 +70,7 @@ fn make_service(fake: &Fake) -> Arc<AsrService> {
     }))
 }
 
-fn multipart(response_format: &str, include_unknown: bool, stream: &str) -> Vec<u8> {
+fn multipart(response_format: &str, extra_field: &str, stream: &str) -> Vec<u8> {
     const BOUNDARY: &str = "gufo-test-boundary";
     let mut body = Vec::new();
     let mut append = |name: &str, value: &str, filename: &str| {
@@ -94,8 +94,8 @@ fn multipart(response_format: &str, include_unknown: bool, stream: &str) -> Vec<
     if !stream.is_empty() {
         append("stream", stream, "");
     }
-    if include_unknown {
-        append("typo", "true", "");
+    if !extra_field.is_empty() {
+        append(extra_field, "logprobs", "");
     }
     body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
     body
@@ -138,7 +138,7 @@ fn body_text(response: &HttpResponse) -> String {
 fn json_request() {
     let fake = Fake::default();
     let service = make_service(&fake);
-    let response = send(&service, multipart("json", false, ""));
+    let response = send(&service, multipart("json", "", ""));
     assert!(
         response.status == 200
             && body_text(&response).contains("\"text\":\"A native transcript.\""),
@@ -172,14 +172,14 @@ fn json_request() {
 fn formats_and_validation() {
     let fake = Fake::default();
     let service = make_service(&fake);
-    let text = send(&service, multipart("text", false, ""));
+    let text = send(&service, multipart("text", "", ""));
     assert!(
         text.status == 200
             && text.body == b"A native transcript."
             && has_header(&text, "Content-Type", "text/plain; charset=utf-8"),
         "text response format is supported"
     );
-    let verbose = send(&service, multipart("verbose_json", false, ""));
+    let verbose = send(&service, multipart("verbose_json", "", ""));
     assert!(
         verbose.status == 200
             && body_text(&verbose).contains("\"duration\":2")
@@ -187,23 +187,28 @@ fn formats_and_validation() {
         "verbose_json exposes duration and language"
     );
     assert_eq!(
-        send(&service, multipart("srt", false, "")).status,
+        send(&service, multipart("srt", "", "")).status,
         400,
         "unsupported response formats fail closed"
     );
     assert_eq!(
-        send(&service, multipart("json", true, "")).status,
-        400,
-        "unknown multipart fields fail closed"
+        send(&service, multipart("json", "typo", "")).status,
+        200,
+        "unknown multipart fields are ignored"
     );
     assert_eq!(
-        send_as(&service, multipart("json", false, ""), "application/json").status,
+        send(&service, multipart("json", "include[]", "")).status,
+        400,
+        "logprobs requests fail closed"
+    );
+    assert_eq!(
+        send_as(&service, multipart("json", "", ""), "application/json").status,
         400,
         "non-multipart requests fail closed"
     );
     assert_eq!(
         fake.lock().expect("fake").calls,
-        2,
+        3,
         "invalid requests never invoke inference"
     );
 }
@@ -212,7 +217,7 @@ fn formats_and_validation() {
 fn streaming() {
     let fake = Fake::default();
     let service = make_service(&fake);
-    let response = send(&service, multipart("json", false, "true"));
+    let response = send(&service, multipart("json", "", "true"));
     assert!(
         response.status == 200
             && response.streaming_body.is_some()
@@ -233,7 +238,7 @@ fn streaming() {
             && events.contains("\"type\":\"transcript.text.done\""),
         "OpenAI SSE emits incremental deltas and a complete transcript"
     );
-    let disconnected = send(&service, multipart("json", false, "true"));
+    let disconnected = send(&service, multipart("json", "", "true"));
     let log = disconnected.stream_log.clone().expect("stream log");
     let mut writes = 0;
     (disconnected.streaming_body.expect("streaming body"))(&mut |_: &[u8]| {
@@ -246,14 +251,14 @@ fn streaming() {
         "disconnected stream cancels inference without a done event"
     );
     assert!(
-        send(&service, multipart("json", false, "false"))
+        send(&service, multipart("json", "", "false"))
             .streaming_body
             .is_none(),
         "stream=false retains the ordinary JSON contract"
     );
     assert!(
-        send(&service, multipart("json", false, "yes")).status == 400
-            && send(&service, multipart("text", false, "true")).status == 400,
+        send(&service, multipart("json", "", "yes")).status == 400
+            && send(&service, multipart("text", "", "true")).status == 400,
         "invalid streaming configurations fail closed"
     );
 }
@@ -271,7 +276,7 @@ fn transcript_prefix_changes_fail_the_stream() {
         })),
         ..AsrServiceOptions::default()
     }));
-    let response = send(&service, multipart("json", false, "true"));
+    let response = send(&service, multipart("json", "", "true"));
     let outcome = (response.streaming_body.expect("streaming body"))(&mut |_: &[u8]| true);
     assert_eq!(
         outcome.expect_err("retracted prefix").message(),

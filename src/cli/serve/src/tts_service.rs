@@ -17,6 +17,13 @@ use crate::tts_model::{
     SynthesisRequest, SynthesisResult, TtsRunner,
 };
 
+/// The exact error of [`TtsService::synthesize`] when it rejects the
+/// runtime's output, a result whose sample rate is not the rate the service
+/// announced (`kInvalidSynthesisResultError`). HTTP handlers map it to
+/// `invalid_audio`.
+pub const INVALID_SYNTHESIS_RESULT_ERROR: &str =
+    "TTS provider returned an invalid synthesis result";
+
 /// An operator-registered named voice: reference audio the server holds for
 /// clients, so a Base checkpoint can be driven by voice name alone.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -48,6 +55,9 @@ pub struct TtsServiceOptions {
     /// What the runtime supports; `None` takes the variant's behavior.
     pub conditioning: Option<ConditioningCapabilities>,
     pub model_id: String,
+    /// Further IDs requests may name; `model_id` stays primary in listings
+    /// and responses.
+    pub model_aliases: Vec<String>,
     pub voices: Vec<String>,
     pub voice_presets: BTreeMap<String, TtsVoicePreset>,
     /// The synthesis runtime. Without one, `runtime_factory` creates it
@@ -69,6 +79,7 @@ impl Default for TtsServiceOptions {
             variant: ModelVariant::CustomVoice,
             conditioning: None,
             model_id: String::new(),
+            model_aliases: Vec::new(),
             voices: Vec::new(),
             voice_presets: BTreeMap::new(),
             runner: None,
@@ -93,6 +104,7 @@ pub struct TtsService {
     conditioning: ConditioningCapabilities,
     sample_rate: u32,
     model_id: String,
+    model_aliases: Vec<String>,
     voices: Vec<String>,
     voice_presets: BTreeMap<String, TtsVoicePreset>,
     runner: Option<TtsRunner>,
@@ -112,6 +124,7 @@ impl TtsService {
             mut variant,
             conditioning,
             mut model_id,
+            model_aliases,
             mut voices,
             voice_presets,
             runner,
@@ -123,6 +136,7 @@ impl TtsService {
             conditioning: ConditioningCapabilities::none(),
             sample_rate,
             model_id,
+            model_aliases: Vec::new(),
             voices,
             voice_presets: BTreeMap::new(),
             runner: None,
@@ -218,6 +232,7 @@ impl TtsService {
             conditioning,
             sample_rate,
             model_id,
+            model_aliases,
             voices,
             voice_presets,
             runner: Some(runner),
@@ -238,6 +253,17 @@ impl TtsService {
 
     pub fn model_id(&self) -> String {
         self.model_id.clone()
+    }
+
+    /// Whether requests may name `name`: the primary ID, the built-in
+    /// `qwen3-tts`, or a configured alias.
+    pub fn serves_model(&self, name: &str) -> bool {
+        name == self.model_id || name == "qwen3-tts" || self.model_aliases.iter().any(|a| a == name)
+    }
+
+    /// The configured aliases after the primary ID.
+    pub fn model_aliases(&self) -> &[String] {
+        &self.model_aliases
     }
 
     pub fn backend_name(&self) -> String {
@@ -270,7 +296,8 @@ impl TtsService {
 
     /// Waits for the runtime in FIFO order (cancellable while queued), then
     /// synthesizes. `on_audio` receives streamed mono audio at
-    /// [`TtsService::sample_rate`].
+    /// [`TtsService::sample_rate`]; a result at another rate fails with
+    /// [`INVALID_SYNTHESIS_RESULT_ERROR`].
     pub fn synthesize(
         &self,
         request: &SynthesisRequest,
@@ -281,7 +308,7 @@ impl TtsService {
             return Err(self.initialization_error.clone());
         };
         let _lease = self.generation_gate.acquire(is_cancelled)?;
-        match (&self.playback, on_audio) {
+        let result = match (&self.playback, on_audio) {
             (Some(playback), Some(on_audio)) => {
                 playback.begin();
                 let mut report = |chunk: &[f32]| {
@@ -299,6 +326,10 @@ impl TtsService {
                 result
             }
             (_, on_audio) => runner(request, on_audio, is_cancelled),
+        }?;
+        if result.sample_rate != self.sample_rate {
+            return Err(INVALID_SYNTHESIS_RESULT_ERROR.into());
         }
+        Ok(result)
     }
 }

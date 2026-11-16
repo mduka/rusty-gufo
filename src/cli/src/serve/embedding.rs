@@ -15,7 +15,8 @@ use gufo_embedding_gemma2::image_processor::{
     process_image, validate_image_processor,
 };
 use gufo_embedding_gemma2::video_processor::{
-    VideoError, VideoOptions, frame_video, process_video, validate_video_processor,
+    DEFAULT_VIDEO_SOFT_TOKENS, VideoError, VideoOptions, frame_video, process_video,
+    validate_video_processor,
 };
 use gufo_embedding_gemma2::{
     EncoderRuntime, EncoderSequence, MAX_SEQUENCE_TOKENS, SequenceImage, Tokenizer,
@@ -34,10 +35,11 @@ const _: () = assert!(MAX_INPUT_TOKENS == MAX_SEQUENCE_TOKENS);
 const _: () = assert!(embedding_service::IMAGE_TOKEN_ID == config::IMAGE_TOKEN_ID);
 const _: () = assert!(embedding_service::AUDIO_TOKEN_ID == config::AUDIO_TOKEN_ID);
 const _: () = assert!(embedding_service::VIDEO_TOKEN_ID == config::VIDEO_TOKEN_ID);
-// The service validates image budgets against the processor's.
+// The service validates image and video budgets against the processor's.
 const _: () = {
     assert!(embedding_service::DEFAULT_IMAGE_SOFT_TOKENS == DEFAULT_IMAGE_SOFT_TOKENS);
     assert!(embedding_service::MAX_IMAGE_SOFT_TOKENS == MAX_IMAGE_SOFT_TOKENS);
+    assert!(embedding_service::DEFAULT_VIDEO_SOFT_TOKENS == DEFAULT_VIDEO_SOFT_TOKENS);
     let (service, model) = (
         embedding_service::IMAGE_SOFT_TOKEN_BUDGETS,
         IMAGE_SOFT_TOKEN_BUDGETS,
@@ -112,19 +114,22 @@ impl EmbeddingEngine for Engine {
         options: &EmbeddingVideoOptions,
         is_cancelled: Option<&CancellationCheck>,
         frame_budget: usize,
+        soft_token_budget: usize,
     ) -> Result<EngineVideo, EngineVideoError> {
         let options = VideoOptions {
             fps: options.fps,
             max_frames: options.max_frames,
             timestamps: options.timestamps,
             truncate_overflow: options.truncate_overflow,
+            max_soft_tokens: options.max_soft_tokens,
         };
         let cancelled = is_cancelled.map(|check| move || check());
         let poll = cancelled.as_ref().map(|c| c as &dyn Fn() -> bool);
-        let frames = process_video(bytes, &options, poll, frame_budget).map_err(|e| match e {
-            VideoError::Library(message) => EngineVideoError::Library(message),
-            VideoError::Invalid(message) => EngineVideoError::Invalid(message),
-        })?;
+        let frames = process_video(bytes, &options, poll, frame_budget, soft_token_budget)
+            .map_err(|e| match e {
+                VideoError::Library(message) => EngineVideoError::Library(message),
+                VideoError::Invalid(message) => EngineVideoError::Invalid(message),
+            })?;
         Ok(EngineVideo {
             text: frame_video(&frames, &options),
             frames: frames
@@ -224,9 +229,10 @@ fn engine(model_root: &Path) -> Result<Box<dyn EmbeddingEngine>, String> {
 /// why it cannot serve.
 pub(super) fn load(
     model: &Path,
-    name: &str,
+    names: &[String],
     default_prompt_name: &str,
 ) -> Result<EmbeddingService, u8> {
+    let (model_id, model_aliases) = super::served_ids(names);
     let mut load_log = ModelLoadLog::new("embedding_gemma2", model);
     let prompts = load_sentence_transformer_prompts(model).map_err(|error| {
         eprintln!("Error: {error}");
@@ -236,7 +242,8 @@ pub(super) fn load(
         model_root: PathBuf::from(model),
         validate_model: true,
         model_validator: Some(Box::new(gufo_embedding_gemma2::looks_like_embedding_gemma2)),
-        model_id: name.to_owned(),
+        model_id,
+        model_aliases,
         prompts,
         default_prompt_name: default_prompt_name.to_owned(),
         runner: None,

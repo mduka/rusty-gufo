@@ -30,7 +30,9 @@ of text, images, video and audio.
 
 - `--served-model-name` — the name the server reports to clients (for example in
   `/v1/models`). In practice: what your client's "model" field should say.
-  Purely cosmetic, it does not change which weights are loaded.
+  Purely cosmetic, it does not change which weights are loaded. Repeat it, in
+  every modality, to accept further names: the first is primary, the others
+  are aliases (each name once).
 
 **Size and memory**
 
@@ -113,13 +115,11 @@ seed. Speed depends on acceptance and verification cost.
 - `--dflash-model` — path to the DFlash2 companion draft.
 - `--dspark-model` — path to the DSpark support GGUF.
 - `--mtp-model` — path to the MTP draft model.
-- `--draft-tokens` — maximum tokens drafted per step. Wider drafts go faster
-  when the guesses are accepted and waste work when they are rejected.
-- `--draft-policy` — DFlash2's block length, `adaptive` (default) or
-  `fixed`; for Gemma 4's MTP, how many drafts a cycle verifies: `calibrated`
-  (default), `confidence` or `fixed`.
-- `--min-draft-tokens` — minimum draft length where supported. DFlash2, DSpark,
-  and Flash-Next MTP require the default of one; Gemma 4's MTP takes a floor.
+- `--draft-tokens`, `--min-draft-tokens`, `--draft-policy` — deprecated and
+  ignored with a warning, as in Gufo: each model sets its own draft settings.
+  Qwen3.8 27B drafts adaptive DFlash2 blocks of up to 7 tokens, Flash-Next MTP
+  and DeepSeek DSpark up to 7, Gemma 4 MTP up to 15 under its calibrated
+  policy, and Nemotron 3.5 Bolt fixed DFlash2 blocks of up to 7.
 
 **Server limits (protecting the machine from clients)**
 
@@ -174,7 +174,7 @@ gufo serve tts \
 Use `gufo serve embedding --model DIR` to serve the EmbeddingGemma 2 embedding model, `google/embeddinggemma-2`, at `POST /v1/embeddings`.  The model has 768 dimensions, an 8192-token context, and BF16 weights.  The process loads one checkpoint and refuses to start when `DIR` is not an EmbeddingGemma 2 checkpoint.
 
 - `--model` (`-m`) is the EmbeddingGemma 2 model directory
-- `--served-model-name` is the model ID that clients send and `/v1/models` reports, `embeddinggemma-2` by default
+- `--served-model-name` is the model ID that clients send and `/v1/models` reports, `embeddinggemma-2` by default; repeat it to accept aliases, the first being primary
 - `--default-prompt-name` names a prompt from the checkpoint's `config_sentence_transformers.json` that prefixes text inputs of requests without `prompt_name`; image-only and audio-only inputs stay unprefixed; none by default
 
 The command takes the shared server options but not `--sessions` or `--context`, because concurrent text requests share device batches on one encoder and the model fixes the context window.  The [server guide](SERVER.md#embeddings) lists the request fields, the limits, and the task prefixes the model expects.
@@ -204,8 +204,11 @@ These apply to every modality, before or after the subcommand:
   closing can briefly add to the count of open sockets.
 - `--max-request-bytes` — maximum request body size. In practice: matters mostly
   for ASR, since requests carry whole audio files.
-- `--api-key` — if set, requests require `Authorization: Bearer <key>`, including
-  health checks. Browser CORS preflight (`OPTIONS`) remains unauthenticated.
+- `--api-key` — if set, requests require `Authorization: Bearer <key>` or, as
+  llama-server accepts from Anthropic clients, `X-Api-Key: <key>`; a browser
+  WebSocket may send it as the `openai-insecure-api-key.<key>` subprotocol.
+  `GET /`, `/health`, `/v1/health` and `/healthz` stay public, as in
+  llama-server, and so does browser CORS preflight (`OPTIONS`).
 - `--sse-ping-interval` (`--sse-ping-interval <N>`, default 15) — seconds an SSE
   stream may stay silent before a `: ping` comment, as in llama-server; `-1`
   disables pings. In practice: keeps proxies and clients such as undici from

@@ -30,6 +30,7 @@ REQUIRED_SHIPPED_COMPONENTS = {
     "png / zune-jpeg / image-webp",
     "unicode-normalization / unicode-properties",
     "sha2 / sha1_smol",
+    "symphonia (Rust crates)",
     "Other Rust crates",
     "DS4",
     "llama.cpp / ggml",
@@ -47,6 +48,7 @@ REQUIRED_LOCKED_CRATES = (
     "unicode-properties",
     "sha2",
     "sha1_smol",
+    "symphonia",
 )
 
 REQUIRED_EVALUATION_COMPONENTS = {

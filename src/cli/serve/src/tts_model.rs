@@ -279,9 +279,6 @@ pub fn load_model_config(model_dir: &Path) -> Option<ModelConfig> {
 }
 
 const MAXIMUM_ENCODED_BYTES: usize = 12 << 20;
-const MAXIMUM_CHANNELS: u32 = 8;
-const MAXIMUM_SAMPLE_RATE: u32 = 192_000;
-const MAXIMUM_FRAMES: u64 = 30 * MAXIMUM_SAMPLE_RATE as u64;
 
 fn base64_value(c: u8) -> Option<u32> {
     match c {
@@ -301,8 +298,8 @@ fn decode_base64(encoded: &str) -> Result<Vec<u8>, String> {
         .strip_prefix("data:audio/wav;base64,")
         .unwrap_or(encoded)
         .as_bytes();
-    let invalid = || "Qwen3-TTS reference audio base64 is invalid".to_owned();
-    let bad_padding = || "Qwen3-TTS reference audio base64 padding is invalid".to_owned();
+    let invalid = || "reference audio base64 is invalid".to_owned();
+    let bad_padding = || "reference audio base64 padding is invalid".to_owned();
     if encoded.is_empty()
         || encoded.len() > MAXIMUM_ENCODED_BYTES
         || !encoded.len().is_multiple_of(4)
@@ -338,92 +335,34 @@ fn decode_base64(encoded: &str) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
-fn read_u16(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+/// The message of a rejected reference WAV (`WavMessage` of
+/// `audio_buffer.cpp`).
+fn wav_message(error: gufo_audio_decode::Error) -> &'static str {
+    use gufo_audio_decode::Error;
+    match error {
+        Error::Unrecognized => "reference audio must be a RIFF WAV",
+        Error::MalformedHeader => "reference WAV fmt is invalid",
+        Error::UnsupportedCodec | Error::OutOfBounds | Error::NoAudio => {
+            "reference WAV format is unsupported"
+        }
+        Error::UnsupportedLayout => "supports PCM16 or float32 interleaved WAV",
+        Error::TooLong => "reference WAV must be at most 30 seconds",
+        Error::Truncated => "reference WAV is truncated",
+        Error::NonFinite => "reference WAV contains non-finite samples",
+        Error::Stopped => "reference WAV could not be decoded",
+    }
 }
 
-fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
-}
-
-/// `DecodeWav`: PCM16 or float32 interleaved RIFF WAV of at most 30 s.
+/// `DecodeWav`: PCM16 or float32 interleaved RIFF WAV of at most 30 s,
+/// through Gufo's strict WAV reader (floats clamped to [-1, 1]).
 pub fn decode_wav(bytes: &[u8]) -> Result<AudioBuffer, String> {
-    if bytes.len() < 44 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err("Qwen3-TTS reference audio must be a RIFF WAV".into());
-    }
-    let (mut format, mut channels, mut sample_rate, mut block_align, mut bits) = (0, 0, 0, 0, 0);
-    let mut data: &[u8] = &[];
-    let mut offset = 12;
-    while offset + 8 <= bytes.len() {
-        let chunk_size = read_u32(bytes, offset + 4) as usize;
-        let data_offset = offset + 8;
-        if chunk_size > bytes.len() - data_offset {
-            return Err("Qwen3-TTS reference WAV is truncated".into());
-        }
-        match &bytes[offset..offset + 4] {
-            b"fmt " => {
-                if chunk_size < 16 {
-                    return Err("Qwen3-TTS reference WAV fmt is invalid".into());
-                }
-                format = read_u16(bytes, data_offset);
-                channels = u32::from(read_u16(bytes, data_offset + 2));
-                sample_rate = read_u32(bytes, data_offset + 4);
-                block_align = usize::from(read_u16(bytes, data_offset + 12));
-                bits = read_u16(bytes, data_offset + 14);
-            }
-            b"data" => data = &bytes[data_offset..data_offset + chunk_size],
-            _ => {}
-        }
-        let padded = chunk_size + (chunk_size & 1);
-        if padded > bytes.len() - data_offset {
-            break;
-        }
-        offset = data_offset + padded;
-    }
-    if (format != 1 && format != 3)
-        || channels == 0
-        || channels > MAXIMUM_CHANNELS
-        || sample_rate == 0
-        || sample_rate > MAXIMUM_SAMPLE_RATE
-        || data.is_empty()
-    {
-        return Err("Qwen3-TTS reference WAV format is unsupported".into());
-    }
-    let bytes_per_sample = usize::from(bits / 8);
-    if (format == 1 && bits != 16)
-        || (format == 3 && bits != 32)
-        || block_align != channels as usize * bytes_per_sample
-        || !data.len().is_multiple_of(block_align)
-    {
-        return Err("Qwen3-TTS supports PCM16 or float32 interleaved WAV".into());
-    }
-    let frames = (data.len() / block_align) as u64;
-    if frames == 0 || frames > MAXIMUM_FRAMES || frames > 30 * u64::from(sample_rate) {
-        return Err("Qwen3-TTS reference WAV must be at most 30 seconds".into());
-    }
-    let count = frames as usize * channels as usize;
-    let mut samples = Vec::with_capacity(count);
-    for index in 0..count {
-        let offset = index * bytes_per_sample;
-        if format == 1 {
-            samples.push(f32::from(read_u16(data, offset) as i16) / 32768.0);
-        } else {
-            let value = f32::from_bits(read_u32(data, offset));
-            if !value.is_finite() {
-                return Err("Qwen3-TTS reference WAV contains non-finite samples".into());
-            }
-            samples.push(value.clamp(-1.0, 1.0));
-        }
-    }
+    let limits = gufo_audio_decode::AudioLimits::default();
+    let wav = gufo_audio_decode::decode_audio(bytes, &limits, &mut || false)
+        .map_err(|error| wav_message(error).to_string())?;
     Ok(AudioBuffer {
-        sample_rate,
-        channels,
-        samples,
+        sample_rate: wav.sample_rate,
+        channels: wav.channels,
+        samples: wav.samples,
     })
 }
 

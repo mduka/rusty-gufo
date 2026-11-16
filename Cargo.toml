@@ -6,6 +6,7 @@ members = [
   "src/cli/kernels",
   "src/cli/serve",
   "src/core",
+  "src/core/audio_decode",
   "src/core/resample",
   "src/core/wav_decode",
   "src/eval",
@@ -54,9 +55,14 @@ publish = false
 gufo-cache = { path = "src/cache" }
 gufo-cli-kernels = { path = "src/cli/kernels" }
 gufo-core = { path = "src/core" }
-# Gufo 0.34.0's resampler (soxr HQ response), verbatim: VoxCPM2 references.
+# Gufo 0.34.0's audio decoder (symphonia) without Ogg Opus: EmbeddingGemma 2
+# audio, Nemotron ASR uploads, and the strict WAV reader of serve, Qwen3-ASR
+# and Qwen3-TTS.
+gufo-audio-decode = { path = "src/core/audio_decode" }
+# Gufo 0.34.0's resampler (soxr HQ response), verbatim: audio inputs and
+# VoxCPM2 references.
 gufo-resample = { path = "src/core/resample" }
-# Gufo 0.34.0's strict WAV reader, verbatim: Nemotron ASR uploads.
+# Gufo 0.34.0's strict WAV reader, verbatim, behind gufo-audio-decode.
 gufo-wav-decode = { path = "src/core/wav_decode" }
 gufo-deepseek-v4-flash-kernels = { path = "src/models/deepseek_v4_flash/kernels" }
 gufo-eval = { path = "src/eval" }
@@ -66,16 +72,6 @@ gufo-hip = { path = "src/hip" }
 gufo-kernel-build = { path = "src/kernel_build" }
 gufo-qwen35moe-kernels = { path = "src/models/qwen35moe/kernels" }
 gufo-serve = { path = "src/cli/serve" }
-# EmbeddingGemma 2 audio input (libsndfile in C++), pure Rust: WAV, FLAC,
-# Ogg Vorbis and MP3. Compressed codecs may decode differently from
-# libsndfile; 16-bit PCM WAV decodes to the same samples (docs/development/PARITY.md).
-claxon = "0.4"
-hound = "3.5"
-lewton = "0.10"
-nanomp3 = "0.2"
-# Resampling of embedding audio to 16 kHz (libsoxr SOXR_HQ in C++); not
-# bit-identical to libsoxr (docs/development/PARITY.md).
-rubato = "5"
 # Local time for server log lines (`localtime_r` in C++).
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # WebP decoding of chat images (libwebp in C++), pure Rust.
@@ -86,6 +82,8 @@ libc = "0.2"
 png = "0.18"
 # Safe POSIX calls: effective UID, file modes, MSG_PEEK, uname, page size.
 rustix = { version = "1", features = ["event", "fs", "net", "param", "process", "system"] }
+# Request heads per RFC 9112 in the server (Gufo 0.34.0 parses with it too).
+httparse = "1.10.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # SHA-1 of the WebSocket handshake (OpenSSL in C++).

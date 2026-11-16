@@ -54,9 +54,29 @@ pub(super) fn validate_runner<R: TextModelRunner>(
     ) && per_request != 0
         && state_count > capacity / per_request
     {
-        return Err(Error::invalid(
-            "text runner request-state claim exceeds state capacity",
-        ));
+        let describe = |bytes: usize| {
+            format!(
+                "{bytes} bytes ({:.1} GiB)",
+                bytes as f64 / (1u64 << 30) as f64
+            )
+        };
+        let fitting = capacity / per_request;
+        let advice = match fitting {
+            0 => "no session fits at this context, reduce --context".to_owned(),
+            1 => {
+                "at most 1 session fits at this context, reduce --sessions or --context".to_owned()
+            }
+            _ => format!(
+                "at most {fitting} sessions fit at this context, reduce --sessions or --context"
+            ),
+        };
+        return Err(Error::invalid(format!(
+            "text runner request-state claim exceeds state capacity: {state_count} sessions at \
+             {}-token context need {} each, but only {} of device memory is available; {advice}",
+            descriptor.max_context,
+            describe(per_request),
+            describe(capacity),
+        )));
     }
 
     let plans = runner.supported_plans();

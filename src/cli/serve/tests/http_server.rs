@@ -33,7 +33,6 @@ fn authorization() {
         ..HttpServerOptions::default()
     });
     for path in [
-        "/health",
         "/ready",
         "/v1/models",
         "/v1/chat/completions",
@@ -85,6 +84,57 @@ fn authorization() {
         200,
     );
     assert_eq!(secured.backend.calls.load(Ordering::SeqCst), 1);
+    // As in llama-server, the root and the health probes are public, so
+    // llama-swap can preload and probe a server with a key.
+    for path in ["/", "/health", "/v1/health", "/healthz"] {
+        expect_status(
+            &secured.send(&format!("GET {path} HTTP/1.1\r\n\r\n"), false),
+            200,
+        );
+    }
+    // Anthropic clients send the key as X-Api-Key; Authorization wins when
+    // both are present, and either may appear only once.
+    for (header, status) in [
+        ("X-Api-Key: test-secret\r\n", 200),
+        ("x-api-key:  test-secret \r\n", 200),
+        ("X-Api-Key: wrong\r\n", 401),
+        ("X-Api-Key: Bearer test-secret\r\n", 401),
+        ("X-Api-Key: test-secret\r\nX-Api-Key: test-secret\r\n", 401),
+        (
+            "Authorization: Bearer wrong\r\nX-Api-Key: test-secret\r\n",
+            401,
+        ),
+        (
+            "Authorization: Bearer test-secret\r\nX-Api-Key: wrong\r\n",
+            200,
+        ),
+    ] {
+        expect_status(
+            &secured.send(&format!("GET /v1/models HTTP/1.1\r\n{header}\r\n"), false),
+            status,
+        );
+    }
+    // Browsers cannot set headers on a WebSocket: the key may travel as the
+    // Realtime subprotocol, on upgrades only.
+    let upgrade = |protocols: &str| {
+        secured.send(
+            &format!(
+                "GET /v1/realtime HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Protocol: {protocols}\r\n\r\n"
+            ),
+            false,
+        )
+    };
+    assert!(!upgrade("realtime, openai-insecure-api-key.test-secret").contains(" 401 "));
+    expect_status(&upgrade("realtime, openai-insecure-api-key.wrong"), 401);
+    expect_status(
+        &secured.send(
+            "GET /v1/models HTTP/1.1\r\nSec-WebSocket-Protocol: openai-insecure-api-key.test-secret\r\n\r\n",
+            false,
+        ),
+        401,
+    );
 }
 
 #[test]
@@ -117,6 +167,36 @@ fn framing_and_metrics() {
         &server.send("POST /echo HTTP/1.1 extra\r\n\r\n", false),
         400,
     );
+    // RFC 9112 2.2: a bare LF ends a line and one empty line before the
+    // request line is ignored; the request line needs single spaces and a
+    // token method, and field values no control bytes.
+    expect_status(
+        &server.send("GET /health HTTP/1.1\nHost: a\n\n", false),
+        200,
+    );
+    expect_status(&server.send("\r\nGET /health HTTP/1.1\r\n\r\n", false), 200);
+    for request in [
+        "GET  /health HTTP/1.1\r\n\r\n",
+        "GET\t/health HTTP/1.1\r\n\r\n",
+        "G@T /health HTTP/1.1\r\n\r\n",
+        "GET /health HTTP/1.1\r\nX: a\u{1}b\r\n\r\n",
+        "GET /health HTTP/1.1\r\nX: a\0b\r\n\r\n",
+        "\r\n\r\nGET /health HTTP/1.1\r\n\r\n",
+    ] {
+        expect_status(&server.send(request, true), 400);
+    }
+    // At most 100 header fields; more get 431 (RFC 6585 5).
+    let fields: String = (0..100).map(|i| format!("X-{i}: v\r\n")).collect();
+    expect_status(
+        &server.send(&format!("GET /health HTTP/1.1\r\n{fields}\r\n"), false),
+        200,
+    );
+    let too_many = server.send(
+        &format!("GET /health HTTP/1.1\r\n{fields}X: v\r\n\r\n"),
+        false,
+    );
+    expect_status(&too_many, 431);
+    assert!(too_many.contains("request_header_fields_too_large"));
     expect_status(
         &server.send("POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nx", true),
         400,
@@ -1581,6 +1661,84 @@ fn apply_template() {
 
 /// `POST /v1/chat/completions/input_tokens` and `/v1/responses/input_tokens`
 /// (`TestOpenAiInputTokens`).
+/// llama-server's `/tokenize` and `/detokenize`.
+#[test]
+fn llama_tokenize() {
+    let server = RunningServer::new(HttpServerOptions::default());
+    let calls = server.backend.calls.load(Ordering::SeqCst);
+    // A backend that cannot tokenize says so.
+    expect_status(&server.post("/tokenize", r#"{"content":"hi"}"#), 501);
+    expect_status(&server.post("/detokenize", r#"{"tokens":[1]}"#), 501);
+
+    // The IDs are the backend's for the content, unchanged; the
+    // control-token spelling reaches it as text, for the tokenizer to parse.
+    *server.backend.token_ids.lock().expect("ids") = Some(vec![151_644, 872, 7]);
+    let response = server.post("/tokenize", r#"{"content":"<|im_start|>user hi"}"#);
+    expect_status(&response, 200);
+    assert_eq!(body_of(&response), r#"{"tokens":[151644,872,7]}"#);
+    assert_eq!(
+        *server.backend.tokenized_text.lock().expect("text"),
+        "<|im_start|>user hi"
+    );
+    // llama-server's defaults are accepted when sent; other values change
+    // the tokens and are refused rather than ignored.
+    expect_status(
+        &server.post(
+            "/tokenize",
+            r#"{"content":"hi","add_special":false,"parse_special":true,"with_pieces":false}"#,
+        ),
+        200,
+    );
+    for body in [
+        r#"{"content":"hi","add_special":true}"#,
+        r#"{"content":"hi","parse_special":false}"#,
+        r#"{"content":"hi","add_special":"no"}"#,
+        r#"{"content":"hi","with_pieces":1}"#,
+        r#"{"content":["hi"]}"#,
+        r#"{}"#,
+        "not json",
+    ] {
+        expect_status(&server.post("/tokenize", body), 400);
+    }
+    // `with_pieces` pairs each ID with its text, or its bytes when they are
+    // not UTF-8.
+    *server.backend.token_ids.lock().expect("ids") = Some(vec![7, 255]);
+    let pieces = server.post("/tokenize", r#"{"content":"x","with_pieces":true}"#);
+    expect_status(&pieces, 200);
+    assert_eq!(
+        body_of(&pieces),
+        r#"{"tokens":[{"id":7,"piece":"<7>"},{"id":255,"piece":[255]}]}"#
+    );
+    // Empty content is no tokens, as in llama-server.
+    *server.backend.token_ids.lock().expect("ids") = Some(Vec::new());
+    let empty = server.post("/tokenize", r#"{"content":""}"#);
+    expect_status(&empty, 200);
+    assert_eq!(body_of(&empty), r#"{"tokens":[]}"#);
+
+    // `/detokenize` joins the pieces; bytes that are not UTF-8 become
+    // U+FFFD, and no tokens are empty text.
+    let text = server.post("/detokenize", r#"{"tokens":[7,872,255]}"#);
+    expect_status(&text, 200);
+    assert_eq!(body_of(&text), "{\"content\":\"<7><872>\u{fffd}\"}");
+    for body in [r#"{}"#, r#"{"tokens":[]}"#] {
+        let none = server.post("/detokenize", body);
+        expect_status(&none, 200);
+        assert_eq!(body_of(&none), r#"{"content":""}"#);
+    }
+    for body in [
+        r#"{"tokens":"7"}"#,
+        r#"{"tokens":[-1]}"#,
+        r#"{"tokens":[1.5]}"#,
+        r#"{"tokens":["7"]}"#,
+        r#"{"tokens":[4294967296]}"#,
+        "not json",
+    ] {
+        expect_status(&server.post("/detokenize", body), 400);
+    }
+    // Tokenizing never generates.
+    assert_eq!(server.backend.calls.load(Ordering::SeqCst), calls);
+}
+
 #[test]
 fn openai_input_tokens() {
     let server = RunningServer::new(HttpServerOptions::default());
@@ -2144,6 +2302,7 @@ fn loading_responder() {
     assert!(loading.listening());
     // Health and readiness included: a 200 would read as ready.
     for path in [
+        "/",
         "/health",
         "/v1/health",
         "/healthz",
@@ -3105,6 +3264,7 @@ fn device_loss() {
 
     server.backend.failure.store(0, Ordering::SeqCst);
     for path in [
+        "/",
         "/health",
         "/v1/health",
         "/healthz",

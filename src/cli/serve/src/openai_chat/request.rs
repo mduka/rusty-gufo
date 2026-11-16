@@ -96,15 +96,20 @@ pub(super) fn parse_arguments(
     if !parsed.is_object() {
         return Err("tool arguments must encode a JSON object".into());
     }
-    // Typed values render as the reference templates' `tojson` does (and
-    // llama.cpp's Jinja runtime), so a replayed call matches the tokens the
-    // model generated and its continuation checkpoint is reused.
+    // Typed values render as the reference templates' `tojson` does, so a
+    // replayed call matches the tokens the model generated and its
+    // continuation checkpoint is reused. Numbers keep the client's spelling:
+    // the one this server returned, as the model generated it. llama.cpp's
+    // Jinja runtime writes floats from their double (1.0 as 1) and misses
+    // those turns.
     for (name, value) in parsed.members() {
         out.push(ToolArgument {
             name: name.clone(),
             value: match value {
                 Value::String(s) => s.clone(),
-                other => other.tojson().map_err(|e| e.message().to_owned())?,
+                other => other
+                    .tojson_with(json::Numbers::AsParsed)
+                    .map_err(|e| e.message().to_owned())?,
             },
             is_string: value.is_string(),
         });

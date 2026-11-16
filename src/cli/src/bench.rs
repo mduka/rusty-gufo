@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 
 use crate::arg_parser::ArgParser;
 use crate::sampling_options::register_sampling_options;
+use crate::serve_cli::DEPRECATED_DRAFT_OPTIONS;
 
 /// `BenchOptions` of the C++ command.
 struct CliOptions {
@@ -42,8 +43,7 @@ struct CliOptions {
     draft_policy: String,
     dspark_model_path: String,
     draft_tokens: u32,
-    /// `--draft-tokens` was given; otherwise the drafter's default applies
-    /// (7, Gemma 4 MTP 15).
+    /// Always false: the drafter's default applies (7, Gemma 4 MTP 15).
     draft_tokens_supplied: bool,
     min_draft_tokens: u32,
     /// Gemma 4's provider options; empty keeps Gemma's default.
@@ -110,6 +110,14 @@ fn comma_separated_sizes(text: &str, keep_zero: bool) -> Option<Vec<usize>> {
 }
 
 /// A whole positive decimal count (`std::from_chars` over the full text).
+/// A decimal count, zero included.
+fn count(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 fn positive<T: std::str::FromStr + Default + PartialEq>(text: &str) -> Option<T> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -133,7 +141,7 @@ fn parser(options: &mut CliOptions) -> ArgParser<'_> {
         draft_policy,
         dspark_model_path,
         draft_tokens,
-        draft_tokens_supplied,
+        draft_tokens_supplied: _,
         min_draft_tokens,
         draft_calibration,
         draft_trace,
@@ -262,8 +270,7 @@ fn parser(options: &mut CliOptions) -> ArgParser<'_> {
             "",
             "--draft-policy",
             "POLICY",
-            "DFlash2 block length: fixed or adaptive (default: adaptive); Gemma 4 MTP: \
-             calibrated, confidence, or fixed (default: calibrated)",
+            "Deprecated and ignored: each model sets its draft length",
             "Speculative",
             draft_policy,
         )
@@ -288,12 +295,10 @@ fn parser(options: &mut CliOptions) -> ArgParser<'_> {
             "",
             "--draft-tokens",
             "N",
-            "Maximum speculative draft tokens per verification step (default: 7; Gemma 4 MTP: \
-             15)",
+            "Deprecated and ignored: each model sets its draft length",
             "Speculative",
             move |_, value| {
-                *draft_tokens = positive(value).ok_or("Invalid argument for --draft-tokens")?;
-                *draft_tokens_supplied = true;
+                *draft_tokens = count(value).ok_or("Invalid argument for --draft-tokens")?;
                 Ok(())
             },
         )
@@ -301,11 +306,11 @@ fn parser(options: &mut CliOptions) -> ArgParser<'_> {
             "",
             "--min-draft-tokens",
             "N",
-            "Adaptive draft floor (default: 1)",
+            "Deprecated and ignored: each model sets its draft length",
             "Speculative",
             move |_, value| {
                 *min_draft_tokens =
-                    positive(value).ok_or("Invalid argument for --min-draft-tokens")?;
+                    count(value).ok_or("Invalid argument for --min-draft-tokens")?;
                 Ok(())
             },
         );
@@ -360,10 +365,20 @@ pub fn print_help() {
 /// code of a usage error.
 fn parse(args: &[String]) -> Result<Option<CliOptions>, ExitCode> {
     let mut o = CliOptions::default();
-    let (parsed, help) = {
+    let (parsed, help, ignored) = {
         let mut parser = parser(&mut o);
-        (parser.parse(args), parser.is_help_requested())
+        let parsed = parser.parse(args);
+        let ignored: Vec<&str> = DEPRECATED_DRAFT_OPTIONS
+            .into_iter()
+            .filter(|option| parser.was_supplied(option))
+            .collect();
+        (parsed, parser.is_help_requested(), ignored)
     };
+    // Each model sets its draft settings, as Gufo's providers do.
+    let defaults = CliOptions::default();
+    o.draft_tokens = defaults.draft_tokens;
+    o.min_draft_tokens = defaults.min_draft_tokens;
+    o.draft_policy = defaults.draft_policy;
     let usage = |message: &str| {
         eprintln!("Error: {message}");
         print_help();
@@ -382,6 +397,9 @@ fn parse(args: &[String]) -> Result<Option<CliOptions>, ExitCode> {
         }
         Ok(()) => {}
     }
+    for option in ignored {
+        eprintln!("Warning: {option} is deprecated and ignored");
+    }
     if o.explicit_p && !o.explicit_n {
         o.n_gens.clear();
     } else if !o.explicit_p && o.explicit_n {
@@ -397,34 +415,11 @@ fn parse(args: &[String]) -> Result<Option<CliOptions>, ExitCode> {
     if !o.speculative_explicit && !o.dspark_model_path.is_empty() {
         o.speculative_backend = "dspark".into();
     }
-    if o.draft_tokens == 0 || o.min_draft_tokens == 0 || o.min_draft_tokens > o.draft_tokens {
-        return Err(usage("min-draft-tokens cannot exceed draft-tokens"));
-    }
     if let Err(error) = o.sampling.validate() {
         return Err(usage(error.message()));
     }
     if o.sampling.seed < 0 {
         return Err(usage("benchmark seed must be non-negative"));
-    }
-    let valid_policy = match o.speculative_backend.as_str() {
-        "dflash2" => matches!(o.draft_policy.as_str(), "fixed" | "adaptive"),
-        // Gemma 4's policies; only its benchmark takes one.
-        "mtp" => matches!(
-            o.draft_policy.as_str(),
-            "calibrated" | "confidence" | "fixed"
-        ),
-        _ => false,
-    };
-    if !o.draft_policy.is_empty() && !valid_policy {
-        return Err(usage(
-            "--draft-policy requires DFlash2 (fixed or adaptive) or Gemma 4 MTP (calibrated, \
-             confidence, or fixed)",
-        ));
-    }
-    if o.min_draft_tokens != 1 && o.speculative_backend == "dflash2" {
-        return Err(usage(
-            "DFlash2 requires --min-draft-tokens 1; bound blocks with --draft-tokens",
-        ));
     }
     Ok(Some(o))
 }
@@ -640,10 +635,6 @@ pub fn run(args: &[String]) -> ExitCode {
     };
     if let Some(flag) = gemma4_flag {
         eprintln!("Error: {flag} applies only to Gemma 4");
-        return ExitCode::from(2);
-    }
-    if cli.speculative_backend == "mtp" && !cli.draft_policy.is_empty() {
-        eprintln!("Error: --draft-policy applies to DFlash2 and Gemma 4 MTP");
         return ExitCode::from(2);
     }
     if gufo_qwen38_flash_next::runner::supports(Path::new(&*cli.model_path.borrow())) {
@@ -1065,9 +1056,7 @@ mod tests {
             &["-p", "1,"],
             &["-p", " 1"],
             &["-c", "9"],
-            &["--draft-tokens", "0"],
-            &["--speculative", "dflash2", "--min-draft-tokens", "2"],
-            &["--draft-policy", "fixed"],
+            &["--draft-tokens", "x"],
             &["--seed", "-1"],
         ] {
             assert!(parse(invalid).is_none(), "{invalid:?}");
@@ -1104,8 +1093,9 @@ mod tests {
             assert_eq!(o.speculative_backend, backend, "{args:?}");
             assert_eq!(o.dspark_model_path, "support.gguf", "{args:?}");
         }
+        // The deprecated draft options are accepted and ignored.
         let o = parse(&["--dspark-model", "support.gguf", "--draft-tokens", "3"]).unwrap();
-        assert_eq!(o.draft_tokens, 3);
+        assert_eq!(o.draft_tokens, 7);
         let o = parse(&[
             "--concurrency",
             "1,2,4,6,8",

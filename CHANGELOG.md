@@ -15,6 +15,23 @@ Notable user-facing changes are recorded here. Versions follow
   and style from `instructions`, and cloning with or without a transcript;
   from the Hugging Face directory or one of audio.cpp's GGUFs (BF16, Q8_0
   kept 8-bit on the GPU), 48 kHz output streamed patch by patch.
+* Constrained tools and structured output follow Gufo 0.34.0 and llama.cpp:
+  general type unions, annotation keywords such as `$schema` (also in strict
+  schemas), arrays without `items`, closed nested tool objects in schema or
+  llama.cpp order, and numbers of at most 16 digits per part. A reasoning
+  budget ends when the grammar leaves reasoning. Tool-call numbers keep the
+  model's spelling, in replies and in replayed history.
+* Serving: `/tokenize` and `/detokenize` (llama-server's, `with_pieces`
+  included), `completion_tokens_details.reasoning_tokens`, `GET /` as health,
+  `--served-model-name` aliases in every modality, unknown request fields
+  ignored on the embeddings, audio, image and video routes, and with
+  `--api-key` the health routes public and `X-Api-Key` accepted, as in
+  llama-server.
+* **Breaking:** request heads are parsed per RFC 9112 (httparse): double
+  spaces in the request line or control bytes in fields get 400, more than 100
+  header fields 431. `--draft-tokens`, `--min-draft-tokens` and
+  `--draft-policy` are deprecated and ignored with a warning: each model sets
+  its draft settings, as in Gufo.
 * The dense Qwen3.5 models prefill their attention on the matrix cores (the
   Qwen3.8 27B's WMMA kernel): long prompts many times faster; logits no
   longer bit-identical to Gufo's, the same tokens on the checked prompts but

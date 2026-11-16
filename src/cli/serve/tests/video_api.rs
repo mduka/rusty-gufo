@@ -335,9 +335,9 @@ fn validation() {
     );
     assert!(text(&too_short).contains("at least 22 aligned frames"));
     expect_error(
-        r#"{"model":"minimax-h3","prompt":"x","seconds":"1","silent_typo":true}"#,
-        "unsupported_field",
-        "unknown top-level fields fail closed",
+        r#"{"model":"minimax-h3","prompt":"x","size":512,"seconds":"1","silent_typo":true}"#,
+        "invalid_parameter_type",
+        "unknown top-level fields are ignored, as in other OpenAI servers",
     );
     expect_error(
         r#"{"model":"minimax-h3","model":"minimax-h3-fast","prompt":"x","seconds":"1"}"#,

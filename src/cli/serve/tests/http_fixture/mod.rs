@@ -84,6 +84,11 @@ pub struct FakeBackend {
     /// Makes `count_chat_tokens` fail: 1 with an invalid prompt, 2 with a
     /// prompt too large.
     pub count_failure: AtomicI32,
+    /// What `tokenize` returns; `None` cannot tokenize. Token pieces are
+    /// `<ID>`, except 255, which is the lone byte 0xFF.
+    pub token_ids: Mutex<Option<Vec<u32>>>,
+    /// The text `tokenize` saw last.
+    pub tokenized_text: Mutex<String>,
     me: Weak<FakeBackend>,
     last: Mutex<Call>,
     output: Mutex<Vec<u8>>,
@@ -120,6 +125,8 @@ impl FakeBackend {
             counted: Mutex::new((0, 0)),
             counted_chat: Mutex::new(ChatRequest::default()),
             count_failure: AtomicI32::new(0),
+            token_ids: Mutex::new(None),
+            tokenized_text: Mutex::new(String::new()),
             me,
             last: Mutex::new(Call::default()),
             output: Mutex::new(b"ok".to_vec()),
@@ -265,6 +272,29 @@ impl TextGenerationBackend for FakeBackend {
             return Err(Error::invalid(message));
         }
         Ok(self.rendered_prompt.lock().expect("prompt").clone())
+    }
+
+    fn tokenize(&self, text: &str) -> Result<Option<Vec<u32>>> {
+        *self.tokenized_text.lock().expect("text") = text.to_owned();
+        Ok(self.token_ids.lock().expect("ids").clone())
+    }
+
+    fn token_pieces(&self, tokens: &[u32]) -> Result<Option<Vec<Vec<u8>>>> {
+        if self.token_ids.lock().expect("ids").is_none() {
+            return Ok(None);
+        }
+        Ok(Some(
+            tokens
+                .iter()
+                .map(|&token| {
+                    if token == 255 {
+                        vec![0xFF]
+                    } else {
+                        format!("<{token}>").into_bytes()
+                    }
+                })
+                .collect(),
+        ))
     }
 
     fn max_context(&self) -> u32 {

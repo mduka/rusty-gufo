@@ -121,7 +121,7 @@ pub fn validate_request(request: &ImageRequest) -> Result<()> {
     }
     if request.images.len() > 10 {
         return Err(Error::invalid(
-            "Qwen-Image supports at most 10 reference images",
+            "image edits accept at most 10 reference images",
         ));
     }
     let mut pixels = 0usize;
@@ -139,6 +139,7 @@ pub fn validate_request(request: &ImageRequest) -> Result<()> {
 
 pub struct ImageService {
     model_id: String,
+    model_aliases: Vec<String>,
     runner: ImageRunner,
     codec: Arc<dyn ImageCodec>,
     busy: Mutex<bool>,
@@ -166,6 +167,7 @@ impl ImageService {
         }
         Ok(Self {
             model_id,
+            model_aliases: Vec::new(),
             runner,
             codec,
             busy: Mutex::new(false),
@@ -173,8 +175,26 @@ impl ImageService {
         })
     }
 
+    /// Further IDs requests may name; the model ID stays primary in
+    /// listings and responses.
+    pub fn with_model_aliases(mut self, aliases: Vec<String>) -> Self {
+        self.model_aliases = aliases;
+        self
+    }
+
     pub fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    /// Whether requests may name `name`: the primary ID or a configured
+    /// alias.
+    pub fn serves_model(&self, name: &str) -> bool {
+        name == self.model_id || self.model_aliases.iter().any(|alias| alias == name)
+    }
+
+    /// The configured aliases after the primary ID.
+    pub fn model_aliases(&self) -> &[String] {
+        &self.model_aliases
     }
 
     pub fn codec(&self) -> &Arc<dyn ImageCodec> {
@@ -406,34 +426,13 @@ fn generate(request: &HttpRequest, service: &ImageService) -> Result<HttpRespons
     if !fields.is_object() {
         return Err(Error::invalid("request must be a JSON object"));
     }
-    const ALLOWED: [&str; 12] = [
-        "prompt",
-        "model",
-        "n",
-        "size",
-        "response_format",
-        "output_format",
-        "quality",
-        "background",
-        "user",
-        "seed",
-        "steps",
-        "stream",
-    ];
-    if let Some((name, _)) = fields
-        .members()
-        .iter()
-        .find(|(name, _)| !ALLOWED.contains(&name.as_str()))
-    {
-        return Err(Error::invalid(format!(
-            "unsupported image parameter: {name}"
-        )));
-    }
+    // As in the other OpenAI-compatible servers, unknown members are
+    // ignored.
     if !fields.contains("prompt") {
         return Err(Error::invalid("prompt is required"));
     }
     let model = string(fields, "model", service.model_id())?;
-    if model != service.model_id() {
+    if !service.serves_model(&model) {
         return Ok(error(
             404,
             "requested image model is not loaded",
@@ -462,7 +461,9 @@ fn generate(request: &HttpRequest, service: &ImageService) -> Result<HttpRespons
     string(fields, "user", "")?;
     let background = string(fields, "background", "auto")?;
     if !matches!(background.as_str(), "auto" | "transparent" | "opaque") {
-        return Err(Error::invalid("invalid image background"));
+        return Err(Error::invalid(
+            "background must be auto, opaque or transparent",
+        ));
     }
     let mut generation = ImageRequest {
         prompt: string(fields, "prompt", "")?,

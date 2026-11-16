@@ -11,7 +11,7 @@ impl<'a> Compiler<'a> {
         let of = |value: &Value| -> ValueTypes {
             1 << match value {
                 Value::String(_) => 0,
-                Value::Number(_) => 1,
+                Value::Number(..) => 1,
                 Value::Bool(_) => 2,
                 Value::Null => 3,
                 Value::Array(_) => 4,
@@ -100,24 +100,13 @@ impl<'a> Compiler<'a> {
                 return Ok(None);
             }
             for (key, value) in schema.members() {
-                if matches!(key.as_str(), "$ref" | "$defs" | "title" | "description") {
+                if matches!(key.as_str(), "$ref" | "$defs") || annotation(key) {
                     continue;
                 }
                 if self.strict {
                     return Ok(None);
                 }
-                if matches!(
-                    key.as_str(),
-                    "$schema"
-                        | "$id"
-                        | "$comment"
-                        | "definitions"
-                        | "examples"
-                        | "default"
-                        | "deprecated"
-                        | "readOnly"
-                        | "writeOnly"
-                ) {
+                if matches!(key.as_str(), "$id" | "definitions") {
                     continue;
                 }
                 if key != "type" || ty.is_some_and(|ty| !equal_value(ty, value)) {
@@ -196,10 +185,7 @@ impl<'a> Compiler<'a> {
         let mut result = left.clone();
         for (key, value) in right.members() {
             let key = key.as_str();
-            let Some(previous) = left
-                .find(key)
-                .filter(|_| key != "title" && key != "description")
-            else {
+            let Some(previous) = left.find(key).filter(|_| !annotation(key)) else {
                 result.set(key, value.clone());
                 continue;
             };
@@ -266,14 +252,23 @@ impl<'a> Compiler<'a> {
                         }
                     };
                     let mut common = Value::array();
+                    let mut add = |name: Value| {
+                        if !common
+                            .items()
+                            .iter()
+                            .any(|existing| equal_value(existing, &name))
+                        {
+                            common.push(name);
+                        }
+                    };
                     for a in types(previous) {
                         for b in types(value) {
                             if equal_value(&a, &b) {
-                                common.push(a.clone());
+                                add(a.clone());
                             } else if (a.str() == "number" && b.str() == "integer")
                                 || (a.str() == "integer" && b.str() == "number")
                             {
-                                common.push("integer");
+                                add(Value::from("integer"));
                             }
                         }
                     }
