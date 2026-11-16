@@ -43,7 +43,7 @@ use crate::gpu_queues::{
 use crate::serve_cli::{self, LlmOptions, Modality, ServeParse, SpeechOptions};
 
 mod embedding;
-mod nemotron_asr;
+pub(crate) mod nemotron_asr;
 mod omnivoice;
 mod voxcpm;
 
@@ -637,6 +637,11 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
         } else {
             model_id
         };
+        let model = nemotron_asr::load(&options.model);
+        let live = model
+            .as_ref()
+            .ok()
+            .map(|model| nemotron_asr::live_transcriber(Arc::clone(model)));
         AsrService::new(AsrServiceOptions {
             model_root: options.model.clone(),
             native_context_tokens: options.context,
@@ -645,7 +650,8 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
             model_id,
             model_aliases,
             runner: None,
-            runtime_factory: Some(Box::new(|root: &Path, _| nemotron_asr::runtime(root))),
+            runtime_factory: Some(Box::new(move |_: &Path, _| model.map(nemotron_asr::runner))),
+            live,
         })
     } else {
         AsrService::new(AsrServiceOptions {
@@ -659,6 +665,7 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
             model_aliases,
             runner: None,
             runtime_factory: Some(Box::new(asr_runtime)),
+            live: None,
         })
     };
     if !service.ready() {
@@ -686,7 +693,10 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
 
 /// The native Qwen3-ASR runtime on the Rust engine, which admits requests
 /// per audio chunk (`TranscriptionHipRuntime`).
-fn asr_runtime(model_root: &Path, context: usize) -> std::result::Result<AsrRunner, String> {
+pub(crate) fn asr_runtime(
+    model_root: &Path,
+    context: usize,
+) -> std::result::Result<AsrRunner, String> {
     let transcriber = Transcriber::load(model_root, context)?;
     Ok(Box::new(move |request, on_text, cancelled| {
         // The APIs never send both or neither; C++ checks this after
@@ -1120,8 +1130,8 @@ fn start_deepseek(
 
 /// Nemotron 3.5 Bolt text serving, autoregressive or with NVIDIA's LiLiCorr
 /// drafter, and with its vision projector for images (the C++ extension's
-/// `CreateNemotronTextRunner` checks). Continuations stay in RAM: the runner
-/// has no persistent snapshot format.
+/// `CreateNemotronTextRunner` checks). Continuations go through the
+/// component cache, with its disk tier when a directory is given.
 fn start_nemotron(
     options: &LlmOptions,
     session_count: usize,
@@ -1137,11 +1147,7 @@ fn start_nemotron(
             ));
         }
     };
-    if !options.cache_disk_directory.as_os_str().is_empty() {
-        return Err(Error::invalid(
-            "Nemotron does not support the persistent disk cache",
-        ));
-    }
+    let disk_cache = !options.cache_disk_directory.as_os_str().is_empty();
     let runner = NemotronRunner::load(&RunnerOptions {
         model_path: options.model.clone().into(),
         max_context: options.max_context,
@@ -1149,6 +1155,7 @@ fn start_nemotron(
         max_draft_tokens: options.max_draft_tokens,
         vision_model_path: (!options.vision_model.is_empty())
             .then(|| options.vision_model.clone().into()),
+        persistence: disk_cache,
     })?;
     // The runner prepared the projector's matrix products while loading.
     if let Some(encoder) = runner.vision_encoder() {
@@ -1162,9 +1169,15 @@ fn start_nemotron(
             ),
         );
     }
+    let disk_cache = disk_cache.then(|| TextRunnerDiskCacheOptions {
+        directory: options.cache_disk_directory.clone(),
+        capacity_bytes: options.cache_disk_bytes,
+        staging_capacity_bytes: options.cache_disk_staging_bytes,
+        ..TextRunnerDiskCacheOptions::default()
+    });
     Ok(Arc::new(start_backend(
         runner,
-        None,
+        disk_cache,
         options,
         session_count,
     )?))

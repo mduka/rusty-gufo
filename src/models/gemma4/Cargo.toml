@@ -18,12 +18,14 @@ models = []
 
 [dependencies]
 gufo-core.workspace = true
+gufo-cache.workspace = true
 gufo-formats.workspace = true
-gufo-hip.workspace = true
+gufo-hip = { workspace = true, features = ["cache"] }
 gufo-gemma4-kernels = { path = "kernels" }
 sha2.workspace = true
 
 [dev-dependencies]
+gufo-serve.workspace = true
 tempfile.workspace = true
 
 [build-dependencies]

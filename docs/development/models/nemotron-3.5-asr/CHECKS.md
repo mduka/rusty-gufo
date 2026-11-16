@@ -8,13 +8,19 @@ cargo test -p gufo-nemotron-asr                                   # CPU: configu
 cargo test --profile gpu-test -p gufo-nemotron-asr-kernels --features gpu   # launcher extents
 GUFO_NEMOTRON_ASR_MODEL=models/nemotron-3.5-asr-streaming-0.6b \
   cargo test --profile gpu-test -p gufo-nemotron-asr --features gpu,models
+cargo test --profile gpu-test -p gufo-serve --test audio_websocket   # realtime: server_vad, live sessions (fake stream)
+GUFO_NEMOTRON_ASR_MODEL=models/nemotron-3.5-asr-streaming-0.6b \
+  cargo test --profile gpu-test -p gufo --features gpu --test transcribe
 ```
 
 The tests are those of the extension, plus a bit-for-bit comparison with
 its C++ build:
 
-- `host`: the configuration parser, the language prompts and the transcript
-  cleaning; with `models`, the released checkpoint's configuration.
+- `host`: the configuration parser, the language prompts, the transcript
+  cleaning and the live sessions' resampler (lengths, any split, a tone's
+  amplitude and phase, and its output against the C++ resampler's by hash:
+  a tone from 24, 44.1 and 8 kHz, both clips to 24 kHz and back); with
+  `models`, the released checkpoint's configuration.
 - `features`: the log-mel front end against transformers' feature extractor
   (`golden.safetensors`), every frame of both clips, the audio pushed in
   pieces of 1 and 997 samples and whole, within 1e-4 of the range (5.9e-4
@@ -30,7 +36,22 @@ its C++ build:
   and automatic detection, lookaheads 0, 3, 6 and 13) with the audio pushed
   in random pieces; and the same encoder outputs, logits and start state,
   and every run's token IDs and the prediction network's final output,
-  against the C++ build bit for bit (each clip pushed at once).
+  against the C++ build bit for bit (each clip pushed at once). Live
+  sessions as the C++ runner test checks them (16 and 24 kHz in random
+  pieces: the deltas add up to the transcript, at 16 kHz the reference's
+  lookahead-6 automatic run), and their text deltas push by push against
+  Gufo 0.34.0's realtime WebSocket with the extension
+  (`live_reference.json`: `english.wav` in pieces of 100 and 500 ms,
+  `german.wav` in pieces of 37 ms, at 24 kHz).
+- `audio_websocket` (gufo-serve): the voice activity detector (the C++
+  test's cases without the guard of spoken conversations) and
+  `turn_detection` parsing; live sessions against a fake stream: deltas
+  while appending, the commit's last delta and transcript, clear,
+  `server_vad` committing a turn and dropping a 140 ms burst as noise, and
+  another language falling back to transcription after the commit.
+- `transcribe` (gufo, `gpu`): `gufo transcribe` on `english.wav`, offline
+  (the C++ report's text, language and counts) and `--live` as text and
+  JSON report.
 - The kernel crate's extents test probes every launcher of `launch.toml`.
 
 ## The reference
@@ -57,6 +78,9 @@ separate processes gave the same bytes.
 | `gufo serve asr` against Gufo 0.34.0's: `english.wav` (JSON), `german.wav` with `language=de` (`verbose_json`) and `language=German` (text), `english.wav` streamed, a 48 kHz stereo copy of `english.wav` (mixing and resampling), an unknown language | Identical responses, streamed deltas and error |
 | `nemotron_asr_transcribe` against `examples/transcribe.rs`: both clips as WAV, FLAC, MP3 and Ogg Vorbis at 16 kHz (made with FFmpeg 8.0.1) | Identical text, language and token counts |
 | Upload decoding (`gufo-audio-decode`) against Gufo 0.34.0's `core::DecodeAudio` and `core::Resample`: every codec it reads, mixed down and resampled to 16 kHz ([`cpp_parity.rs`](../../../../src/core/audio_decode/tests/cpp_parity.rs)) | Identical samples |
+| The live sessions' resampler against `resampler.cpp` (`tools/reference/resample_clips.cpp`, built with Gufo's flags): a tone from 24, 44.1 and 8 kHz, both clips to 24 kHz and back in pieces | Identical samples |
+| `/v1/realtime?intent=transcription` against Gufo 0.34.0's with the extension, nine sessions recorded push by push (`tools/reference/realtime_reference.py`): live without a language and with `English`, in pieces of 37, 100 and 500 ms; `language=de` and a `prompt`, transcribed after the commit; `server_vad` with default and tuned settings over both clips with pauses, live and with `language=de` | Identical events: each push's deltas, the VAD events and their times, commits and transcripts |
+| `gufo transcribe --live` (text and JSON) on both clips at 16 kHz, `english.wav` at 24 kHz mono and 48 kHz stereo float, `german.wav` at 44.1 kHz; `gufo transcribe --format json` on both clips | Identical text; identical reports apart from timings (and rusty-gufo's `generated_ids`) |
 
 Speed: the extension's development driver (`nemotron_asr_transcribe`)
 against `examples/transcribe.rs` built with `--release`, the same model,
@@ -104,10 +128,10 @@ cargo run --release -p gufo-nemotron-asr --example transcribe -- \
 
 ## Not covered
 
-Live transcription is not ported (rusty-gufo has no live transcription API;
-realtime sessions are transcribed after the commit), so the extension's
-live runner checks and its streaming resampler are not compared. Ogg Opus
-uploads are refused rather than decoded (no libopus). Concurrent requests were
+The live sessions' speed was not measured against C++ (`gufo transcribe
+--live` reports the slowest piece's delay: about 11 ms on both sides for
+100 ms pieces, on a busy machine). Ogg Opus uploads are refused rather than
+decoded (no libopus). Concurrent requests were
 not compared beyond the FIFO gate between their encoder passes. Gufo's
 functional ASR suite did not run against rusty-gufo.
 

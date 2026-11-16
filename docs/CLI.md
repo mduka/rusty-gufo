@@ -152,7 +152,11 @@ loads one checkpoint; llama-swap can route both services under one API URL.
 `--context` reserves the model's token capacity. ASR applies that capacity
 per audio chunk, so long files do not require one enormous context. The
 standalone `gufo transcribe` command also uses `--model` and `--context`;
-`--prompt` supplies optional transcription hints.
+`--prompt` supplies optional transcription hints. It recognizes Qwen3-ASR
+and Nemotron 3.5 ASR directories. `transcribe --live` feeds the audio in
+100 ms pieces to models with live transcription (Nemotron 3.5 ASR) and
+prints text as it is decoded; `--format json` reports the transcript and
+the slowest piece's delay (`gufo.live-transcription.v1`).
 
 **Voices**
 
@@ -245,7 +249,7 @@ These apply to every modality, before or after the subcommand:
 | `gufo prompt` | One request, then exit |
 | `gufo bench` | Prompt-processing and generation throughput, in llama-bench's table |
 | `gufo eval` | The pinned DS4 capability questions against a running OpenAI-compatible server |
-| `gufo transcribe` | Speech recognition of a WAV file with Qwen3-ASR 1.7B |
+| `gufo transcribe` | Speech recognition of a WAV file with Qwen3-ASR 1.7B or Nemotron 3.5 ASR, also live |
 | `gufo diagnose` | System, driver, memory and GPU checks |
 
 Every command takes `--help`; `gufo --version` prints the version. Unknown

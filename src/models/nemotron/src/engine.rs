@@ -1,6 +1,7 @@
-//! One resident model and its sessions (`engine.cpp`): prefill in chunks,
-//! decoding, draft verification and commit, batched decoding and host
-//! snapshots.
+//! One resident model and its sessions (`engine.cpp`): prefill in chunks
+//! (a chunk may pause between layer groups while other sessions run),
+//! decoding, draft verification and commit, batched decoding, host snapshots
+//! and the device state the component cache moves.
 //!
 //! Unlike the C++, whose sessions each own a stream, the model owns one
 //! stream and hipBLAS handle that every session's work runs on, under a
@@ -220,6 +221,12 @@ impl Model {
         self.exec.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Runs `f` with the stream every session's work runs on, under the
+    /// model's lock: transfers of session memory order themselves after it.
+    pub(crate) fn with_stream<T>(&self, f: impl FnOnce(&Stream) -> T) -> T {
+        f(&self.exec().stream)
+    }
+
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.tokenizer
     }
@@ -302,6 +309,7 @@ impl Model {
             max_context,
             verified: 0,
             needs_reset: false,
+            paused: None,
         };
         session.reset()?;
         Ok(session)
@@ -681,6 +689,70 @@ fn q8_residual_one(
     mmq(r, what)
 }
 
+/// Relative time of a block in a prefill pass of `n` tokens from
+/// `position` (`PassCost`), in milliseconds of a 2,048-token pass on Strix
+/// Halo: about 20 for a Mamba block and 28 for a MoE block (22 to 31 by its
+/// expert count); attention takes 8.6 plus 1.5 per 1,024 positions its rows
+/// read on average.
+fn pass_cost(ty: BlockType, position: u32, n: usize) -> f64 {
+    match ty {
+        BlockType::Mamba => 20.0,
+        BlockType::Moe => 28.0,
+        BlockType::Attention => 8.6 + 1.5 * (f64::from(position) + n as f64 / 2.0) / 1024.0,
+    }
+}
+
+/// Per block, whether a pass of `n` tokens from `position` split into about
+/// `groups` layer groups of similar duration yields after it
+/// (`Forward::SplitLayers`). Each group ends at the block boundary nearest
+/// its share of the pass; the last block never yields.
+pub fn yield_points(blocks: &[BlockType], groups: usize, position: u32, n: usize) -> Vec<bool> {
+    let mut yield_after = vec![false; blocks.len()];
+    if groups <= 1 || blocks.is_empty() {
+        return yield_after;
+    }
+    let mut cumulative = Vec::with_capacity(blocks.len());
+    let mut total = 0.0;
+    for &block in blocks {
+        total += pass_cost(block, position, n);
+        cumulative.push(total);
+    }
+    let mut il = 0;
+    for g in 1..groups {
+        let target = total * g as f64 / groups as f64;
+        while il + 1 < blocks.len() && cumulative[il] < target {
+            il += 1;
+        }
+        let mut end = il;
+        if end > 0 && target - cumulative[end - 1] < cumulative[end] - target {
+            end -= 1;
+        }
+        if end + 1 < blocks.len() {
+            yield_after[end] = true;
+        }
+    }
+    yield_after
+}
+
+/// Where [`Session::begin_pass`] and [`Session::resume_pass`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassProgress {
+    /// Between two layer groups, with the device idle.
+    Paused,
+    /// The chunk is appended; the frontier is on the device.
+    Done,
+}
+
+/// A prompt chunk stopped between two layer groups (`Forward` inside its
+/// yield). Everything it carries from one block to the next stays in the
+/// session's own buffers, which no other session's work touches.
+struct PausedPass {
+    n: usize,
+    first: u32,
+    next_layer: usize,
+    yield_after: Vec<bool>,
+}
+
 /// Runs one chunk of at most `PREFILL_CHUNK` tokens through the trunk
 /// (`Forward`).
 struct Forward<'a> {
@@ -712,9 +784,18 @@ impl Forward<'_> {
         first: u32,
         mut batch: Option<&mut BatchRows<'_, '_>>,
     ) -> Result<(), String> {
+        self.begin(st, n, rows)?;
+        for il in 0..self.m.layers.len() {
+            self.layer(st, il, n, batch.as_deref_mut())?;
+        }
+        self.finish(st, n, head_rows, per_token_logits, first)
+    }
+
+    /// The chunk's embeddings, with `st.input_rows` replacing those of their
+    /// positions: the residual stream before the first block.
+    fn begin(&self, st: &mut State, n: usize, rows: &[InputRows<'_>]) -> Result<(), String> {
         let c = self.c;
         let hd = c.hidden_size as usize;
-        let features = !st.feature_slot.is_empty() && st.inject_skip < n;
         supported(
             k::embed_q8_0(
                 self.s,
@@ -736,75 +817,104 @@ impl Forward<'_> {
                 )
                 .map_err(hip)?;
         }
-        for (il, layer) in self.m.layers.iter().enumerate() {
-            if features && let Some(slot) = st.feature_slot[il] {
-                // The chunk's residual stream, the input of a target block,
-                // into its feature column.
-                let width = st.feature_width;
-                self.s
-                    .copy_2d(
-                        st.x.slice(0..n * hd),
-                        hd,
-                        st.features.slice_mut(slot * hd..n * width),
-                        width,
-                        hd,
-                        n,
-                    )
-                    .map_err(hip)?;
-            }
-            let norm = f32s(&layer.norm)?;
-            let ty = layer.ty.ok_or("a block has no kind")?;
-            if n <= sizes::GEMV_MAX_TOKENS {
-                // Short chunks: the vector products read the normalized rows
-                // as Q8_1; the router and the shared expert read them as F32.
-                let h = (ty == BlockType::Moe).then(|| st.h.slice_mut(0..n * hd));
-                supported(
-                    k::rms_norm_q8(
-                        self.s,
-                        st.x.slice(0..n * hd),
-                        norm,
-                        h,
-                        Some(st.xq.as_mut_slice()),
-                        n,
-                        hd,
-                        c.rms_eps,
-                    ),
-                    "rms_norm",
-                )?;
-            } else if ty == BlockType::Mamba {
-                // Only the FP16 projection reads a Mamba block's rows.
-                supported(
-                    k::rms_norm_f16(
-                        self.s,
-                        st.x.slice(0..n * hd),
-                        norm,
-                        st.h16.slice_mut(0..n * hd),
-                        n,
-                        hd,
-                        c.rms_eps,
-                    ),
-                    "rms_norm",
-                )?;
-            } else {
-                supported(
-                    k::rms_norm(
-                        self.s,
-                        st.x.slice(0..n * hd),
-                        norm,
-                        st.h.slice_mut(0..n * hd),
-                        n,
-                        hd,
-                        c.rms_eps,
-                    ),
-                    "rms_norm",
-                )?;
-            }
-            match ty {
-                BlockType::Mamba => self.mamba(st, layer, il, n, batch.as_deref_mut())?,
-                BlockType::Attention => self.attention(st, layer, il, n, batch.as_deref_mut())?,
-                BlockType::Moe => self.moe(st, layer, n)?,
-            }
+        Ok(())
+    }
+
+    /// Block `il` of the chunk: its drafter features, its norm and the
+    /// block itself.
+    fn layer(
+        &self,
+        st: &mut State,
+        il: usize,
+        n: usize,
+        batch: Option<&mut BatchRows<'_, '_>>,
+    ) -> Result<(), String> {
+        let c = self.c;
+        let hd = c.hidden_size as usize;
+        let features = !st.feature_slot.is_empty() && st.inject_skip < n;
+        let layer = &self.m.layers[il];
+        if features && let Some(slot) = st.feature_slot[il] {
+            // The chunk's residual stream, the input of a target block,
+            // into its feature column.
+            let width = st.feature_width;
+            self.s
+                .copy_2d(
+                    st.x.slice(0..n * hd),
+                    hd,
+                    st.features.slice_mut(slot * hd..n * width),
+                    width,
+                    hd,
+                    n,
+                )
+                .map_err(hip)?;
         }
+        let norm = f32s(&layer.norm)?;
+        let ty = layer.ty.ok_or("a block has no kind")?;
+        if n <= sizes::GEMV_MAX_TOKENS {
+            // Short chunks: the vector products read the normalized rows
+            // as Q8_1; the router and the shared expert read them as F32.
+            let h = (ty == BlockType::Moe).then(|| st.h.slice_mut(0..n * hd));
+            supported(
+                k::rms_norm_q8(
+                    self.s,
+                    st.x.slice(0..n * hd),
+                    norm,
+                    h,
+                    Some(st.xq.as_mut_slice()),
+                    n,
+                    hd,
+                    c.rms_eps,
+                ),
+                "rms_norm",
+            )?;
+        } else if ty == BlockType::Mamba {
+            // Only the FP16 projection reads a Mamba block's rows.
+            supported(
+                k::rms_norm_f16(
+                    self.s,
+                    st.x.slice(0..n * hd),
+                    norm,
+                    st.h16.slice_mut(0..n * hd),
+                    n,
+                    hd,
+                    c.rms_eps,
+                ),
+                "rms_norm",
+            )?;
+        } else {
+            supported(
+                k::rms_norm(
+                    self.s,
+                    st.x.slice(0..n * hd),
+                    norm,
+                    st.h.slice_mut(0..n * hd),
+                    n,
+                    hd,
+                    c.rms_eps,
+                ),
+                "rms_norm",
+            )?;
+        }
+        match ty {
+            BlockType::Mamba => self.mamba(st, layer, il, n, batch)?,
+            BlockType::Attention => self.attention(st, layer, il, n, batch)?,
+            BlockType::Moe => self.moe(st, layer, n)?,
+        }
+        Ok(())
+    }
+
+    /// After the last block: the chunk's drafter features into its context
+    /// at `first` + `inject_skip`, and `head_rows` final rows through the
+    /// output head.
+    fn finish(
+        &self,
+        st: &mut State,
+        n: usize,
+        head_rows: usize,
+        per_token_logits: bool,
+        first: u32,
+    ) -> Result<(), String> {
+        let features = !st.feature_slot.is_empty() && st.inject_skip < n;
         if features && let Some(draft) = st.draft.as_mut() {
             let skip = st.inject_skip;
             let width = st.feature_width;
@@ -1809,6 +1919,43 @@ pub struct Session {
     /// Tokens of a `verify` awaiting `commit`.
     verified: u32,
     needs_reset: bool,
+    /// A `begin_pass` chunk waiting between two layer groups.
+    paused: Option<PausedPass>,
+}
+
+/// Uploads one chunk of `n` tokens at `first` (`host_tokens`): its tokens and
+/// position, the parts of `rows` it covers, and the leading rows the drafter
+/// skips because no draft reads them (rows before `keep_from`).
+#[allow(clippy::too_many_arguments)]
+fn prepare_chunk(
+    st: &mut State,
+    s: &Stream,
+    host_tokens: &[u32],
+    rows: &[InputRows<'_>],
+    hd: usize,
+    first: u32,
+    keep_from: u32,
+    capacity: usize,
+) -> Result<(), String> {
+    let n = host_tokens.len();
+    st.input_rows.clear();
+    for (source, r) in rows.iter().enumerate() {
+        let count = r.rows.len() / hd;
+        let from = (r.position as usize).max(first as usize);
+        let to = (r.position as usize + count).min(first as usize + n);
+        if from < to {
+            st.input_rows.push((
+                from - first as usize,
+                to - from,
+                source,
+                from - r.position as usize,
+            ));
+        }
+    }
+    st.inject_skip = n.min(keep_from.saturating_sub(first) as usize);
+    s.upload_indices(host_tokens, &mut st.tokens)
+        .map_err(|_| "could not upload tokens".to_string())?;
+    st.upload_position(s, n, capacity, first)
 }
 
 /// Summaries the device computed for rows `0..n` of a logits buffer.
@@ -1985,6 +2132,50 @@ impl Session {
         Err(message.into())
     }
 
+    /// The checked host tokens of an append of `tokens` and `rows` at the
+    /// session's position, and the first position whose features the
+    /// drafter keeps: a draft anchored at the end of this append or later
+    /// reads at most a window (plus its own block) back, so older rows skip
+    /// the drafter.
+    fn checked_append(
+        &self,
+        tokens: &[i32],
+        rows: &[InputRows<'_>],
+    ) -> Result<(Vec<u32>, u32), String> {
+        let c = self.model.config();
+        let hd = c.hidden_size as usize;
+        if tokens.len() > (self.max_context - self.position) as usize {
+            return Err("the session context is full".into());
+        }
+        let mut host_tokens = Vec::with_capacity(tokens.len());
+        for &t in tokens {
+            match u32::try_from(t) {
+                Ok(t) if t < c.vocab_size => host_tokens.push(t),
+                _ => return Err("token outside the vocabulary".into()),
+            }
+        }
+        for r in rows {
+            if r.rows.len() % hd != 0 {
+                return Err("input rows must be whole trunk rows".into());
+            }
+        }
+        let mut keep_from = 0u32;
+        if let Some(d) = self.model.drafter() {
+            let end = self.position + tokens.len() as u32;
+            let reach = d.config().sliding_window + d.config().block_size;
+            keep_from = end.saturating_sub(reach);
+        }
+        Ok((host_tokens, keep_from))
+    }
+
+    /// Refuses work while a `begin_pass` chunk waits between layer groups.
+    fn require_unpaused(&self) -> Result<(), String> {
+        if self.paused.is_some() {
+            return Err("the session's pass waits between layer groups".into());
+        }
+        Ok(())
+    }
+
     fn append_rows(
         &mut self,
         tokens: &[i32],
@@ -1993,6 +2184,7 @@ impl Session {
         heads: &mut [LogitHead],
         rows: &[InputRows<'_>],
     ) -> Result<(), String> {
+        self.require_unpaused()?;
         if self.needs_reset {
             self.reset()?;
         }
@@ -2009,29 +2201,7 @@ impl Session {
         if !logits.is_empty() && logits.len() != vocab && !all_positions {
             return self.fail("logits must hold one row or one row per token");
         }
-        if tokens.len() > (self.max_context - self.position) as usize {
-            return self.fail("the session context is full");
-        }
-        let mut host_tokens = Vec::with_capacity(tokens.len());
-        for &t in tokens {
-            match u32::try_from(t) {
-                Ok(t) if t < c.vocab_size => host_tokens.push(t),
-                _ => return self.fail("token outside the vocabulary"),
-            }
-        }
-        for r in rows {
-            if r.rows.len() % hd != 0 {
-                return self.fail("input rows must be whole trunk rows");
-            }
-        }
-        // A draft anchored at the end of this append or later reads at most
-        // a window (plus its own block) back; older rows skip the drafter.
-        let mut keep_from = 0u32;
-        if let Some(d) = model.drafter() {
-            let end = self.position + tokens.len() as u32;
-            let reach = d.config().sliding_window + d.config().block_size;
-            keep_from = end.saturating_sub(reach);
-        }
+        let (host_tokens, keep_from) = self.checked_append(tokens, rows)?;
         let forward = Forward {
             c,
             m: model.device(),
@@ -2049,24 +2219,16 @@ impl Session {
                 let last = done + n == tokens.len();
                 let first = self.position;
                 let st = &mut self.st;
-                st.input_rows.clear();
-                for (source, r) in rows.iter().enumerate() {
-                    let count = r.rows.len() / hd;
-                    let from = (r.position as usize).max(first as usize);
-                    let to = (r.position as usize + count).min(first as usize + n);
-                    if from < to {
-                        st.input_rows.push((
-                            from - first as usize,
-                            to - from,
-                            source,
-                            from - r.position as usize,
-                        ));
-                    }
-                }
-                st.inject_skip = n.min(keep_from.saturating_sub(first) as usize);
-                s.upload_indices(&host_tokens[done..done + n], &mut st.tokens)
-                    .map_err(|_| "could not upload tokens".to_string())?;
-                st.upload_position(s, n, forward.capacity, first)?;
+                prepare_chunk(
+                    st,
+                    s,
+                    &host_tokens[done..done + n],
+                    rows,
+                    hd,
+                    first,
+                    keep_from,
+                    forward.capacity,
+                )?;
                 // The last row's head always runs, so last_logits holds the
                 // frontier for read_logits.
                 let head_rows = if all_positions { n } else { usize::from(last) };
@@ -2117,6 +2279,141 @@ impl Session {
         Ok(())
     }
 
+    /// Appends one chunk of 1 to `PREFILL_CHUNK` tokens, with `rows` as in
+    /// [`append_with_rows`](Self::append_with_rows), split into about
+    /// `groups` layer groups of similar duration (`SetPrefillYield`): it
+    /// returns [`PassProgress::Paused`] between two groups, once the device
+    /// finished the first, and [`resume_pass`](Self::resume_pass) runs the
+    /// next. Other sessions of the model may run meanwhile; this one takes no
+    /// other call but `invalidate` or `reset` until the chunk is done. Every
+    /// block keeps the arithmetic of a whole pass, which one group runs, and
+    /// of `append`. The frontier stays on the device (`read_logits`).
+    pub fn begin_pass(
+        &mut self,
+        tokens: &[i32],
+        rows: &[InputRows<'_>],
+        groups: usize,
+    ) -> Result<PassProgress, String> {
+        self.require_unpaused()?;
+        if tokens.is_empty() || tokens.len() > PREFILL_CHUNK {
+            return Err("a pass takes 1 to 2048 tokens".into());
+        }
+        if self.needs_reset {
+            self.reset()?;
+        }
+        self.verified = 0;
+        let (host_tokens, keep_from) = self.checked_append(tokens, rows)?;
+        let model = Arc::clone(&self.model);
+        let exec = model.exec();
+        let c = model.config();
+        let n = tokens.len();
+        let first = self.position;
+        let forward = Forward {
+            c,
+            m: model.device(),
+            s: &exec.stream,
+            side: &exec.side,
+            blas: &exec.blas,
+            verify: false,
+            capacity: self.max_context as usize,
+        };
+        let st = &mut self.st;
+        let begun = prepare_chunk(
+            st,
+            &exec.stream,
+            &host_tokens,
+            rows,
+            c.hidden_size as usize,
+            first,
+            keep_from,
+            forward.capacity,
+        )
+        .and_then(|()| forward.begin(st, n, rows));
+        if let Err(error) = begun {
+            self.needs_reset = true;
+            return Err(error);
+        }
+        // One token embedding a token is the C++ decode graph's case, which
+        // runs whole.
+        let groups = if n == 1 && st.input_rows.is_empty() {
+            1
+        } else {
+            groups
+        };
+        self.paused = Some(PausedPass {
+            n,
+            first,
+            next_layer: 0,
+            yield_after: yield_points(&c.blocks, groups, first, n),
+        });
+        self.run_pass(&exec)
+    }
+
+    /// Runs the next layer groups of the chunk [`begin_pass`](Self::begin_pass)
+    /// paused, up to the next yield or the chunk's end.
+    pub fn resume_pass(&mut self) -> Result<PassProgress, String> {
+        let model = Arc::clone(&self.model);
+        let exec = model.exec();
+        self.run_pass(&exec)
+    }
+
+    /// Whether a `begin_pass` chunk waits between layer groups.
+    pub fn has_paused_pass(&self) -> bool {
+        self.paused.is_some()
+    }
+
+    fn run_pass(&mut self, exec: &Exec) -> Result<PassProgress, String> {
+        let Some(mut pass) = self.paused.take() else {
+            return Err("the session has no paused pass".into());
+        };
+        let model = Arc::clone(&self.model);
+        let s = &exec.stream;
+        let forward = Forward {
+            c: model.config(),
+            m: model.device(),
+            s,
+            side: &exec.side,
+            blas: &exec.blas,
+            verify: false,
+            capacity: self.max_context as usize,
+        };
+        let st = &mut self.st;
+        let result = (|| -> Result<PassProgress, String> {
+            while pass.next_layer < pass.yield_after.len() {
+                let il = pass.next_layer;
+                forward.layer(st, il, pass.n, None)?;
+                pass.next_layer += 1;
+                if pass.yield_after[il] {
+                    // Other sessions decode now; nothing of this chunk is in
+                    // flight.
+                    s.synchronize()
+                        .map_err(|e| format!("forward failed: {e}"))?;
+                    return Ok(PassProgress::Paused);
+                }
+            }
+            // The last row's head always runs, so last_logits holds the
+            // frontier for read_logits.
+            forward.finish(st, pass.n, 1, false, pass.first)?;
+            s.synchronize()
+                .map_err(|e| format!("forward failed: {e}"))?;
+            Ok(PassProgress::Done)
+        })();
+        match result {
+            Ok(PassProgress::Paused) => {
+                self.paused = Some(pass);
+                Ok(PassProgress::Paused)
+            }
+            Ok(PassProgress::Done) => {
+                self.position += pass.n as u32;
+                Ok(PassProgress::Done)
+            }
+            Err(error) => {
+                self.needs_reset = true;
+                Err(error)
+            }
+        }
+    }
+
     /// Runs 1 to 8 `tokens` at `position()` and returns one logits row per
     /// token without advancing: the Mamba states stay put and their inputs
     /// are kept until `commit` keeps a prefix. Another append or verify
@@ -2146,6 +2443,7 @@ impl Session {
         filter: Option<&LogitHeadFilter>,
         heads: &mut [LogitHead],
     ) -> Result<(), String> {
+        self.require_unpaused()?;
         if self.needs_reset {
             self.reset()?;
         }
@@ -2345,6 +2643,7 @@ impl Session {
                 return Err("each batched session returns one logits row".into());
             }
             let session = &mut *sessions[r];
+            session.require_unpaused()?;
             if session.needs_reset {
                 session.reset()?;
             }
@@ -2511,6 +2810,7 @@ impl Session {
 
     /// Returns to position zero with empty caches and zero states.
     pub fn reset(&mut self) -> Result<(), String> {
+        self.paused = None;
         let model = Arc::clone(&self.model);
         let exec = model.exec();
         let s = &exec.stream;
@@ -2535,9 +2835,115 @@ impl Session {
     /// Marks the session empty without device work; the next append resets
     /// it.
     pub fn invalidate(&mut self) {
+        self.paused = None;
         self.position = 0;
         self.verified = 0;
         self.needs_reset = true;
+    }
+
+    /// False until the next append after `invalidate` or a failure, which
+    /// resets the session first.
+    pub fn needs_reset(&self) -> bool {
+        self.needs_reset
+    }
+
+    /// The device row of the frontier's logits (`ContinuationData` kLogits):
+    /// every operation leaves it there.
+    pub(crate) fn logits_bytes(&self) -> Option<DeviceSlice<'_, u8>> {
+        self.st.last_logits.as_slice().cast::<u8>()
+    }
+
+    pub(crate) fn logits_bytes_mut(&mut self) -> Option<DeviceSliceMut<'_, u8>> {
+        self.st.last_logits.as_mut_slice().cast::<u8>()
+    }
+
+    /// Mamba block `layer`'s convolution or (`ssm`) SSM state
+    /// (`ContinuationData` kConv, kSsm).
+    pub(crate) fn recurrent_bytes(&self, ssm: bool, layer: usize) -> Option<DeviceSlice<'_, u8>> {
+        let states = if ssm {
+            &self.st.ssm_state
+        } else {
+            &self.st.conv_state
+        };
+        states.get(layer)?.as_ref()?.as_slice().cast::<u8>()
+    }
+
+    pub(crate) fn recurrent_bytes_mut(
+        &mut self,
+        ssm: bool,
+        layer: usize,
+    ) -> Option<DeviceSliceMut<'_, u8>> {
+        let states = if ssm {
+            &mut self.st.ssm_state
+        } else {
+            &mut self.st.conv_state
+        };
+        states.get_mut(layer)?.as_mut()?.as_mut_slice().cast::<u8>()
+    }
+
+    /// Rows `first..end` of attention block `layer`'s K or (`value`) V
+    /// cache, FP16 in token order (`ContinuationData` kKey, kValue).
+    pub(crate) fn kv_rows(
+        &self,
+        value: bool,
+        layer: usize,
+        first: usize,
+        end: usize,
+    ) -> Option<DeviceSlice<'_, u8>> {
+        let kv = self.model.config().attention_kv_dim() as usize;
+        let cache = if value {
+            &self.st.v_cache
+        } else {
+            &self.st.k_cache
+        };
+        let cache = cache.get(layer)?.as_ref()?;
+        if first > end || end * kv > cache.len() {
+            return None;
+        }
+        cache.slice(first * kv..end * kv).cast::<u8>()
+    }
+
+    pub(crate) fn kv_rows_mut(
+        &mut self,
+        value: bool,
+        layer: usize,
+        first: usize,
+        end: usize,
+    ) -> Option<DeviceSliceMut<'_, u8>> {
+        let kv = self.model.config().attention_kv_dim() as usize;
+        let cache = if value {
+            &mut self.st.v_cache
+        } else {
+            &mut self.st.k_cache
+        };
+        let cache = cache.get_mut(layer)?.as_mut()?;
+        if first > end || end * kv > cache.len() {
+            return None;
+        }
+        cache.slice_mut(first * kv..end * kv).cast::<u8>()
+    }
+
+    /// The drafter context's rings and anchor rows, when it has one.
+    pub(crate) fn draft_state(&self) -> Option<DeviceSlice<'_, u8>> {
+        self.st.draft.as_ref().map(DraftContext::state)
+    }
+
+    pub(crate) fn draft_state_mut(&mut self) -> Option<DeviceSliceMut<'_, u8>> {
+        self.st.draft.as_mut().map(DraftContext::state_mut)
+    }
+
+    /// Before a component restore's loads (`BeginRestore`).
+    pub(crate) fn begin_component_restore(&mut self) {
+        self.paused = None;
+        self.position = 0;
+        self.verified = 0;
+    }
+
+    /// After a validated component restore (`FinishRestore`).
+    pub(crate) fn finish_component_restore(&mut self, position: u32) {
+        self.position = position;
+        self.verified = 0;
+        self.needs_reset = false;
     }
 
     /// Copies the logits row after the session's last token to the host.

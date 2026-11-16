@@ -16,12 +16,16 @@ gpu = []
 models = []
 
 [dependencies]
+gufo-cache.workspace = true
 gufo-core.workspace = true
 gufo-formats.workspace = true
-gufo-hip.workspace = true
+gufo-hip = { workspace = true, features = ["cache"] }
 gufo-nemotron-kernels = { path = "kernels" }
 sha2.workspace = true
 unicode-properties.workspace = true
+
+[dev-dependencies]
+gufo-serve.workspace = true
 
 [build-dependencies]
 gufo-kernel-build.workspace = true

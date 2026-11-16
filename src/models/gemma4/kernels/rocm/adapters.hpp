@@ -81,6 +81,19 @@ bool PostFeedForwardNorm(const float* f, const float* post_norm, float scale,
 bool GeGluPacked(const float* gu, float* out, std::uint32_t slots,
                  std::uint32_t width, void* out_half, void* pack_scratch,
                  hipStream_t stream);
+// CopyRuns' runs and their geometry as gufo-hip writes them for a
+// `copy_runs` launch (cache_backing::PreparedRuns): `runs` is a device
+// array of `count` CopyRun.
+struct CopyRunsHeader {
+  const void* runs;
+  std::uint32_t count;
+  std::uint32_t reserved;
+  std::uint64_t longest;
+};
+static_assert(sizeof(CopyRunsHeader) == 24 && alignof(CopyRunsHeader) == 8);
+// CopyRuns over the header's runs; an absent header copies nothing.
+bool CopyRuns(const CopyRunsHeader* header, hipStream_t stream);
+
 bool MoveKey(void* const* k, void* const* v, const std::uint32_t* k_width,
              const std::uint32_t* v_width, const std::uint32_t* ring,
              std::uint32_t layers, std::uint32_t from, std::uint32_t to,

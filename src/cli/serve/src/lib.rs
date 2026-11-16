@@ -46,3 +46,4 @@ pub mod util;
 pub mod video_api;
 pub mod video_jobs;
 pub mod video_model;
+pub mod voice_activity;

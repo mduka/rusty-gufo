@@ -53,13 +53,11 @@ MTP=models/gemma-4-26b-a4b/mtp-gemma-4-26B-A4B-it.gguf
   syntax, buffered and streamed, and constrained calls follow it too.
 - Sampling defaults to temperature 1.0, top-k 64 and top-p 0.95, Google's
   generation config.
-- `--speculative mtp --mtp-model` loads the drafter. `-d`/`--draft-tokens`
-  caps the drafts per cycle (1 to 15, default 15) and `--draft-policy`
-  decides how many a cycle verifies: `calibrated` (default) verifies a draft
-  while its estimated acceptance is worth one more verification row,
-  `confidence` stops below a fixed confidence floor, and `fixed` always
-  drafts up to the cap. `--min-draft-tokens` sets a floor,
-  `--draft-calibration request` restarts the calibration with every request
+- `--speculative mtp --mtp-model` loads the drafter. It drafts up to 15 tokens
+  per cycle, and its calibrated policy verifies a draft while its estimated
+  acceptance is worth one more verification row. The draft options
+  `--draft-tokens`, `--min-draft-tokens` and `--draft-policy` are deprecated
+  and ignored, as in Gufo. `--draft-calibration request` restarts the calibration with every request
   (an exact seeded replay), and `--draft-trace PATH` appends one JSON line per
   verification cycle. Prompt lookup copies earlier prompt text as drafts, and
   siblings verify the drafter's second choice beside its chain. Every
@@ -73,9 +71,11 @@ MTP=models/gemma-4-26b-a4b/mtp-gemma-4-26B-A4B-it.gguf
   as `mmproj-BF16.gguf` or given with `--mmproj`. `--image-tokens` sets the
   soft tokens per image (70, 140, 280 (default), 560 or 1120). An image is
   evaluated whole: prefill steps stop before it or take all of it.
-- Conversations continue from the RAM cache, and from the disk cache with
-  `--cache-disk`. Snapshots share the position blocks of one session's
-  history, so a snapshot copies only what changed since the last one.
+- Conversations continue through the component cache, from RAM and, with
+  `--cache-disk`, from disk, as in the extension: checkpoints share the
+  global layers' rows chunk by chunk along a conversation, and the sliding
+  layers keep only their window. The disk directory has the extension's
+  layout and identity.
 
 ## Known limits
 

@@ -7,9 +7,10 @@
 //! One engine session per request: prefill syncs the session to each step's
 //! prefix (the engine reuses what it holds), decoding runs MTP cycles (the
 //! drafter, prompt lookup and siblings) or single tokens, and concurrent
-//! requests decode in one verification forward. Snapshots share the
-//! engine's position blocks; with the disk cache they persist under the
-//! extension's compatibility identity.
+//! requests decode in one verification forward. Conversations continue
+//! through the component cache, as in the extension: the sessions are the
+//! slots of its adapter ([`crate::continuation`]), and with the disk cache
+//! checkpoints persist under the extension's compatibility identity.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -23,10 +24,9 @@ use gufo_core::sampling::{SamplerState, SamplingConfig, collect_logprobs};
 use gufo_core::text::{
     self, ChatRequest, ChatTool, ContinuationInputPrefix, Error, InitialOutputState, PromptContext,
     ReasoningMarkup, ReasoningTags, Result, TextDecodeSelection, TextDecodeStep, TextExecutionPlan,
-    TextModelRunner, TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance,
-    TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerMeasuredResources,
-    TextRunnerPersistenceDescriptor, TextRunnerResourceClaim, TextRunnerSnapshot, Token,
-    ToolChoice,
+    TextModelRunner, TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextPreparedPrompt,
+    TextRunnerAdvance, TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor,
+    TextRunnerMeasuredResources, TextRunnerResourceClaim, TextRunnerSnapshot, Token, ToolChoice,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus, DeviceTensor};
 
@@ -34,18 +34,21 @@ use crate::chat_template::{
     self, CHANNEL_OPEN, ChatOptions, TEMPLATE_ID, THOUGHT_END, THOUGHT_START,
     UNSLOTH_TEMPLATE_SHA256,
 };
+use crate::continuation::{self, ComponentSlot, Gemma4Adapter};
 use crate::draft_policy::{DraftCalibrationScope, DraftPolicy};
 use crate::engine::{
-    BatchDecode, DecodeResult, ImageSpan, Model, ModelOptions, Session, SessionSnapshot,
+    BatchDecode, DecodeResult, ImageSpan, LOOKAHEAD_ROWS, Model, ModelOptions, Session,
     SpeculativeStats,
 };
+use crate::executor::SPLIT_ROWS;
 use crate::provider_options::PrefillWeights;
 use crate::tokenizer::TokenId;
 use crate::vision_encoder::VisionEncoder;
 use crate::vision_prompt::{self, Prompt as VisionPrompt};
 
 /// Each request owns its KV cache (global rows plus the sliding-window ring)
-/// and its snapshots (`kStateAbi`).
+/// and its snapshots; forwards of different requests are serialized
+/// (`kStateAbi`).
 const STATE_ABI: &str = "gemma4-rocm-session-v1";
 
 /// Most sessions one decode forward serves.
@@ -73,7 +76,8 @@ pub struct RunnerOptions {
     pub vision_model_path: Option<PathBuf>,
     /// Soft tokens per image.
     pub image_tokens: u32,
-    /// Fingerprint the artifacts for the disk cache.
+    /// Fingerprint the artifacts for the disk cache; without them
+    /// checkpoints stay in this process.
     pub persistence: bool,
 }
 
@@ -138,7 +142,8 @@ fn is_sha256_hex(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The disk cache's compatibility identity (`CompatibilityIdentity`).
+/// The disk cache's compatibility identity (`CompatibilityIdentity`); the
+/// adapter appends its layout.
 pub fn compatibility_identity(
     artifact_fingerprint: &str,
     mtp_fingerprint: Option<&str>,
@@ -168,6 +173,17 @@ pub fn compatibility_identity(
         ));
     }
     Ok(identity.into_bytes())
+}
+
+/// The identity of checkpoints that stay in this process, without artifact
+/// fingerprints: the runner instance stands for the loaded model.
+pub fn process_identity(runner: u64, max_context: u32, mtp: bool, draft_tokens: u32) -> Vec<u8> {
+    format!(
+        "schema=gufo-process-text-continuation-v1\nmodel_instance={runner}\n\
+         context_tokens={max_context}\nmtp={}\ndraft_max_tokens={draft_tokens}\n",
+        u8::from(mtp)
+    )
+    .into_bytes()
 }
 
 /// The tokens of `thought\n` after the channel opener: the host starts a
@@ -238,17 +254,48 @@ impl PromptContext for ImageContext {
 }
 
 /// One request's session (`State`), with the images of its prompt and the
-/// embeddings encoded for them.
+/// embeddings encoded for them. Serving creates it as a slot of the
+/// component cache's adapter, which guards its rows.
 pub struct Gemma4State {
-    session: Session,
+    pub(crate) session: Session,
     stop_at_eos: bool,
     images: Option<Arc<VisionPrompt>>,
     embeddings: BTreeMap<usize, Arc<DeviceTensor<f32>>>,
+    pub(crate) component: ComponentSlot,
+    /// A prefill step paused at its in-pass boundary: the session stands at
+    /// the boundary, the rest of the step evaluated as its lookahead.
+    pub(crate) in_pass: Option<InPassStep>,
+}
+
+/// The rest of a prefill step paused at its in-pass boundary.
+pub(crate) struct InPassStep {
+    /// The step's prompt up to its end.
+    prefix: Vec<TokenId>,
+    offset: usize,
+    decode_ready: bool,
 }
 
 impl Gemma4State {
+    pub(crate) fn new(session: Session) -> Self {
+        Self {
+            session,
+            stop_at_eos: true,
+            images: None,
+            embeddings: BTreeMap::new(),
+            component: ComponentSlot::default(),
+            in_pass: None,
+        }
+    }
+
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// The session, for driving the engine directly (tests). Calls the
+    /// slot's guard for every row first: the caller may write any of them.
+    pub fn session_mut(&mut self) -> Result<&mut Session> {
+        continuation::guard_writes(self, 0, usize::MAX)?;
+        Ok(&mut self.session)
     }
 
     /// The current request's images; their embeddings are encoded on first
@@ -266,9 +313,24 @@ impl Gemma4State {
     }
 }
 
+impl Drop for Gemma4State {
+    fn drop(&mut self) {
+        // Every borrower of this session's rows is preserved or retired
+        // before its KV cache goes (`~State`).
+        continuation::release_rows(self);
+    }
+}
+
 impl text::TextRunnerState for Gemma4State {
+    /// Through the adapter for a slot of the component cache (`Invalidate`);
+    /// a slot with a transfer in flight stays as it is.
     fn invalidate(&mut self) {
-        self.session.reset();
+        self.in_pass = None;
+        if self.component.guard.is_some() {
+            let _ = continuation::reset_slot(self);
+        } else {
+            self.session.reset();
+        }
     }
 
     fn set_stop_at_eos(&mut self, stop_at_eos: bool) -> Result<()> {
@@ -284,15 +346,13 @@ impl text::TextRunnerState for Gemma4State {
     }
 }
 
-/// A session snapshot of one runner.
-pub struct Gemma4Snapshot {
-    runner: u64,
-    session: SessionSnapshot,
-}
+/// Gemma 4 continues through the component cache: no opaque snapshot of a
+/// session exists.
+pub enum Gemma4Snapshot {}
 
 impl TextRunnerSnapshot for Gemma4Snapshot {
     fn payload_bytes(&self) -> usize {
-        usize::try_from(self.session.size_bytes()).unwrap_or(usize::MAX)
+        match *self {}
     }
 }
 
@@ -341,14 +401,15 @@ fn engine_to_runner(token: TokenId) -> Result<Token> {
 }
 
 pub struct Gemma4Runner {
-    id: u64,
     model: Arc<Model>,
     vision: Option<Arc<VisionEncoder>>,
     image_tokens: u32,
     max_context: u32,
     /// The tokens of `thought\n` after `<|channel>`.
     thought_header: usize,
-    persistence: Option<TextRunnerPersistenceDescriptor>,
+    /// The component cache's identity before the adapter's layout: the
+    /// artifacts' compatibility identity, or this process's.
+    component_identity: Vec<u8>,
     device_probe: DeviceProbe,
 }
 
@@ -395,7 +456,7 @@ impl Gemma4Runner {
                 "Gemma 4 MTP requires a model loaded with its drafter",
             ));
         }
-        let persistence = if options.persistence {
+        let identity = if options.persistence {
             let fingerprint = |label: &str, path: &Path| {
                 gguf_identity::identity_hex(&[path.to_path_buf()])
                     .map_err(|e| runtime(format!("{label} fingerprinting failed: {e}")))
@@ -405,37 +466,30 @@ impl Gemma4Runner {
                 Some(path) => Some(fingerprint("Gemma 4 MTP", path)?),
                 None => None,
             };
-            Some(TextRunnerPersistenceDescriptor {
-                compatibility_identity: compatibility_identity(
-                    &artifact,
-                    mtp.as_deref(),
-                    max_context,
-                    model.draft_tokens(),
-                    model.session_ring_slots(),
-                )?,
-                payload_version: Session::SNAPSHOT_PAYLOAD_VERSION,
-            })
+            Some(compatibility_identity(
+                &artifact,
+                mtp.as_deref(),
+                max_context,
+                model.draft_tokens(),
+                model.session_ring_slots(),
+            )?)
         } else {
             None
         };
-        Self::new(
-            model,
-            max_context,
-            vision,
-            options.image_tokens,
-            persistence,
-        )
+        Self::new(model, max_context, vision, options.image_tokens, identity)
     }
 
     /// A runner over a loaded model; the vision sidecar is hashed and
     /// uploaded now, so the first image request pays neither
-    /// (`PrepareVision`).
+    /// (`PrepareVision`). `identity` is the artifacts' compatibility identity
+    /// ([`compatibility_identity`]); without one, checkpoints stay in this
+    /// process.
     pub fn new(
         model: Arc<Model>,
         max_context: u32,
         vision: Option<Arc<VisionEncoder>>,
         image_tokens: u32,
-        persistence: Option<TextRunnerPersistenceDescriptor>,
+        identity: Option<Vec<u8>>,
     ) -> Result<Self> {
         if let Some(encoder) = &vision {
             let _ = encoder.identity();
@@ -447,15 +501,18 @@ impl Gemma4Runner {
             &model.tokenize(THOUGHT_START),
             &model.tokenize(CHANNEL_OPEN),
         );
+        let id = NEXT_RUNNER.fetch_add(1, Ordering::Relaxed);
+        let component_identity = identity.unwrap_or_else(|| {
+            process_identity(id, max_context, model.has_mtp(), model.draft_tokens())
+        });
         Ok(Self {
-            id: NEXT_RUNNER.fetch_add(1, Ordering::Relaxed),
             device_probe: DeviceProbe::new().map_err(|e| runtime(format!("device probe: {e}")))?,
             model,
             vision,
             image_tokens,
             max_context,
             thought_header,
-            persistence,
+            component_identity,
         })
     }
 
@@ -557,8 +614,15 @@ impl Gemma4Runner {
 
     /// Syncs the session to `prefix` with the images that end before it
     /// (`Sync`); the embeddings of images it must evaluate are encoded on
-    /// first use.
-    fn sync(&self, state: &mut Gemma4State, prefix: &[TokenId], end: usize) -> Result<()> {
+    /// first use. `lookahead` rides in the last forward (see
+    /// [`Session::sync_with`]).
+    fn sync(
+        &self,
+        state: &mut Gemma4State,
+        prefix: &[TokenId],
+        end: usize,
+        lookahead: &[TokenId],
+    ) -> Result<()> {
         let Gemma4State {
             session,
             images,
@@ -596,10 +660,10 @@ impl Gemma4Runner {
                 cache.insert(index, Arc::clone(&embedding));
                 Ok(embedding)
             };
-            session.sync_with(prefix, &spans, &embed, &[], &[])
+            session.sync_with(prefix, &spans, &embed, lookahead, &[])
         };
         if let Err(error) = synced {
-            session.reset();
+            text::TextRunnerState::invalidate(state);
             return Err(runtime(format!("Gemma 4 prefill failed: {error}")));
         }
         // Images the session passed are read again only after a restore
@@ -612,6 +676,71 @@ impl Gemma4Runner {
             });
         }
         Ok(())
+    }
+
+    /// An image starts at or after `position` (`ImageAtOrAfter`).
+    fn image_at_or_after(state: &Gemma4State, position: usize) -> bool {
+        state.images.as_ref().is_some_and(|images| {
+            images
+                .images
+                .iter()
+                .any(|image| image.span.offset as usize >= position)
+        })
+    }
+
+    /// The rows past `boundary` ride in the boundary's forward only while
+    /// they are text and within the engine's lookahead limit
+    /// (`InPassBoundary`).
+    fn in_pass_boundary(state: &Gemma4State, offset: usize, end: usize, boundary: usize) -> bool {
+        if boundary <= offset || boundary >= end || end - boundary > LOOKAHEAD_ROWS {
+            return false;
+        }
+        state.images.as_ref().is_none_or(|images| {
+            !images.images.iter().any(|image| {
+                let first = image.span.offset as usize;
+                first + image.span.rows as usize >= boundary && first < end
+            })
+        })
+    }
+
+    /// One step of `prompt` from `offset` (`Prefill`). A step that ends the
+    /// step's prompt, which may stop short of the request's at a checkpoint
+    /// or before the generation prompt, evaluates `lookahead` (the tokens up
+    /// to the next stop) alongside, and the next step adopts them. Image
+    /// rows are never looked ahead.
+    fn prefill_step(
+        &self,
+        state: &mut Gemma4State,
+        prompt: &[Token],
+        offset: usize,
+        max_input_tokens: usize,
+        lookahead: &[Token],
+    ) -> Result<TextPrefillStep> {
+        if state.in_pass.is_some() {
+            return Err(Error::logic("Gemma 4 prefill step is paused at a boundary"));
+        }
+        let end = Self::step_end(state, prompt.len(), offset, max_input_tokens)?;
+        // An image starting here is evaluated whole; the pool's step covers
+        // it (`PromptContext::prefill_stop`).
+        if end - offset > max_input_tokens {
+            return Err(Error::logic(format!(
+                "a Gemma 4 prefill step of {max_input_tokens} tokens ends inside an image of {} \
+                 tokens",
+                end - offset
+            )));
+        }
+        let lookahead = if end == prompt.len() && !Self::image_at_or_after(state, end) {
+            engine_tokens(lookahead)?
+        } else {
+            Vec::new()
+        };
+        let prefix = engine_tokens(&prompt[..end])?;
+        continuation::guard_writes(state, offset, end + lookahead.len())?;
+        self.sync(state, &prefix, end, &lookahead)?;
+        Ok(TextPrefillStep {
+            consumed_tokens: end - offset,
+            decode_ready: end == prompt.len(),
+        })
     }
 
     fn stop_step() -> TextDecodeStep {
@@ -636,18 +765,16 @@ impl TextModelRunner for Gemma4Runner {
             max_context: self.max_context,
             capabilities: TextRunnerCapabilities {
                 incremental_prefill: true,
-                snapshot: true,
-                fork: true,
                 final_token_advance_required: false,
                 incremental_text_is_exact: true,
                 multi_token_decode: mtp,
                 batched_multi_token_decode: mtp,
                 batched_multi_token_decode_max_width: MAX_BATCH,
                 prefix_reuse: true,
-                in_pass_checkpoint: false,
+                in_pass_checkpoint: true,
                 ..TextRunnerCapabilities::default()
             },
-            persistence: self.persistence.clone(),
+            persistence: None,
         }
     }
 
@@ -813,17 +940,14 @@ impl TextModelRunner for Gemma4Runner {
         Ok(self.model.decode(&engine_tokens(tokens)?))
     }
 
+    /// A state outside the component cache (serving creates its states as
+    /// the adapter's slots).
     fn create_state(&self) -> Result<Gemma4State> {
         let session = self
             .model
             .create_session(self.max_context)
             .map_err(|e| runtime(format!("Gemma 4 session allocation failed: {e}")))?;
-        Ok(Gemma4State {
-            session,
-            stop_at_eos: true,
-            images: None,
-            embeddings: BTreeMap::new(),
-        })
+        Ok(Gemma4State::new(session))
     }
 
     /// The request's sampler, its reasoning budget widened by the thought
@@ -860,22 +984,95 @@ impl TextModelRunner for Gemma4Runner {
         offset: usize,
         max_input_tokens: usize,
     ) -> Result<TextPrefillStep> {
+        self.prefill_step(state, prompt, offset, max_input_tokens, &[])
+    }
+
+    /// `PrefillCheckpointBytes`: a boundary inside the step whose rest rides
+    /// in the boundary's forward. The component lease sizes the capture
+    /// itself.
+    fn prefill_checkpoint_bytes(
+        &self,
+        state: &Gemma4State,
+        prompt: &[Token],
+        offset: usize,
+        max_input_tokens: usize,
+        boundary: usize,
+    ) -> Result<Option<usize>> {
+        if offset != state.session.position() as usize || offset >= prompt.len() {
+            return Ok(None);
+        }
         let end = Self::step_end(state, prompt.len(), offset, max_input_tokens)?;
-        // An image starting here is evaluated whole; the pool's step covers
-        // it (`PromptContext::prefill_stop`).
-        if end - offset > max_input_tokens {
-            return Err(Error::logic(format!(
-                "a Gemma 4 prefill step of {max_input_tokens} tokens ends inside an image of {} \
-                 tokens",
-                end - offset
-            )));
+        if !Self::in_pass_boundary(state, offset, end, boundary) {
+            return Ok(None);
+        }
+        Ok(Some(self.model.session_bytes(self.max_context)))
+    }
+
+    /// A step with lookahead, or (`PrefillThrough`) a step that stops at its
+    /// in-pass boundary: the session syncs to the boundary with the rest of
+    /// the step as lookahead, the host captures it there, and
+    /// [`resume_prefill`](Self::resume_prefill) adopts the looked-ahead rows.
+    /// One boundary per step (`max_in_pass_checkpoints` keeps its default).
+    fn begin_prefill(
+        &self,
+        state: &mut Gemma4State,
+        pass: TextPrefillPass<'_>,
+    ) -> Result<TextPrefillProgress<Gemma4Snapshot>> {
+        if pass.checkpoint.is_some() {
+            return Err(Error::logic("Gemma 4 captures no opaque snapshots"));
+        }
+        let boundary = match pass.boundaries {
+            [] => {
+                return self
+                    .prefill_step(
+                        state,
+                        pass.prompt,
+                        pass.offset,
+                        pass.max_input_tokens,
+                        pass.lookahead,
+                    )
+                    .map(TextPrefillProgress::Done);
+            }
+            &[boundary] => boundary,
+            _ => {
+                return Err(Error::logic("invalid Gemma 4 in-pass checkpoint request"));
+            }
+        };
+        if state.in_pass.is_some() {
+            return Err(Error::logic("Gemma 4 prefill step is paused at a boundary"));
+        }
+        let (prompt, offset) = (pass.prompt, pass.offset);
+        let end = Self::step_end(state, prompt.len(), offset, pass.max_input_tokens)?;
+        if !Self::in_pass_boundary(state, offset, end, boundary) {
+            return Err(Error::logic("Gemma 4 in-pass boundary is outside the step"));
         }
         let prefix = engine_tokens(&prompt[..end])?;
-        self.sync(state, &prefix, end)?;
-        Ok(TextPrefillStep {
-            consumed_tokens: end - offset,
+        continuation::guard_writes(state, offset, end)?;
+        self.sync(state, &prefix[..boundary], boundary, &prefix[boundary..])?;
+        state.in_pass = Some(InPassStep {
+            prefix,
+            offset,
             decode_ready: end == prompt.len(),
-        })
+        });
+        Ok(TextPrefillProgress::Boundary(0))
+    }
+
+    /// Ends a step paused at its in-pass boundary: the session adopts the
+    /// rows the boundary's forward evaluated past it.
+    fn resume_prefill(
+        &self,
+        state: &mut Gemma4State,
+    ) -> Result<TextPrefillProgress<Gemma4Snapshot>> {
+        let Some(step) = state.in_pass.take() else {
+            return Err(Error::logic("Gemma 4 has no paused prefill step"));
+        };
+        let (boundary, end) = (state.session.position() as usize, step.prefix.len());
+        continuation::guard_writes(state, boundary, end)?;
+        self.sync(state, &step.prefix, end, &[])?;
+        Ok(TextPrefillProgress::Done(TextPrefillStep {
+            consumed_tokens: end - step.offset,
+            decode_ready: step.decode_ready,
+        }))
     }
 
     fn select_next(
@@ -917,6 +1114,8 @@ impl TextModelRunner for Gemma4Runner {
     }
 
     fn advance(&self, state: &mut Gemma4State, token: Token) -> Result<()> {
+        let position = state.session.position() as usize;
+        continuation::guard_writes(state, position, position + 1)?;
         state
             .session
             .evaluate(engine_token(token)?)
@@ -940,6 +1139,9 @@ impl TextModelRunner for Gemma4Runner {
         if state.session.position() >= self.max_context {
             return Ok(Self::stop_step());
         }
+        // A cycle verifies at most SPLIT_ROWS rows from the frontier.
+        let position = state.session.position() as usize;
+        continuation::guard_writes(state, position, position + SPLIT_ROWS as usize)?;
         let before = *state.session.statistics();
         let mut working = sampler.clone();
         let budget = max_tokens.min(self.model.draft_tokens() as usize + 1);
@@ -974,7 +1176,15 @@ impl TextModelRunner for Gemma4Runner {
             } else if decode.state.session.position() >= self.max_context {
                 steps[i] = Some(Ok(Self::stop_step()));
             } else {
-                index.push(i);
+                let position = decode.state.session.position() as usize;
+                match continuation::guard_writes(
+                    decode.state,
+                    position,
+                    position + SPLIT_ROWS as usize,
+                ) {
+                    Ok(()) => index.push(i),
+                    Err(error) => steps[i] = Some(Err(error)),
+                }
             }
         }
         let mut working: Vec<SamplerState> =
@@ -1052,6 +1262,10 @@ impl TextModelRunner for Gemma4Runner {
         if advances.len() < 2 {
             return Ok(text::default_advance_batch(self, advances));
         }
+        for advance in advances.iter() {
+            let position = advance.state.session.position() as usize;
+            continuation::guard_writes(advance.state, position, position + 1)?;
+        }
         let tokens = advances
             .iter()
             .map(|a| engine_token(a.token))
@@ -1069,94 +1283,42 @@ impl TextModelRunner for Gemma4Runner {
         Ok(state.session.position() as usize)
     }
 
-    fn snapshot_payload_bytes(&self, state: &Gemma4State) -> Result<usize> {
-        usize::try_from(state.session.snapshot_bytes())
-            .map_err(|_| runtime("Gemma 4 snapshot exceeds the address space"))
+    fn uses_component_cache(&self) -> bool {
+        true
     }
 
-    fn snapshot(&self, state: &Gemma4State) -> Result<Gemma4Snapshot> {
-        let session = state
-            .session
-            .save_snapshot()
-            .map_err(|e| runtime(format!("Gemma 4 snapshot failed: {e}")))?;
-        Ok(Gemma4Snapshot {
-            runner: self.id,
-            session,
-        })
-    }
-
-    fn restore_or_fork(&self, state: &mut Gemma4State, snapshot: &Gemma4Snapshot) -> Result<()> {
-        if snapshot.runner != self.id {
-            return Err(Error::invalid(
-                "Gemma 4 snapshot does not belong to this model",
-            ));
-        }
-        state
-            .session
-            .restore_snapshot(&snapshot.session)
-            .map_err(|e| runtime(format!("Gemma 4 snapshot restore failed: {e}")))
-    }
-
-    fn persistent_snapshot_payload_bytes(&self, snapshot: &Gemma4Snapshot) -> Result<usize> {
-        if self.persistence.is_none() || snapshot.runner != self.id {
-            return Err(Error::invalid(
-                "Gemma 4 persistent snapshot does not belong to this model",
-            ));
-        }
-        Ok(snapshot.payload_bytes())
-    }
-
-    fn serialize_persistent_snapshot(
+    /// `CreateComponentCacheResources`: checkpoint rows and private states
+    /// live in committed host pages (registered with the GPU, read by the
+    /// disk tier), transferred on pooled streams. The adapter lends no rows,
+    /// so persistence never reads a slot through the observed-row copy.
+    fn create_cache_resources(
         &self,
-        snapshot: &Gemma4Snapshot,
-        destination: &mut [u8],
-    ) -> Result<usize> {
-        if destination.len() != self.persistent_snapshot_payload_bytes(snapshot)? {
-            return Err(Error::invalid(
-                "Gemma 4 persistent snapshot serialization failed",
-            ));
-        }
-        snapshot
-            .session
-            .copy_to(destination)
-            .map_err(|e| runtime(format!("Gemma 4 persistent snapshot failed: {e}")))?;
-        Ok(destination.len())
+        ledger: &gufo_cache::ResourceLedger,
+        ram_bytes: usize,
+    ) -> Result<text::ComponentCacheResources<Gemma4State>> {
+        let _ = ram_bytes;
+        let adapter = Gemma4Adapter::new(
+            Arc::clone(&self.model),
+            self.max_context,
+            self.component_identity.clone(),
+        )
+        .map_err(Error::invalid)?;
+        let adapter: Arc<dyn gufo_cache::Adapter<Slot = Gemma4State>> = Arc::new(adapter);
+        let hooks = gufo_cache::resources::ComponentCacheHooks::new(
+            Arc::new(text::host_snapshot_ceiling_bytes),
+            Arc::new(|_: &str| {}),
+            Arc::new(|_: &str| {}),
+        );
+        Ok(gufo_hip::cache_backing::component_cache_resources(
+            adapter, ledger, hooks,
+        )?)
     }
 
-    fn stream_persistent_snapshot(
-        &self,
-        snapshot: &Gemma4Snapshot,
-        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        self.persistent_snapshot_payload_bytes(snapshot)?;
-        let mut failure = None;
-        let streamed = snapshot.session.stream(&mut |piece| {
-            if failure.is_none()
-                && let Err(error) = sink(piece)
-            {
-                failure = Some(error);
-            }
-        });
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        streamed.map_err(|e| runtime(format!("Gemma 4 persistent snapshot failed: {e}")))
-    }
-
-    fn restore_persistent_snapshot(&self, state: &mut Gemma4State, payload: &[u8]) -> Result<()> {
-        if self.persistence.is_none() {
-            return Err(Error::invalid("Gemma 4 runner has no persistent snapshots"));
-        }
-        state
-            .session
-            .restore_payload(payload)
-            .map_err(|e| runtime(format!("Gemma 4 persistent snapshot restore failed: {e}")))?;
-        let position = state.session.position();
-        if position == 0 || position > self.max_context {
-            state.session.reset();
-            return Err(runtime(
-                "Gemma 4 persistent snapshot restored an invalid position",
-            ));
+    /// `ReconcileComponentState`: a restored or live session already stands
+    /// at its checkpoint.
+    fn reconcile_state(&self, state: &mut Gemma4State, position: usize) -> Result<()> {
+        if state.session.position() as usize != position {
+            return Err(Error::logic("Gemma 4 component state position differs"));
         }
         Ok(())
     }

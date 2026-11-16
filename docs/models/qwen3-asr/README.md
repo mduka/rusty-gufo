@@ -53,8 +53,12 @@ Further utterances reuse the connection. `input_audio_buffer.clear` discards
 uncommitted audio. Each buffer is limited to 120 seconds, with a 100-ms minimum
 for commit.
 
-This uses OpenAI's manual-turn interface. It does not implement server VAD,
-revisable rolling hypotheses, timestamps or forced alignment. Choosing shorter
+The client commits the turns, or the server finds them with
+`turn_detection: {"type":"server_vad"}` in `session.update`
+([server](../../SERVER.md#other-model-services)), which commits each turn after its
+trailing silence. Qwen3-ASR transcribes each committed utterance; it has no
+live transcription, revisable rolling hypotheses, timestamps or forced
+alignment. Choosing shorter
 utterances reduces latency and future context; their concatenated transcript
 need not equal recognition of a complete recording.
 

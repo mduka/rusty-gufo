@@ -12,9 +12,10 @@ publish.workspace = true
 gpu = []
 
 [dependencies]
-gufo-hip.workspace = true
+gufo-hip = { workspace = true, features = ["cache"] }
 
 [dev-dependencies]
+gufo-cache.workspace = true
 gufo-formats.workspace = true
 
 [build-dependencies]

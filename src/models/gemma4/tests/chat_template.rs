@@ -404,3 +404,29 @@ fn replaced_final_user_turn() {
         "opening turn keeps the boundary at the generation prompt"
     );
 }
+
+/// Replayed call arguments keep the numbers' spelling, as Python reads JSON:
+/// an integer token exactly, any other number as a float
+/// (`CheckReplayedNumbers`).
+#[test]
+fn replayed_numbers() {
+    let mut assistant = ChatMessage::new(ChatRole::Assistant, "");
+    assistant.tool_calls.push(call(
+        "c",
+        "tag",
+        &[
+            ("id", "9007199254740993", false),
+            ("weight", "1.0", false),
+            ("zero", "-0", false),
+        ],
+    ));
+    let history = [ChatMessage::new(ChatRole::User, "Tag."), assistant];
+    let rendered = render(&history, &[], &ChatOptions::default(), None).unwrap();
+    assert!(
+        rendered
+            .text
+            .contains("call:tag{id:9007199254740993,weight:1.0,zero:0}"),
+        "replayed numbers: {}",
+        rendered.text
+    );
+}

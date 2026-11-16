@@ -9,7 +9,9 @@
 pub mod config;
 pub mod features;
 pub mod language;
+pub mod live;
 pub mod model;
 pub mod probe;
+pub mod resampler;
 pub mod safetensors;
 pub mod tokenizer;

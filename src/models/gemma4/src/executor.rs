@@ -120,6 +120,32 @@ pub struct KvCache {
     /// key moves wrote since the owner last reset them.
     pub written_from: AtomicU32,
     pub written_to: AtomicU32,
+    /// The position each sliding-ring slot holds since the owner last
+    /// forgot them (`u32::MAX`: none), so a window-row capture can tell
+    /// that a later write evicted a row (the continuation adapter's
+    /// `occupant`).
+    pub ring_positions: Vec<u32>,
+}
+
+impl KvCache {
+    /// Records that positions `[first, end)` were written: each takes the
+    /// ring slot that held the position one ring earlier.
+    pub fn note_ring_writes(&mut self, first: u32, end: u32) {
+        let ring = self.ring_positions.len() as u32;
+        if ring == 0 {
+            return;
+        }
+        // A range longer than the ring leaves only its last ring of rows.
+        for p in first.max(end.saturating_sub(ring))..end {
+            self.ring_positions[(p % ring) as usize] = p;
+        }
+    }
+
+    /// Forgets which positions the ring holds: a restored or reset branch
+    /// owns no row until it writes or loads one.
+    pub fn forget_ring_writes(&mut self) {
+        self.ring_positions.fill(u32::MAX);
+    }
 }
 
 /// Image soft-token rows of one forward: rows `[row, row + count)` take
@@ -1137,6 +1163,7 @@ impl Executor {
             },
             written_from: AtomicU32::new(0),
             written_to: AtomicU32::new(u32::MAX),
+            ring_positions: vec![u32::MAX; self.ring as usize],
         })
     }
 
@@ -1210,6 +1237,10 @@ impl Executor {
             || logit_rows.len() > self.max_logit_rows as usize
         {
             return Err("gemma4 forward exceeds its capacity".into());
+        }
+        for seg in segments.iter_mut() {
+            seg.cache
+                .note_ring_writes(seg.first_position, seg.first_position + seg.rows);
         }
         let env = Env {
             stream: &self.stream,
@@ -2897,6 +2928,7 @@ impl Executor {
         }
         cache.written_from.fetch_min(to, Ordering::Relaxed);
         cache.written_to.fetch_max(to + 1, Ordering::Relaxed);
+        cache.note_ring_writes(to, to + 1);
         let k_width = self.key_widths.clone();
         let v_width: Vec<u32> = (0..c.num_layers).map(|l| c.kv_dim(l)).collect();
         let ring: Vec<u32> = cache.slots.clone();

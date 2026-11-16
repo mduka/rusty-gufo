@@ -127,7 +127,18 @@ impl<'t> Parser<'t> {
             "true" => Value::Bool(true),
             "false" => Value::Bool(false),
             "null" => Value::Null,
-            _ => number(raw).map_or_else(|| Value::from(raw), Value::from),
+            // A JSON number keeps the model's spelling: tool-call numbers are
+            // written as parsed, so 9007199254740993 or 1.0 replays as the
+            // tokens it was. Outside JSON's number grammar (such as 01 or
+            // 1.) it is read as before.
+            _ => match json::parse_str(raw) {
+                Ok(parsed @ Value::Number(..))
+                    if raw.starts_with(|c: char| c == '-' || c.is_ascii_digit()) =>
+                {
+                    parsed
+                }
+                _ => number(raw).map_or_else(|| Value::from(raw), Value::from),
+            },
         }
     }
 
@@ -301,7 +312,7 @@ pub(super) fn parse_partial_gemma4_call(body: &str) -> Option<PartialGemma4Call>
 }
 
 /// A scanned argument as the API reports it: strings verbatim, other values
-/// as JSON.
+/// as JSON with the model's number spelling.
 fn arguments(object: &Value) -> Vec<ToolArgument> {
     object
         .members()
@@ -311,7 +322,7 @@ fn arguments(object: &Value) -> Vec<ToolArgument> {
             value: if value.is_string() {
                 value.str().to_owned()
             } else {
-                value.dump().unwrap_or_default()
+                value.dump_with(json::Numbers::AsParsed).unwrap_or_default()
             },
             is_string: value.is_string(),
         })
@@ -417,6 +428,14 @@ mod tests {
         assert_eq!(
             arguments_of("call:f{n:42,x:-1.5,e:1e-05,t:true,f:false,z:null}"),
             r#"{"n":42,"x":-1.5,"e":1e-05,"t":true,"f":false,"z":null}"#
+        );
+        // Numbers keep the model's spelling, as tool-call numbers are written.
+        let call = parse_gemma4_call("call:f{id:9007199254740993,w:1.0,e:1E5,n:-0.0,l:01}")
+            .expect("numbers");
+        assert_eq!(
+            call.arguments.dump_with(json::Numbers::AsParsed).unwrap(),
+            r#"{"id":9007199254740993,"w":1.0,"e":1E5,"n":-0.0,"l":1}"#,
+            "number spelling"
         );
         assert_eq!(
             arguments_of("call:f{a:[1,<|\"|>two<|\"|>,[]],o:{k:{deep:1}}}"),
@@ -562,6 +581,15 @@ mod tests {
             [(0, first.len()), (first.len(), first.len() + second.len())],
             "spans cover each call block"
         );
+        // Numbers keep the model's spelling, nested ones too.
+        let (numbers, _) = scan(
+            "<|tool_call>call:tag{id:9007199254740993,w:1.0,v:[2.50]}<tool_call|>",
+            false,
+        );
+        assert_eq!(numbers.len(), 1, "number call");
+        assert_eq!(argument(&numbers[0], "id").value, "9007199254740993");
+        assert_eq!(argument(&numbers[0], "w").value, "1.0");
+        assert_eq!(argument(&numbers[0], "v").value, "[2.50]");
         // A malformed block keeps its span and reports no call; later calls
         // stay.
         let broken = "<|tool_call>call:f{x:<tool_call|>";

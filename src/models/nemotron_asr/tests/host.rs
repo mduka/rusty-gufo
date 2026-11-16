@@ -1,7 +1,8 @@
-//! The C++ extension's `host_test.cpp`: configuration, language prompts and
-//! transcript cleaning; with `--features models`, the probe and
-//! configuration of `GUFO_NEMOTRON_ASR_MODEL`. (Its resampler checks have no
-//! counterpart: the resampler serves only the C++ live sessions.)
+//! The C++ extension's `host_test.cpp`: configuration, language prompts,
+//! transcript cleaning and the live sessions' resampler, whose output is
+//! also compared with the C++ build's bit for bit (hashes of its output);
+//! with `--features models`, the probe and configuration of
+//! `GUFO_NEMOTRON_ASR_MODEL`.
 
 #![allow(clippy::unwrap_used)]
 
@@ -11,6 +12,7 @@ use gufo_nemotron_asr::config::{
     Config, chunk_frames, first_chunk_frames, is_supported, parse_config,
 };
 use gufo_nemotron_asr::language::{language_name, resolve_language, tag_locale};
+use gufo_nemotron_asr::resampler::Resampler;
 use gufo_nemotron_asr::tokenizer::clean_text;
 
 const CONFIG: &str = r#"{
@@ -124,6 +126,102 @@ fn transcript_cleaning() {
     let raw = " A b.  ";
     let longer = format!("{raw}C");
     assert!(clean_text(&longer).starts_with(&clean_text(raw)), "prefix");
+}
+
+/// `from` Hz to `to` Hz, pushed whole (`split` 0) or in pieces of 1 to
+/// `split` samples (`Resample` of the C++ test).
+fn resample(from: u32, to: u32, input: &[f32], split: usize) -> Vec<f32> {
+    let mut resampler = Resampler::new(from, to).unwrap();
+    let mut out = Vec::new();
+    let mut splits = support::Splits::new(7);
+    let mut at = 0;
+    while at < input.len() {
+        let n = (input.len() - at).min(if split == 0 {
+            input.len()
+        } else {
+            splits.next(split)
+        });
+        resampler.push(&input[at..at + n], &mut out).unwrap();
+        at += n;
+    }
+    resampler.finish(&mut out);
+    out
+}
+
+/// FNV-1a (64 bits) of the little-endian float32 bytes.
+fn fnv(values: &[f32]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in values.iter().flat_map(|value| value.to_le_bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+#[test]
+fn resampler() {
+    let tone: Vec<f32> = (0..24000)
+        .map(|i| 0.5 * (2.0 * std::f64::consts::PI * 1000.0 * f64::from(i) / 24000.0).sin() as f32)
+        .collect();
+    let whole = resample(24000, 16000, &tone, 0);
+    assert_eq!(whole.len(), 16000, "24 kHz -> 16 kHz length");
+    assert_eq!(
+        resample(24000, 16000, &tone, 777),
+        whole,
+        "split invariance"
+    );
+    assert_eq!(resample(24000, 16000, &tone, 3), whole, "tiny splits");
+    // A 1 kHz tone keeps its amplitude and phase away from the edges.
+    let error = (2000..14000)
+        .map(|i| {
+            let expected =
+                0.5 * (2.0 * std::f64::consts::PI * 1000.0 * f64::from(i) / 16000.0).sin();
+            (f64::from(whole[i as usize]) - expected).abs()
+        })
+        .fold(0.0, f64::max);
+    assert!(error < 1e-3, "tone after resampling: max error {error}");
+    assert_eq!(resample(16000, 16000, &tone, 100), tone, "passthrough");
+    let odd = resample(44100, 16000, &vec![0.25; 44100], 1000);
+    assert_eq!(odd.len(), 16000, "44.1 kHz -> 16 kHz length");
+    assert!((odd[8000] - 0.25).abs() < 1e-3, "DC gain");
+    assert!(Resampler::new(0, 16000).is_err(), "zero rate");
+    assert!(
+        Resampler::new(16000 * 65, 16000).is_err(),
+        "too large a change"
+    );
+    let mut finished = Resampler::new(24000, 16000).unwrap();
+    finished.finish(&mut Vec::new());
+    assert!(
+        finished.push(&[0.0], &mut Vec::new()).is_err(),
+        "push after finish"
+    );
+
+    // The C++ extension's Resampler (c256b69, built with Gufo 0.34.0's
+    // flags) on the same inputs.
+    assert_eq!(fnv(&whole), 0x6591_25cf_74fb_3224, "C++: 24 -> 16 kHz");
+    assert_eq!(
+        fnv(&resample(44100, 16000, &tone, 1000)),
+        0xf8e6_730d_7b2b_9a86,
+        "C++: 44.1 -> 16 kHz"
+    );
+    assert_eq!(
+        fnv(&resample(8000, 16000, &tone, 5)),
+        0xdae0_e7a8_4962_0ba5,
+        "C++: 8 -> 16 kHz"
+    );
+    for (clip, up_hash, back_hash) in [
+        ("english.wav", 0x8916_56d9_f6dc_f4cd, 0xfab4_5532_357d_85cc),
+        ("german.wav", 0xc7c5_d6f4_0fd9_a3b5, 0x51db_1af4_797e_bd54),
+    ] {
+        let (audio, rate) = support::read_wav(clip);
+        assert_eq!(rate, 16000);
+        let up = resample(16000, 24000, &audio, 0);
+        assert_eq!(up.len(), audio.len() * 3 / 2, "{clip}: 24 kHz length");
+        assert_eq!(fnv(&up), up_hash, "C++: {clip} 16 -> 24 kHz");
+        let back = resample(24000, 16000, &up, 4800);
+        assert_eq!(back.len(), audio.len(), "{clip}: back to 16 kHz");
+        assert_eq!(fnv(&back), back_hash, "C++: {clip} back to 16 kHz");
+    }
 }
 
 #[cfg(feature = "models")]

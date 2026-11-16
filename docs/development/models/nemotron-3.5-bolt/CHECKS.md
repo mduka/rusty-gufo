@@ -22,6 +22,33 @@ the runner (also two requests drafting in turn), and the vision encoder
 against NVIDIA's float32 model (relative RMS 0.0007 to 0.0008 in FP16
 operands).
 
+The component cache and the layer-group prefill have their own model tests,
+each with and without the drafter:
+
+- `continuation`: the extension's `continuation_test.cpp`. Checkpoints of 3,
+  100, 600, 1,031 and 2,500 tokens captured in odd pieces and restored in
+  reverse order over a longer frontier give the source's state byte for byte,
+  its logits and its greedy decoding; inconsistent, incomplete and snapshot
+  restores are refused.
+- `component_adapter`: checkpoints at a prompt boundary inside the prompt and
+  at its end, through the cache's lineage, restore into a fresh slot and over
+  other frontiers and continue with the tokens and log probabilities of the
+  uninterrupted run.
+- `layered_prefill`: through the serving pool, prompts split into 8 or 3
+  layer groups while one or three requests decode in every yield give every
+  token and log probability of their unsplit runs, and so do the decoders
+  (`check_layered_prefill`); an image prompt whose encoder pauses between
+  its blocks gives the outputs of its unsplit prefill. `runtime` checks the
+  extension's `CheckLayerGroups` at the session level (four groups yield
+  three times, bit-identical).
+- `disk_cache`: with the drafter, a pool's checkpoints go to disk; a pool
+  started anew on the directory restores the whole prompt from disk and
+  continues with the first run's tokens and log probabilities.
+- `cpp_checkpoint` (ignored without `GUFO_NEMOTRON_CPP_CHECKPOINTS`): the
+  extension adapter's captures, written by a small C++ probe on the
+  reference build, equal this port's byte for byte with the same
+  compatibility identities, and restore into a Rust slot.
+
 Against the C++ extension, `examples/runtime_probe.rs` writes what the
 extension's `nemotron_runtime_probe` writes: the logits of every prompt
 position and a continuation, greedy or sampled, with or without LiLiCorr
@@ -51,3 +78,9 @@ Single runs of autoregressive decoding: 36.0 and 36.5 against 35.4 and
 
 The extension's quality report, benchmarks and tools are in
 [gufo-extensions/nemotron](https://github.com/gufo-extensions/nemotron/tree/62f85dc).
+
+Constrained output and tool calls share the core grammar, sampler and
+parsers, which follow Gufo 0.34.0. The reference's Gufo (`0e2de43e`) has
+every grammar change of that release but one: Gufo #1168 caps JSON numbers at
+16 digits per part, so the two differ only where a constrained answer would
+write a longer number.

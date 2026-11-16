@@ -15,13 +15,35 @@ GUFO_GEMMA4_MMPROJ=$MMPROJ cargo test --profile gpu-test -p gufo-gemma4 \
 The CPU tests compare the tokenizer with llama.cpp's and the chat template
 with the Jinja template (27 golden renders, byte for byte). The kernel tests
 check every kernel against a CPU evaluation within the extension's
-tolerances, and the batch-invariant kernels bit for bit. The model tests
+tolerances, and the batch-invariant kernels bit for bit; `tests/copy_runs.rs`
+checks the cache's gather byte for byte in both directions and the runs
+gufo-hip refuses. The model tests
 check the engine against the CPU reference (a port of the extension's,
 bit-identical to it), multi-row forwards, prefix reuse and rewinds,
 snapshots after the sliding ring wraps, lookahead, prefill weight copies,
 MTP verification rows against single-token decoding, greedy MTP against
 autoregressive decoding, siblings, batched against single sessions and MTP
-cycles after a restore.
+cycles after a restore. `tests/component_adapter.rs` ports the extension's
+`continuation_test.cpp`: checkpoints of the component cache restore into
+another slot, into their own slot after its ring wrapped (private state in
+pieces) and at a boundary inside the prompt over another frontier; each
+restored slot recaptures to the same bytes and continues with the
+uninterrupted run's tokens, log probabilities and logits, and MTP cycles
+after a restore draft, accept and emit as before it. It also checks the
+guarded ring evictions, a capture beside another slot's prefill, lookahead
+stops, 1,024 image records and a refused 1,025th, and a completion that
+outlives its slot. Its in-pass case drives steps as the pool does: a
+checkpoint captured at a boundary inside a step (inside the first pass,
+after a full pass, past the ring's wrap) holds the bytes of the session
+synced there with the rest of the step as lookahead, at the positions
+admission predicted; the step's end continues as that session does after
+adopting the rest; the checkpoint restores alike into other slots; a plain
+step's lookahead is adopted by the next step. `tests/serving.rs` serves a conversation longer than the
+sliding ring behind the scheduled backend: its second turn continues from
+the first turn's checkpoint in one step that captures its own checkpoint in
+place, then from that RAM checkpoint after another conversation took the
+session, and from disk in a new backend, each with the first run's tokens
+and log probabilities, autoregressive and with the drafter.
 
 Against the C++ extension, `examples/gemma4_runtime_probe.rs` writes what a
 probe built from the extension writes: the logits of every prompt row and a
@@ -55,3 +77,17 @@ Speed in single runs, not a clean A/B measurement: autoregressive decoding
 4,114-token prefill 1.22 s against 1.21 s; the first prompt of a process is
 about 20 ms slower and the first image encode about 40 ms slower
 ([experiments](EXPERIMENTS.md)).
+
+Constrained output and tool calls share the core grammar, sampler and
+parsers, which follow Gufo 0.34.0. The reference's Gufo (`0e2de43e`) has
+every grammar change of that release but one: Gufo #1168 caps JSON numbers at
+16 digits per part, so the two differ only where a constrained answer would
+write a longer number.
+
+The template and tool calls also follow the extension's `4de6bc4`: a number
+in a tool call keeps the model's spelling (`9007199254740993`, `1.0`, `1E5`)
+in the API's arguments and when the call is replayed in the history, where
+the template prints it as Python reads JSON. The extension's checks of that
+commit (`template_test.cpp`, `tool_syntax_test.cpp`, `text_contract_test.cpp`)
+run in `tests/chat_template.rs` and gufo-serve's `openai_chat::gemma4_calls`
+tests.

@@ -1,14 +1,15 @@
-//! Nemotron 3.5 ASR Streaming 0.6B behind `gufo serve asr` (`runner.cpp` of
-//! the Nemotron ASR extension): uploads and PCM requests transcribed in
-//! cache-aware streaming passes on the Rust engine.
+//! Nemotron 3.5 ASR Streaming 0.6B behind `gufo serve asr` and `gufo
+//! transcribe` (`runner.cpp` of the Nemotron ASR extension): uploads and PCM
+//! requests transcribed in cache-aware streaming passes on the Rust engine,
+//! and live transcriptions.
 //!
 //! Uploads go through Gufo 0.34.0's audio decoder and resampler, as the
 //! extension decodes them (`core::DecodeAudio` with all formats, mixed to
 //! mono, then `core::Resample` to 16 kHz): WAV, FLAC, MP3 and Ogg Vorbis at
 //! any rate with up to 8 channels decode to the extension's samples. Ogg
 //! Opus, which Gufo decodes through libopus, is refused. Realtime sessions
-//! are transcribed after the commit, as Gufo does for the languages it does
-//! not transcribe live; this server has no live transcription.
+//! with the language unset or English and no prompt are transcribed live,
+//! while audio arrives ([`Live`]); the others after the commit, as in Gufo.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -17,10 +18,12 @@ use std::time::Instant;
 use gufo_audio_decode::{AudioLimits, Formats, decode_audio, resample};
 use gufo_nemotron_asr::config::Config;
 use gufo_nemotron_asr::language::{language_name, resolve_language};
+use gufo_nemotron_asr::live::{Live, SHORT_PASS_FRAMES};
 use gufo_nemotron_asr::model::{Error, MAX_PASS_FRAMES, Model, Utterance};
 use gufo_nemotron_asr::tokenizer::TextDecoder;
 use gufo_serve::asr_model::{
-    AsrRunner, TextSink, TranscriptionRequest, TranscriptionResult, TranscriptionTimings,
+    AsrRunner, LiveTranscriber, LiveTranscription, TextDelta, TextSink, TranscriptionRequest,
+    TranscriptionResult, TranscriptionTimings,
 };
 
 /// The model ID requests may name (`ModelId`).
@@ -30,9 +33,6 @@ const RATE: u32 = 16_000;
 /// Uploads longer than this are refused; the streaming encoder itself has
 /// no length limit (`kMaxSeconds`).
 const MAX_SECONDS: u64 = 4 * 3600;
-/// Encoder frames (80 ms each) per pass of uploads that stream their text:
-/// about 4.5 s of audio (`kShortPassFrames`).
-const SHORT_PASS_FRAMES: usize = 56;
 /// Samples of an upload fed to the utterance at a time (30 s), so that the
 /// features never hold the whole recording (`kUploadBlock`).
 const UPLOAD_BLOCK: usize = 30 * RATE as usize;
@@ -150,11 +150,48 @@ fn transcribe(
     })
 }
 
-/// Loads the model (`CreateNemotronAsrRunner`); requests share it, and
-/// their encoder passes take turns on the GPU in arrival order.
-pub fn runtime(model_root: &Path) -> Result<AsrRunner, String> {
-    let model = Arc::new(Model::load(model_root)?);
-    Ok(Box::new(move |request, on_text, is_cancelled| {
+/// Loads the model (`CreateNemotronAsrRunner`); requests and live
+/// transcriptions share it, and their encoder passes take turns on the GPU
+/// in arrival order.
+pub fn load(model_root: &Path) -> Result<Arc<Model>, String> {
+    Model::load(model_root).map(Arc::new)
+}
+
+/// Transcription requests of the loaded model (`Runner::Transcribe`).
+pub fn runner(model: Arc<Model>) -> AsrRunner {
+    Box::new(move |request, on_text, is_cancelled| {
         transcribe(&model, request, on_text, is_cancelled)
-    }))
+    })
+}
+
+/// Live transcriptions of the loaded model at any input rate
+/// (`CreateLiveTranscription`).
+pub fn live_transcriber(model: Arc<Model>) -> Box<dyn LiveTranscriber> {
+    Box::new(LiveSessions(model))
+}
+
+struct LiveSessions(Arc<Model>);
+
+impl LiveTranscriber for LiveSessions {
+    fn create(&self, rate: u32) -> Result<Box<dyn LiveTranscription + '_>, String> {
+        let live = Live::new(&self.0, rate).map_err(message)?;
+        Ok(Box::new(LiveSession(live)))
+    }
+}
+
+/// One live transcription (`Live`).
+struct LiveSession<'m>(Live<'m>);
+
+impl LiveTranscription for LiveSession<'_> {
+    fn push(&mut self, samples: &[f32], on_text: TextDelta<'_>) -> Result<bool, String> {
+        self.0.push(samples, on_text).map_err(message)
+    }
+
+    fn finish(&mut self, on_text: TextDelta<'_>) -> Result<bool, String> {
+        self.0.finish(on_text).map_err(message)
+    }
+
+    fn text(&self) -> &str {
+        self.0.text()
+    }
 }

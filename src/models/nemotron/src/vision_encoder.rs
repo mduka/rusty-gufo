@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gufo_hip::{
     Bf16, DeviceBuffer, DeviceCopy, DeviceSlice, DeviceTensor, F16, HipError, Launch, LaunchError,
@@ -63,6 +64,27 @@ impl Default for VisionEncoderOptions {
 /// Receives float32 activations after a stage (`embed`, `block.N`,
 /// `output`), for parity checks.
 pub type Observer<'a> = &'a dyn Fn(&str, &[f32]);
+
+/// Encoding time after which [`VisionEncoder::begin_encode`] lets other
+/// sessions decode (`kYieldInterval`), as long as the scheduler aims to keep
+/// a decoder waiting for one layer group.
+pub const YIELD_INTERVAL: Duration = Duration::from_millis(250);
+
+/// An image's encoding stopped between two ViT blocks, with its stream idle
+/// (`Encode` inside its yield). It owns the residual stream it carries to
+/// the next block.
+pub struct PausedEncode {
+    grid: ImageGrid,
+    next_layer: usize,
+    x: Option<DeviceBuffer<f32>>,
+}
+
+/// Where [`VisionEncoder::begin_encode`] and
+/// [`VisionEncoder::resume_encode`] stopped.
+pub enum EncodeProgress {
+    Paused(PausedEncode),
+    Done(Arc<VisionEmbedding>),
+}
 
 struct DeviceLayer {
     norm1: DeviceTensor<f32>,
@@ -456,25 +478,74 @@ impl VisionEncoder {
         grid: &ImageGrid,
         observer: Option<Observer<'_>>,
     ) -> Result<Arc<VisionEmbedding>, String> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let result = self.run(&mut inner, patches, grid, observer);
+        let mut inner = self.lock();
+        let result = (|| {
+            let mut job = self.start(&mut inner, patches, grid, observer)?;
+            self.blocks(&mut inner, &mut job, false, observer)?;
+            self.project(&mut inner, job, observer)
+        })();
         if result.is_err() {
             let _ = inner.stream.synchronize();
         }
         result.map_err(|e| format!("vision encoder: {e}"))
     }
 
-    fn run(
+    /// [`encode`](Self::encode) that lets other sessions decode meanwhile:
+    /// between two blocks, once [`YIELD_INTERVAL`] has passed since the
+    /// encoding began or last paused, it returns
+    /// [`EncodeProgress::Paused`] with its stream idle, and
+    /// [`resume_encode`](Self::resume_encode) goes on. Other encodings must
+    /// not run before it ends: they would take the scratch the paused one
+    /// reads next (they still compute correctly).
+    pub fn begin_encode(
+        &self,
+        patches: &[f32],
+        grid: &ImageGrid,
+    ) -> Result<EncodeProgress, String> {
+        let mut inner = self.lock();
+        let result = (|| {
+            let job = self.start(&mut inner, patches, grid, None)?;
+            self.advance(&mut inner, job)
+        })();
+        if result.is_err() {
+            let _ = inner.stream.synchronize();
+        }
+        result.map_err(|e| format!("vision encoder: {e}"))
+    }
+
+    /// Runs the blocks after `paused`, up to the next pause or the end.
+    pub fn resume_encode(&self, paused: PausedEncode) -> Result<EncodeProgress, String> {
+        let mut inner = self.lock();
+        let result = self.advance(&mut inner, paused);
+        if result.is_err() {
+            let _ = inner.stream.synchronize();
+        }
+        result.map_err(|e| format!("vision encoder: {e}"))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn advance(&self, inner: &mut Inner, mut job: PausedEncode) -> Result<EncodeProgress, String> {
+        if self.blocks(inner, &mut job, true, None)? {
+            return Ok(EncodeProgress::Paused(job));
+        }
+        self.project(inner, job, None).map(EncodeProgress::Done)
+    }
+
+    /// Checks the input and computes the residual stream before the first
+    /// block: patch projection, prefix and positions.
+    fn start(
         &self,
         inner: &mut Inner,
         patches: &[f32],
         grid: &ImageGrid,
         observer: Option<Observer<'_>>,
-    ) -> Result<Arc<VisionEmbedding>, String> {
+    ) -> Result<PausedEncode, String> {
         let c = &self.config;
         let op = self.operand.code();
         let width = c.width as usize;
-        let ff = c.ff_size as usize;
         let n = grid.patches() as usize;
         let patch_values = c.patch_values() as usize;
         if !grid.rows.is_multiple_of(c.merge)
@@ -487,43 +558,34 @@ impl VisionEncoder {
         }
         let prefix_tokens = c.prefix_tokens as usize;
         let tokens = prefix_tokens + n;
-        let merged = n / (c.merge * c.merge) as usize;
-        let projector_hidden = c.projector_hidden as usize;
-        let projection = c.projection as usize;
-        let big_count = (tokens * ff)
-            .max(merged * projector_hidden)
-            .max(patches.len());
+        let mut job = PausedEncode {
+            grid: *grid,
+            next_layer: 0,
+            x: None,
+        };
+        let big_count = self.big_count(&job).max(patches.len());
         let Inner {
             stream,
             gemm: products,
             patch,
             position,
             prefix,
-            layers,
-            projector_norm,
-            projector_up,
-            projector_down,
             x,
             h,
             y,
             big,
+            ..
         } = inner;
         let s = &*stream;
         reserve(s, x, tokens * width).map_err(hip)?;
         reserve(s, h, tokens * width).map_err(hip)?;
         reserve(s, y, big_count).map_err(hip)?;
         reserve(s, big, big_count).map_err(hip)?;
-        let (Some(xs), Some(hs), Some(ys), Some(bs)) = (x, h, y, big) else {
+        // The residual stream goes with the encoding; the other scratch
+        // holds nothing from one block to the next.
+        job.x = x.take();
+        let (Some(xs), Some(ys), Some(bs)) = (job.x.as_mut(), y.as_mut(), big.as_mut()) else {
             return Err("vision scratch allocation".into());
-        };
-        let observe = |name: &str, device: DeviceSlice<'_, f32>| -> Result<(), String> {
-            if let Some(observer) = observer {
-                let mut host = vec![0.0f32; device.len()];
-                s.download_blocking(device, &mut host)
-                    .map_err(|e| format!("vision observer copy: {e}"))?;
-                observer(name, &host);
-            }
-            Ok(())
         };
 
         // Patch projection into the rows after the prefix, then positions.
@@ -562,11 +624,69 @@ impl VisionEncoder {
             ),
             "vision embedding",
         )?;
-        observe("embed", xs.slice(0..tokens * width))?;
+        observe(s, observer, "embed", xs.slice(0..tokens * width))?;
+        Ok(job)
+    }
 
+    /// Elements of the product scratch an image needs.
+    fn big_count(&self, job: &PausedEncode) -> usize {
+        let c = &self.config;
+        let n = job.grid.patches() as usize;
+        let tokens = c.prefix_tokens as usize + n;
+        let merged = n / (c.merge * c.merge) as usize;
+        (tokens * c.ff_size as usize)
+            .max(merged * c.projector_hidden as usize)
+            .max(n * c.patch_values() as usize)
+    }
+
+    /// The ViT blocks from `job.next_layer` on. With `yields`, it stops
+    /// before a block (never the first it runs) once [`YIELD_INTERVAL`] has
+    /// passed, with the stream idle, and returns true.
+    fn blocks(
+        &self,
+        inner: &mut Inner,
+        job: &mut PausedEncode,
+        yields: bool,
+        observer: Option<Observer<'_>>,
+    ) -> Result<bool, String> {
+        let c = &self.config;
+        let op = self.operand.code();
+        let width = c.width as usize;
+        let ff = c.ff_size as usize;
+        let tokens = c.prefix_tokens as usize + job.grid.patches() as usize;
+        let big_count = self.big_count(job);
+        let Inner {
+            stream,
+            gemm: products,
+            layers,
+            h,
+            y,
+            big,
+            ..
+        } = inner;
+        let s = &*stream;
+        // Another encoding may have run since this one paused.
+        reserve(s, h, tokens * width).map_err(hip)?;
+        reserve(s, y, big_count).map_err(hip)?;
+        reserve(s, big, big_count).map_err(hip)?;
+        let (Some(xs), Some(hs), Some(ys), Some(bs)) = (job.x.as_mut(), h, y, big) else {
+            return Err("vision scratch allocation".into());
+        };
         let scale = 1.0f32 / (c.head_dim() as f32).sqrt();
         let heads = c.num_heads as usize;
-        for (il, l) in layers.iter().enumerate() {
+        let from = job.next_layer;
+        let since = Instant::now();
+        for (il, l) in layers.iter().enumerate().skip(from) {
+            if yields && il > from {
+                // Between blocks the stream holds nothing but this image's
+                // rows.
+                s.synchronize()
+                    .map_err(|e| format!("vision encoder: {e}"))?;
+                if since.elapsed() >= YIELD_INTERVAL {
+                    job.next_layer = il;
+                    return Ok(true);
+                }
+            }
             launched(
                 k::vision_layer_norm(
                     s,
@@ -690,11 +810,55 @@ impl VisionEncoder {
                 "vision residual",
             )?;
             if observer.is_some() {
-                observe(&format!("block.{il}"), xs.slice(0..tokens * width))?;
+                observe(
+                    s,
+                    observer,
+                    &format!("block.{il}"),
+                    xs.slice(0..tokens * width),
+                )?;
             }
         }
+        job.next_layer = layers.len();
+        Ok(false)
+    }
 
-        // The projector: merged patch features, RMSNorm, ReLU² MLP.
+    /// The projector after the last block: merged patch features, RMSNorm,
+    /// ReLU² MLP. The residual stream goes back to the encoder's scratch.
+    fn project(
+        &self,
+        inner: &mut Inner,
+        mut job: PausedEncode,
+        observer: Option<Observer<'_>>,
+    ) -> Result<Arc<VisionEmbedding>, String> {
+        let c = &self.config;
+        let op = self.operand.code();
+        let width = c.width as usize;
+        let n = job.grid.patches() as usize;
+        let prefix_tokens = c.prefix_tokens as usize;
+        let tokens = prefix_tokens + n;
+        let merged = n / (c.merge * c.merge) as usize;
+        let projector_hidden = c.projector_hidden as usize;
+        let projection = c.projection as usize;
+        let big_count = self.big_count(&job);
+        let Inner {
+            stream,
+            gemm: products,
+            projector_norm,
+            projector_up,
+            projector_down,
+            x,
+            h,
+            y,
+            big,
+            ..
+        } = inner;
+        let s = &*stream;
+        reserve(s, h, tokens * width).map_err(hip)?;
+        reserve(s, y, big_count).map_err(hip)?;
+        reserve(s, big, big_count).map_err(hip)?;
+        let (Some(xs), Some(hs), Some(ys), Some(bs)) = (job.x.as_ref(), h, y, big) else {
+            return Err("vision scratch allocation".into());
+        };
         let merged_width = c.merged_width() as usize;
         launched(
             k::vision_merge_norm(
@@ -703,8 +867,8 @@ impl VisionEncoder {
                 projector_norm.view(),
                 hs.slice_mut(0..merged * merged_width),
                 prefix_tokens,
-                grid.rows as usize,
-                grid.cols as usize,
+                job.grid.rows as usize,
+                job.grid.cols as usize,
                 width,
                 c.projector_eps,
                 op,
@@ -744,7 +908,18 @@ impl VisionEncoder {
         ))?;
         s.synchronize()
             .map_err(|e| format!("vision encoder: {e}"))?;
-        observe("output", embedding.slice(0..merged * projection))?;
+        observe(
+            s,
+            observer,
+            "output",
+            embedding.slice(0..merged * projection),
+        )?;
+        // The larger residual buffer stays for the next image.
+        if let Some(own) = job.x.take()
+            && x.as_ref().is_none_or(|b| b.len() < own.len())
+        {
+            *x = Some(own);
+        }
         let data = embedding.freeze(s).map_err(hip)?;
         Ok(Arc::new(VisionEmbedding {
             data,
@@ -752,4 +927,20 @@ impl VisionEncoder {
             width: c.projection,
         }))
     }
+}
+
+/// Hands `device`'s values to `observer` after a stage.
+fn observe(
+    s: &Stream,
+    observer: Option<Observer<'_>>,
+    name: &str,
+    device: DeviceSlice<'_, f32>,
+) -> Result<(), String> {
+    if let Some(observer) = observer {
+        let mut host = vec![0.0f32; device.len()];
+        s.download_blocking(device, &mut host)
+            .map_err(|e| format!("vision observer copy: {e}"))?;
+        observer(name, &host);
+    }
+    Ok(())
 }

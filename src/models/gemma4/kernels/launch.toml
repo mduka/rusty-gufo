@@ -756,6 +756,16 @@ params = [
 requires = ["layers >= 1", "layers <= 96", "ring >= 1"]
 probes = [{ k_width = [256, 128], v_width = [256, 1024], ring = [10, 70], layers = 2, from = 66, to = 64 }]
 
+[[launcher]]
+name = "copy_runs"
+cpp = "flat::CopyRuns"
+returns = "supported"
+doc = "The component cache's gather (CopyRuns): every run of a gufo-hip-checked batch copies its 16-byte multiple between 16-byte aligned device or registered host memory, in one launch."
+params = [
+  { name = "runs", kind = "copy_runs", cpp_type = "const gufo::models::gemma4::rocm::flat::CopyRunsHeader*", optional = true },
+]
+probes = [{}]
+
 # --- Logit candidates (candidates.hpp) ---------------------------------------
 
 [[launcher]]

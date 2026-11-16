@@ -9,11 +9,10 @@ tokens, and the optional vision projector (C-RADIO v4-H) takes images.
 
 rusty-gufo runs it with the HIP kernels of the
 [Nemotron extension for Gufo](https://github.com/gufo-extensions/nemotron)
-(C++, commit `62f85dc`, version 0.2.3), including its llama.cpp-derived
-quantized matrix kernels, and its own host code; its outputs equal the
-extension's ([verification](#verification)). Not carried over: 0.2.3's
-prompt passes in layer groups beside decoding sessions
-([known limits](#known-limits)).
+(C++, commit `62f85dc`, version 0.2.3; its current `2b9d3cf` only builds
+it against Gufo 0.34.0), including its llama.cpp-derived quantized matrix
+kernels, and its own host code; its outputs equal the extension's
+([verification](#verification)).
 
 Speed: [performance](../../PERFORMANCE.md#nemotron-35-bolt-74b-a9b) · Quality:
 [the extension's quality report](https://github.com/gufo-extensions/nemotron/blob/62f85dc/docs/models/nemotron-3.5-bolt/QUALITY.md).
@@ -57,7 +56,7 @@ PROJECTOR=models/nemotron-3.5-bolt/mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.
   candidates instead of the vocabulary.
 - NVIDIA's LiLiCorr drafter is a DFlash drafter, so it loads with
   `--speculative dflash2 --dflash-model`. Each round drafts up to
-  `--draft-tokens` (at most 7, the default) tokens and the trunk verifies
+  7 tokens and the trunk verifies
   them in one pass, up to where the chance of reaching a draft falls below
   15 % (at least one draft): the drafter's lattice gives that chance, scaled
   by how the request's text has accepted its uncertain drafts so far. A
@@ -68,9 +67,16 @@ PROJECTOR=models/nemotron-3.5-bolt/mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.
   draft one round each in turn instead while their measured rounds emit
   tokens faster than a shared pass (code and JSON, rarely prose). A request
   decoding alone drafts.
-- Conversations continue from the RAM cache through host snapshots of the
-  attention rows, Mamba states and the drafter's rings. There is no disk
-  cache for this model yet.
+- Conversations continue through the component cache: a checkpoint holds
+  the attention rows in 256-row chunks, which later checkpoints of the same
+  conversation share, and copies of the Mamba states, the frontier's logits
+  and the drafter's rings. With `--cache-disk-directory` checkpoints also go
+  to disk and survive a restart; their components and compatibility identity
+  are byte for byte the extension's.
+- Beside decoding sessions a prompt keeps its 2,048-token pass and splits it
+  into up to eight layer groups of similar cost, and the image encoder pauses
+  about every 250 ms and after its last block; the other sessions decode in
+  between. Outputs stay bit-identical to unsplit passes.
 - With `--mmproj` the server takes PNG, JPEG and WebP images in user and tool
   messages; `prompt` and `chat` put `--image` files at the start of the first
   user turn. Images are prepared as NVIDIA's processor prepares them (1,024 to
@@ -81,10 +87,6 @@ PROJECTOR=models/nemotron-3.5-bolt/mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.
 
 - Images only: the API has no video input, and the projector has no audio
   encoder.
-- A prompt pass beside decoding sessions runs whole (up to 2,048 tokens,
-  about 2 s), and so does the image encoder, so other sessions wait for it.
-  The extension splits such a pass into layer groups since 0.2.3, which
-  needs a scheduler feature rusty-gufo does not have yet.
 - The extension's [quality report](https://github.com/gufo-extensions/nemotron/blob/62f85dc/docs/models/nemotron-3.5-bolt/QUALITY.md)
   lists which of Gufo's functional API suites fail for reasons of the model or
   its template (history reasoning, the reasoning-effort hint, forced tool

@@ -50,9 +50,10 @@ hf download nvidia/nemotron-3.5-asr-streaming-0.6b \
 curl -s localhost:8080/v1/audio/transcriptions -F file=@talk.wav -F language=de
 ```
 
-`gufo serve asr` recognizes the directory by its `config.json` and
-`processor_config.json`; the same command serves Qwen3-ASR. `gufo
-transcribe` runs Qwen3-ASR only.
+`gufo serve asr` and `gufo transcribe` recognize the directory by its
+`config.json` and `processor_config.json`; the same commands run Qwen3-ASR.
+`gufo transcribe --live talk.wav` feeds the recording in 100 ms pieces to a
+live transcription and prints the text as it arrives.
 
 - `language` takes a code (`de`), a locale (`de-DE`), an English name
   (`German`) or nothing for automatic detection; other values are rejected.
@@ -75,21 +76,25 @@ transcribe` runs Qwen3-ASR only.
   transcription ends it: the last chunk holds only the frames that exist, so
   the last sentence keeps its punctuation.
 - The realtime WebSocket (`GET /v1/realtime?intent=transcription`,
-  [Qwen3-ASR's streaming examples](../qwen3-asr/README.md#streaming)) works
-  as for Qwen3-ASR: each committed utterance is transcribed after the
-  commit, its text streamed pass by pass.
+  [Qwen3-ASR's streaming examples](../qwen3-asr/README.md#streaming))
+  transcribes live: text deltas arrive while audio is appended, every
+  0.56 s (lookahead 6, passes of up to 4.5 s), with automatic language
+  detection; the commit ends the utterance with its last deltas and the
+  transcript. The 24 kHz audio is resampled with the extension's streaming
+  resampler, the same samples in any split. Sessions with another language
+  or a `prompt` are transcribed after each commit instead, at lookahead 13
+  (24 kHz resampled by the server's windowed-sinc resampler, Qwen3-ASR's
+  front end), as in Gufo. `turn_detection: {"type": "server_vad"}` lets the
+  server find and commit the turns ([server](../../SERVER.md#other-model-services)).
 
 ## Known limits
 
 - **Ogg Opus:** refused. Gufo 0.34.0 decodes it through libopus, which
   rusty-gufo does not link; every other format decodes to the extension's
   samples.
-- **No live transcription:** rusty-gufo transcribes a realtime session's
-  utterance after its commit, at lookahead 13. Gufo 0.34.0 transcribes
-  English and automatic-detection sessions live while audio arrives, at
-  lookahead 6 (text every 0.56 s). Realtime audio arrives at 24 kHz and is
-  resampled by the server's windowed-sinc resampler (Qwen3-ASR's front end),
-  not Gufo's; each committed buffer holds at most 120 seconds.
+- **Live sessions:** the lookahead is fixed at 6 and the language is
+  detected; a session language other than English, or a prompt, turns live
+  transcription off, as in Gufo. Each utterance holds at most 120 seconds.
 - Words have no timestamps.
 - Encoder passes of concurrent requests take turns on the GPU in arrival
   order.
@@ -105,7 +110,10 @@ detection, four lookaheads). Over HTTP, rusty-gufo and Gufo 0.34.0 with the
 extension answer WAV uploads identically, buffered and streamed, also for a
 48 kHz stereo recording; both clips as FLAC, MP3 and Ogg Vorbis transcribe
 to the extension's text, and the decoder gives Gufo's samples bit for bit for
-every format it reads. Against transformers in float32, the tests keep the
+every format it reads. Live realtime sessions send the extension's text
+deltas push by push, with server turn detection too, and `gufo transcribe
+--live` prints its text; the streaming resampler gives its samples bit for
+bit. Against transformers in float32, the tests keep the
 extension's limits and its 16/16 identical transcriptions. The speed matches
 the C++ build's. The checks are listed in
 [Nemotron 3.5 ASR checks](../../development/models/nemotron-3.5-asr/CHECKS.md).

@@ -4,10 +4,11 @@
 //! device logit heads of top-k sampling, the separator after a reasoning
 //! block the prompt closed, and NVIDIA's recommended sampling.
 //!
-//! One engine session per request: chunked prefill, one decode step per
-//! token or one LiLiCorr draft-and-verify round, live-prefix reuse at the
-//! exact frontier (Mamba states cannot rewind) and host snapshots for
-//! earlier boundaries.
+//! One engine session per cache slot: chunked prefill, split into layer
+//! groups beside decoding sessions, one decode step per token or one
+//! LiLiCorr draft-and-verify round. Continuations go through the component
+//! cache (`continuation.rs`, with its disk tier); Mamba states cannot rewind,
+//! so a checkpoint is captured where the frontier stands.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,26 +16,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use gufo_core::gguf_identity;
 use gufo_core::json_constraint::{ConstraintVocabulary, Piece, ToolFormat};
 use gufo_core::sampling::{SamplerState, SamplingConfig, TokenId, collect_logprobs};
 use gufo_core::text::{
     self, ChatRequest, ChatRole, ContinuationInputPrefix, Error, InitialOutputState, PromptContext,
     ReasoningTags, Result, TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner,
-    TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance, TextRunnerCapabilities,
-    TextRunnerDecode, TextRunnerDescriptor, TextRunnerResourceClaim, TextRunnerSnapshot, Token,
-    ToolChoice,
+    TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance,
+    TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerResourceClaim,
+    TextRunnerSnapshot, TextSchedulingProfile, Token, ToolChoice,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus};
 
 use crate::chat_template::{
     self, ChatMessage, ChatTool, ChatToolArgument, ChatToolCall, ContentSpan,
 };
+use crate::continuation::{self, ComponentSlot, NemotronAdapter};
 use crate::engine::{
-    InputRows, MAX_BATCH, Model, ModelOptions, PREFILL_CHUNK, Session, SessionSnapshot,
+    InputRows, MAX_BATCH, Model, ModelOptions, PREFILL_CHUNK, PassProgress, Session,
+    SessionSnapshot,
 };
 use crate::logit_head::{LogitHead, LogitHeadFilter, head_filter_for, sample_with_head};
 use crate::speculative::{DraftHistory, Frontier, speculative_step};
-use crate::vision_encoder::{VisionEmbedding, VisionEncoder, VisionEncoderOptions};
+use crate::vision_encoder::{
+    EncodeProgress, PausedEncode, VisionEmbedding, VisionEncoder, VisionEncoderOptions,
+};
 use crate::vision_gemm::VisionOperand;
 use crate::vision_prompt::{
     ImageFraming, VisionInput, VisionPrompt, expand_images, find_image_framing,
@@ -46,9 +52,11 @@ pub const MODEL_ID: &str = "nemotron-3.5-bolt";
 /// The layout of a session's state (`kStateAbi`).
 const STATE_ABI: &str = "nemotron-h/state/v1;kv=f16;mamba=f32;chunk=2048";
 
-/// The GGUF identity scheme the vision identity names
-/// (`core::kGgufIdentityScheme`).
-const GGUF_IDENTITY_SCHEME: &str = "gguf-sha256-v1";
+/// Beside decoders, a prompt keeps its 2,048-token pass and splits it into
+/// layer groups (`kMaxPrefillLayerGroups`): one pass takes about 2 s (2.5 s
+/// at a depth of 32K), a decode step 27 ms. The scheduler asks for a group
+/// per 250 ms, at most one per 512 tokens.
+const MAX_PREFILL_LAYER_GROUPS: usize = 8;
 
 // Concurrent requests either decode one token each in a shared pass, or
 // draft in turn, one LiLiCorr round each, when their recent rounds emit
@@ -107,6 +115,37 @@ pub struct RunnerOptions {
     pub max_draft_tokens: u32,
     /// NVIDIA's vision projector (`--mmproj`); `None` refuses images.
     pub vision_model_path: Option<PathBuf>,
+    /// Checkpoints go to a disk cache: their identity names the GGUF files'
+    /// contents instead of this process's model.
+    pub persistence: bool,
+}
+
+/// The compatibility identity of continuations of `artifact` (and the
+/// drafter `drafter`, when one is loaded) at `context` tokens, as the
+/// extension's runner writes it: the fingerprints are `gguf-sha256-v1`
+/// digests in lowercase hex.
+pub fn persistent_identity(context: u32, artifact: &str, drafter: Option<&str>) -> Result<Vec<u8>> {
+    let valid = |fingerprint: &str| {
+        fingerprint.len() == 64
+            && fingerprint
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    if !valid(artifact) || drafter.is_some_and(|d| !valid(d)) {
+        return Err(Error::invalid("invalid Nemotron artifact fingerprint"));
+    }
+    let scheme = gguf_identity::SCHEME;
+    let drafter = match drafter {
+        Some(fingerprint) => format!("{scheme}:{fingerprint}"),
+        None => "none".into(),
+    };
+    Ok(format!(
+        "schema=gufo-text-continuation-v2\nmodel_kind=nemotron-h\n\
+         artifact_id={scheme}:{artifact}\nstate_abi={STATE_ABI}\n\
+         tokenizer=nemotron-byte-bpe-v1\nchat_template=nemotron-3.5-v1\n\
+         context_tokens={context}\ndrafter={drafter}\n"
+    )
+    .into_bytes())
 }
 
 /// Whether the model at `path` is a Nemotron-H MoE (`nemotron_h_moe`)
@@ -161,7 +200,32 @@ impl PromptContext for VisionContext {
     }
 }
 
-/// One request's session plus the next-token distribution at its frontier.
+/// A prefill step paused at a yield of its encoder or its pass
+/// (`PrefillYield`). It holds what the step carries on: the session keeps
+/// its paused pass, the encoder job its residual stream.
+struct PausedPrefill {
+    offset: usize,
+    consumed: usize,
+    decode_ready: bool,
+    /// The prompt ends in "</think>".
+    closes_reasoning: bool,
+    tokens: Vec<i32>,
+    groups: usize,
+    stage: PrefillStage,
+}
+
+enum PrefillStage {
+    /// Encoding image `image`, between two of its blocks.
+    Encoding { image: usize, job: PausedEncode },
+    /// Before the next image or the pass: after an image's last block, the
+    /// encoder's yield.
+    Encoded,
+    /// The pass, between two layer groups.
+    Pass,
+}
+
+/// One cache slot's session plus the next-token distribution at its
+/// frontier.
 pub struct NemotronState {
     session: Session,
     /// The host copy of the frontier's logits and, when the device
@@ -189,13 +253,109 @@ pub struct NemotronState {
     /// prefill has reached but not yet passed, by image index.
     vision: Option<Arc<VisionPrompt>>,
     embeddings: BTreeMap<usize, Arc<VisionEmbedding>>,
+    /// A prefill step waiting at a yield; the state takes no other work
+    /// until it ends.
+    paused: Option<PausedPrefill>,
+    /// The component cache's guard and restore bookkeeping.
+    pub(crate) component: ComponentSlot,
+}
+
+impl Drop for NemotronState {
+    fn drop(&mut self) {
+        // Every borrower of this state's rows is preserved or retired before
+        // its KV cache goes (`~State`).
+        continuation::release_rows(self);
+    }
+}
+
+impl NemotronState {
+    /// A state with a new session of `context` tokens at position zero.
+    pub(crate) fn create(model: &Arc<Model>, context: u32) -> Result<Self> {
+        let session = model
+            .create_session(context)
+            .map_err(|e| runtime(format!("Nemotron session allocation failed: {e}")))?;
+        Ok(Self {
+            session,
+            frontier: Frontier {
+                logits: vec![0.0; model.config().vocab_size as usize],
+                head: LogitHead::default(),
+            },
+            draft_history: DraftHistory::default(),
+            round_rate: RoundRate::default(),
+            answer_start: 0,
+            logits_ready: false,
+            head_filter: None,
+            leading_separator: false,
+            stop_at_eos: true,
+            vision: None,
+            embeddings: BTreeMap::new(),
+            paused: None,
+            component: ComponentSlot::default(),
+        })
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub(crate) fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+
+    pub(crate) fn paused_prefill(&self) -> bool {
+        self.paused.is_some() || self.session.has_paused_pass()
+    }
+
+    /// No paused step, and the host copy of the frontier is stale.
+    pub(crate) fn clear_frontier(&mut self) {
+        self.paused = None;
+        self.logits_ready = false;
+        self.frontier.head.candidates.clear();
+    }
+
+    /// Before a component restore's loads (`BeginRestore`).
+    pub(crate) fn begin_component_restore(&mut self) {
+        self.session.begin_component_restore();
+        self.clear_frontier();
+    }
+
+    /// What the extension's runner state starts with when the cache binds a
+    /// slot to a request (`BindComponentState`): the conversation's draft
+    /// statistics and the answer's bookkeeping begin anew. The prompt's
+    /// images and the stop policy are the request's, set before.
+    fn bind(&mut self) {
+        self.clear_frontier();
+        self.draft_history = DraftHistory::default();
+        self.round_rate = RoundRate::default();
+        self.answer_start = 0;
+        self.head_filter = None;
+        self.leading_separator = false;
+    }
+
+    /// Refuses work while a prefill step waits at a yield, and on a cache
+    /// slot that is restoring or failed (`GetSession`).
+    fn require_unpaused(&self) -> Result<()> {
+        if self.paused.is_some() {
+            return Err(Error::logic(
+                "Nemotron state waits between prefill layer groups",
+            ));
+        }
+        if self.component.restoring_or_failed() {
+            return Err(Error::logic("Nemotron slot is not ready for execution"));
+        }
+        Ok(())
+    }
 }
 
 impl text::TextRunnerState for NemotronState {
     fn invalidate(&mut self) {
+        // A cache slot resets at once, as the extension's state does
+        // through its adapter; a pending transfer defers that to the cache.
+        if self.component.guarded() && continuation::invalidate_slot(self) {
+            return;
+        }
         self.session.invalidate();
-        self.logits_ready = false;
-        self.frontier.head.candidates.clear();
+        self.clear_frontier();
     }
 
     fn set_stop_at_eos(&mut self, stop_at_eos: bool) -> Result<()> {
@@ -235,6 +395,9 @@ pub struct NemotronRunner {
     pass_seconds: Mutex<[f64; MAX_BATCH + 1]>,
     /// Tells a lost GPU context from an ordinary failure.
     device_probe: DeviceProbe,
+    /// What component checkpoints depend on: the artifacts' contents with a
+    /// disk cache, else this process's model.
+    component_identity: Vec<u8>,
 }
 
 impl NemotronRunner {
@@ -270,7 +433,34 @@ impl NemotronRunner {
             }
             None => None,
         };
-        Self::new(model, context, options.max_draft_tokens, vision)
+        let mut runner = Self::new(model, context, options.max_draft_tokens, vision)?;
+        if options.persistence {
+            // `Fingerprint`: the contents of each GGUF file.
+            let fingerprint = |path: &Path| {
+                gguf_identity::identity_hex(&[path.to_path_buf()])
+                    .map_err(|e| runtime(format!("Nemotron fingerprinting failed: {e}")))
+            };
+            let artifact = fingerprint(&options.model_path)?;
+            let drafter = match (&options.draft_model_path, runner.model.drafter()) {
+                (Some(path), Some(_)) => Some(fingerprint(path)?),
+                _ => None,
+            };
+            runner.set_persistent_identity(&artifact, drafter.as_deref())?;
+        }
+        Ok(runner)
+    }
+
+    /// Keys component checkpoints to the contents of the trunk and of the
+    /// loaded drafter (their `gguf-sha256-v1` fingerprints), so they survive
+    /// the process in a disk cache (`CreateNemotronRunner`'s fingerprints).
+    pub fn set_persistent_identity(&mut self, artifact: &str, drafter: Option<&str>) -> Result<()> {
+        if drafter.is_some() != self.model.drafter().is_some() {
+            return Err(Error::invalid(
+                "Nemotron drafter fingerprint does not match the loaded drafter",
+            ));
+        }
+        self.component_identity = persistent_identity(self.context, artifact, drafter)?;
+        Ok(())
     }
 
     /// A runner over a loaded model (`CreateNemotronRunner`). `draft_tokens`
@@ -299,14 +489,23 @@ impl NemotronRunner {
                 };
                 (
                     Some(framing),
-                    format!("{GGUF_IDENTITY_SCHEME}:{}{operand}", encoder.identity()),
+                    format!("{}:{}{operand}", gguf_identity::SCHEME, encoder.identity()),
                 )
             }
             None => (None, String::new()),
         };
+        // Without file fingerprints the loaded model is the identity;
+        // durable caches need the artifact identities.
+        let component_identity = format!(
+            "schema=gufo-process-text-continuation-v1\nmodel_instance={:p}\n\
+             context_tokens={context}\n",
+            Arc::as_ptr(&model)
+        )
+        .into_bytes();
         Ok(Self {
             id: NEXT_RUNNER.fetch_add(1, Ordering::Relaxed),
             device_probe: DeviceProbe::new().map_err(|e| runtime(format!("device probe: {e}")))?,
+            component_identity,
             model,
             vision,
             framing,
@@ -571,6 +770,7 @@ impl NemotronRunner {
         state: &mut NemotronState,
         sampler: &mut SamplerState,
     ) -> Result<TextDecodeSelection> {
+        state.require_unpaused()?;
         if state.session.position() >= self.context {
             return Ok(TextDecodeSelection {
                 stop: true,
@@ -615,8 +815,13 @@ impl NemotronRunner {
         let mut tokens = Vec::with_capacity(n);
         let mut filters = Vec::with_capacity(n);
         for advance in advances.iter() {
+            advance.state.require_unpaused()?;
             tokens.push(self.check_token(advance.token)?);
             filters.push(advance.state.head_filter);
+        }
+        for advance in advances.iter() {
+            let position = advance.state.session.position() as usize;
+            continuation::guard_writes(advance.state, position, position + 1)?;
         }
         let mut heads = vec![LogitHead::default(); n];
         let result = {
@@ -640,6 +845,204 @@ impl NemotronRunner {
             advance.state.logits_ready = true;
         }
         Ok(())
+    }
+
+    /// One prefill step of at most `max_input_tokens` and one pass, split
+    /// into about `groups` layer groups (`Prefill`): with more than one,
+    /// the encoder and the pass pause at their yields.
+    fn start_prefill(
+        &self,
+        state: &mut NemotronState,
+        prompt: &[Token],
+        offset: usize,
+        max_input_tokens: usize,
+        groups: usize,
+    ) -> Result<TextPrefillProgress<NemotronSnapshot>> {
+        state.require_unpaused()?;
+        if offset != state.session.position() as usize {
+            return Err(Error::logic("Nemotron prefill offset does not match state"));
+        }
+        if offset >= prompt.len() {
+            return Err(Error::logic("Nemotron prefill has no remaining input"));
+        }
+        let consumed = max_input_tokens
+            .min(prompt.len() - offset)
+            .min(PREFILL_CHUNK);
+        if consumed == 0 {
+            return Err(Error::invalid("Nemotron prefill budget must be positive"));
+        }
+        let tokens = prompt[offset..offset + consumed]
+            .iter()
+            .map(|&t| self.check_token(t))
+            .collect::<Result<Vec<i32>>>()?;
+        state.frontier.head.candidates.clear();
+        let paused = PausedPrefill {
+            offset,
+            consumed,
+            decode_ready: offset + consumed == prompt.len(),
+            closes_reasoning: prompt.last() == Some(&self.thought_close),
+            tokens,
+            groups,
+            stage: PrefillStage::Encoded,
+        };
+        self.drive_prefill(state, paused)
+    }
+
+    /// Runs a prefill step from where it stands to its next yield or its
+    /// end. The embeddings of the images the step reaches are encoded on
+    /// first use, in order; attention is causal, so a step may end inside an
+    /// image.
+    fn drive_prefill(
+        &self,
+        state: &mut NemotronState,
+        mut step: PausedPrefill,
+    ) -> Result<TextPrefillProgress<NemotronSnapshot>> {
+        let yields = step.groups > 1;
+        loop {
+            match std::mem::replace(&mut step.stage, PrefillStage::Encoded) {
+                PrefillStage::Encoding { image, job } => {
+                    let encoder = self
+                        .vision
+                        .as_ref()
+                        .ok_or_else(|| Error::logic("Nemotron image prompt without its pixels"))?;
+                    let progress = encoder.resume_encode(job);
+                    return self.encoded(state, step, image, progress);
+                }
+                PrefillStage::Encoded => {
+                    let Some(image) = self.next_image(state, &step) else {
+                        break;
+                    };
+                    let (Some(encoder), Some(patches), Some(grid)) = (
+                        &self.vision,
+                        state
+                            .vision
+                            .as_ref()
+                            .and_then(|v| v.images[image].patches.clone()),
+                        state.vision.as_ref().map(|v| v.images[image].grid),
+                    ) else {
+                        return Err(Error::logic("Nemotron image prompt without its pixels"));
+                    };
+                    if yields {
+                        let progress = encoder.begin_encode(&patches, &grid);
+                        return self.encoded(state, step, image, progress);
+                    }
+                    let embedding = encoder
+                        .encode(&patches, &grid, None)
+                        .map_err(|e| runtime(format!("Nemotron {e}")))?;
+                    state.embeddings.insert(image, embedding);
+                }
+                PrefillStage::Pass => {
+                    let progress = state.session.resume_pass();
+                    return self.passed(state, step, progress);
+                }
+            }
+        }
+        let first = step.offset;
+        let end = step.offset + step.consumed;
+        // A session awaiting its reset guards every row (`BeforeReset`).
+        continuation::guard_writes(state, first, end)?;
+        let mut reached: Vec<(u32, Arc<VisionEmbedding>)> = Vec::new();
+        if let Some(vision) = &state.vision {
+            for (i, image) in vision.images.iter().enumerate() {
+                let image_end = image.offset as usize + image.rows as usize;
+                if image_end <= first || image.offset as usize >= end {
+                    continue;
+                }
+                let embedding = state
+                    .embeddings
+                    .get(&i)
+                    .ok_or_else(|| Error::logic("Nemotron image was not encoded"))?;
+                reached.push((image.offset, Arc::clone(embedding)));
+            }
+        }
+        let rows: Vec<InputRows<'_>> = reached
+            .iter()
+            .map(|(position, embedding)| InputRows {
+                position: *position,
+                rows: embedding.data(),
+            })
+            .collect();
+        let progress = state.session.begin_pass(&step.tokens, &rows, step.groups);
+        drop(rows);
+        self.passed(state, step, progress)
+    }
+
+    /// The first image the step reaches that has no embedding yet.
+    fn next_image(&self, state: &NemotronState, step: &PausedPrefill) -> Option<usize> {
+        let vision = state.vision.as_ref()?;
+        let end = step.offset + step.consumed;
+        vision.images.iter().enumerate().position(|(i, image)| {
+            let image_end = image.offset as usize + image.rows as usize;
+            image_end > step.offset
+                && (image.offset as usize) < end
+                && !state.embeddings.contains_key(&i)
+        })
+    }
+
+    /// After an encoder call of image `image`: the step pauses at the
+    /// encoder's yield between blocks, or after its last block, since the
+    /// pass that takes the rows follows at once and its first layer group
+    /// would add up with the encoder's tail.
+    fn encoded(
+        &self,
+        state: &mut NemotronState,
+        mut step: PausedPrefill,
+        image: usize,
+        progress: std::result::Result<EncodeProgress, String>,
+    ) -> Result<TextPrefillProgress<NemotronSnapshot>> {
+        match progress.map_err(|e| runtime(format!("Nemotron {e}")))? {
+            EncodeProgress::Paused(job) => step.stage = PrefillStage::Encoding { image, job },
+            EncodeProgress::Done(embedding) => {
+                state.embeddings.insert(image, embedding);
+                step.stage = PrefillStage::Encoded;
+            }
+        }
+        state.paused = Some(step);
+        Ok(TextPrefillProgress::Paused)
+    }
+
+    /// After the pass ran its next layer groups.
+    fn passed(
+        &self,
+        state: &mut NemotronState,
+        mut step: PausedPrefill,
+        progress: std::result::Result<PassProgress, String>,
+    ) -> Result<TextPrefillProgress<NemotronSnapshot>> {
+        if let Ok(PassProgress::Paused) = progress {
+            step.stage = PrefillStage::Pass;
+            state.paused = Some(step);
+            return Ok(TextPrefillProgress::Paused);
+        }
+        // Images this step finished are not read again unless a restore
+        // returns before them, which encodes them anew.
+        let end = step.offset + step.consumed;
+        if let Some(vision) = &state.vision {
+            state.embeddings.retain(|&i, _| {
+                vision
+                    .images
+                    .get(i)
+                    .is_some_and(|image| image.offset as usize + image.rows as usize > end)
+            });
+        }
+        let finished = progress.and_then(|_| {
+            if step.decode_ready {
+                state.session.read_logits(&mut state.frontier.logits)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = finished {
+            state.logits_ready = false;
+            return Err(runtime(format!("Nemotron prefill failed: {error}")));
+        }
+        state.logits_ready = step.decode_ready;
+        if step.decode_ready {
+            start_answer(state, step.closes_reasoning);
+        }
+        Ok(TextPrefillProgress::Done(TextPrefillStep {
+            consumed_tokens: step.consumed,
+            decode_ready: step.decode_ready,
+        }))
     }
 }
 
@@ -822,26 +1225,7 @@ impl TextModelRunner for NemotronRunner {
     }
 
     fn create_state(&self) -> Result<NemotronState> {
-        let session = self
-            .model
-            .create_session(self.context)
-            .map_err(|e| runtime(format!("Nemotron session allocation failed: {e}")))?;
-        Ok(NemotronState {
-            session,
-            frontier: Frontier {
-                logits: vec![0.0; self.model.config().vocab_size as usize],
-                head: LogitHead::default(),
-            },
-            draft_history: DraftHistory::default(),
-            round_rate: RoundRate::default(),
-            answer_start: 0,
-            logits_ready: false,
-            head_filter: None,
-            leading_separator: false,
-            stop_at_eos: true,
-            vision: None,
-            embeddings: BTreeMap::new(),
-        })
+        NemotronState::create(&self.model, self.context)
     }
 
     fn create_sampler(&self, config: &SamplingConfig, prompt: &[Token]) -> Result<SamplerState> {
@@ -849,6 +1233,7 @@ impl TextModelRunner for NemotronRunner {
     }
 
     fn prepare_prefix_reuse(&self, state: &mut NemotronState, prefix: &[Token]) -> Result<()> {
+        state.require_unpaused()?;
         if state.session.position() as usize != prefix.len() {
             return Err(Error::logic(
                 "Nemotron reused prefix does not match its state",
@@ -867,84 +1252,49 @@ impl TextModelRunner for NemotronRunner {
         offset: usize,
         max_input_tokens: usize,
     ) -> Result<TextPrefillStep> {
-        if offset != state.session.position() as usize {
-            return Err(Error::logic("Nemotron prefill offset does not match state"));
+        match self.start_prefill(state, prompt, offset, max_input_tokens, 1)? {
+            TextPrefillProgress::Done(step) => Ok(step),
+            _ => Err(Error::logic("Nemotron prefill paused without layer groups")),
         }
-        if offset >= prompt.len() {
-            return Err(Error::logic("Nemotron prefill has no remaining input"));
-        }
-        let consumed = max_input_tokens
-            .min(prompt.len() - offset)
-            .min(PREFILL_CHUNK);
-        if consumed == 0 {
-            return Err(Error::invalid("Nemotron prefill budget must be positive"));
-        }
-        let decode_ready = offset + consumed == prompt.len();
-        let tokens = prompt[offset..offset + consumed]
-            .iter()
-            .map(|&t| self.check_token(t))
-            .collect::<Result<Vec<i32>>>()?;
-        state.frontier.head.candidates.clear();
-        // The embeddings of the images this step reaches, encoded on first
-        // use. Attention is causal, so a step may end inside an image.
-        let mut reached: Vec<(u32, Arc<VisionEmbedding>)> = Vec::new();
-        if let Some(vision) = state.vision.clone() {
-            for (i, image) in vision.images.iter().enumerate() {
-                let end = image.offset as usize + image.rows as usize;
-                if end <= offset || image.offset as usize >= offset + consumed {
-                    continue;
-                }
-                let embedding = match state.embeddings.get(&i) {
-                    Some(embedding) => Arc::clone(embedding),
-                    None => {
-                        let (Some(encoder), Some(patches)) = (&self.vision, &image.patches) else {
-                            return Err(Error::logic("Nemotron image prompt without its pixels"));
-                        };
-                        let embedding = encoder
-                            .encode(patches, &image.grid, None)
-                            .map_err(|e| runtime(format!("Nemotron {e}")))?;
-                        state.embeddings.insert(i, Arc::clone(&embedding));
-                        embedding
-                    }
-                };
-                reached.push((image.offset, embedding));
-            }
-        }
-        let rows: Vec<InputRows<'_>> = reached
-            .iter()
-            .map(|(position, embedding)| InputRows {
-                position: *position,
-                rows: embedding.data(),
-            })
-            .collect();
-        let logits: &mut [f32] = if decode_ready {
-            &mut state.frontier.logits
-        } else {
-            &mut []
-        };
-        let appended = state.session.append_with_rows(&tokens, logits, &rows);
-        drop(rows);
-        // Images this step finished are not read again unless a restore
-        // returns before them, which encodes them anew.
-        if let Some(vision) = &state.vision {
-            state.embeddings.retain(|&i, _| {
-                vision.images.get(i).is_some_and(|image| {
-                    image.offset as usize + image.rows as usize > offset + consumed
-                })
-            });
-        }
-        if let Err(error) = appended {
-            state.logits_ready = false;
-            return Err(runtime(format!("Nemotron prefill failed: {error}")));
-        }
-        state.logits_ready = decode_ready;
-        if decode_ready {
-            start_answer(state, prompt.last() == Some(&self.thought_close));
-        }
-        Ok(TextPrefillStep {
-            consumed_tokens: consumed,
-            decode_ready,
+    }
+
+    fn scheduling_profile(&self) -> Option<TextSchedulingProfile> {
+        Some(TextSchedulingProfile {
+            pass_tokens: PREFILL_CHUNK,
+            max_layer_groups: MAX_PREFILL_LAYER_GROUPS,
+            max_yield_decode_width: MAX_BATCH,
         })
+    }
+
+    /// Beside decoding sessions the host asks for layer groups: the encoder
+    /// and the pass let the others decode in between.
+    fn begin_prefill(
+        &self,
+        state: &mut NemotronState,
+        pass: TextPrefillPass<'_>,
+    ) -> Result<TextPrefillProgress<NemotronSnapshot>> {
+        if pass.checkpoint.is_some() {
+            return Err(Error::logic(
+                "text runner does not support in-pass checkpoints",
+            ));
+        }
+        self.start_prefill(
+            state,
+            pass.prompt,
+            pass.offset,
+            pass.max_input_tokens,
+            pass.layer_groups.max(1),
+        )
+    }
+
+    fn resume_prefill(
+        &self,
+        state: &mut NemotronState,
+    ) -> Result<TextPrefillProgress<NemotronSnapshot>> {
+        let Some(paused) = state.paused.take() else {
+            return Err(Error::logic("text runner has no paused prefill pass"));
+        };
+        self.drive_prefill(state, paused)
     }
 
     fn select_next(
@@ -956,7 +1306,10 @@ impl TextModelRunner for NemotronRunner {
     }
 
     fn advance(&self, state: &mut NemotronState, token: Token) -> Result<()> {
+        state.require_unpaused()?;
         let one = [self.check_token(token)?];
+        let position = state.session.position() as usize;
+        continuation::guard_writes(state, position, position + 1)?;
         let frontier = &mut state.frontier;
         frontier.head.candidates.clear();
         let result = match &state.head_filter {
@@ -988,6 +1341,7 @@ impl TextModelRunner for NemotronRunner {
         if self.draft_tokens == 0 || max_tokens <= 1 {
             return text::default_decode_step(self, state, max_tokens, sampler);
         }
+        state.require_unpaused()?;
         if state.session.position() >= self.context {
             return Ok(TextDecodeStep {
                 stop: true,
@@ -999,6 +1353,10 @@ impl TextModelRunner for NemotronRunner {
         }
         self.read_frontier(state)?;
         let budget = max_tokens.min(self.draft_tokens as usize + 1) as u32;
+        // The round appends its first token or verifies a block of at most
+        // `MAX_BATCH` rows.
+        let position = state.session.position() as usize;
+        continuation::guard_writes(state, position, position + MAX_BATCH)?;
         let stop_at_eos = state.stop_at_eos;
         let tokenizer = self.model.tokenizer();
         let is_stop =
@@ -1174,6 +1532,48 @@ impl TextModelRunner for NemotronRunner {
         Ok(state.session.position() as usize)
     }
 
+    fn uses_component_cache(&self) -> bool {
+        true
+    }
+
+    /// `CreateComponentCacheResources`: the HIP backing of the Nemotron
+    /// adapter.
+    fn create_cache_resources(
+        &self,
+        ledger: &gufo_cache::ResourceLedger,
+        ram_bytes: usize,
+    ) -> Result<text::ComponentCacheResources<NemotronState>> {
+        let _ = ram_bytes;
+        let adapter = NemotronAdapter::new(
+            Arc::clone(&self.model),
+            self.context,
+            self.component_identity.clone(),
+        )
+        .map_err(Error::invalid)?;
+        let adapter: Arc<dyn gufo_cache::Adapter<Slot = NemotronState>> = Arc::new(adapter);
+        let hooks = gufo_cache::resources::ComponentCacheHooks::new(
+            Arc::new(text::host_snapshot_ceiling_bytes),
+            Arc::new(|_: &str| {}),
+            Arc::new(|_: &str| {}),
+        );
+        Ok(gufo_hip::cache_backing::component_cache_resources(
+            adapter, ledger, hooks,
+        )?)
+    }
+
+    /// `ReconcileComponentState`: the frontier changed under this state, so
+    /// its logits are read on demand; the request starts as on a newly bound
+    /// state.
+    fn reconcile_state(&self, state: &mut NemotronState, position: usize) -> Result<()> {
+        let _ = position;
+        state.bind();
+        Ok(())
+    }
+
+    fn has_decode_frontier(&self, state: &NemotronState) -> bool {
+        state.session.position() > 0
+    }
+
     fn snapshot_payload_bytes(&self, state: &NemotronState) -> Result<usize> {
         let frontier = if state.session.position() > 0 {
             state.frontier.logits.len() * 4
@@ -1184,6 +1584,7 @@ impl TextModelRunner for NemotronRunner {
     }
 
     fn snapshot(&self, state: &NemotronState) -> Result<NemotronSnapshot> {
+        state.require_unpaused()?;
         let session = state
             .session
             .save()
@@ -1219,6 +1620,11 @@ impl TextModelRunner for NemotronRunner {
                 "Nemotron snapshot does not belong to this model",
             ));
         }
+        // `BeforeRestore`: the cache's states restore through the adapter.
+        if state.component.guarded() {
+            return Err(Error::logic("Nemotron slots restore through the adapter"));
+        }
+        state.require_unpaused()?;
         if let Err(error) = state.session.restore(&snapshot.session) {
             state.logits_ready = false;
             return Err(runtime(format!(

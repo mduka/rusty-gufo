@@ -1,6 +1,7 @@
 //! The C++ extension's `runtime_test.cpp`, plus the serving runner on top:
 //! incremental decode (the single-token graph) against one bulk prefill,
-//! exact snapshot restore into another session, invalidation, device logit
+//! exact snapshot restore into another session, invalidation, a pass split
+//! into layer groups with another session decoding in between, device logit
 //! heads, sessions decoded together against the same sessions decoded alone
 //! and, with the LiLiCorr drafter (`GUFO_NEMOTRON_BOLT_DRAFTER`, or NVIDIA's
 //! drafter file beside the trunk), a verified block committed in part, a
@@ -23,7 +24,7 @@ use std::sync::Arc;
 
 use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_core::text::{TextModelRunner, TextRunnerDecode};
-use gufo_nemotron::engine::{Model, ModelOptions, Session};
+use gufo_nemotron::engine::{Model, ModelOptions, PassProgress, Session};
 use gufo_nemotron::logit_head::{LogitHead, LogitHeadFilter, head_filter_for, sample_with_head};
 use gufo_nemotron::runner::{NemotronRunner, NemotronState};
 use gufo_nemotron::speculative::{DraftHistory, Frontier, speculative_step};
@@ -366,6 +367,56 @@ fn check_drafter(checks: &mut Checks, model: &Arc<Model>, prompt: &[i32], prompt
     );
 }
 
+/// A prompt pass split into layer groups, with another session decoding
+/// between the groups, equals a whole pass bit for bit, and the other
+/// session's rows equal those of decoding alone (`CheckLayerGroups`).
+fn check_layer_groups(
+    checks: &mut Checks,
+    model: &Arc<Model>,
+    prompt: &[i32],
+    whole: &[f32],
+    continuation: &[i32],
+    expected: &[Vec<f32>],
+) {
+    let vocab = model.config().vocab_size as usize;
+    let mut split = session(model);
+    let mut other = session(model);
+    let (mut logits, mut other_logits) = (vec![0.0f32; vocab], vec![0.0f32; vocab]);
+    other.append(prompt, &mut other_logits).unwrap();
+    let mut yields = 0;
+    let mut other_exact = true;
+    let mut progress = split.begin_pass(prompt, &[], 4).unwrap();
+    while progress == PassProgress::Paused {
+        if let (Some(&token), Some(rows)) = (continuation.get(yields), expected.get(yields)) {
+            other.append(&[token], &mut other_logits).unwrap();
+            other_exact = other_exact && other_logits == *rows;
+        }
+        yields += 1;
+        progress = split.resume_pass().unwrap();
+    }
+    split.read_logits(&mut logits).unwrap();
+    println!(
+        "pass in 4 layer groups: {yields} yields, {}",
+        if logits == whole {
+            "bit-identical"
+        } else {
+            "rows differ"
+        }
+    );
+    checks.check(
+        yields == 3,
+        "a pass in four layer groups yields three times",
+    );
+    checks.check(
+        logits == whole,
+        "a pass split into layer groups equals a whole pass",
+    );
+    checks.check(
+        other_exact,
+        "a session decoding between layer groups is unaffected",
+    );
+}
+
 /// A runner state with `prompt` prefilled.
 fn prefilled(runner: &NemotronRunner, prompt: &[u32]) -> NemotronState {
     let mut state = runner.create_state().unwrap();
@@ -611,6 +662,15 @@ fn runtime() {
         "invalidated session restarts from scratch",
     );
     drop(restored);
+
+    check_layer_groups(
+        &mut checks,
+        &model,
+        &prompt,
+        &bulk_logits,
+        &continuation,
+        &first_run,
+    );
 
     check_heads(&mut checks, &model, &prompt, &prompt[prompt.len() - 8..]);
     for rows in 2..=8 {

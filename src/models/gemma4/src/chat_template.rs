@@ -12,7 +12,7 @@
 //! replayed tool turn could not reuse its cached tokens.
 
 use gufo_core::gguf::Gguf;
-use gufo_core::json::{self, Value};
+use gufo_core::json::{self, Numbers, Value};
 use gufo_core::text::{
     ChatMessage, ChatRole, ChatTool, ReasoningEffort, ReasoningOptions, ToolCall,
 };
@@ -182,13 +182,24 @@ fn py_float(x: f64) -> String {
     out
 }
 
-fn py_number(x: f64) -> String {
-    // gufo_core::json keeps numbers as doubles; integral values print as
-    // ints.
-    if x.is_finite() && x.floor() == x && x.abs() < 9.0e15 {
-        return (x as i64).to_string();
+/// Python reads a JSON integer token as an exact int and any other number
+/// as a float. A number the server parsed keeps its token; one built in Rust
+/// spells integral values up to 2^53 as integers (`PyNumber`).
+fn py_number(v: &Value) -> String {
+    let x = v.as_double(f64::NAN);
+    if !x.is_finite() {
+        return py_float(x);
     }
-    py_float(x)
+    let Ok(token) = v.dump_with(Numbers::AsParsed) else {
+        return py_float(x);
+    };
+    if token.contains(['.', 'e', 'E']) {
+        return py_float(x);
+    }
+    if token.bytes().all(|b| matches!(b, b'-' | b'0')) {
+        return "0".into();
+    }
+    token
 }
 
 fn py_str_repr(s: &str) -> String {
@@ -243,7 +254,7 @@ fn py_str(v: &Value) -> String {
     match v {
         Value::Null => "None".into(),
         Value::Bool(b) => if *b { "True" } else { "False" }.into(),
-        Value::Number(n, _) => py_number(*n),
+        Value::Number(..) => py_number(v),
         Value::String(s) => s.clone(),
         other => py_repr(other),
     }

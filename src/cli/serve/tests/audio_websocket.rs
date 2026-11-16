@@ -1,5 +1,6 @@
 //! Port of `tests/cli/audio_websocket_test.cpp`: both speech WebSockets end
-//! to end through a running server.
+//! to end through a running server, server turn detection, and live
+//! transcription against a fake stream.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -8,13 +9,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gufo_core::json::{self, Value};
-use gufo_serve::asr_model::TranscriptionResult;
+use gufo_serve::asr_model::{LiveTranscription, TextDelta, TranscriptionResult};
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
 use gufo_serve::audio_stream::{encode_audio_base64, encode_pcm16};
 use gufo_serve::http::HttpServerOptions;
 use gufo_serve::http::server::{HttpServer, HttpServices};
 use gufo_serve::tts_model::SynthesisResult;
 use gufo_serve::tts_service::{TtsService, TtsServiceOptions};
+use gufo_serve::voice_activity::{
+    MIN_SPEECH_MS, VadSettings, VoiceActivity, parse_turn_detection, turn_detection_json,
+};
 
 const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 
@@ -103,6 +107,13 @@ impl Client {
         let mut payload = vec![0u8; size];
         self.read(&mut payload);
         (head[0] & 15, payload)
+    }
+
+    /// The next event.
+    fn next(&mut self) -> Value {
+        let (opcode, payload) = self.receive();
+        assert_eq!(opcode, 1);
+        json::parse(&payload).expect("event")
     }
 
     fn event(&mut self, kind: &str) -> Value {
@@ -276,7 +287,7 @@ fn speech_websockets() {
                 );
             }
             client.text(
-                r#"{"type":"session.update","session":{"audio":{"input":{"turn_detection":{"type":"server_vad"}}}}}"#,
+                r#"{"type":"session.update","session":{"audio":{"input":{"turn_detection":{"type":"semantic_vad"}}}}}"#,
             );
             client.event("error");
             client.text(r#"{"type":"input_audio_buffer.commit"}"#);
@@ -385,4 +396,326 @@ fn listening_client_is_not_idle() {
     client.read_exact(&mut close).expect("close frame");
     assert_eq!(&close, b"\x88\x02\x03\xe9");
     assert!(socket.cancelled());
+}
+
+/// 24 kHz PCM16 of silence (quiet noise) or a speech-loud tone.
+fn pcm(seconds: f64, loud: bool) -> Vec<u8> {
+    let mut state = 7u32;
+    let samples: Vec<f32> = (0..(seconds * 24000.0) as usize)
+        .map(|i| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = ((state >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.002;
+            noise
+                + if loud {
+                    0.3 * (0.11 * i as f32).sin()
+                } else {
+                    0.0
+                }
+        })
+        .collect();
+    encode_pcm16(&samples)
+}
+
+fn samples(pcm: &[u8]) -> Vec<f32> {
+    pcm.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0)
+        .collect()
+}
+
+#[test]
+fn voice_activity_detects() {
+    let mut vad = VoiceActivity::new(
+        VadSettings {
+            threshold: 0.5,
+            silence_duration_ms: 300,
+            ..VadSettings::default()
+        },
+        24000,
+    );
+    assert!(vad.push(&samples(&pcm(1.0, false))).is_empty());
+    let start = vad.push(&samples(&pcm(0.5, true)));
+    assert!(start.len() == 1 && start[0].start, "{start:?}");
+    // The first voiced frame, within one frame of the tone's onset.
+    assert!(
+        (24000..=24000 + 480).contains(&start[0].sample),
+        "{start:?}"
+    );
+    assert!(vad.speaking());
+    let stop = vad.push(&samples(&pcm(0.5, false)));
+    assert!(stop.len() == 1 && !stop[0].start, "{stop:?}");
+    assert!(
+        (36000 + 7200..=36000 + 7680).contains(&stop[0].sample),
+        "{stop:?}"
+    );
+    assert!(!vad.speaking());
+    // A 60 ms click starts nothing; 140 ms of speech is too little for a turn.
+    assert!(
+        vad.push(&samples(&[pcm(0.06, true), pcm(0.5, false)].concat()))
+            .is_empty()
+    );
+    let burst = vad.push(&samples(&[pcm(0.14, true), pcm(0.5, false)].concat()));
+    assert!(
+        burst.len() == 2 && burst[1].voiced_ms < MIN_SPEECH_MS,
+        "{burst:?}"
+    );
+    // Steady loud noise is the floor, not speech.
+    let mut steady = VoiceActivity::new(VadSettings::default(), 24000);
+    let mut started = false;
+    for _ in 0..20 {
+        for event in steady.push(&samples(&pcm(0.25, true))) {
+            started |= event.start && event.sample > 24000 * 4;
+        }
+    }
+    assert!(!started);
+
+    let parse = |text: &str| parse_turn_detection(&json::parse(text.as_bytes()).expect("json"));
+    assert_eq!(parse("null"), Ok(None));
+    assert_eq!(
+        parse(r#"{"type":"semantic_vad"}"#).expect_err("refused"),
+        "turn_detection.type must be server_vad (semantic_vad is not supported)"
+    );
+    assert_eq!(
+        parse(r#"{"threshold":0.5}"#).expect_err("refused"),
+        "turn_detection needs type server_vad"
+    );
+    assert_eq!(
+        parse(r#"{"type":"server_vad","threshold":1.5}"#).expect_err("refused"),
+        "turn_detection.threshold is in [0, 1]"
+    );
+    assert_eq!(
+        parse(r#"{"type":"server_vad","silence_duration_ms":2.5}"#).expect_err("refused"),
+        "turn_detection.silence_duration_ms is an integer in [0, 10000]"
+    );
+    assert_eq!(
+        parse(r#"{"type":"server_vad","create_response":1}"#).expect_err("refused"),
+        "turn_detection.create_response must be a boolean"
+    );
+    assert_eq!(
+        parse(r#"{"type":"server_vad","idle_timeout_ms":5}"#).expect_err("refused"),
+        "unsupported turn_detection field: idle_timeout_ms"
+    );
+    let settings = parse(
+        r#"{"type":"server_vad","threshold":0.25,"prefix_padding_ms":100,"silence_duration_ms":200,"create_response":false,"idle_timeout_ms":null}"#,
+    )
+    .expect("settings")
+    .expect("server_vad");
+    assert_eq!(
+        turn_detection_json(Some(&settings)).dump().expect("dump"),
+        r#"{"type":"server_vad","threshold":0.25,"prefix_padding_ms":100,"silence_duration_ms":200,"create_response":false,"interrupt_response":true}"#
+    );
+    assert!(turn_detection_json(None).is_null());
+}
+
+/// Text of every pushed piece of nonzero audio; the transcript of a stream
+/// is its pieces' text.
+#[derive(Default)]
+struct FakeLive {
+    text: String,
+}
+
+impl LiveTranscription for FakeLive {
+    fn push(&mut self, samples: &[f32], on_text: TextDelta<'_>) -> Result<bool, String> {
+        assert!(!samples.is_empty());
+        self.text.push('a');
+        Ok(on_text("a"))
+    }
+
+    fn finish(&mut self, on_text: TextDelta<'_>) -> Result<bool, String> {
+        self.text.push('.');
+        Ok(on_text("."))
+    }
+
+    fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+/// Live transcription and server turn detection against a fake stream
+/// (`RealtimeStreams`, without spoken conversations).
+#[test]
+fn realtime_live_transcription() {
+    let asr = Arc::new(AsrService::new(AsrServiceOptions {
+        validate_model: false,
+        model_id: "live".into(),
+        runner: Some(Box::new(|_, _, _| Err("no upload path".into()))),
+        live: Some(Box::new(
+            |rate: u32| -> Result<Box<dyn LiveTranscription>, String> {
+                assert_eq!(rate, 24000);
+                Ok(Box::new(FakeLive::default()))
+            },
+        )),
+        ..AsrServiceOptions::default()
+    }));
+    assert!(asr.supports_live());
+    let server = HttpServer::new(
+        "127.0.0.1",
+        0,
+        None,
+        HttpServices {
+            asr: Some(asr),
+            ..HttpServices::default()
+        },
+        HttpServerOptions {
+            api_key: "test".into(),
+            ..HttpServerOptions::default()
+        },
+    )
+    .expect("server");
+    server.start().expect("start");
+    let port = server.port();
+    let append = |bytes: &[u8]| {
+        format!(
+            r#"{{"type":"input_audio_buffer.append","audio":"{}"}}"#,
+            encode_audio_base64(bytes)
+        )
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| server.run(false));
+        {
+            // Text arrives while audio is appended, for the item commit
+            // creates.
+            let mut client = Client::connect(port, "/v1/realtime?intent=transcription");
+            client.event("session.created");
+            client.text(&append(&[1u8; 4800]));
+            let delta = client.event("conversation.item.input_audio_transcription.delta");
+            assert_eq!(delta.member_str("delta", ""), "a");
+            let item = delta.member_str("item_id", "");
+            // A live utterance must end before the session changes.
+            client.text(r#"{"type":"session.update","session":{"type":"transcription"}}"#);
+            assert_eq!(
+                client
+                    .event("error")
+                    .find("error")
+                    .expect("error")
+                    .member_str("message", ""),
+                "commit or clear audio before session.update"
+            );
+            client.text(r#"{"type":"input_audio_buffer.commit"}"#);
+            assert_eq!(
+                client
+                    .event("input_audio_buffer.committed")
+                    .member_str("item_id", ""),
+                item
+            );
+            client.event("conversation.item.created");
+            assert_eq!(
+                client
+                    .event("conversation.item.input_audio_transcription.delta")
+                    .member_str("delta", ""),
+                "."
+            );
+            let done = client.event("conversation.item.input_audio_transcription.completed");
+            assert_eq!(done.member_str("transcript", ""), "a.");
+            assert_eq!(done.member_str("item_id", ""), item);
+            // Cleared audio leaves no transcript behind.
+            client.text(&append(&[1u8; 4800]));
+            client.event("conversation.item.input_audio_transcription.delta");
+            client.text(r#"{"type":"input_audio_buffer.clear"}"#);
+            client.event("input_audio_buffer.cleared");
+            client.text(&append(&[1u8; 4800]));
+            client.event("conversation.item.input_audio_transcription.delta");
+            client.text(r#"{"type":"input_audio_buffer.commit"}"#);
+            client.event("input_audio_buffer.committed");
+            client.event("conversation.item.created");
+            client.event("conversation.item.input_audio_transcription.delta");
+            assert_eq!(
+                client
+                    .event("conversation.item.input_audio_transcription.completed")
+                    .member_str("transcript", ""),
+                "a."
+            );
+            // Other languages are transcribed after the commit.
+            client.text(
+                r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"language":"de"}}}}}"#,
+            );
+            client.event("session.updated");
+            client.text(&append(&[1u8; 4800]));
+            client.text(r#"{"type":"input_audio_buffer.commit"}"#);
+            client.event("input_audio_buffer.committed");
+            client.event("conversation.item.created");
+            let failed = client.event("conversation.item.input_audio_transcription.failed");
+            assert_eq!(
+                failed
+                    .find("error")
+                    .expect("error")
+                    .member_str("message", ""),
+                "no upload path"
+            );
+        }
+        {
+            // Transcription with server turn detection commits by itself.
+            let mut client = Client::connect(port, "/v1/realtime?intent=transcription");
+            client.event("session.created");
+            client.text(
+                r#"{"type":"session.update","session":{"type":"transcription","audio":{"input":{"turn_detection":{"type":"server_vad","silence_duration_ms":200}}}}}"#,
+            );
+            let updated = client.event("session.updated");
+            assert_eq!(
+                updated
+                    .find("session")
+                    .and_then(|session| session.find("audio"))
+                    .and_then(|audio| audio.find("input"))
+                    .and_then(|input| input.find("turn_detection"))
+                    .expect("turn_detection")
+                    .dump()
+                    .expect("dump"),
+                r#"{"type":"server_vad","threshold":0.5,"prefix_padding_ms":300,"silence_duration_ms":200,"create_response":true,"interrupt_response":true}"#
+            );
+            let audio = [pcm(0.3, false), pcm(0.6, true), pcm(0.4, false)].concat();
+            for piece in audio.chunks(4800) {
+                client.text(&append(piece));
+            }
+            let started = client.event("input_audio_buffer.speech_started");
+            let start_ms = started.member_double("audio_start_ms", 0.0);
+            assert!((280.0..=320.0).contains(&start_ms), "{start_ms}");
+            let item = started.member_str("item_id", "");
+            let mut event = client.next();
+            while event.member_str("type", "")
+                == "conversation.item.input_audio_transcription.delta"
+            {
+                event = client.next();
+            }
+            assert_eq!(
+                event.member_str("type", ""),
+                "input_audio_buffer.speech_stopped"
+            );
+            assert_eq!(
+                client
+                    .event("input_audio_buffer.committed")
+                    .member_str("item_id", ""),
+                item
+            );
+            client.event("conversation.item.created");
+            let mut event = client.next();
+            while event.member_str("type", "")
+                == "conversation.item.input_audio_transcription.delta"
+            {
+                event = client.next();
+            }
+            assert_eq!(
+                event.member_str("type", ""),
+                "conversation.item.input_audio_transcription.completed"
+            );
+            // A short burst is noise: dropped, not committed.
+            let burst = [pcm(0.14, true), pcm(0.4, false)].concat();
+            for piece in burst.chunks(4800) {
+                client.text(&append(piece));
+            }
+            client.event("input_audio_buffer.speech_started");
+            let mut event = client.next();
+            while event.member_str("type", "")
+                == "conversation.item.input_audio_transcription.delta"
+            {
+                event = client.next();
+            }
+            assert_eq!(
+                event.member_str("type", ""),
+                "input_audio_buffer.speech_stopped"
+            );
+            client.event("input_audio_buffer.cleared");
+        }
+        server.stop();
+    });
 }

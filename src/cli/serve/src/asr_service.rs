@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use gufo_core::cancellable_gate::CancellableGate;
 
-use crate::asr_model::{AsrRunner, TextSink, TranscriptionRequest, TranscriptionResult};
+use crate::asr_model::{
+    AsrRunner, LiveTranscriber, LiveTranscription, TextSink, TranscriptionRequest,
+    TranscriptionResult,
+};
 
 /// Whether the checkpoint at the model root is the supported 1.7B model
 /// (`LoadModelConfigFromPath` + `IsSupportedModelConfig`). The config parser
@@ -35,6 +38,8 @@ pub struct AsrServiceOptions {
     /// FIFO gate.
     pub runner: Option<AsrRunner>,
     pub runtime_factory: Option<AsrRuntimeFactory>,
+    /// Live transcription, for models that support it (`live`).
+    pub live: Option<Box<dyn LiveTranscriber>>,
 }
 
 impl Default for AsrServiceOptions {
@@ -48,6 +53,7 @@ impl Default for AsrServiceOptions {
             model_aliases: Vec::new(),
             runner: None,
             runtime_factory: None,
+            live: None,
         }
     }
 }
@@ -56,6 +62,7 @@ pub struct AsrService {
     model_id: String,
     model_aliases: Vec<String>,
     runner: Option<AsrRunner>,
+    live: Option<Box<dyn LiveTranscriber>>,
     /// The runner is the native runtime, which admits per chunk.
     native: bool,
     initialization_error: String,
@@ -74,11 +81,13 @@ impl AsrService {
             model_aliases,
             runner,
             runtime_factory,
+            live,
         } = options;
         let unready = |model_id: String, error: &str| Self {
             model_id,
             model_aliases: Vec::new(),
             runner: None,
+            live: None,
             native: false,
             initialization_error: error.into(),
             transcription_gate: CancellableGate::default(),
@@ -111,6 +120,7 @@ impl AsrService {
             model_id,
             model_aliases,
             runner: Some(runner),
+            live,
             native,
             initialization_error: String::new(),
             transcription_gate: CancellableGate::default(),
@@ -165,5 +175,21 @@ impl AsrService {
         }
         let _lease = self.transcription_gate.acquire(is_cancelled)?;
         runner(request, on_text, is_cancelled)
+    }
+
+    /// Live transcription while audio arrives, when the model supports it.
+    pub fn supports_live(&self) -> bool {
+        self.ready && self.live.is_some()
+    }
+
+    /// A live transcription of a stream at `rate` Hz.
+    pub fn create_live_transcription(
+        &self,
+        rate: u32,
+    ) -> Result<Box<dyn LiveTranscription + '_>, String> {
+        match self.live.as_ref().filter(|_| self.ready) {
+            Some(live) => live.create(rate),
+            None => Err("live transcription is not supported by this model".into()),
+        }
     }
 }

@@ -416,11 +416,13 @@ version = "0.1.0"
 name = "gufo-gemma4"
 version = "0.1.0"
 dependencies = [
+ "gufo-cache",
  "gufo-core",
  "gufo-formats",
  "gufo-gemma4-kernels",
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-serve",
  "sha2",
  "tempfile",
 ]
@@ -429,6 +431,7 @@ dependencies = [
 name = "gufo-gemma4-kernels"
 version = "0.1.0"
 dependencies = [
+ "gufo-cache",
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
@@ -466,11 +469,13 @@ dependencies = [
 name = "gufo-nemotron"
 version = "0.1.0"
 dependencies = [
+ "gufo-cache",
  "gufo-core",
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
  "gufo-nemotron-kernels",
+ "gufo-serve",
  "sha2",
  "unicode-properties",
 ]

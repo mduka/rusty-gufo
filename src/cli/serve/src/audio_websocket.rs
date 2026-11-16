@@ -1,14 +1,15 @@
 //! Streaming speech WebSockets (`src/cli/serve/tts_websocket.cpp`,
 //! `asr_websocket.cpp`): the vLLM-Omni text-to-speech protocol on
 //! `/v1/audio/speech/stream` and OpenAI realtime transcription on
-//! `/v1/realtime`.
+//! `/v1/realtime`, live for models that transcribe while audio arrives and
+//! with optional server turn detection (`server_vad`).
 
 use std::sync::Arc;
 
 use gufo_core::json::{self, Value};
 use gufo_core::text::Result;
 
-use crate::asr_model::{self, AudioBuffer, TranscriptionRequest};
+use crate::asr_model::{self, AudioBuffer, LiveTranscription, TranscriptionRequest};
 use crate::asr_service::AsrService;
 use crate::audio_stream::decode_audio_base64;
 use crate::audio_tts_api::{
@@ -19,6 +20,9 @@ use crate::http::{HttpRequest, HttpResponse};
 use crate::logging;
 use crate::tts_model::{ConditioningMode, take_speech_segments};
 use crate::tts_service::TtsService;
+use crate::voice_activity::{
+    MIN_SPEECH_MS, VoiceActivity, parse_turn_detection, turn_detection_json,
+};
 
 fn dump(value: &Value) -> String {
     value.dump().unwrap_or_default()
@@ -370,6 +374,36 @@ fn members(object: &Value, allowed: &[&str]) -> std::result::Result<(), String> 
 }
 
 const MAXIMUM_AUDIO_BYTES: usize = 120 * 24000 * 2;
+/// The input rate of realtime sessions.
+const REALTIME_RATE: u32 = 24000;
+/// A commit needs at least 100 ms of audio.
+const MINIMUM_COMMIT_BYTES: usize = 2400 * 2;
+
+/// Mono floats of little-endian PCM16 bytes (`Pcm16`).
+fn pcm16(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0)
+        .collect()
+}
+
+/// Live transcription models are English-only (`English`).
+fn english(language: Option<&str>) -> bool {
+    language.is_none_or(|language| {
+        let lower = language.to_ascii_lowercase();
+        lower == "en" || lower == "english"
+    })
+}
+
+fn transcription_delta(item: &str, text: &str) -> Value {
+    Value::object()
+        .with("type", "conversation.item.input_audio_transcription.delta")
+        .with("item_id", item)
+        .with("content_index", 0)
+        .with("delta", text)
+}
 
 struct AsrSession<'a> {
     socket: &'a WebSocket,
@@ -379,12 +413,21 @@ struct AsrSession<'a> {
     item_sequence: usize,
     previous_item: String,
     audio_bytes: Vec<u8>,
+    /// Live transcription decodes text while audio arrives; the deltas
+    /// belong to the item the next commit creates. `live_bytes` counts its
+    /// input.
+    live: Option<Box<dyn LiveTranscription + 'a>>,
+    live_bytes: usize,
     language: Option<String>,
     prompt: String,
+    /// Server turn detection: speech commits itself after its trailing
+    /// silence; audio before speech waits in `ring` for the prefix padding.
+    vad: Option<VoiceActivity>,
+    ring: Vec<u8>,
     config: Value,
 }
 
-impl AsrSession<'_> {
+impl<'a> AsrSession<'a> {
     fn send(&mut self, mut event: Value) -> bool {
         self.sequence += 1;
         event.set("event_id", format!("event_{}_{}", self.id, self.sequence));
@@ -418,9 +461,21 @@ impl AsrSession<'_> {
         }
     }
 
+    /// The item the next commit creates.
+    fn next_item(&self) -> String {
+        format!("item_{}_{}", self.id, self.item_sequence + 1)
+    }
+
+    /// Drops the uncommitted utterance.
+    fn drop_audio(&mut self) {
+        self.audio_bytes.clear();
+        self.live = None;
+        self.live_bytes = 0;
+    }
+
     fn update(&mut self, message: &Value) -> std::result::Result<bool, String> {
         members(message, &["type", "event_id", "session"])?;
-        if !self.audio_bytes.is_empty() {
+        if !self.audio_bytes.is_empty() || self.live.is_some() {
             return Err("commit or clear audio before session.update".into());
         }
         let Some(session) = message.find("session") else {
@@ -442,6 +497,8 @@ impl AsrSession<'_> {
         let mut next = self.config.clone();
         let mut next_language = self.language.clone();
         let mut next_prompt = self.prompt.clone();
+        let mut next_vad = None;
+        let mut vad_changed = false;
         if let Some(audio) = session.find("audio") {
             members(audio, &["input"])?;
             if let Some(input) = audio.find("input") {
@@ -464,10 +521,15 @@ impl AsrSession<'_> {
                         return Err("realtime input requires mono PCM16 at 24000 Hz".into());
                     }
                 }
-                for name in ["turn_detection", "noise_reduction"] {
-                    if input.find(name).is_some_and(|o| !o.is_null()) {
-                        return Err(format!("{name} must be null"));
-                    }
+                if input.find("noise_reduction").is_some_and(|o| !o.is_null()) {
+                    return Err("noise_reduction must be null".into());
+                }
+                if let Some(detection) = input.find("turn_detection") {
+                    next_vad = parse_turn_detection(detection)?;
+                    vad_changed = true;
+                    next.member_mut("audio")
+                        .member_mut("input")
+                        .set("turn_detection", turn_detection_json(next_vad.as_ref()));
                 }
                 if let Some(transcription) = input.find("transcription") {
                     members(transcription, &["model", "language", "prompt"])?;
@@ -499,14 +561,144 @@ impl AsrSession<'_> {
         self.config = next;
         self.prompt = next_prompt;
         self.language = next_language;
+        if vad_changed {
+            self.ring.clear();
+            self.vad = next_vad.map(|settings| VoiceActivity::new(settings, REALTIME_RATE));
+        }
         Ok(self.session_event("session.updated"))
     }
 
-    fn commit(&mut self, message: &Value) -> std::result::Result<bool, String> {
-        members(message, &["type", "event_id"])?;
-        if self.audio_bytes.len() < 2400 * 2 {
-            return Err("commit requires at least 100 ms of audio".into());
+    /// Takes appended audio: text arrives while it is pushed when the
+    /// session transcribes live (a model with live transcription, no prompt,
+    /// the language unset or English); otherwise the audio waits for the
+    /// commit. `Ok(false)` once the socket is gone.
+    fn push(&mut self, bytes: &[u8]) -> std::result::Result<bool, String> {
+        if bytes.is_empty() {
+            return Ok(true);
         }
+        if self.live.is_none()
+            && self.audio_bytes.is_empty()
+            && self.service.supports_live()
+            && self.prompt.is_empty()
+            && english(self.language.as_deref())
+        {
+            let service = self.service;
+            self.live = Some(service.create_live_transcription(REALTIME_RATE)?);
+        }
+        let Some(mut live) = self.live.take() else {
+            self.audio_bytes.extend_from_slice(bytes);
+            return Ok(true);
+        };
+        let item = self.next_item();
+        self.live_bytes += bytes.len();
+        let mut sent = true;
+        let pushed = live.push(&pcm16(bytes), &mut |text: &str| {
+            sent = self.send(transcription_delta(&item, text));
+            sent
+        });
+        let failure = match pushed {
+            Ok(true) => {
+                self.live = Some(live);
+                return Ok(true);
+            }
+            Ok(false) => String::new(),
+            Err(failure) => failure,
+        };
+        self.live_bytes = 0;
+        if !sent {
+            return Ok(false);
+        }
+        Err(format!("live transcription failed: {failure}"))
+    }
+
+    /// `input_audio_buffer.append`; with server turn detection the audio
+    /// before speech waits for the start, which emits
+    /// `input_audio_buffer.speech_started`, and the end of a turn commits
+    /// it, or drops it as noise.
+    fn append(&mut self, message: &Value) -> std::result::Result<bool, String> {
+        members(message, &["type", "event_id", "audio"])?;
+        let limit = MAXIMUM_AUDIO_BYTES
+            .saturating_sub(self.audio_bytes.len())
+            .saturating_sub(self.live_bytes);
+        let bytes = message
+            .find("audio")
+            .filter(|a| a.is_string())
+            .and_then(|a| decode_audio_base64(a.str().as_bytes(), limit))
+            .filter(|b| b.len() % 2 == 0)
+            .ok_or("invalid PCM16 audio or 120-second input buffer exceeded")?;
+        let Some(vad) = self.vad.as_mut() else {
+            return self.push(&bytes);
+        };
+        let events = vad.push(&pcm16(&bytes));
+        let mut cursor = 0;
+        for event in events {
+            // Events of one piece come in stream order.
+            let at = bytes.len().min(event.offset * 2).max(cursor);
+            let item = self.next_item();
+            let ms = (event.sample * 1000 / u64::from(REALTIME_RATE)) as i64;
+            if event.start {
+                let started = Value::object()
+                    .with("item_id", item)
+                    .with("type", "input_audio_buffer.speech_started")
+                    .with("audio_start_ms", ms);
+                if !self.send(started) {
+                    return Ok(false);
+                }
+                self.ring.extend_from_slice(&bytes[cursor..at]);
+                let ring = std::mem::take(&mut self.ring);
+                match self.push(&ring) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(false),
+                    Err(error) => {
+                        self.ring = ring;
+                        return Err(error);
+                    }
+                }
+            } else {
+                if !self.push(&bytes[cursor..at])? {
+                    return Ok(false);
+                }
+                let stopped = Value::object()
+                    .with("item_id", item)
+                    .with("type", "input_audio_buffer.speech_stopped")
+                    .with("audio_end_ms", ms);
+                if !self.send(stopped) {
+                    return Ok(false);
+                }
+                if event.voiced_ms < MIN_SPEECH_MS {
+                    // Too little speech is noise: drop the utterance.
+                    self.drop_audio();
+                    let cleared = Value::object().with("type", "input_audio_buffer.cleared");
+                    if !self.send(cleared) {
+                        return Ok(false);
+                    }
+                } else if self.audio_bytes.len() + self.live_bytes >= MINIMUM_COMMIT_BYTES
+                    && !self.commit()?
+                {
+                    return Ok(false);
+                }
+            }
+            cursor = at;
+        }
+        if self.vad.as_ref().is_some_and(VoiceActivity::speaking) {
+            return self.push(&bytes[cursor..]);
+        }
+        // Prefix padding plus the 60 ms that confirm a start.
+        self.ring.extend_from_slice(&bytes[cursor..]);
+        let padding = self
+            .vad
+            .as_ref()
+            .map_or(0, |vad| vad.settings().prefix_padding_ms);
+        let keep = (padding + 60) as usize * REALTIME_RATE as usize / 1000 * 2;
+        if self.ring.len() > keep {
+            self.ring.drain(..self.ring.len() - keep);
+        }
+        Ok(true)
+    }
+
+    /// Closes the buffered utterance as the next item and transcribes it;
+    /// `Ok(false)` once the socket is gone.
+    fn commit(&mut self) -> std::result::Result<bool, String> {
         self.item_sequence += 1;
         let item = format!("item_{}_{}", self.id, self.item_sequence);
         let committed = Value::object()
@@ -529,16 +721,13 @@ impl AsrSession<'_> {
             return Ok(false);
         }
         self.previous_item = item.clone();
+        if let Some(live) = self.live.take() {
+            return Ok(self.finish_live(live, &item));
+        }
         let audio = AudioBuffer {
-            sample_rate: 24000,
+            sample_rate: REALTIME_RATE,
             channels: 1,
-            samples: self
-                .audio_bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0)
-                .collect(),
+            samples: pcm16(&self.audio_bytes),
         };
         self.audio_bytes.clear();
         let pcm = asr_model::resample_mono_16k(&audio)?;
@@ -560,11 +749,7 @@ impl AsrSession<'_> {
                 if text.len() == published.len() {
                     return !socket.cancelled();
                 }
-                let delta = Value::object()
-                    .with("type", "conversation.item.input_audio_transcription.delta")
-                    .with("item_id", item.as_str())
-                    .with("content_index", 0)
-                    .with("delta", &text[published.len()..]);
+                let delta = transcription_delta(&item, &text[published.len()..]);
                 published = text.to_owned();
                 self.send(delta)
             };
@@ -591,13 +776,7 @@ impl AsrSession<'_> {
                 result.chunks
             }
             Err(failure) => {
-                completed.set(
-                    "error",
-                    Value::object()
-                        .with("type", "server_error")
-                        .with("code", "transcription_failed")
-                        .with("message", failure.as_str()),
-                );
+                completed.set("error", transcription_failed(failure));
                 0
             }
         };
@@ -616,35 +795,86 @@ impl AsrSession<'_> {
         Ok(true)
     }
 
+    /// Ends a live utterance as `item`: the last deltas, then its
+    /// transcript; false once the socket is gone.
+    fn finish_live(&mut self, mut live: Box<dyn LiveTranscription + 'a>, item: &str) -> bool {
+        let samples = self.live_bytes / 2;
+        self.live_bytes = 0;
+        let mut sent = true;
+        let finished = live.finish(&mut |text: &str| {
+            sent = self.send(transcription_delta(item, text));
+            sent
+        });
+        if !sent || self.socket.cancelled() {
+            return false;
+        }
+        let ok = finished == Ok(true);
+        let mut completed = Value::object()
+            .with(
+                "type",
+                if ok {
+                    "conversation.item.input_audio_transcription.completed"
+                } else {
+                    "conversation.item.input_audio_transcription.failed"
+                },
+            )
+            .with("item_id", item)
+            .with("content_index", 0);
+        if ok {
+            completed.set("transcript", live.text());
+        } else {
+            completed.set(
+                "error",
+                transcription_failed(&finished.err().unwrap_or_default()),
+            );
+        }
+        if !self.send(completed) {
+            return false;
+        }
+        logging::info(
+            "asr",
+            &format!(
+                "request={} event=transcription_complete item={item} live=true \
+                 audio_samples={samples} outcome={}",
+                self.id,
+                if ok { "completed" } else { "failed" }
+            ),
+        );
+        true
+    }
+
     /// Handles one client event; `Ok(false)` once the socket is gone.
     fn handle(&mut self, message: &Value) -> std::result::Result<bool, String> {
         match message.member_str("type", "").as_str() {
             "session.update" => self.update(message),
-            "input_audio_buffer.append" => {
-                members(message, &["type", "event_id", "audio"])?;
-                let bytes = message
-                    .find("audio")
-                    .filter(|a| a.is_string())
-                    .and_then(|a| {
-                        decode_audio_base64(
-                            a.str().as_bytes(),
-                            MAXIMUM_AUDIO_BYTES - self.audio_bytes.len(),
-                        )
-                    })
-                    .filter(|b| b.len() % 2 == 0)
-                    .ok_or("invalid PCM16 audio or 120-second input buffer exceeded")?;
-                self.audio_bytes.extend_from_slice(&bytes);
-                Ok(true)
-            }
+            "input_audio_buffer.append" => self.append(message),
             "input_audio_buffer.clear" => {
                 members(message, &["type", "event_id"])?;
-                self.audio_bytes.clear();
+                self.drop_audio();
+                self.ring.clear();
+                if let Some(vad) = self.vad.as_mut() {
+                    *vad = VoiceActivity::new(*vad.settings(), REALTIME_RATE);
+                }
                 Ok(self.send(Value::object().with("type", "input_audio_buffer.cleared")))
             }
-            "input_audio_buffer.commit" => self.commit(message),
+            "input_audio_buffer.commit" => {
+                members(message, &["type", "event_id"])?;
+                if self.audio_bytes.len() + self.live_bytes < MINIMUM_COMMIT_BYTES {
+                    return Err("commit requires at least 100 ms of audio".into());
+                }
+                self.commit()
+            }
             _ => Err("unsupported realtime transcription event".into()),
         }
     }
+}
+
+/// The error of a failed transcription event.
+fn transcription_failed(message: &str) -> Value {
+    Value::object()
+        .with("type", "server_error")
+        .with("code", "transcription_failed")
+        .with("message", message)
 }
 
 fn asr_session(socket: &WebSocket, service: &AsrService, id: &str) {
@@ -668,8 +898,12 @@ fn asr_session(socket: &WebSocket, service: &AsrService, id: &str) {
         item_sequence: 0,
         previous_item: String::new(),
         audio_bytes: Vec::new(),
+        live: None,
+        live_bytes: 0,
         language: None,
         prompt: String::new(),
+        vad: None,
+        ring: Vec::new(),
         config,
     };
     if !session.session_event("session.created") {

@@ -271,6 +271,14 @@ bool GeGluPacked(const float* gu, float* out, std::uint32_t slots,
   return true;
 }
 
+bool CopyRuns(const CopyRunsHeader* header, hipStream_t stream) {
+  if (header != nullptr) {
+    rocm::CopyRuns(static_cast<const CopyRun*>(header->runs), header->count,
+                   header->longest, stream);
+  }
+  return true;
+}
+
 bool MoveKey(void* const* k, void* const* v, const std::uint32_t* k_width,
              const std::uint32_t* v_width, const std::uint32_t* ring,
              std::uint32_t layers, std::uint32_t from, std::uint32_t to,

@@ -10,6 +10,10 @@
 //!   the token IDs and the prediction network's final output of every
 //!   golden run with each clip pushed at once.
 //!
+//! Live sessions are checked as the C++ runner test checks them, and their
+//! text deltas against those of Gufo 0.34.0's realtime WebSocket with the
+//! extension (`live_reference.json`).
+//!
 //! cargo test --profile gpu-test -p gufo-nemotron-asr --features gpu,models --test model
 
 #![cfg(all(feature = "gpu", feature = "models"))]
@@ -19,8 +23,11 @@ mod support;
 
 use std::sync::OnceLock;
 
+use gufo_core::json;
 use gufo_nemotron_asr::language::resolve_language;
+use gufo_nemotron_asr::live::{LIVE_LOOKAHEAD, Live};
 use gufo_nemotron_asr::model::{EncoderTrace, MAX_PASS_FRAMES, Model, Utterance};
+use gufo_nemotron_asr::resampler::Resampler;
 use gufo_nemotron_asr::safetensors::{DType, SafetensorsFile};
 
 fn model() -> &'static Model {
@@ -206,5 +213,139 @@ fn transcriptions_match_cxx_bit_for_bit() {
                 &utterance.decoder_output().unwrap(),
             );
         }
+    }
+}
+
+/// The text a golden run of `clip` transcribed.
+fn golden_text(clip: &str, language: &str, lookahead: usize) -> String {
+    let golden = support::golden_json();
+    let runs = golden
+        .find("clips")
+        .unwrap()
+        .find(clip)
+        .unwrap()
+        .find("runs")
+        .unwrap();
+    runs.items()
+        .iter()
+        .find(|run| {
+            run.member_str("language", "") == language
+                && run.member_size("lookahead", 0) == lookahead
+        })
+        .unwrap_or_else(|| panic!("no reference run {clip} {language} {lookahead}"))
+        .member_str("text", "")
+}
+
+/// `clip` at 24 kHz as a realtime client sends it: upsampled by the live
+/// resampler, then 16-bit PCM (`EncodePcm16`) read back as floats.
+fn pcm24(clip: &str) -> Vec<f32> {
+    let (audio, _) = support::read_wav(clip);
+    let mut resampler = Resampler::new(16000, 24000).unwrap();
+    let mut up = Vec::new();
+    resampler.push(&audio, &mut up).unwrap();
+    resampler.finish(&mut up);
+    up.iter()
+        .map(|&sample| f32::from((sample.clamp(-1.0, 1.0) * 32767.0) as i16) / 32768.0)
+        .collect()
+}
+
+/// The live part of the C++ runner test: at 16 kHz and at 24 kHz (the clip
+/// upsampled by the resampler), pushed in random pieces, the deltas add up
+/// to the transcript; at 16 kHz it is the reference's lookahead-6
+/// automatic run.
+#[test]
+fn live_sessions_add_up_to_the_reference() {
+    let model = model();
+    let (english, _) = support::read_wav("english.wav");
+    for rate in [16000u32, 24000] {
+        let audio = if rate == 16000 {
+            english.clone()
+        } else {
+            let mut up = Resampler::new(16000, rate).unwrap();
+            let mut out = Vec::new();
+            up.push(&english, &mut out).unwrap();
+            up.finish(&mut out);
+            out
+        };
+        let mut live = Live::new(model, rate).unwrap();
+        assert_eq!(live.utterance().lookahead(), LIVE_LOOKAHEAD);
+        let mut deltas = String::new();
+        let mut collect = |delta: &str| {
+            deltas.push_str(delta);
+            true
+        };
+        let mut splits = support::Splits::new(rate);
+        let mut at = 0;
+        while at < audio.len() {
+            let n = (audio.len() - at).min(splits.next(4800));
+            assert!(live.push(&audio[at..at + n], &mut collect).unwrap());
+            at += n;
+        }
+        assert!(live.finish(&mut collect).unwrap());
+        assert_eq!(deltas, live.text(), "deltas add up to the transcript");
+        println!("live {rate} Hz: {}", live.text());
+        if rate == 16000 {
+            assert_eq!(live.text(), golden_text("english", "auto", 6), "live text");
+        }
+    }
+    // A stopping callback ends the push; a bad rate fails.
+    let mut live = Live::new(model, 16000).unwrap();
+    let mut stop = |_: &str| false;
+    let mut stopped = false;
+    for piece in english.chunks(16000) {
+        if !live.push(piece, &mut stop).unwrap() {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped, "on_text stops the session");
+    assert!(Live::new(model, 0).is_err(), "zero rate");
+}
+
+/// The text deltas of Gufo 0.34.0's `/v1/realtime` with the C++ extension
+/// for the same 24 kHz PCM16 pushed in the same pieces (each append message
+/// one push; the reference marks after each append which push sent a
+/// delta), and the transcript of each run.
+#[test]
+fn live_deltas_match_cxx() {
+    let model = model();
+    let bytes = std::fs::read(support::fixture("live_reference.json")).unwrap();
+    let reference = json::parse(&bytes).unwrap();
+    for run in reference.find("runs").unwrap().items() {
+        let clip = run.member_str("clip", "");
+        let piece = run.member_size("piece_samples", 0);
+        let audio = pcm24(&clip);
+        let mut live = Live::new(model, 24000).unwrap();
+        // (push, delta) with the finish as push -1.
+        let mut deltas: Vec<(i64, String)> = Vec::new();
+        for (index, samples) in audio.chunks(piece).enumerate() {
+            let mut collect = |delta: &str| {
+                deltas.push((index as i64, delta.to_owned()));
+                true
+            };
+            assert!(live.push(samples, &mut collect).unwrap());
+        }
+        let mut collect = |delta: &str| {
+            deltas.push((-1, delta.to_owned()));
+            true
+        };
+        assert!(live.finish(&mut collect).unwrap());
+        let expected: Vec<(i64, String)> = run
+            .find("deltas")
+            .unwrap()
+            .items()
+            .iter()
+            .map(|pair| {
+                let pair = pair.items();
+                (pair[0].as_double(0.0) as i64, pair[1].str().to_owned())
+            })
+            .collect();
+        let label = format!("{clip} in pieces of {piece} samples");
+        assert_eq!(deltas, expected, "{label}: deltas by push");
+        assert_eq!(
+            live.text(),
+            run.member_str("transcript", ""),
+            "{label}: transcript"
+        );
     }
 }

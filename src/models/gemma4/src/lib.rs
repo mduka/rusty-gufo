@@ -8,6 +8,7 @@
 
 pub mod chat_template;
 pub mod config;
+pub mod continuation;
 pub mod cycle_trace;
 pub mod decode;
 pub mod dequant;

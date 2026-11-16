@@ -70,6 +70,75 @@ fn alloc<T: DeviceCopy>(stream: &Stream, count: usize) -> Result<DeviceBuffer<T>
         .map_err(|_| "could not allocate drafter memory".to_string())
 }
 
+/// Byte alignment of each piece of a [`DraftContext`]'s state.
+const STATE_ALIGNMENT: usize = 256;
+
+fn ring_view() -> String {
+    "drafter ring outside its state".to_string()
+}
+
+/// Drafter layer `il`'s K and V rings in `state`.
+fn rings(
+    state: &DeviceBuffer<u8>,
+    il: usize,
+    ring_bytes: usize,
+) -> Result<(DeviceSlice<'_, F16>, DeviceSlice<'_, F16>), String> {
+    let at = 2 * il * ring_bytes;
+    if at + 2 * ring_bytes > state.len() {
+        return Err(ring_view());
+    }
+    let k = state.slice(at..at + ring_bytes).cast::<F16>();
+    let v = state
+        .slice(at + ring_bytes..at + 2 * ring_bytes)
+        .cast::<F16>();
+    k.zip(v).ok_or_else(ring_view)
+}
+
+fn rings_mut(
+    state: &mut DeviceBuffer<u8>,
+    il: usize,
+    ring_bytes: usize,
+) -> Result<(DeviceSliceMut<'_, F16>, DeviceSliceMut<'_, F16>), String> {
+    let at = 2 * il * ring_bytes;
+    if at + 2 * ring_bytes > state.len() {
+        return Err(ring_view());
+    }
+    let (k, v) = state
+        .slice_mut(at..at + 2 * ring_bytes)
+        .split_at(ring_bytes);
+    k.cast::<F16>().zip(v.cast::<F16>()).ok_or_else(ring_view)
+}
+
+/// The `[ANCHOR_ROWS][hidden]` anchor rows after the rings of `layers`
+/// drafter layers.
+fn anchors(
+    state: &DeviceBuffer<u8>,
+    layers: usize,
+    ring_bytes: usize,
+) -> Result<DeviceSlice<'_, f32>, String> {
+    let at = 2 * layers * ring_bytes;
+    if at > state.len() {
+        return Err(ring_view());
+    }
+    state
+        .slice(at..state.len())
+        .cast::<f32>()
+        .ok_or_else(ring_view)
+}
+
+fn anchors_mut(
+    state: &mut DeviceBuffer<u8>,
+    layers: usize,
+    ring_bytes: usize,
+) -> Result<DeviceSliceMut<'_, f32>, String> {
+    let len = state.len();
+    let at = 2 * layers * ring_bytes;
+    if at > len {
+        return Err(ring_view());
+    }
+    state.slice_mut(at..len).cast::<f32>().ok_or_else(ring_view)
+}
+
 /// The LiLiCorr DFlash drafter: its configuration and device weights. It
 /// has no embedding or head of its own and uses the trunk's.
 pub struct Drafter {
@@ -189,11 +258,13 @@ pub struct DraftContext {
     token_embd: DeviceWeight,
     output: DeviceWeight,
     max_rows: usize,
-    // Rings over the trunk context, per drafter layer.
-    k_ring: Vec<DeviceBuffer<F16>>,
-    v_ring: Vec<DeviceBuffer<F16>>,
-    /// `[ANCHOR_ROWS][hidden]` projected context rows.
-    anchors: DeviceBuffer<f32>,
+    /// The state a continuation keeps, in one allocation so that it moves
+    /// as one range: per drafter layer its K and V rings over the trunk
+    /// context (`ring_bytes` each, FP16), then the `[ANCHOR_ROWS][hidden]`
+    /// projected context rows (f32), in `StatePieces` order.
+    state: DeviceBuffer<u8>,
+    ring_bytes: usize,
+    num_layers: usize,
     ring: usize,
     // Injection scratch, `max_rows` rows.
     /// Host-injected features only.
@@ -402,11 +473,10 @@ impl DraftContext {
         let embd_rows = u32::try_from(trunk.token_embd.rows)
             .map_err(|_| "could not allocate drafter memory".to_string())?;
         let ring = ring_rows(&c);
-        let mut k_ring = Vec::with_capacity(c.num_layers as usize);
-        let mut v_ring = Vec::with_capacity(c.num_layers as usize);
-        for _ in 0..c.num_layers {
-            k_ring.push(alloc::<F16>(stream, ring * kv)?);
-            v_ring.push(alloc::<F16>(stream, ring * kv)?);
+        let ring_bytes = ring * kv * size_of::<F16>();
+        // Every piece starts aligned for the kernels' vector loads.
+        if !ring_bytes.is_multiple_of(STATE_ALIGNMENT) {
+            return Err("the drafter's ring rows are not aligned".into());
         }
         let indices = |len: usize, bound: u32| -> Result<DeviceIndices, String> {
             let mut spec = gufo_hip::IndexSpec::below(bound);
@@ -431,9 +501,9 @@ impl DraftContext {
             token_embd: trunk.token_embd.clone(),
             output: trunk.output.clone(),
             max_rows,
-            k_ring,
-            v_ring,
-            anchors: alloc(stream, ANCHOR_ROWS * hidden)?,
+            state: alloc(stream, Self::state_bytes_for(&c))?,
+            ring_bytes,
+            num_layers: c.num_layers as usize,
             ring,
             features: None,
             context: alloc(stream, r * hidden)?,
@@ -631,7 +701,7 @@ impl DraftContext {
             k::rows_to_ring(
                 stream,
                 self.context.slice(0..n * hidden),
-                self.anchors.as_mut_slice(),
+                anchors_mut(&mut self.state, self.num_layers, self.ring_bytes)?,
                 self.first.view(),
                 n,
                 hidden,
@@ -680,13 +750,14 @@ impl DraftContext {
                 ),
                 "rope_neox",
             )?;
+            let (k_ring, v_ring) = rings_mut(&mut self.state, il, self.ring_bytes)?;
             ran(
                 k::ring_append(
                     stream,
                     self.ck.slice(0..n * kv),
                     self.cv.slice(0..n * kv),
-                    self.k_ring[il].as_mut_slice(),
-                    self.v_ring[il].as_mut_slice(),
+                    k_ring,
+                    v_ring,
                     self.first.view(),
                     n,
                     kv,
@@ -885,13 +956,14 @@ impl DraftContext {
                 ),
                 "rope_neox",
             )?;
+            let (k_ring, v_ring) = rings_mut(&mut self.state, il, self.ring_bytes)?;
             ran(
                 k::ring_append(
                     stream,
                     self.k.slice(0..t * kv),
                     self.v.slice(0..t * kv),
-                    self.k_ring[il].as_mut_slice(),
-                    self.v_ring[il].as_mut_slice(),
+                    k_ring,
+                    v_ring,
                     self.pos0.view(),
                     t,
                     kv,
@@ -900,12 +972,13 @@ impl DraftContext {
                 ),
                 "ring_append",
             )?;
+            let (k_ring, v_ring) = rings(&self.state, il, self.ring_bytes)?;
             ran(
                 k::drafter_attention(
                     stream,
                     self.q.slice(0..t * q_dim),
-                    self.k_ring[il].as_slice(),
-                    self.v_ring[il].as_slice(),
+                    k_ring,
+                    v_ring,
                     f32_of(&l.attn_sinks)?,
                     self.ctx.slice_mut(0..t * q_dim),
                     self.pos0.view(),
@@ -1243,7 +1316,8 @@ impl DraftContext {
         quant(
             stream,
             &w.context_proj,
-            self.anchors.slice(anchor_row..anchor_row + hidden),
+            anchors(&self.state, self.num_layers, self.ring_bytes)?
+                .range(anchor_row..anchor_row + hidden),
             self.anchor.slice_mut(0..l_width),
             1,
             "context_proj",
@@ -1558,27 +1632,16 @@ impl DraftContext {
             + ANCHOR_ROWS * c.hidden_size as usize * size_of::<f32>()
     }
 
-    /// The device buffers of that state, in `save_state` order.
-    pub fn state_pieces(&self) -> Vec<DeviceSlice<'_, u8>> {
-        let mut pieces = Vec::with_capacity(2 * self.k_ring.len() + 1);
-        for (k, v) in self.k_ring.iter().zip(&self.v_ring) {
-            pieces.extend(k.as_slice().cast::<u8>());
-            pieces.extend(v.as_slice().cast::<u8>());
-        }
-        pieces.extend(self.anchors.as_slice().cast::<u8>());
-        pieces
+    /// That state on the device: per drafter layer its K and V rings, then
+    /// the anchor rows (`StatePieces`, contiguous here).
+    pub fn state(&self) -> DeviceSlice<'_, u8> {
+        self.state.slice(0..Self::state_bytes_for(&self.config))
     }
 
-    /// [`state_pieces`](Self::state_pieces) for writing, for restores that
-    /// copy device state directly.
-    pub fn state_pieces_mut(&mut self) -> Vec<DeviceSliceMut<'_, u8>> {
-        let mut pieces = Vec::with_capacity(2 * self.k_ring.len() + 1);
-        for (k, v) in self.k_ring.iter_mut().zip(self.v_ring.iter_mut()) {
-            pieces.extend(k.as_mut_slice().cast::<u8>());
-            pieces.extend(v.as_mut_slice().cast::<u8>());
-        }
-        pieces.extend(self.anchors.as_mut_slice().cast::<u8>());
-        pieces
+    /// [`state`](Self::state) for writing, for restores that copy device
+    /// state directly.
+    pub fn state_mut(&mut self) -> DeviceSliceMut<'_, u8> {
+        self.state.slice_mut(0..Self::state_bytes_for(&self.config))
     }
 
     /// Copies the state to the host (`SaveState`).
@@ -1586,14 +1649,9 @@ impl DraftContext {
         if out.len() != self.state_bytes() {
             return Err("drafter state size mismatch".into());
         }
-        let mut offset = 0;
-        for piece in self.state_pieces() {
-            let bytes = piece.len();
-            stream
-                .download_bytes(piece, &mut out[offset..offset + bytes])
-                .map_err(|_| "could not save the drafter state".to_string())?;
-            offset += bytes;
-        }
+        stream
+            .download_bytes(self.state(), out)
+            .map_err(|_| "could not save the drafter state".to_string())?;
         stream
             .synchronize()
             .map_err(|_| "could not save the drafter state".to_string())
@@ -1604,14 +1662,9 @@ impl DraftContext {
         if input.len() != self.state_bytes() {
             return Err("drafter state size mismatch".into());
         }
-        let mut offset = 0;
-        for piece in self.state_pieces_mut() {
-            let bytes = piece.len();
-            stream
-                .upload_bytes(&input[offset..offset + bytes], piece)
-                .map_err(|_| "could not restore the drafter state".to_string())?;
-            offset += bytes;
-        }
+        stream
+            .upload_bytes(input, self.state_mut())
+            .map_err(|_| "could not restore the drafter state".to_string())?;
         stream
             .synchronize()
             .map_err(|_| "could not restore the drafter state".to_string())

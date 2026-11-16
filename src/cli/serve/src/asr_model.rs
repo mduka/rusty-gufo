@@ -92,6 +92,38 @@ pub type AsrRunner = Box<
         + Sync,
 >;
 
+/// Receives the text a live transcription added; returning false stops.
+pub type TextDelta<'a> = &'a mut dyn FnMut(&str) -> bool;
+
+/// Incremental transcription of one audio stream: text is decoded while the
+/// audio is still arriving (`ext::LiveTranscription`). Samples are mono
+/// floats at the rate the stream was created with.
+pub trait LiveTranscription {
+    /// Appends samples; `on_text` receives the text they added. `Ok(false)`
+    /// when `on_text` stopped; the error is a human-readable message.
+    fn push(&mut self, samples: &[f32], on_text: TextDelta<'_>) -> Result<bool, String>;
+    /// Flushes the audio and ends the transcript.
+    fn finish(&mut self, on_text: TextDelta<'_>) -> Result<bool, String>;
+    /// The transcript reported so far.
+    fn text(&self) -> &str;
+}
+
+/// Creates the live transcriptions of a model that supports them
+/// (`AsrServiceOptions::live`, `AsrRunner::CreateLiveTranscription`); `rate`
+/// is the input sample rate.
+pub trait LiveTranscriber: Send + Sync {
+    fn create(&self, rate: u32) -> Result<Box<dyn LiveTranscription + '_>, String>;
+}
+
+impl<F> LiveTranscriber for F
+where
+    F: Fn(u32) -> Result<Box<dyn LiveTranscription>, String> + Send + Sync,
+{
+    fn create(&self, rate: u32) -> Result<Box<dyn LiveTranscription + '_>, String> {
+        self(rate)
+    }
+}
+
 /// Interleaved float audio.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AudioBuffer {

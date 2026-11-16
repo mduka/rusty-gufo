@@ -1,0 +1,197 @@
+{
+ "source": "Gufo 0.34.0 (2845939b) with the Nemotron ASR extension c256b69, ROCm 10.1: /v1/realtime?intent=transcription, no language; the clip upsampled to 24 kHz by the extension's Resampler, PCM16 by truncation of clamp(x) * 32767, appended in pieces of piece_samples, then committed. deltas: [push index, text], the commit's as push -1.",
+ "runs": [
+  {
+   "clip": "english.wav",
+   "piece_samples": 2400,
+   "pushes": 101,
+   "deltas": [
+    [
+     10,
+     "The quick"
+    ],
+    [
+     16,
+     " brown"
+    ],
+    [
+     21,
+     " fox ju"
+    ],
+    [
+     27,
+     "mps over"
+    ],
+    [
+     33,
+     " the la"
+    ],
+    [
+     38,
+     "zy dog"
+    ],
+    [
+     49,
+     ". Speech"
+    ],
+    [
+     55,
+     " recognition"
+    ],
+    [
+     61,
+     " turns"
+    ],
+    [
+     66,
+     " spoken"
+    ],
+    [
+     72,
+     " words"
+    ],
+    [
+     77,
+     " into written"
+    ],
+    [
+     83,
+     " text"
+    ],
+    [
+     94,
+     " one sentence"
+    ],
+    [
+     100,
+     " at a time"
+    ],
+    [
+     -1,
+     "."
+    ]
+   ],
+   "transcript": "The quick brown fox jumps over the lazy dog. Speech recognition turns spoken words into written text one sentence at a time."
+  },
+  {
+   "clip": "german.wav",
+   "piece_samples": 888,
+   "pushes": 165,
+   "deltas": [
+    [
+     13,
+     "Heute ist"
+    ],
+    [
+     28,
+     " ein"
+    ],
+    [
+     43,
+     " schöner Tag in"
+    ],
+    [
+     58,
+     " Berlin"
+    ],
+    [
+     89,
+     ". Wir prüfen"
+    ],
+    [
+     104,
+     " die Spra"
+    ],
+    [
+     119,
+     "cherkennung mit"
+    ],
+    [
+     134,
+     " zwei kur"
+    ],
+    [
+     149,
+     "zen Sätzen"
+    ],
+    [
+     -1,
+     " auf Deutsch"
+    ]
+   ],
+   "transcript": "Heute ist ein schöner Tag in Berlin. Wir prüfen die Spracherkennung mit zwei kurzen Sätzen auf Deutsch"
+  },
+  {
+   "clip": "english.wav",
+   "piece_samples": 12000,
+   "pushes": 21,
+   "deltas": [
+    [
+     2,
+     "The quick"
+    ],
+    [
+     3,
+     " brown"
+    ],
+    [
+     4,
+     " fox ju"
+    ],
+    [
+     5,
+     "mps over"
+    ],
+    [
+     6,
+     " the la"
+    ],
+    [
+     7,
+     "zy dog"
+    ],
+    [
+     9,
+     ". Speech"
+    ],
+    [
+     11,
+     " recognition"
+    ],
+    [
+     12,
+     " turns"
+    ],
+    [
+     13,
+     " spoken"
+    ],
+    [
+     14,
+     " words"
+    ],
+    [
+     15,
+     " into written"
+    ],
+    [
+     16,
+     " text"
+    ],
+    [
+     18,
+     " one sentence"
+    ],
+    [
+     20,
+     " at a time"
+    ],
+    [
+     -1,
+     "."
+    ]
+   ],
+   "transcript": "The quick brown fox jumps over the lazy dog. Speech recognition turns spoken words into written text one sentence at a time."
+  }
+ ]
+}

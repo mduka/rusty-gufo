@@ -453,7 +453,7 @@ A text server (`gufo serve llm`) answers:
 | `POST` | `/v1/embeddings` | EmbeddingGemma 2 serving is configured with `gufo serve embedding`.  A text server answers 501, and other servers answer 404 |
 | `POST` | `/embeddings`, `/embedding` | llama.cpp's non-OpenAI embeddings form, on the same `gufo serve embedding` process; other servers answer 404 |
 | `POST` | `/v1/audio/transcriptions` | `gufo serve asr` (Qwen3-ASR, Nemotron 3.5 ASR) |
-| `GET` | `/v1/realtime?intent=transcription` | `gufo serve asr`: OpenAI's realtime transcription WebSocket |
+| `GET` | `/v1/realtime?intent=transcription` | `gufo serve asr`: OpenAI's realtime transcription WebSocket, live for Nemotron 3.5 ASR |
 | `POST` | `/v1/audio/speech` | `gufo serve tts` (Qwen3-TTS, OmniVoice, VoxCPM2) |
 | `GET` | `/v1/audio/speech/stream` | `gufo serve tts`: the vLLM-Omni incremental-text WebSocket |
 | `GET` | `/v1/audio/voices` | `gufo serve tts`: the voices a request may name |
@@ -597,9 +597,22 @@ OpenAI transcript delta/done events. Long uploads are split within model
 capacity; `max_tokens` applies per chunk. Timestamp (`timestamp_granularities[]`)
 and logprobs (`include[]`) requests are rejected; unknown fields are ignored.
 
-`GET /v1/realtime?intent=transcription` upgrades to OpenAI's manual-commit
+`GET /v1/realtime?intent=transcription` upgrades to OpenAI's realtime
 transcription WebSocket interface. [ASR streaming examples](models/qwen3-asr/README.md#streaming)
-describe PCM format, append/commit/clear, event IDs and limits. WebSockets use
+describe PCM format, append/commit/clear, event IDs and limits. Models with
+live transcription stream text deltas while audio is still being appended;
+the commit ends the utterance with its last deltas and the transcript.
+`turn_detection: {"type": "server_vad"}` lets the server find the turns,
+for every model: `input_audio_buffer.speech_started` when 100 ms of speech
+start a turn and `input_audio_buffer.speech_stopped` after its trailing
+silence, then the commit, or `input_audio_buffer.cleared` when the turn held
+less than 200 ms of speech (noise). Speech is 20 ms frames above -50 dBFS
+and above the noise floor (the 10th percentile of the last three seconds) by
+6 dB (`threshold` 0) to 30 dB (`threshold` 1, default 0.5);
+`prefix_padding_ms` (default 300) keeps the audio before the start in the
+utterance and `silence_duration_ms` (default 500) ends a turn.
+`create_response` and `interrupt_response` are accepted and echoed;
+`semantic_vad` is refused. WebSockets use
 the same bearer authentication and connection limits as HTTP. Messages are
 bounded to 4 MiB, queued input to 8 MiB/128 messages, and unconsumed output to
 a five-second socket timeout. Native generation observes close/disconnect;
@@ -613,7 +626,9 @@ an English name and may be left out for automatic detection, which
 `verbose_json` reports. Uploads may be WAV, FLAC, MP3 or Ogg Vorbis (Ogg
 Opus is refused), up to four hours of audio within `--max-request-bytes`; `prompt`
 and `max_tokens` have no effect and `--context` is unused. Realtime
-utterances are transcribed after the commit, not live.
+sessions with the language unset or English and without a prompt are
+transcribed live, text every 0.56 s while audio arrives; the others after
+the commit, as in Gufo.
 
 ## Embeddings
 

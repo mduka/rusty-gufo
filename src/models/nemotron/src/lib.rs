@@ -3,11 +3,14 @@
 //! ([gufo-extensions/nemotron](https://github.com/gufo-extensions/nemotron),
 //! `62f85dc`) in Rust, calling the same kernels in the same order with the
 //! same rounding boundaries; comments that cite a C++ file mean that tree.
+//! The component-cache adapter and the layer-group prefill follow the
+//! extension's current `2b9d3cf`, which changed no code since `62f85dc`.
 
 #![forbid(unsafe_code)]
 
 pub mod chat_template;
 pub mod config;
+pub mod continuation;
 pub mod cpu_ops;
 pub mod device_model;
 pub mod drafter;
