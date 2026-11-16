@@ -1,0 +1,22 @@
+[package]
+name = "gufo-cache"
+version = "0.1.0"
+description = "Component cache: lineage, slots and borrowed rows, prefix index, retention, disk tier (Gufo's src/cache)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Fault and crash hooks the tests drive (C++ GUFO_CACHE_TESTING).
+testing = []
+
+[dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+gufo-cache = { path = ".", features = ["testing"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

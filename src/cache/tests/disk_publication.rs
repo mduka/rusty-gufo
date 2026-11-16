@@ -1,0 +1,801 @@
+//! Port of `tests/cache/disk_publication_test.cpp`: crash boundaries, I/O
+//! ordering, failures and recovery barriers of disk publication.
+//!
+//! C++ forks a child that aborts at a publication step; here the crash hook
+//! panics out of `publish` and the store is dropped without cleanup, which
+//! leaves the directory as the abort would (no step's recovery touches the
+//! filesystem). I/O faults come from the store's injected [`IoFaults`]
+//! instead of link-time wrappers.
+
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+
+use gufo_cache::disk::{
+    DiskComponent, DiskFileId, DiskManifest, DiskPayload, DiskPublicationStep, DiskStore,
+    DiskWriteBuffer, IoFaults, disk_checksum, disk_file_name, encode_manifest,
+};
+use gufo_cache::{
+    CheckpointId, ComponentDescriptor, ComponentPosition, LedgerStep, LineageId, ResourceLedger,
+    ResourceLimits, Rows,
+};
+
+fn ledger() -> ResourceLedger {
+    ResourceLedger::new(ResourceLimits::new(1 << 32, 1 << 32, 0, 0))
+}
+
+fn id(n: u32) -> DiskFileId {
+    let mut id = DiskFileId::default();
+    id[0] = n as u8;
+    id[1] = (n >> 8) as u8;
+    id
+}
+
+fn component(
+    descriptor: ComponentDescriptor,
+    rows: Rows,
+    chunks: Vec<DiskPayload>,
+    tail: Option<DiskPayload>,
+    private_state: Option<DiskPayload>,
+) -> DiskComponent {
+    DiskComponent {
+        descriptor,
+        position: ComponentPosition {
+            id: descriptor.id,
+            valid_rows: rows,
+        },
+        chunks,
+        tail,
+        private_state,
+    }
+}
+
+struct Fixture {
+    chunk: Vec<u8>,
+    tail: Vec<u8>,
+    state: Vec<u8>,
+    manifest: DiskManifest,
+    /// (private file, file, which buffer) of the publication's buffers.
+    files: Vec<(bool, DiskFileId)>,
+}
+
+impl Fixture {
+    fn new(n: u32) -> Self {
+        let chunk = vec![42u8; 8];
+        let tail = vec![17u8; 4];
+        let state = vec![9u8; 16];
+        let manifest = DiskManifest {
+            checkpoint: CheckpointId(u64::from(n)),
+            lineage: LineageId(1),
+            tokens: vec![1, 2, 3],
+            components: vec![
+                component(
+                    ComponentDescriptor::append(1, 1, 4, 2),
+                    3,
+                    vec![DiskPayload {
+                        file: id(1),
+                        bytes: 8,
+                        checksum: disk_checksum(&chunk, 0),
+                    }],
+                    Some(DiskPayload {
+                        file: id(10 + n),
+                        bytes: 4,
+                        checksum: disk_checksum(&tail, 0),
+                    }),
+                    None,
+                ),
+                component(
+                    ComponentDescriptor::private(2, 1, 16),
+                    3,
+                    vec![],
+                    None,
+                    Some(DiskPayload {
+                        file: id(20 + n),
+                        bytes: 16,
+                        checksum: disk_checksum(&state, 0),
+                    }),
+                ),
+            ],
+            ..DiskManifest::default()
+        };
+        Self {
+            chunk,
+            tail,
+            state,
+            manifest,
+            files: vec![(false, id(1)), (true, id(10 + n)), (true, id(20 + n))],
+        }
+    }
+
+    /// The write buffers, in fixture order.
+    fn buffers(&self) -> Vec<DiskWriteBuffer<'_>> {
+        let data = [&self.chunk, &self.tail, &self.state];
+        self.files
+            .iter()
+            .zip(data)
+            .map(|(&(private_file, file), bytes)| DiskWriteBuffer {
+                private_file,
+                file,
+                bytes,
+            })
+            .collect()
+    }
+
+    /// Renames the fixture's three files (chunk, tail, state).
+    fn rename(&mut self, chunk: u32, tail: u32, state: u32) {
+        self.manifest.components[0].chunks[0].file = id(chunk);
+        self.manifest.components[0]
+            .tail
+            .as_mut()
+            .expect("tail")
+            .file = id(tail);
+        self.manifest.components[1]
+            .private_state
+            .as_mut()
+            .expect("state")
+            .file = id(state);
+        self.files = vec![(false, id(chunk)), (true, id(tail)), (true, id(state))];
+    }
+}
+
+fn temp() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::Builder::new()
+        .prefix("gufo-publication-test-")
+        .tempdir()
+        .expect("tempdir");
+    let path = dir.path().canonicalize().expect("canonical path");
+    (dir, path)
+}
+
+fn open(ledger: &ResourceLedger, path: &Path, budget: u64, faults: &Arc<IoFaults>) -> DiskStore {
+    DiskStore::open_with_faults(ledger, path, budget, faults.clone()).expect("open store")
+}
+
+/// Bytes of managed (`.bin`) files on disk.
+fn managed(root: &Path) -> u64 {
+    let mut bytes = 0;
+    for name in ["chunks", "private", "manifests", "tmp"] {
+        for entry in std::fs::read_dir(root.join("v2").join(name)).expect("read dir") {
+            let entry = entry.expect("entry");
+            if entry.path().extension().is_some_and(|e| e == "bin") {
+                bytes += entry.metadata().expect("metadata").len();
+            }
+        }
+    }
+    bytes
+}
+
+fn check_published(store: &DiskStore, root: &Path) {
+    for entry in store.entries() {
+        assert!(entry.durable());
+        for c in &entry.manifest().components {
+            let check = |p: &DiskPayload, name: &str| {
+                let bytes = std::fs::read(root.join("v2").join(name).join(disk_file_name(p.file)))
+                    .expect("read payload");
+                assert_eq!(bytes.len() as u64, p.bytes);
+                assert_eq!(disk_checksum(&bytes, 0), p.checksum);
+            };
+            for p in &c.chunks {
+                check(p, "chunks");
+            }
+            for p in [&c.tail, &c.private_state].into_iter().flatten() {
+                check(p, "private");
+            }
+        }
+    }
+}
+
+fn is_empty_dir(path: &Path) -> bool {
+    std::fs::read_dir(path).expect("read dir").next().is_none()
+}
+
+const STEPS: [DiskPublicationStep; 12] = [
+    DiskPublicationStep::PayloadWritten,
+    DiskPublicationStep::PayloadSynced,
+    DiskPublicationStep::PayloadRenamed,
+    DiskPublicationStep::TemporaryDirectorySynced,
+    DiskPublicationStep::ChunkDirectorySynced,
+    DiskPublicationStep::DependenciesSynced,
+    DiskPublicationStep::ManifestWritten,
+    DiskPublicationStep::ManifestSynced,
+    DiskPublicationStep::ManifestRenamed,
+    DiskPublicationStep::ManifestDirectorySynced,
+    DiskPublicationStep::FinalTemporaryDirectorySynced,
+    DiskPublicationStep::Indexed,
+];
+
+#[test]
+fn crashes() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    for (index, &step) in STEPS.iter().enumerate() {
+        // Every repeated per-file hook is a separate crash boundary.
+        for occurrence in 0..3 {
+            let (_dir, path) = temp();
+            let crashed = {
+                let store = open(&ledger, &path, 100_000, &faults);
+                let f = Fixture::new(1);
+                let count = AtomicUsize::new(0);
+                store.set_crash_hook(Box::new(move |s| {
+                    if s == step && count.fetch_add(1, Ordering::SeqCst) == occurrence {
+                        panic!("simulated crash at {s:?}");
+                    }
+                }));
+                std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    store
+                        .publish(id(100), &f.manifest, &f.buffers())
+                        .expect("publish");
+                }))
+                .is_err()
+            };
+            let repeated = index <= 2;
+            assert_eq!(
+                crashed,
+                repeated || occurrence == 0,
+                "{step:?} {occurrence}"
+            );
+            let reopened = open(&ledger, &path, 100_000, &faults);
+            check_published(&reopened, &path);
+            if index < 8 && (repeated || occurrence == 0) {
+                assert!(reopened.entries().is_empty(), "{step:?} {occurrence}");
+            } else {
+                assert_eq!(reopened.entries().len(), 1, "{step:?} {occurrence}");
+            }
+            // Startup did not reclaim; the worker keeps complete indexed
+            // checkpoints.
+            assert_eq!(reopened.stats().managed_bytes, managed(&path));
+            reopened.reclaim_orphans().expect("reclaim");
+            reopened.wait_for_reclamation().expect("reclaimed");
+            check_published(&reopened, &path);
+            assert_eq!(reopened.stats().managed_bytes, managed(&path));
+            if reopened.entries().is_empty() {
+                assert_eq!(managed(&path), 0);
+            }
+            assert!(is_empty_dir(&path.join("v2/tmp")));
+        }
+    }
+}
+
+#[test]
+fn sharing_and_pins() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    let (_dir, path) = temp();
+    let store = open(&ledger, &path, 100_000, &faults);
+    let a = Fixture::new(1);
+    let b = Fixture::new(2);
+    store
+        .publish(id(100), &a.manifest, &a.buffers())
+        .expect("publish");
+    let pin = store.pin(CheckpointId(1), 0);
+    assert!(pin.is_active());
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert!(!store.retire(CheckpointId(1)).expect("retire")));
+    });
+    store
+        .publish(id(101), &b.manifest, &b.buffers()[1..])
+        .expect("publish");
+    drop(pin);
+    assert!(store.retire(CheckpointId(1)).expect("retire"));
+    assert!(path.join("v2/chunks").join(disk_file_name(id(1))).exists());
+    assert!(
+        !path
+            .join("v2/private")
+            .join(disk_file_name(id(11)))
+            .exists()
+    );
+    check_published(&store, &path);
+    assert!(store.retire(CheckpointId(2)).expect("retire"));
+    assert_eq!(managed(&path), 0);
+}
+
+#[test]
+fn io_ordering_and_short_writes() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    let (_dir, path) = temp();
+    let f = Fixture::new(1);
+    let store = open(&ledger, &path, 100_000, &faults);
+    faults.short_writes.store(true, Ordering::SeqCst);
+    faults.interrupt_sync.store(true, Ordering::SeqCst);
+    faults.take_events();
+    faults.record.store(true, Ordering::SeqCst);
+    store
+        .publish(id(100), &f.manifest, &f.buffers())
+        .expect("publish");
+    faults.record.store(false, Ordering::SeqCst);
+    faults.short_writes.store(false, Ordering::SeqCst);
+    // Independently observe the actual fsync descriptors. Crash tests alone
+    // cannot model loss of the kernel page cache on a power failure.
+    let sync = |relative: &str| format!("sync:{}", path.join(relative).display());
+    let mut expected: Vec<String> = [id(1), id(11), id(21)]
+        .into_iter()
+        .map(|file| sync(&format!("v2/tmp/{}", disk_file_name(file))))
+        .collect();
+    for name in ["tmp", "chunks", "private"] {
+        expected.push(sync(&format!("v2/{name}")));
+    }
+    expected.push(sync(&format!("v2/tmp/{}", disk_file_name(id(100)))));
+    expected.push(sync("v2/manifests"));
+    expected.push(sync("v2/tmp"));
+    assert_eq!(faults.take_events(), expected);
+    check_published(&store, &path);
+    faults.record.store(true, Ordering::SeqCst);
+    assert!(store.retire(CheckpointId(1)).expect("retire"));
+    faults.record.store(false, Ordering::SeqCst);
+    let events = faults.take_events();
+    assert_eq!(
+        events[0],
+        format!(
+            "unlink:{}/{}",
+            path.join("v2/manifests").display(),
+            disk_file_name(id(100))
+        )
+    );
+    assert_eq!(events[1], sync("v2/manifests"));
+    assert!(events[2].starts_with("unlink:"));
+    // Partial writes are counted, kept as orphans and reclaimed later.
+    faults.short_writes.store(true, Ordering::SeqCst);
+    faults.fail_write.store(1, Ordering::SeqCst);
+    assert!(store.publish(id(100), &f.manifest, &f.buffers()).is_err());
+    faults.short_writes.store(false, Ordering::SeqCst);
+    faults.fail_write.store(-1, Ordering::SeqCst);
+    assert_eq!(store.stats().managed_bytes, 2);
+    assert_eq!(managed(&path), 2);
+    store.reclaim_orphans().expect("reclaim");
+    store.wait_for_reclamation().expect("reclaimed");
+    assert_eq!(store.stats().managed_bytes, 0);
+}
+
+#[test]
+fn rejected_startup_barrier() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    let (_dir, path) = temp();
+    let f = Fixture::new(1);
+    drop(open(&ledger, &path, 100_000, &faults));
+    // Seed a checksum-valid manifest with a missing chunk. Its private files
+    // exist but cannot be adopted by the new publication.
+    let mut rejected = f.manifest.clone();
+    rejected.components[0].tail.as_mut().expect("tail").file = id(31);
+    rejected.components[1]
+        .private_state
+        .as_mut()
+        .expect("state")
+        .file = id(41);
+    std::fs::write(
+        path.join("v2/manifests").join(disk_file_name(id(100))),
+        encode_manifest(&rejected).expect("encode"),
+    )
+    .expect("write");
+    std::fs::write(
+        path.join("v2/private").join(disk_file_name(id(31))),
+        &f.tail,
+    )
+    .expect("write");
+    std::fs::write(
+        path.join("v2/private").join(disk_file_name(id(41))),
+        &f.state,
+    )
+    .expect("write");
+    {
+        let store = open(&ledger, &path, 100_000, &faults);
+        assert!(store.entries().is_empty());
+        assert_eq!(store.stats().rejected_manifests, 1);
+        assert!(store.publish(id(101), &f.manifest, &f.buffers()).is_err());
+        store.reclaim_orphans().expect("reclaim");
+        store.wait_for_reclamation().expect("reclaimed");
+        assert_eq!(managed(&path), 0);
+        store
+            .publish(id(101), &f.manifest, &f.buffers())
+            .expect("publish");
+    }
+    let reopened = open(&ledger, &path, 100_000, &faults);
+    assert_eq!(reopened.entries().len(), 1);
+    assert_eq!(reopened.stats().rejected_manifests, 0);
+    check_published(&reopened, &path);
+}
+
+#[test]
+fn uncertain_manifest_barrier() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    let (_dir, path) = temp();
+    let a = Fixture::new(1);
+    let b = Fixture::new(2);
+    {
+        let store = open(&ledger, &path, 100_000, &faults);
+        store
+            .publish(id(100), &a.manifest, &a.buffers())
+            .expect("publish");
+        // Two new private payloads: fail the final temporary-directory sync,
+        // after B's manifest rename has become durable.
+        faults.fail_sync.store(7, Ordering::SeqCst);
+        assert!(
+            store
+                .publish(id(101), &b.manifest, &b.buffers()[1..])
+                .is_err()
+        );
+        faults.fail_sync.store(-1, Ordering::SeqCst);
+        assert!(
+            path.join("v2/manifests")
+                .join(disk_file_name(id(101)))
+                .exists()
+        );
+        assert_eq!(store.entries().len(), 1);
+        assert!(store.retire(CheckpointId(1)).is_err());
+        assert!(path.join("v2/chunks").join(disk_file_name(id(1))).exists());
+        let mut retry = Fixture::new(2);
+        retry.rename(1, 32, 42);
+        assert!(
+            store
+                .publish(id(102), &retry.manifest, &retry.buffers())
+                .is_err()
+        );
+        // A failed recovery barrier keeps publication and retirement blocked.
+        faults.fail_sync.store(0, Ordering::SeqCst);
+        store.reclaim_orphans().expect("reclaim");
+        assert!(store.wait_for_reclamation().is_err());
+        faults.fail_sync.store(-1, Ordering::SeqCst);
+        assert!(store.retire(CheckpointId(1)).is_err());
+        assert!(
+            store
+                .publish(id(102), &retry.manifest, &retry.buffers())
+                .is_err()
+        );
+        store.reclaim_orphans().expect("reclaim");
+        store.wait_for_reclamation().expect("reclaimed");
+        store
+            .publish(id(102), &retry.manifest, &retry.buffers())
+            .expect("publish");
+        assert!(store.retire(CheckpointId(1)).expect("retire"));
+        assert_eq!(store.entries().len(), 1);
+        check_published(&store, &path);
+    }
+    let reopened = open(&ledger, &path, 100_000, &faults);
+    let entries = reopened.entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].manifest().checkpoint, CheckpointId(2));
+    check_published(&reopened, &path);
+}
+
+#[test]
+fn retirement_failure() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    for sync in [0, 1, 2] {
+        let (_dir, path) = temp();
+        let f = Fixture::new(1);
+        let store = open(&ledger, &path, 100_000, &faults);
+        store
+            .publish(id(100), &f.manifest, &f.buffers())
+            .expect("publish");
+        faults.fail_sync.store(sync, Ordering::SeqCst);
+        assert!(store.retire(CheckpointId(1)).is_err());
+        faults.fail_sync.store(-1, Ordering::SeqCst);
+        assert!(store.entries().is_empty());
+        assert_eq!(managed(&path), if sync == 0 { 28 } else { 0 });
+        assert_eq!(store.stats().managed_bytes, managed(&path));
+        let mut retry = Fixture::new(1);
+        retry.rename(51, 52, 53);
+        assert!(
+            store
+                .publish(id(101), &retry.manifest, &retry.buffers())
+                .is_err()
+        );
+        faults.fail_sync.store(0, Ordering::SeqCst);
+        store.reclaim_orphans().expect("reclaim");
+        assert!(store.wait_for_reclamation().is_err());
+        faults.fail_sync.store(-1, Ordering::SeqCst);
+        assert!(
+            store
+                .publish(id(101), &retry.manifest, &retry.buffers())
+                .is_err()
+        );
+        store.reclaim_orphans().expect("reclaim");
+        store.wait_for_reclamation().expect("reclaimed");
+        assert_eq!(managed(&path), 0);
+        store
+            .publish(id(101), &retry.manifest, &retry.buffers())
+            .expect("publish");
+        check_published(&store, &path);
+    }
+}
+
+#[test]
+fn retirement_unlink_failure() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    for applied in [true, false] {
+        let (_dir, path) = temp();
+        let a = Fixture::new(1);
+        let b = Fixture::new(2);
+        let store = open(&ledger, &path, 100_000, &faults);
+        store
+            .publish(id(100), &a.manifest, &a.buffers())
+            .expect("publish");
+        if applied {
+            faults.unlink_effect_error.store(true, Ordering::SeqCst);
+        } else {
+            faults.fail_unlink.store(true, Ordering::SeqCst);
+        }
+        assert!(store.retire(CheckpointId(1)).is_err());
+        assert!(store.entries().is_empty());
+        assert!(!store.pin(CheckpointId(1), 0).is_active());
+        assert!(store.publish(id(101), &b.manifest, &b.buffers()).is_err());
+        store.reclaim_orphans().expect("reclaim");
+        store.wait_for_reclamation().expect("reclaimed");
+        assert_eq!(managed(&path), 0);
+        assert_eq!(store.stats().managed_bytes, 0);
+        store
+            .publish(id(101), &b.manifest, &b.buffers())
+            .expect("publish");
+        check_published(&store, &path);
+    }
+}
+
+#[test]
+fn reclamation_sync_failures() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    for sync in [0, 1, 2, 3] {
+        let (_dir, path) = temp();
+        let store = open(&ledger, &path, 100_000, &faults);
+        let a = Fixture::new(1);
+        let mut fresh = Fixture::new(2);
+        faults.short_writes.store(true, Ordering::SeqCst);
+        faults.fail_write.store(1, Ordering::SeqCst);
+        assert!(store.publish(id(100), &a.manifest, &a.buffers()).is_err());
+        faults.short_writes.store(false, Ordering::SeqCst);
+        faults.fail_write.store(-1, Ordering::SeqCst);
+        fresh.rename(51, 12, 22);
+        faults.fail_sync.store(sync, Ordering::SeqCst);
+        store.reclaim_orphans().expect("reclaim");
+        assert!(store.wait_for_reclamation().is_err());
+        faults.fail_sync.store(-1, Ordering::SeqCst);
+        // Fresh IDs avoid incidental name collisions with the partial write.
+        assert!(
+            store
+                .publish(id(101), &fresh.manifest, &fresh.buffers())
+                .is_err()
+        );
+        store.reclaim_orphans().expect("reclaim");
+        store.wait_for_reclamation().expect("reclaimed");
+        assert_eq!(managed(&path), 0);
+        assert_eq!(store.stats().managed_bytes, 0);
+        store
+            .publish(id(101), &fresh.manifest, &fresh.buffers())
+            .expect("publish");
+        check_published(&store, &path);
+    }
+}
+
+#[test]
+fn restart_deletion_credits() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    for retirement_sync in [0, 1, 2] {
+        let (_dir, path) = temp();
+        let f = Fixture::new(1);
+        let budget = encode_manifest(&f.manifest).expect("encode").len() as u64 + 28;
+        {
+            let store = open(&ledger, &path, budget, &faults);
+            store
+                .publish(id(100), &f.manifest, &f.buffers())
+                .expect("publish");
+            faults.fail_sync.store(retirement_sync, Ordering::SeqCst);
+            assert!(store.retire(CheckpointId(1)).is_err());
+            faults.fail_sync.store(-1, Ordering::SeqCst);
+        }
+        faults.take_events();
+        faults.record.store(true, Ordering::SeqCst);
+        {
+            let reopened = open(&ledger, &path, budget, &faults);
+            assert!(reopened.entries().is_empty());
+            assert_eq!(reopened.stats().managed_bytes, managed(&path));
+        }
+        faults.record.store(false, Ordering::SeqCst);
+        let events = faults.take_events();
+        let count = events.len();
+        assert!(count >= 4);
+        for (i, directory) in ["manifests", "chunks", "private", "tmp"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                events[count - 4 + i],
+                format!("sync:{}", path.join("v2").join(directory).display())
+            );
+        }
+        // Failure to persist any namespace prevents a usable store, also after
+        // the previous process reported deletion and released its budget.
+        for step in count - 4..count {
+            faults.fail_sync.store(step as i64, Ordering::SeqCst);
+            assert!(DiskStore::open_with_faults(&ledger, &path, budget, faults.clone()).is_err());
+            faults.fail_sync.store(-1, Ordering::SeqCst);
+        }
+        let reopened = open(&ledger, &path, budget, &faults);
+        reopened.reclaim_orphans().expect("reclaim");
+        reopened.wait_for_reclamation().expect("reclaimed");
+        reopened
+            .publish(id(101), &f.manifest, &f.buffers())
+            .expect("publish");
+        check_published(&reopened, &path);
+    }
+}
+
+#[test]
+fn recovery_and_unknowns() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    let (_dir, path) = temp();
+    let f = Fixture::new(1);
+    {
+        let store = open(&ledger, &path, 100_000, &faults);
+        store
+            .publish(id(100), &f.manifest, &f.buffers())
+            .expect("publish");
+    }
+    let chunks = path.join("v2/chunks");
+    std::fs::write(chunks.join("notes"), "unknown").expect("write");
+    std::fs::create_dir(chunks.join(disk_file_name(id(200)))).expect("mkdir");
+    std::os::unix::fs::symlink(chunks.join("notes"), chunks.join(disk_file_name(id(201))))
+        .expect("symlink");
+    std::fs::write(chunks.join(disk_file_name(id(202))), "hard link").expect("write");
+    std::fs::hard_link(
+        chunks.join(disk_file_name(id(202))),
+        chunks.join("hard-link"),
+    )
+    .expect("link");
+    std::fs::write(
+        path.join("v2/manifests").join(disk_file_name(id(203))),
+        "invalid",
+    )
+    .expect("write");
+    std::fs::write(
+        path.join("v2/tmp").join(disk_file_name(id(204))),
+        "temporary",
+    )
+    .expect("write");
+    let store = open(&ledger, &path, 100_000, &faults);
+    let pin = store.pin(CheckpointId(1), 0);
+    assert!(pin.is_active());
+    store.reclaim_orphans().expect("reclaim");
+    store.wait_for_reclamation().expect("reclaimed");
+    check_published(&store, &path);
+    assert!(chunks.join("notes").exists());
+    assert!(chunks.join(disk_file_name(id(200))).is_dir());
+    assert!(chunks.join(disk_file_name(id(201))).is_symlink());
+    assert!(chunks.join(disk_file_name(id(202))).exists());
+    assert!(
+        !path
+            .join("v2/manifests")
+            .join(disk_file_name(id(203)))
+            .exists()
+    );
+    assert!(is_empty_dir(&path.join("v2/tmp")));
+}
+
+#[test]
+fn ledger_failures() {
+    let faults = IoFaults::new();
+    for step in [LedgerStep::Reserve, LedgerStep::Convert] {
+        let mut completed = false;
+        for attempt in 0..20 {
+            let (_dir, path) = temp();
+            let local = ResourceLedger::new(ResourceLimits::new(1 << 32, 1 << 32, 0, 0));
+            {
+                let store = open(&local, &path, 100_000, &faults);
+                let f = Fixture::new(1);
+                local.fail_after(step, attempt).expect("fault");
+                match store.publish(id(100), &f.manifest, &f.buffers()) {
+                    Ok(()) => completed = true,
+                    Err(error) => {
+                        assert!(error.is_alloc(), "{error}");
+                        assert!(store.entries().is_empty());
+                        assert_eq!(managed(&path), 0);
+                    }
+                }
+                local.clear_faults();
+            }
+            assert_eq!(local.snapshot().ram_bytes, 0);
+            if completed {
+                break;
+            }
+        }
+        assert!(completed);
+    }
+}
+
+#[test]
+fn writer_eviction() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    let (_dir, path) = temp();
+    let store = open(&ledger, &path, 100_000, &faults);
+    let a = Fixture::new(1);
+    let b = Fixture::new(2);
+    store
+        .publish(id(100), &a.manifest, &a.buffers())
+        .expect("publish");
+    let reached = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let held = AtomicBool::new(false);
+    {
+        let (reached, release) = (reached.clone(), release.clone());
+        store.set_crash_hook(Box::new(move |step| {
+            if step == DiskPublicationStep::PayloadWritten && !held.swap(true, Ordering::SeqCst) {
+                reached.wait();
+                release.wait();
+            }
+        }));
+    }
+    let attempted = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| store.publish(id(101), &b.manifest, &b.buffers()[1..]));
+        reached.wait();
+        let eviction = scope.spawn(|| {
+            attempted.wait();
+            store.retire(CheckpointId(1))
+        });
+        attempted.wait();
+        release.wait();
+        writer.join().expect("writer").expect("publish");
+        assert!(eviction.join().expect("eviction").expect("retire"));
+    });
+    let entries = store.entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].manifest().checkpoint, CheckpointId(2));
+    check_published(&store, &path);
+}
+
+#[test]
+fn failures() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    let f = Fixture::new(1);
+    let total = encode_manifest(&f.manifest).expect("encode").len() as u64 + 28;
+    {
+        let (_dir, path) = temp();
+        let store = open(&ledger, &path, total - 1, &faults);
+        assert!(store.publish(id(100), &f.manifest, &f.buffers()).is_err());
+        assert_eq!(managed(&path), 0);
+    }
+    for sync in 0..9 {
+        let (_dir, path) = temp();
+        {
+            let store = open(&ledger, &path, total, &faults);
+            faults.fail_sync.store(sync, Ordering::SeqCst);
+            assert!(store.publish(id(100), &f.manifest, &f.buffers()).is_err());
+            faults.fail_sync.store(-1, Ordering::SeqCst);
+            assert!(store.entries().is_empty());
+            assert_eq!(store.stats().managed_bytes, managed(&path));
+        }
+        let store = open(&ledger, &path, total, &faults);
+        check_published(&store, &path);
+        store.reclaim_orphans().expect("reclaim");
+        store.wait_for_reclamation().expect("reclaimed");
+        assert_eq!(store.stats().managed_bytes, managed(&path));
+    }
+    let (_dir, path) = temp();
+    let store = open(&ledger, &path, total * 4, &faults);
+    let bad = vec![0u8; 8];
+    let mut corrupt = f.buffers();
+    corrupt[0].bytes = &bad;
+    assert!(store.publish(id(100), &f.manifest, &corrupt).is_err());
+    assert_eq!(managed(&path), 0);
+    store
+        .publish(id(100), &f.manifest, &f.buffers())
+        .expect("publish");
+    assert!(store.publish(id(100), &f.manifest, &f.buffers()).is_err());
+    let mut conflict = Fixture::new(2);
+    conflict.manifest.lineage = LineageId(2);
+    assert!(
+        store
+            .publish(id(101), &conflict.manifest, &conflict.buffers())
+            .is_err()
+    );
+    assert_eq!(store.entries().len(), 1);
+    check_published(&store, &path);
+}

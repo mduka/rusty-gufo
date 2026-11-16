@@ -9,6 +9,7 @@ publish.workspace = true
 links = "amdhip64"
 
 [dependencies]
+gufo-cache = { workspace = true, optional = true }
 gufo-formats.workspace = true
 libc.workspace = true
 
@@ -18,6 +19,16 @@ gufo-kernel-build.workspace = true
 [features]
 # Tests that need a gfx1151 device: cargo test -p gufo-hip --features gpu
 gpu = []
+# The component cache's HIP backing (cache_backing): pinned pages, transfer
+# streams and copies for gufo-cache.
+cache = ["dep:gufo-cache"]
+# The cache backing's GPU tests, with gufo-cache's fake adapter:
+# cargo test -p gufo-hip --features gpu,cache-testing --test cache_backing
+cache-testing = ["cache", "gufo-cache/testing"]
+
+[[test]]
+name = "cache_backing"
+required-features = ["gpu", "cache-testing"]
 
 [lints]
 workspace = true

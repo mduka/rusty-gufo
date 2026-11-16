@@ -150,7 +150,10 @@ remain a review item.
   replay re-runs the body record-only and compares buffers, lengths, scalars
   and launch order with the capture (about 160 ns per launch, while the
   device executes the graph); a mismatch fails the step and demotes the key
-  to eager execution. Per-step values therefore live in device buffers.
+  to eager execution. Per-step values therefore live in device buffers. A
+  `Stream::fork` inside the body joins its side stream to the capture until
+  the fork ends: the side's launches are retained and compared like the
+  parent's, each with the stream it went to.
 - Weights: `MappedFile` (read-only mmap) and `WeightLoader` with the
   placements `DirectCopy` (O_DIRECT reads through pinned staging),
   `CachedCopy` (device copies from the registered mapping into exactly sized
@@ -192,7 +195,9 @@ probes = [{ count = 257 }]
   relations no extent expresses; `contract_only` scalars size extents
   without being C++ arguments; `host_visible` marks a buffer the C++
   launcher writes from the host, which must be memory the host addresses at
-  its device address.
+  its device address. `copy_runs` passes a gather batch that gufo-hip
+  checked run by run (`cache_backing::CopyRuns`, device or registered host
+  memory, 16-byte aligned) through a host header, outside graph captures.
 - The shim `static_assert`s the launcher's exact function-pointer type (any
   drift in constness, width or order fails the build), converts exceptions
   to a status so nothing unwinds into Rust, and reads `hipGetLastError()`.

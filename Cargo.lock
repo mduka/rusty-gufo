@@ -343,6 +343,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gufo-cache"
+version = "0.1.0"
+dependencies = [
+ "gufo-cache",
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "gufo-cli-kernels"
 version = "0.1.0"
 dependencies = [
@@ -460,6 +469,7 @@ dependencies = [
 name = "gufo-hip"
 version = "0.1.0"
 dependencies = [
+ "gufo-cache",
  "gufo-formats",
  "gufo-kernel-build",
  "libc",

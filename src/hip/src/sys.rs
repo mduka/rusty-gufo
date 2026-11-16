@@ -27,6 +27,8 @@ pub const HIP_MEMCPY_HOST_TO_DEVICE: i32 = 1;
 pub const HIP_MEMCPY_DEVICE_TO_HOST: i32 = 2;
 pub const HIP_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
 pub const HIP_STREAM_CAPTURE_MODE_THREAD_LOCAL: i32 = 1;
+/// `hipStreamCaptureStatusActive`.
+pub const HIP_STREAM_CAPTURE_STATUS_ACTIVE: i32 = 1;
 pub const HIP_MEM_POOL_ATTR_RELEASE_THRESHOLD: i32 = 0x4;
 pub const HIP_MEM_POOL_ATTR_RESERVED_MEM_CURRENT: i32 = 0x5;
 
@@ -55,6 +57,7 @@ unsafe extern "C" {
 
     pub fn hipStreamBeginCapture(stream: HipStream, mode: i32) -> HipError;
     pub fn hipStreamEndCapture(stream: HipStream, graph: *mut HipGraph) -> HipError;
+    pub fn hipStreamIsCapturing(stream: HipStream, status: *mut i32) -> HipError;
     pub fn hipGraphInstantiate(
         exec: *mut HipGraphExec,
         graph: HipGraph,

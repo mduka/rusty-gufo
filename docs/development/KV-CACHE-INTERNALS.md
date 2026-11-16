@@ -16,6 +16,25 @@ how to verify a change to it. What the cache does for users is in
 | Host snapshot budget | `host_snapshot_budget_bytes`, `host_snapshot_ceiling_bytes`, `src/core/src/text/runner.rs` |
 | Flags | `src/cli/src/serve_cli.rs` |
 
+## Component cache (`gufo-cache`)
+
+`src/cache` ports Gufo's component cache (`src/cache`, v0.34.0): an adapter
+describes a model's state as append rows, window rows and private state;
+checkpoints share complete chunks along an execution lineage and borrow
+completed rows from live slots until a guard preserves them; a prefix index,
+a retention policy, a disk tier in Gufo's component format and a
+persistence queue sit on top. Its backing commits pinned host pages only
+when a capture needs them and releases a segment when its last payload
+leaves the cache. The HIP side (pinned pages, transfer streams, copies) is
+`src/hip/src/cache_backing.rs` behind gufo-hip's `cache` feature. The server
+does not use it yet: runners move to it one by one, beside the continuation
+cache above.
+
+```sh
+cargo test --profile gpu-test -p gufo-cache
+cargo test --profile gpu-test -p gufo-hip --features gpu,cache-testing --test cache_backing
+```
+
 ## Invariants
 
 These constraints are why several design choices are not preferences. Change

@@ -209,6 +209,14 @@ pub enum Kind {
     /// `gufo_hip::RowTable<elem, width>`; kernels read at most `count` rows.
     /// Always optional (absent: a null pointer).
     Table,
+    /// Device copies the C++ launcher reads through a host header of
+    /// `cpp_type` (`{ const CopyRun* runs; u32 count; u32 reserved; u64
+    /// longest }`), passed as `gufo_hip::cache_backing::PreparedRuns`:
+    /// gufo-hip checked every run (`CopyRuns`) and owns the device array.
+    /// Never while the launch stream records a graph. Always optional
+    /// (absent: a null pointer).
+    #[serde(rename = "copy_runs")]
+    CopyRuns,
     Scalar,
 }
 
@@ -445,11 +453,11 @@ impl Launcher {
                     let name = name
                         .as_str()
                         .ok_or(format!("{at}: `with` must list buffer names"))?;
-                    if !self
-                        .params
-                        .iter()
-                        .any(|p| p.name == name && p.optional && p.kind != Kind::Table)
-                    {
+                    if !self.params.iter().any(|p| {
+                        p.name == name
+                            && p.optional
+                            && !matches!(p.kind, Kind::Table | Kind::CopyRuns)
+                    }) {
                         return Err(format!(
                             "{at}: `{name}` in `with` is not an optional buffer"
                         ));
@@ -825,6 +833,19 @@ impl Launcher {
                 Kind::Const => {
                     if p.cpp_type.is_none() || p.value.is_none() {
                         return Err(format!("{at}: a const takes `cpp_type` and `value`"));
+                    }
+                }
+                Kind::CopyRuns => {
+                    if p.cpp_type.is_none()
+                        || p.elem.is_some()
+                        || p.width.is_some()
+                        || p.len.is_some()
+                        || !p.optional
+                        || p.contract_only
+                    {
+                        return Err(format!(
+                            "{at}: `copy_runs` takes only `cpp_type`, and is optional"
+                        ));
                     }
                 }
                 Kind::Table => {

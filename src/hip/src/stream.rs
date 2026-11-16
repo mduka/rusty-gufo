@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
 use crate::error::{ErrorKind, HipError, LaunchError, check};
 use crate::memory::{
@@ -115,6 +115,18 @@ impl StreamInner {
     pub(crate) fn is_capturing(&self) -> bool {
         self.capturing.load(Ordering::Acquire)
     }
+
+    pub(crate) fn set_capturing(&self, capturing: bool) {
+        self.capturing.store(capturing, Ordering::Release);
+    }
+}
+
+/// Where a stream's launches go while a graph is captured or validated: its
+/// own recording, or, while a [`Fork`] made during that recording runs, the
+/// recording the parent shares with the side.
+enum RecorderSlot {
+    Own(Recorder),
+    Shared(Arc<Mutex<Recorder>>),
 }
 
 // SAFETY: HIP stream handles may be used from any thread. Launch order is
@@ -143,7 +155,7 @@ impl Drop for StreamInner {
 pub struct Stream {
     inner: Arc<StreamInner>,
     poison: Cell<Option<HipError>>,
-    recorder: RefCell<Option<Recorder>>,
+    recorder: RefCell<Option<RecorderSlot>>,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -216,19 +228,33 @@ impl Stream {
     }
 
     pub(crate) fn set_capturing(&self, capturing: bool) {
-        self.inner.capturing.store(capturing, Ordering::Release);
+        self.inner.set_capturing(capturing);
     }
 
     pub(crate) fn begin_recording(&self, recorder: Recorder) {
-        *self.recorder.borrow_mut() = Some(recorder);
+        *self.recorder.borrow_mut() = Some(RecorderSlot::Own(recorder));
     }
 
+    /// Ends this stream's recording and returns it; `None` when the stream
+    /// did not record, or when a fork that never ended still shares it.
     pub(crate) fn take_recorder(&self) -> Option<Recorder> {
-        self.recorder.borrow_mut().take()
+        match self.recorder.borrow_mut().take()? {
+            RecorderSlot::Own(recorder) => Some(recorder),
+            RecorderSlot::Shared(shared) => Arc::try_unwrap(shared).ok().map(|recorder| {
+                recorder
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner)
+            }),
+        }
     }
 
     pub(crate) fn with_recorder<R>(&self, f: impl FnOnce(&mut Recorder) -> R) -> Option<R> {
-        self.recorder.borrow_mut().as_mut().map(f)
+        match self.recorder.borrow_mut().as_mut()? {
+            RecorderSlot::Own(recorder) => Some(f(recorder)),
+            RecorderSlot::Shared(shared) => Some(f(&mut shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner))),
+        }
     }
 
     /// Host-side operations that cannot be part of a graph.
@@ -384,7 +410,15 @@ impl Stream {
     /// and a buffer lent for reading as immutable, and the fork keeps that
     /// memory allocated. Ending the fork (dropping or [`Fork::join`]) orders
     /// this stream after the work enqueued on `side` meanwhile (`done`).
-    /// Refused while either stream records a graph.
+    ///
+    /// While this stream records a graph, `side` joins the recording until
+    /// the fork ends: its launches are captured into the same graph (or
+    /// validated against it) in program order with this stream's, each with
+    /// the stream it went to, and the fork and join are recorded too. A
+    /// capture joins `side` to the HIP capture through `start` and back
+    /// through `done`; `side` then counts as capturing until the capture
+    /// ends, so its frees wait for that. A validation enqueues nothing.
+    /// Refused while `side` records already (nested forks).
     pub fn fork<'f>(
         &'f self,
         side: &'f Stream,
@@ -394,17 +428,99 @@ impl Stream {
         if self.id() == side.id() {
             return Err(HipError::refused("a stream cannot fork onto itself"));
         }
+        self.ensure_healthy()?;
         side.ensure_healthy()?;
         side.deny_while_recording("stream fork")?;
-        self.record(start)?;
-        side.wait_event(start)?;
+        let recording = if self.is_recording() {
+            Some(self.fork_recording(side, start)?)
+        } else {
+            self.record(start)?;
+            side.wait_event(start)?;
+            None
+        };
         Ok(Fork {
             parent: self,
             side,
             done,
             lent: RefCell::new(Vec::new()),
             ended: Cell::new(false),
+            recording,
         })
+    }
+
+    /// Shares this stream's recording with `side` for a fork; in a capture
+    /// also joins `side` to the HIP capture. Returns whether it captures.
+    fn fork_recording(&self, side: &Stream, start: &Event) -> Result<bool, HipError> {
+        let capturing = self.inner.is_capturing();
+        {
+            let mut slot = self.recorder.borrow_mut();
+            let shared = match slot.take() {
+                Some(RecorderSlot::Own(recorder)) => Arc::new(Mutex::new(recorder)),
+                other => {
+                    *slot = other;
+                    return Err(HipError::capture_violation("nested stream fork"));
+                }
+            };
+            *side.recorder.borrow_mut() = Some(RecorderSlot::Shared(Arc::clone(&shared)));
+            *slot = Some(RecorderSlot::Shared(shared));
+        }
+        let joined = (|| {
+            if capturing {
+                // Waiting on an event recorded inside the capture is what
+                // makes the side part of it.
+                // SAFETY: both handles are live.
+                let status = unsafe { sys::hipEventRecord(start.raw, self.inner.raw) };
+                self.observe(check(status, "hipEventRecord"))?;
+                // SAFETY: both handles are live.
+                let status = unsafe { sys::hipStreamWaitEvent(side.inner.raw, start.raw, 0) };
+                side.observe(check(status, "hipStreamWaitEvent"))?;
+                let mut state = 0;
+                // SAFETY: live handle and a valid out-pointer.
+                let status = unsafe { sys::hipStreamIsCapturing(side.inner.raw, &mut state) };
+                check(status, "hipStreamIsCapturing")?;
+                // A free on the side would now be captured: frees wait until
+                // the capture ends.
+                side.set_capturing(true);
+                self.with_recorder(|recorder| recorder.join_capture(side.inner()));
+                if state != sys::HIP_STREAM_CAPTURE_STATUS_ACTIVE {
+                    return Err(HipError::refused(
+                        "the forked stream did not join the graph capture",
+                    ));
+                }
+            }
+            self.mark("<fork>", side);
+            Ok(())
+        })();
+        if let Err(error) = joined {
+            self.unshare_recording(side);
+            return Err(error);
+        }
+        Ok(capturing)
+    }
+
+    /// Records a fork or join of `side` like a launch on this stream, so a
+    /// validation compares where the side's work starts and ends. A
+    /// validation that differs here reports the mismatch at the next launch
+    /// and at its end.
+    fn mark(&self, event: &'static str, side: &Stream) {
+        let args = [Arg::scalar("side", side.id())];
+        let _ = self.with_recorder(|recorder| recorder.record(event, self.id(), &args));
+    }
+
+    /// Ends `side`'s share of this stream's recording.
+    fn unshare_recording(&self, side: &Stream) {
+        *side.recorder.borrow_mut() = None;
+        let mut slot = self.recorder.borrow_mut();
+        if let Some(RecorderSlot::Shared(shared)) = slot.take() {
+            *slot = Some(match Arc::try_unwrap(shared) {
+                Ok(recorder) => RecorderSlot::Own(
+                    recorder
+                        .into_inner()
+                        .unwrap_or_else(PoisonError::into_inner),
+                ),
+                Err(shared) => RecorderSlot::Shared(shared),
+            });
+        }
     }
 
     /// Copies pageable host memory to the device and waits, so `host` may be
@@ -1484,6 +1600,9 @@ pub struct Fork<'f> {
     /// waited for the side.
     lent: RefCell<Vec<Arc<Allocation>>>,
     ended: Cell<bool>,
+    /// Made while the parent records a graph: `Some(true)` in a capture,
+    /// `Some(false)` in a validation.
+    recording: Option<bool>,
 }
 
 impl<'f> Fork<'f> {
@@ -1537,6 +1656,27 @@ impl<'f> Fork<'f> {
     fn end(&self) -> Result<(), HipError> {
         if self.ended.replace(true) {
             return Ok(());
+        }
+        if let Some(capturing) = self.recording {
+            let joined = (|| {
+                if capturing {
+                    // SAFETY: both handles are live.
+                    let status = unsafe { sys::hipEventRecord(self.done.raw, self.side.inner.raw) };
+                    self.side.observe(check(status, "hipEventRecord"))?;
+                    // SAFETY: both handles are live.
+                    let status =
+                        unsafe { sys::hipStreamWaitEvent(self.parent.inner.raw, self.done.raw, 0) };
+                    self.parent.observe(check(status, "hipStreamWaitEvent"))?;
+                }
+                self.parent.mark("<join>", self.side);
+                Ok(())
+            })();
+            self.parent.unshare_recording(self.side);
+            // The side's work was recorded, not run: nothing uses the memory.
+            for memory in std::mem::take(&mut *self.lent.borrow_mut()) {
+                memory.give_back();
+            }
+            return joined;
         }
         let joined = self
             .side

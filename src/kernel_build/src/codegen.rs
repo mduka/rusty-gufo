@@ -30,7 +30,9 @@ fn cpp_param_type(p: &Param, format_type: &str, f16_type: &str, bf16_type: &str)
         (Kind::IndicesOut, _, _) => format!("{index}*"),
         (Kind::Quant, _, _) => "const void*".into(),
         (Kind::Format, _, _) => format_type.into(),
-        (Kind::Const | Kind::Table, _, _) => p.cpp_type.clone().unwrap_or_default(),
+        (Kind::Const | Kind::Table | Kind::CopyRuns, _, _) => {
+            p.cpp_type.clone().unwrap_or_default()
+        }
         (Kind::Stream | Kind::SideStream, _, _) => "hipStream_t".into(),
         (Kind::Event, _, _) => "hipEvent_t".into(),
         (Kind::Alias, Some(e), _) if p.read_only => format!("const {}*", elem(e)),
@@ -55,7 +57,7 @@ fn rust_ffi_type(p: &Param) -> String {
         (Kind::IndicesOut, _, _) => "*mut u32".into(),
         (Kind::Quant, _, _) => "*const u8".into(),
         (Kind::Format, _, _) => "u16".into(),
-        (Kind::Table, _, _) => "*const ::std::ffi::c_void".into(),
+        (Kind::Table | Kind::CopyRuns, _, _) => "*const ::std::ffi::c_void".into(),
         (Kind::SideStream | Kind::Event, _, _) => "*mut ::std::ffi::c_void".into(),
         (Kind::Alias, Some(e), _) if p.read_only => format!("*const {}", e.rust()),
         (Kind::Alias, Some(e), _) => format!("*mut {}", e.rust()),
@@ -118,6 +120,17 @@ pub fn cpp_shim(m: &Manifest) -> String {
              {ret} (*)({signature})>);\n",
             l.name, l.cpp,
         );
+        // A copy-runs header is the `{ pointer, u32 count, u32, u64 longest }`
+        // of `gufo_hip::cache_backing::PreparedRuns`.
+        for p in passed.iter().filter(|p| p.kind == Kind::CopyRuns) {
+            let _ = writeln!(
+                s,
+                "static_assert(sizeof(std::remove_pointer_t<{0}>) == 24 && alignof(std::remove_pointer_t<{0}>) == 8, \"launch.toml `{1}`: `{2}` must be a copy-runs header\");",
+                p.cpp_type.as_deref().unwrap_or_default(),
+                l.name,
+                p.name
+            );
+        }
         // A table's header is the `{ pointer, u32 count, i32 tag }` that
         // `gufo_hip::RowTable` writes.
         for p in passed.iter().filter(|p| p.kind == Kind::Table) {
@@ -709,6 +722,21 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
                 args.push(format!("{of}.format().id() as u16"));
             }
             (Kind::Const | Kind::Stream, _, _) => {}
+            (Kind::CopyRuns, _, _) => {
+                signature.push(format!(
+                    "{n}: Option<&::gufo_hip::cache_backing::PreparedRuns<'_>>"
+                ));
+                let _ = writeln!(
+                    checks,
+                    "    if {n}.is_some() && stream.is_recording() {{
+        return Err(::gufo_hip::LaunchError::InvalidArgument {{ param: \"{n}\", reason: \"copy runs cannot join a graph capture\" }});
+    }}
+    if {n}.is_some_and(|runs| runs.home() != stream.id()) {{
+        return Err(::gufo_hip::LaunchError::ForeignStream {{ param: \"{n}\" }});
+    }}"
+                );
+                args.push(format!("{n}.map_or(::std::ptr::null(), |r| r.header())"));
+            }
             (Kind::SideStream | Kind::Event, _, _) => {
                 let ty = if p.kind == Kind::SideStream {
                     "Stream"
@@ -1150,6 +1178,49 @@ mod tests {
         assert!(rust.contains("ffi::gufo_demo_init(stream.as_raw())"));
         assert!(rust.contains("super::init(stream)?"));
         assert!(!rust.contains("(,"), "no empty argument before the stream");
+    }
+
+    #[test]
+    fn copy_runs_pass_the_checked_header_off_graphs_and_other_streams() {
+        let manifest = |param: &str| {
+            Manifest::parse(&format!(
+                r#"
+                [library]
+                name = "demo"
+                root = "."
+                namespace = "ns"
+                headers = []
+                [[launcher]]
+                name = "copy_runs"
+                cpp = "LaunchCopyRuns"
+                returns = "void"
+                params = [{param}]
+                probes = [{{}}]
+                "#
+            ))
+        };
+        let m = manifest(
+            r#"{ name = "runs", kind = "copy_runs", cpp_type = "const ns::RunsHeader*", optional = true }"#,
+        )
+        .unwrap();
+        let shim = cpp_shim(&m);
+        assert!(
+            shim.contains("void (*)(const ns::RunsHeader*, hipStream_t)>(&ns::LaunchCopyRuns)")
+        );
+        assert!(shim.contains("sizeof(std::remove_pointer_t<const ns::RunsHeader*>) == 24"));
+        let rust = rust_bindings(&m);
+        assert!(rust.contains("runs: Option<&::gufo_hip::cache_backing::PreparedRuns<'_>>"));
+        assert!(rust.contains("copy runs cannot join a graph capture"));
+        assert!(rust.contains("runs.home() != stream.id()"));
+        assert!(rust.contains("runs.map_or(::std::ptr::null(), |r| r.header())"));
+        // Required, sized or typed runs are refused.
+        for bad in [
+            r#"{ name = "runs", kind = "copy_runs", cpp_type = "const ns::RunsHeader*" }"#,
+            r#"{ name = "runs", kind = "copy_runs", optional = true }"#,
+            r#"{ name = "runs", kind = "copy_runs", cpp_type = "const ns::RunsHeader*", optional = true, len = "4" }"#,
+        ] {
+            assert!(manifest(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

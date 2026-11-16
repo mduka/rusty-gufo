@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+  "src/cache",
   "src/cli",
   "src/cli/kernels",
   "src/cli/serve",
@@ -49,6 +50,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+# Gufo 0.34.0's component cache (`src/cache`): lineage, retention, disk tier.
+gufo-cache = { path = "src/cache" }
 gufo-cli-kernels = { path = "src/cli/kernels" }
 gufo-core = { path = "src/core" }
 # Gufo 0.34.0's resampler (soxr HQ response), verbatim: VoxCPM2 references.

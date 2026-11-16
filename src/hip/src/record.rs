@@ -4,7 +4,9 @@
 //! arguments here after its checks. During capture the recorder retains the
 //! allocation behind every buffer argument and stores the launch sequence.
 //! During validation the wrapper does not launch; its arguments are compared
-//! with the captured sequence instead.
+//! with the captured sequence instead. Each launch is recorded with the
+//! stream it went to: a fork shares the recording with its side stream
+//! ([`crate::Stream::fork`]), whose fork and join are recorded as markers.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -12,6 +14,7 @@ use std::sync::Arc;
 use crate::error::LaunchError;
 use crate::launch::Launch;
 use crate::memory::Allocation;
+use crate::stream::StreamInner;
 
 /// One launch argument as the recorder sees it.
 pub struct Arg<'a> {
@@ -52,6 +55,7 @@ impl<'a> Arg<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LaunchRecord {
     launcher: &'static str,
+    stream: u64,
     arguments: Vec<(&'static str, u64, u64)>,
     result: Launch,
 }
@@ -61,10 +65,16 @@ pub(crate) enum Recorder {
         launches: Vec<LaunchRecord>,
         retained: Vec<Arc<Allocation>>,
         seen: HashSet<u64>,
+        /// Streams a fork joined to the capture: they capture until the
+        /// capture ends.
+        joined: Vec<Arc<StreamInner>>,
     },
     Validate {
         expected: Arc<[LaunchRecord]>,
         cursor: usize,
+        /// The first mismatch: every later record and the end of the
+        /// validation report it.
+        failed: Option<LaunchError>,
     },
 }
 
@@ -72,6 +82,7 @@ pub(crate) enum Recorder {
 pub(crate) struct Captured {
     pub(crate) launches: Arc<[LaunchRecord]>,
     pub(crate) retained: Vec<Arc<Allocation>>,
+    pub(crate) joined: Vec<Arc<StreamInner>>,
 }
 
 impl Recorder {
@@ -80,6 +91,7 @@ impl Recorder {
             launches: Vec::new(),
             retained: Vec::new(),
             seen: HashSet::new(),
+            joined: Vec::new(),
         }
     }
 
@@ -87,14 +99,16 @@ impl Recorder {
         Self::Validate {
             expected,
             cursor: 0,
+            failed: None,
         }
     }
 
-    /// `Ok(None)`: launch as usual. `Ok(Some(result))`: validation, do not
-    /// launch and return the result the capture saw.
+    /// `Ok(None)`: launch on `stream` as usual. `Ok(Some(result))`:
+    /// validation, do not launch and return the result the capture saw.
     pub(crate) fn record(
         &mut self,
         launcher: &'static str,
+        stream: u64,
         args: &[Arg<'_>],
     ) -> Result<Option<Launch>, LaunchError> {
         match self {
@@ -102,6 +116,7 @@ impl Recorder {
                 launches,
                 retained,
                 seen,
+                ..
             } => {
                 for allocation in args.iter().filter_map(|arg| arg.allocation) {
                     if seen.insert(allocation.id()) {
@@ -110,29 +125,53 @@ impl Recorder {
                 }
                 launches.push(LaunchRecord {
                     launcher,
+                    stream,
                     arguments: args.iter().map(|a| (a.name, a.value, a.extent)).collect(),
                     result: Launch::Launched,
                 });
                 Ok(None)
             }
-            Self::Validate { expected, cursor } => {
+            Self::Validate {
+                expected,
+                cursor,
+                failed,
+            } => {
+                if let Some(error) = failed {
+                    return Err(error.clone());
+                }
                 let launch = *cursor;
                 let mismatch = |argument| LaunchError::GraphMismatch {
                     launch,
                     launcher,
                     argument,
                 };
-                let record = expected.get(launch).ok_or(mismatch("<extra launch>"))?;
-                if record.launcher != launcher || record.arguments.len() != args.len() {
-                    return Err(mismatch("<different launcher>"));
-                }
-                for (&(name, value, extent), arg) in record.arguments.iter().zip(args) {
-                    if name != arg.name || value != arg.value || extent != arg.extent {
-                        return Err(mismatch(arg.name));
+                let verdict = match expected.get(launch) {
+                    None => Err(mismatch("<extra launch>")),
+                    Some(record)
+                        if record.launcher != launcher || record.arguments.len() != args.len() =>
+                    {
+                        Err(mismatch("<different launcher>"))
+                    }
+                    Some(record) if record.stream != stream => Err(mismatch("<different stream>")),
+                    Some(record) => record
+                        .arguments
+                        .iter()
+                        .zip(args)
+                        .find(|&(&(name, value, extent), arg)| {
+                            name != arg.name || value != arg.value || extent != arg.extent
+                        })
+                        .map_or(Ok(record.result), |(_, arg)| Err(mismatch(arg.name))),
+                };
+                match verdict {
+                    Ok(result) => {
+                        *cursor += 1;
+                        Ok(Some(result))
+                    }
+                    Err(error) => {
+                        *failed = Some(error.clone());
+                        Err(error)
                     }
                 }
-                *cursor += 1;
-                Ok(Some(record.result))
             }
         }
     }
@@ -146,13 +185,34 @@ impl Recorder {
         }
     }
 
+    /// Notes that a fork joined `side` to this capture.
+    pub(crate) fn join_capture(&mut self, side: &Arc<StreamInner>) {
+        if let Self::Capture { joined, .. } = self
+            && !joined.iter().any(|s| Arc::ptr_eq(s, side))
+        {
+            joined.push(Arc::clone(side));
+        }
+    }
+
+    /// The streams a fork joined to this capture.
+    pub(crate) fn joined(&self) -> &[Arc<StreamInner>] {
+        match self {
+            Self::Capture { joined, .. } => joined,
+            Self::Validate { .. } => &[],
+        }
+    }
+
     pub(crate) fn into_captured(self) -> Option<Captured> {
         match self {
             Self::Capture {
-                launches, retained, ..
+                launches,
+                retained,
+                joined,
+                ..
             } => Some(Captured {
                 launches: launches.into(),
                 retained,
+                joined,
             }),
             Self::Validate { .. } => None,
         }
@@ -160,14 +220,22 @@ impl Recorder {
 
     /// Validation must have replayed exactly the captured launches.
     pub(crate) fn finish_validation(&self) -> Result<(), LaunchError> {
-        if let Self::Validate { expected, cursor } = self
-            && let Some(missing) = expected.get(*cursor)
+        if let Self::Validate {
+            expected,
+            cursor,
+            failed,
+        } = self
         {
-            return Err(LaunchError::GraphMismatch {
-                launch: *cursor,
-                launcher: missing.launcher,
-                argument: "<missing launch>",
-            });
+            if let Some(error) = failed {
+                return Err(error.clone());
+            }
+            if let Some(missing) = expected.get(*cursor) {
+                return Err(LaunchError::GraphMismatch {
+                    launch: *cursor,
+                    launcher: missing.launcher,
+                    argument: "<missing launch>",
+                });
+            }
         }
         Ok(())
     }
@@ -179,7 +247,7 @@ mod tests {
 
     fn capture(args: &[Arg<'_>]) -> Arc<[LaunchRecord]> {
         let mut recorder = Recorder::capture();
-        assert_eq!(recorder.record("LaunchOp", args).unwrap(), None);
+        assert_eq!(recorder.record("LaunchOp", 1, args).unwrap(), None);
         recorder.set_result(Launch::Unsupported);
         recorder.into_captured().unwrap().launches
     }
@@ -190,6 +258,7 @@ mod tests {
         let mut same = Recorder::validate(Arc::clone(&captured));
         let replayed = same.record(
             "LaunchOp",
+            1,
             &[Arg::scalar("pos", 7), Arg::scalar("dim", 128)],
         );
         assert_eq!(replayed.unwrap(), Some(Launch::Unsupported));
@@ -199,6 +268,7 @@ mod tests {
         let error = frozen
             .record(
                 "LaunchOp",
+                1,
                 &[Arg::scalar("pos", 8), Arg::scalar("dim", 128)],
             )
             .unwrap_err();
@@ -210,15 +280,33 @@ mod tests {
                 argument: "pos"
             }
         );
+
+        // The same launch on another stream (a fork's side) differs too.
+        let mut moved = Recorder::validate(Arc::clone(&captured));
+        let error = moved
+            .record(
+                "LaunchOp",
+                2,
+                &[Arg::scalar("pos", 7), Arg::scalar("dim", 128)],
+            )
+            .unwrap_err();
+        assert_eq!(
+            error,
+            LaunchError::GraphMismatch {
+                launch: 0,
+                launcher: "LaunchOp",
+                argument: "<different stream>"
+            }
+        );
     }
 
     #[test]
     fn validation_rejects_extra_and_missing_launches() {
         let captured = capture(&[Arg::scalar("n", 1)]);
         let mut extra = Recorder::validate(Arc::clone(&captured));
-        extra.record("LaunchOp", &[Arg::scalar("n", 1)]).unwrap();
+        extra.record("LaunchOp", 1, &[Arg::scalar("n", 1)]).unwrap();
         let error = extra
-            .record("LaunchOp", &[Arg::scalar("n", 1)])
+            .record("LaunchOp", 1, &[Arg::scalar("n", 1)])
             .unwrap_err();
         assert!(matches!(
             error,
@@ -228,7 +316,7 @@ mod tests {
             }
         ));
 
-        let missing = Recorder::validate(captured);
+        let missing = Recorder::validate(Arc::clone(&captured));
         assert!(matches!(
             missing.finish_validation(),
             Err(LaunchError::GraphMismatch {
@@ -236,5 +324,16 @@ mod tests {
                 ..
             })
         ));
+
+        // A mismatch nobody returned (a fork's marker) stays reported.
+        let mut marked = Recorder::validate(captured);
+        let first = marked
+            .record("<join>", 1, &[Arg::scalar("side", 2)])
+            .unwrap_err();
+        assert_eq!(
+            marked.record("LaunchOp", 1, &[Arg::scalar("n", 1)]),
+            Err(first.clone())
+        );
+        assert_eq!(marked.finish_validation(), Err(first));
     }
 }

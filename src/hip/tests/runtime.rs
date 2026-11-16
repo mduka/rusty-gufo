@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used)]
 
 use gufo_hip::{
-    Derivation, ErrorKind, Event, Graph, HipError, HostMemory, IndexSpec, LaunchError, MemoryType,
-    PinnedBuffer, RowTable, Stream,
+    Derivation, ErrorKind, Event, Graph, GraphCache, GraphRun, HipError, HostMemory, IndexSpec,
+    LaunchError, MemoryType, PinnedBuffer, RowTable, Stream,
 };
 
 #[test]
@@ -222,6 +222,158 @@ fn forks_hand_buffers_to_the_side_until_they_join() {
     parent.download(handed.as_slice(), &mut back).unwrap();
     assert_eq!(back, [8; 64]);
     assert!(parent.fork(&parent, &start, &done).is_err());
+}
+
+/// Buffers of a graph body that forks: the parent writes `middle`, the side
+/// copies it into `handed` while the parent writes `main`, and after the join
+/// the parent copies the side's result into `last`.
+struct ForkBody {
+    source: gufo_hip::DeviceBuffer<u32>,
+    middle: gufo_hip::DeviceBuffer<u32>,
+    handed: gufo_hip::DeviceBuffer<u32>,
+    main: gufo_hip::DeviceBuffer<u32>,
+    last: gufo_hip::DeviceBuffer<u32>,
+    /// Joins before the side's copy, which then runs on the parent.
+    moved: bool,
+}
+
+fn fork_body(
+    b: &mut ForkBody,
+    s: &Stream,
+    side: &Stream,
+    events: (&Event, &Event),
+) -> Result<(), LaunchError> {
+    s.graph_copy(b.source.as_slice(), b.middle.as_mut_slice())?;
+    let fork = s.fork(side, events.0, events.1)?;
+    fork.lend(b.middle.allocation())?;
+    fork.hand_over(b.handed.allocation())?;
+    let fork = if b.moved {
+        fork.join()?;
+        s.graph_copy(b.middle.as_slice(), b.handed.as_mut_slice())?;
+        None
+    } else {
+        fork.side()
+            .graph_copy(b.middle.as_slice(), b.handed.as_mut_slice())?;
+        Some(fork)
+    };
+    s.graph_copy(b.source.as_slice(), b.main.as_mut_slice())?;
+    if let Some(fork) = fork {
+        fork.join()?;
+    }
+    s.graph_copy(b.handed.as_slice(), b.last.as_mut_slice())
+}
+
+/// A fork inside a graph body joins its side stream to the capture: the
+/// side's work replays inside the graph, after the parent's work before the
+/// fork and before the parent's work after the join; validation compares
+/// where each launch went; a body that fails inside a fork ends the capture
+/// and leaves both streams usable.
+#[test]
+fn forks_join_graph_captures_and_validations() {
+    let (parent, side) = (Stream::new().unwrap(), Stream::new().unwrap());
+    let (start, done) = (Event::new().unwrap(), Event::new().unwrap());
+    let n = 4096;
+    let alloc = || parent.alloc::<u32>(n).unwrap();
+    let mut b = ForkBody {
+        source: alloc(),
+        middle: alloc(),
+        handed: alloc(),
+        main: alloc(),
+        last: alloc(),
+        moved: false,
+    };
+    let mut graphs = GraphCache::new().with_validation(true);
+    let mut runs = Vec::new();
+    for step in 0..4u32 {
+        let values: Vec<u32> = (0..n as u32).map(|i| i * 7 + step).collect();
+        parent.upload(&values, b.source.as_mut_slice()).unwrap();
+        for buffer in [&mut b.middle, &mut b.handed, &mut b.main, &mut b.last] {
+            parent.fill_bytes(buffer.as_mut_slice(), 0xA5).unwrap();
+        }
+        let run = graphs
+            .run_with(
+                &parent,
+                0u32,
+                &mut b,
+                |b, s| fork_body(b, s, &side, (&start, &done)),
+                |_| Ok(()),
+            )
+            .unwrap();
+        runs.push(run);
+        for buffer in [&b.middle, &b.handed, &b.main, &b.last] {
+            let mut back = vec![0u32; n];
+            parent.download(buffer.as_slice(), &mut back).unwrap();
+            assert_eq!(back, values, "step {step}");
+        }
+    }
+    use GraphRun::*;
+    assert_eq!(runs, [Eager, Captured, Replayed, Replayed]);
+    assert!(!side.is_recording(), "the side's share ended with the fork");
+    // Joining before the side's copy no longer matches the capture: the
+    // replay is reported and the key runs eagerly from then on.
+    b.moved = true;
+    let mut run = |b: &mut ForkBody| {
+        graphs.run_with(
+            &parent,
+            0u32,
+            b,
+            |b, s| fork_body(b, s, &side, (&start, &done)),
+            |_| Ok(()),
+        )
+    };
+    let error = run(&mut b).unwrap_err();
+    assert!(
+        matches!(error, LaunchError::GraphMismatch { .. }),
+        "{error}"
+    );
+    assert_eq!(run(&mut b).unwrap(), Eager);
+    // A body failing inside a fork joins it, ends the capture and leaves
+    // both streams free to record and synchronise again.
+    let failed = Graph::capture(&parent, |s| {
+        let fork = s.fork(&side, &start, &done)?;
+        fork.lend(b.source.allocation())?;
+        fork.hand_over(b.main.allocation())?;
+        fork.side()
+            .graph_copy(b.source.as_slice(), b.main.as_mut_slice())?;
+        Err(LaunchError::Hip(HipError {
+            code: 0,
+            operation: "test failure",
+            kind: ErrorKind::Refused,
+        }))
+    });
+    let error = failed.err();
+    assert!(
+        matches!(
+            error,
+            Some(LaunchError::Hip(HipError {
+                operation: "test failure",
+                ..
+            }))
+        ),
+        "{error:?}"
+    );
+    assert!(!parent.is_recording() && !side.is_recording());
+    side.synchronize().unwrap();
+    parent.synchronize().unwrap();
+    // A fork onto a stream that records is refused, inside a capture too.
+    let nested = Graph::capture(&parent, |s| {
+        s.graph_copy(b.source.as_slice(), b.middle.as_mut_slice())?;
+        let _fork = s.fork(&side, &start, &done)?;
+        let error = side.fork(&parent, &start, &done).err();
+        assert!(
+            matches!(
+                error,
+                Some(HipError {
+                    kind: ErrorKind::CaptureViolation,
+                    ..
+                })
+            ),
+            "nested fork"
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(nested.launch_count(), 3, "a copy, the fork and the join");
 }
 
 #[test]

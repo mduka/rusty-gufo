@@ -8,6 +8,11 @@
 //! scalars must equal the capture. This catches per-step values passed as
 //! scalars (which a graph would freeze) and switches between live buffers
 //! that ownership checks cannot see.
+//!
+//! A capture starts on one stream; a [`Stream::fork`] inside the body joins
+//! its side stream until the fork ends, so the side's launches become part of
+//! the same graph and are retained, recorded and validated with the stream
+//! they went to.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -20,7 +25,8 @@ use crate::record::{LaunchRecord, Recorder};
 use crate::stream::Stream;
 use crate::sys;
 
-/// An instantiated capture of one stream's launches.
+/// An instantiated capture of one stream's launches, with those of the
+/// streams its body forked onto.
 pub struct Graph {
     exec: sys::HipGraphExec,
     stream_id: u64,
@@ -40,7 +46,7 @@ struct RecordingGuard<'s> {
 
 impl Drop for RecordingGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.stream.take_recorder();
+        let recorder = self.stream.take_recorder();
         if self.capturing {
             let mut graph = std::ptr::null_mut();
             // SAFETY: the stream is capturing; ending it returns the partial
@@ -52,6 +58,9 @@ impl Drop for RecordingGuard<'_> {
                 }
             }
             self.stream.set_capturing(false);
+            for side in recorder.as_ref().map_or(&[][..], Recorder::joined) {
+                side.set_capturing(false);
+            }
         }
     }
 }
@@ -99,6 +108,10 @@ impl Graph {
         // SAFETY: the stream is capturing and `graph` is a valid out-pointer.
         let status = unsafe { sys::hipStreamEndCapture(stream.as_raw(), &mut graph) };
         stream.set_capturing(false);
+        // The capture of the streams a fork joined ends with it.
+        for side in captured.iter().flat_map(|captured| &captured.joined) {
+            side.set_capturing(false);
+        }
         drop(guard);
         check(status, "hipStreamEndCapture")?;
         let captured = captured.ok_or(HipError::refused("graph capture lost its recorder"))?;

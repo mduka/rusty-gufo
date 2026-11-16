@@ -44,7 +44,7 @@ pub fn record(
     args: &[Arg<'_>],
 ) -> Result<Option<Launch>, LaunchError> {
     stream
-        .with_recorder(|recorder| recorder.record(launcher, args))
+        .with_recorder(|recorder| recorder.record(launcher, stream.id(), args))
         .unwrap_or(Ok(None))
 }
 

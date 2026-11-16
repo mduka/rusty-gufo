@@ -63,6 +63,8 @@
 //! ```
 
 pub mod blas;
+#[cfg(feature = "cache")]
+pub mod cache_backing;
 mod deferred;
 mod device;
 mod error;
