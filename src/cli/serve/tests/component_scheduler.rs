@@ -5,6 +5,7 @@
 //! answer re-tokenized differently continues the live frontier).
 
 mod component_fixture;
+mod fake_cache;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};

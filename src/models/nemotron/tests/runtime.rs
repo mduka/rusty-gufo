@@ -7,7 +7,9 @@
 //! drafter file beside the trunk), a verified block committed in part, a
 //! discarded verification, drafts from a restored snapshot and
 //! draft-and-verify rounds against plain greedy decoding. The runner checks
-//! run the same paths through `TextModelRunner`.
+//! run the same paths through `TextModelRunner`, on states the adapter
+//! creates as the component cache does; restoring a runner state is the
+//! adapter's, checked by `tests/continuation.rs`.
 //!
 //! GUFO_NEMOTRON_BOLT_GGUF=... cargo test --profile gpu-test -p gufo-nemotron \
 //!   --features gpu,models --test runtime -- --nocapture
@@ -22,8 +24,10 @@ mod common;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gufo_cache::{Adapter, ComponentId, MutationGuard, Result as CacheResult, Rows};
 use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_core::text::{TextModelRunner, TextRunnerDecode};
+use gufo_nemotron::continuation::NemotronAdapter;
 use gufo_nemotron::engine::{Model, ModelOptions, PassProgress, Session};
 use gufo_nemotron::logit_head::{LogitHead, LogitHeadFilter, head_filter_for, sample_with_head};
 use gufo_nemotron::runner::{NemotronRunner, NemotronState};
@@ -417,9 +421,27 @@ fn check_layer_groups(
     );
 }
 
-/// A runner state with `prompt` prefilled.
-fn prefilled(runner: &NemotronRunner, prompt: &[u32]) -> NemotronState {
-    let mut state = runner.create_state().unwrap();
+/// Lets every write through: these states serve no cache.
+struct NoGuard;
+
+impl MutationGuard<NemotronState> for NoGuard {
+    fn before_overwrite(
+        &self,
+        _: &NemotronState,
+        _: ComponentId,
+        _: Rows,
+        _: Rows,
+    ) -> CacheResult<()> {
+        Ok(())
+    }
+
+    fn before_release(&self, _: &NemotronState, _: ComponentId, _: Rows, _: Rows) {}
+}
+
+/// A runner state as the component cache creates its slots, with `prompt`
+/// prefilled.
+fn prefilled(runner: &NemotronRunner, adapter: &NemotronAdapter, prompt: &[u32]) -> NemotronState {
+    let mut state = adapter.create_slot(Arc::new(NoGuard)).unwrap();
     let mut offset = 0;
     loop {
         let step = runner
@@ -436,13 +458,18 @@ fn greedy_sampler(prompt: &[u32]) -> SamplerState {
     SamplerState::new(SamplingConfig::default(), prompt).unwrap()
 }
 
+/// The adapter of `model`'s runner states, keyed to this process.
+fn adapter(model: &Arc<Model>) -> NemotronAdapter {
+    NemotronAdapter::new(Arc::clone(model), CONTEXT, b"runtime-test".to_vec()).unwrap()
+}
+
 /// The serving runner without drafts: greedy selection follows the
-/// engine's greedy tokens, a snapshot restores into another state, and
-/// requests decoding together emit what each emits alone.
+/// engine's greedy tokens, and requests decoding together emit what each
+/// emits alone.
 fn check_runner(checks: &mut Checks, model: &Arc<Model>, prompt: &[u32], continuation: &[i32]) {
     let runner = NemotronRunner::new(Arc::clone(model), CONTEXT, 0, None).unwrap();
-    let mut state = prefilled(&runner, prompt);
-    let snapshot = runner.snapshot(&state).unwrap();
+    let adapter = adapter(model);
+    let mut state = prefilled(&runner, &adapter, prompt);
     let mut sampler = greedy_sampler(prompt);
     let mut tokens = Vec::new();
     for _ in 0..continuation.len() {
@@ -455,20 +482,9 @@ fn check_runner(checks: &mut Checks, model: &Arc<Model>, prompt: &[u32], continu
         "the runner decodes the engine's greedy tokens",
     );
 
-    let mut restored = runner.create_state().unwrap();
-    runner.restore_or_fork(&mut restored, &snapshot).unwrap();
-    checks.check(
-        runner.checkpoint_position(&restored).unwrap() == prompt.len(),
-        "a restored runner state sits at the snapshot",
-    );
-    let mut sampler = greedy_sampler(prompt);
-    let selection = runner.select_next(&mut restored, &mut sampler).unwrap();
-    checks.check(
-        selection.token as i32 == continuation[0],
-        "a restored runner state selects from the snapshot's frontier",
-    );
-
-    let mut states: Vec<NemotronState> = (0..3).map(|_| prefilled(&runner, prompt)).collect();
+    let mut states: Vec<NemotronState> = (0..3)
+        .map(|_| prefilled(&runner, &adapter, prompt))
+        .collect();
     let mut samplers: Vec<SamplerState> = (0..3).map(|_| greedy_sampler(prompt)).collect();
     let mut emitted = vec![Vec::new(); 3];
     let mut batched = true;
@@ -508,7 +524,8 @@ fn check_drafting_runner(
         runner.descriptor().capabilities.multi_token_decode,
         "a runner with a drafter decodes several tokens per step",
     );
-    let mut state = prefilled(&runner, prompt);
+    let adapter = adapter(model);
+    let mut state = prefilled(&runner, &adapter, prompt);
     let mut sampler = greedy_sampler(prompt);
     let mut tokens = Vec::new();
     let (mut rounds, mut accepted) = (0usize, 0usize);
@@ -530,7 +547,9 @@ fn check_drafting_runner(
     // Two requests decoding together share passes for the first 16 tokens
     // of their answers, then draft one round each in turn while that is
     // faster; greedy output stays the same either way.
-    let mut states: Vec<NemotronState> = (0..2).map(|_| prefilled(&runner, prompt)).collect();
+    let mut states: Vec<NemotronState> = (0..2)
+        .map(|_| prefilled(&runner, &adapter, prompt))
+        .collect();
     let mut samplers: Vec<SamplerState> = (0..2).map(|_| greedy_sampler(prompt)).collect();
     let mut emitted: Vec<Vec<i32>> = vec![Vec::new(); 2];
     let (mut shared, mut in_turn) = (0usize, 0usize);

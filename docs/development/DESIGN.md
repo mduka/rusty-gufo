@@ -19,7 +19,7 @@ C++ engine and implements the host code anew:
 | Stays HIP/C++ | Rust |
 | --- | --- |
 | `__global__` kernels | Engines, weight loading, sessions, KV and snapshot management |
-| Launchers: grid and block choice, template dispatch, geometry checks | Server, scheduler, continuation caches, CLI, `eval` |
+| Launchers: grid and block choice, template dispatch, geometry checks | Server, scheduler, continuation cache, CLI, `eval` |
 | Adapted llama.cpp MMQ sources | GGUF, sampling, tokenizers, quantization, diagnostics |
 | | hipBLAS/hipBLASLt plan selection, HIP graphs, streams, allocation |
 
@@ -61,7 +61,8 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | Crate | Path | Role |
 | --- | --- | --- |
 | `gufo` | `src/cli` | The binary: every command and the model bindings of `serve` |
-| `gufo-serve` | `src/cli/serve` | HTTP server, APIs, scheduler, runner pool, continuation caches |
+| `gufo-serve` | `src/cli/serve` | HTTP server, APIs, scheduler, runner pool, the continuation cache's serving side |
+| `gufo-cache` | `src/cache` | Gufo's component cache: checkpoints, retention, prefix index, disk tier ([internals](KV-CACHE-INTERNALS.md)) |
 | `gufo-core` | `src/core` | GGUF, tokenizers, sampling, grammars, the text runner interface |
 | `gufo-eval` | `src/eval` | `gufo eval` against an OpenAI-compatible server |
 | `gufo-formats` | `src/formats` | GGML storage formats and block geometry |

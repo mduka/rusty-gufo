@@ -1,7 +1,9 @@
 //! The Diffusers directory (`weights.cpp`): the supported configuration of
-//! every component, and the safetensors shards of the text encoder,
-//! transformer and VAE, mapped read-only under `text_encoder.`,
-//! `transformer.` and `vae.` names. Errors keep the C++ messages.
+//! every component, the denoising schedule (base or Turbo), and the
+//! safetensors files of the text encoder, transformer and VAE (sharded with
+//! an index, or one file per component), mapped read-only under
+//! `text_encoder.`, `transformer.` and `vae.` names. Errors keep the C++
+//! messages.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Range};
@@ -11,6 +13,8 @@ use std::sync::Arc;
 use gufo_core::json::{self, Value};
 use gufo_core::text::{Error, Result};
 use gufo_hip::MappedFile;
+
+use crate::image::SamplingConfig;
 
 /// One tensor of a mapped shard (`Weight`).
 #[derive(Debug, Clone)]
@@ -104,11 +108,79 @@ fn is_true(object: &Value, key: &str) -> bool {
         .is_some_and(|value| value.is_bool() && value.as_bool(false))
 }
 
+/// `ReadSamplingConfig`: the base model's dynamically shifted flow schedule,
+/// or Turbo's eight checkpoint `sample_sigmas` with an unshifted scheduler.
+pub fn read_sampling_config(index: &Value, scheduler: &Value) -> Result<SamplingConfig> {
+    let mut result = SamplingConfig::default();
+    if let Some(values) = index.find("sample_sigmas").filter(|v| !v.is_null()) {
+        if !values.is_array() || values.len() != 8 {
+            return Err(Error::runtime(
+                "Qwen-Image Turbo requires eight sample_sigmas",
+            ));
+        }
+        for value in values.items() {
+            let number = value.as_double(0.0);
+            if !value.is_number() || !number.is_finite() || number <= 0.0 || number > 1.0 {
+                return Err(Error::runtime("invalid Qwen-Image Turbo sample_sigmas"));
+            }
+            let sigma = number as f32;
+            let previous = result.sample_sigmas.last().copied();
+            if sigma <= 0.0
+                || previous.is_some_and(|previous| sigma >= previous)
+                || (previous.is_none() && sigma != 1.0)
+            {
+                return Err(Error::runtime(
+                    "Qwen-Image Turbo sample_sigmas must decrease from one",
+                ));
+            }
+            result.sample_sigmas.push(sigma);
+        }
+    }
+    if scheduler.member_str("_class_name", "") != "FlowMatchEulerDiscreteScheduler" {
+        return Err(Error::runtime("unsupported Qwen-Image scheduler"));
+    }
+    equal_all(
+        scheduler,
+        &[
+            ("base_image_seq_len", 256.0),
+            ("max_image_seq_len", 8192.0),
+            ("base_shift", 0.5),
+            ("max_shift", 0.9),
+            ("num_train_timesteps", 1000.0),
+        ],
+    )?;
+    if scheduler.member_str("time_shift_type", "") != "exponential" {
+        return Err(Error::runtime("unsupported Qwen-Image flow schedule"));
+    }
+    boolean(scheduler, "use_dynamic_shifting", !result.is_turbo())?;
+    if result.is_turbo() {
+        if !scheduler.find("shift_terminal").is_some_and(Value::is_null) {
+            return Err(Error::runtime(
+                "Qwen-Image Turbo requires null shift_terminal",
+            ));
+        }
+        equal(scheduler, "shift", 1.0)?;
+    } else {
+        equal(scheduler, "shift_terminal", 0.02)?;
+    }
+    for key in [
+        "invert_sigmas",
+        "stochastic_sampling",
+        "use_beta_sigmas",
+        "use_exponential_sigmas",
+        "use_karras_sigmas",
+    ] {
+        boolean(scheduler, key, false)?;
+    }
+    Ok(result)
+}
+
 /// `Weights`: every tensor by its prefixed name, over the mapped shards.
 pub struct Weights {
     files: Vec<Arc<MappedFile>>,
     weights: BTreeMap<String, Weight>,
     vae_config: Value,
+    sampling: SamplingConfig,
 }
 
 impl Weights {
@@ -242,34 +314,19 @@ impl Weights {
             }
         }
         let scheduler = read_json(&root.join("scheduler/scheduler_config.json"))?;
-        equal_all(
-            &scheduler,
-            &[
-                ("base_image_seq_len", 256.0),
-                ("max_image_seq_len", 8192.0),
-                ("base_shift", 0.5),
-                ("max_shift", 0.9),
-                ("shift_terminal", 0.02),
-                ("num_train_timesteps", 1000.0),
-            ],
-        )?;
-        if scheduler.member_str("time_shift_type", "") != "exponential"
-            || !scheduler
-                .find("use_dynamic_shifting")
-                .is_some_and(|v| v.as_bool(false))
-        {
-            return Err(Error::runtime("unsupported Qwen-Image flow schedule"));
-        }
-        for key in [
-            "invert_sigmas",
-            "stochastic_sampling",
-            "use_beta_sigmas",
-            "use_exponential_sigmas",
-            "use_karras_sigmas",
-        ] {
-            boolean(&scheduler, key, false)?;
-        }
-        let processor = read_json(&root.join("processor/preprocessor_config.json"))?;
+        let sampling = read_sampling_config(&index, &scheduler)?;
+        // Turbo ships one combined processor file.
+        let legacy_processor = root.join("processor/preprocessor_config.json");
+        let processor = if legacy_processor.exists() {
+            read_json(&legacy_processor)?
+        } else {
+            let combined = read_json(&root.join("processor/processor_config.json"))?;
+            combined
+                .find("image_processor")
+                .filter(|processor| processor.is_object())
+                .cloned()
+                .ok_or_else(|| Error::runtime("missing Qwen-Image image processor configuration"))?
+        };
         equal_all(
             &processor,
             &[
@@ -299,15 +356,19 @@ impl Weights {
             files: Vec::new(),
             weights: BTreeMap::new(),
             vae_config,
+            sampling,
         };
         for (component, filename) in [
-            ("text_encoder", "model.safetensors.index.json"),
-            (
-                "transformer",
-                "diffusion_pytorch_model.safetensors.index.json",
-            ),
+            ("text_encoder", "model.safetensors"),
+            ("transformer", "diffusion_pytorch_model.safetensors"),
         ] {
-            let manifest = read_json(&root.join(component).join(filename))?;
+            // One file per component (Turbo) or shards with an index.
+            let single = root.join(component).join(filename);
+            if single.exists() {
+                weights.add_file(&single, &format!("{component}."))?;
+                continue;
+            }
+            let manifest = read_json(&root.join(component).join(format!("{filename}.index.json")))?;
             let weight_map = manifest
                 .find("weight_map")
                 .filter(|map| map.is_object())
@@ -487,5 +548,10 @@ impl Weights {
 
     pub fn vae_config(&self) -> &Value {
         &self.vae_config
+    }
+
+    /// The checkpoint's denoising schedule (`Weights::Sampling`).
+    pub fn sampling(&self) -> &SamplingConfig {
+        &self.sampling
     }
 }

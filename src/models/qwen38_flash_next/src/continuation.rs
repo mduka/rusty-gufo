@@ -703,8 +703,7 @@ impl Drop for Guarding<'_> {
 }
 
 /// Guards the rows a step of `state` writes from `floor` on, before the step
-/// runs (`BeforeWrite`); a state without a guard (legacy cache) has nothing
-/// to preserve.
+/// runs (`BeforeWrite`); a state without a guard has nothing to preserve.
 pub(crate) fn guard_writes(
     state: &FlashNextState,
     floor: WriteFloor,

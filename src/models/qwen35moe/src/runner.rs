@@ -20,13 +20,10 @@
 //! shared draft scratch on a draft stream, so a proposal overlaps the
 //! target's replay; the MTP head runs on the target's stream. One operation
 //! runs at a time under the model lock.
-//! Snapshots are captured on a transfer stream while the model runs other
-//! sessions, and are immutable afterwards.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
 
 use gufo_core::gguf::{Gguf, read_header};
 use gufo_core::gguf_identity;
@@ -37,8 +34,8 @@ use gufo_core::text::{
     self, ChatRequest, Error, InitialOutputState, ReasoningTags, Result, TextDecodeSelection,
     TextDecodeStep, TextExecutionPlan, TextExecutionPlanKind, TextModelRunner, TextPrefillStep,
     TextPreparedPrompt, TextRunnerAdvance, TextRunnerCapabilities, TextRunnerDecode,
-    TextRunnerDescriptor, TextRunnerMeasuredResources, TextRunnerPersistenceDescriptor,
-    TextRunnerResourceClaim, Token, default_decode_batch, default_decode_step,
+    TextRunnerDescriptor, TextRunnerMeasuredResources, TextRunnerResourceClaim, Token,
+    default_decode_batch, default_decode_step,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus, Stream};
 
@@ -48,28 +45,21 @@ use crate::dflash::draft::{Draft, DraftConfig, DraftContext};
 use crate::dflash::executor::{DraftScratch, DraftSession};
 use crate::dflash::model::DFlashModel;
 use crate::dflash::policy::DraftPolicy;
-use crate::engine::{
-    MAX_WIDE_VERIFY_ROWS, Model, RecurrentCapture, SSM_REPLAY_CAPACITY, Session, Snapshot,
-    ssm_replay_bytes,
-};
+use crate::engine::{MAX_WIDE_VERIFY_ROWS, Model, SSM_REPLAY_CAPACITY, Session, ssm_replay_bytes};
 use crate::mtp::draft::MtpDraft;
 use crate::mtp::{DEFAULT_PRIME_CHUNK, MtpBackend, MtpDraftConfig, MtpExec, MtpModel};
-use crate::persistent::{
-    CompactLayout, KvStorage, MAX_RESUME_TOKENS, RUNNER_VERSION, RecurrentStorage, RunnerHeader,
-    RunnerLimits,
-};
-use crate::verifier::{
-    DraftBackend, SpecExec, SpecTarget, StepRequest, StepResult, Verifier, VerifierSnapshot,
-};
+use crate::verifier::{DraftBackend, SpecExec, SpecTarget, StepRequest, StepResult, Verifier};
 use gufo_qwen::chat_template::{
     ChatTemplate, ChatTemplateOptions, Dialect, render_and_tokenize, render_request_for,
     request_options_for, request_tools,
 };
 use gufo_qwen::vision::{
-    Encoder, ImageCache, ImageContext, ImageGrid, RopeLayout, count_request_tokens_with,
-    prepare_request_with, projection_width,
+    Encoder, ImageCache, ImageContext, count_request_tokens_with, prepare_request_with,
+    projection_width,
 };
 
+/// Tokens a frontier keeps pending for resumption (`kQwenMaxResumeTokens`).
+const MAX_RESUME_TOKENS: usize = 9;
 /// `QwenStateAbi` for the production policy (FP16 KV, FP32 recurrent state).
 const STATE_ABI: &str = "qwen-gfx1151-state-v2-fp16-kv";
 const DFLASH_STATE_ABI: &str = "qwen-gfx1151-dflash-state-v3-fp16-kv";
@@ -100,9 +90,8 @@ const TOKEN_BEYOND_CONTEXT: &str = "token position exceeds the GPU context lengt
 /// `ForwardVerificationBatch`'s check at the end of the context.
 const VERIFICATION_BEYOND_CONTEXT: &str = "Qwen verification exceeds a session context";
 
-/// `QwenCompatibilityIdentity`: what a persisted continuation depends on,
-/// byte for byte as the C++ runner writes it.
-/// With `component`, the identity of component checkpoints (the state ABI's
+/// `QwenCompatibilityIdentity`: what a persisted component checkpoint
+/// depends on, byte for byte as the C++ runner writes it (the state ABI's
 /// `-component-v2` suffix and the `qwen-component-v2` payload layout).
 fn compatibility_identity(
     artifact_fingerprint: &str,
@@ -110,13 +99,9 @@ fn compatibility_identity(
     dialect: Dialect,
     state_abi: &str,
     draft: Option<String>,
-    component: bool,
 ) -> Vec<u8> {
-    let (state_abi, payload_layout) = if component {
-        (format!("{state_abi}-component-v2"), "qwen-component-v2")
-    } else {
-        (state_abi.to_string(), "qwen-gfx1151-live-prefix-v3")
-    };
+    let state_abi = format!("{state_abi}-component-v2");
+    let payload_layout = "qwen-component-v2";
     let mut identity = format!(
         "schema=gufo-text-continuation-v2\n\
          model_kind=qwen3.8\n\
@@ -247,7 +232,7 @@ fn max_digits10(value: f32) -> String {
 pub struct RunnerOptions {
     pub model_path: PathBuf,
     pub max_context: u32,
-    /// Persistent snapshots for a disk cache: fingerprints the artifacts.
+    /// A disk cache: the component identity fingerprints the artifacts.
     pub persistence: bool,
     pub dflash: Option<DFlashOptions>,
     /// `--speculative mtp`: the embedded MTP head; only the
@@ -383,7 +368,6 @@ pub struct DFlash {
     options: DFlashOptions,
     min_draft_tokens: u32,
     pub(crate) max_draft_tokens: u32,
-    history_capacity: u32,
     /// Rows a lookup copy of a request decoding alone may verify
     /// (`copy_rows_`, [`DraftConfig::max_copy_rows`]); the ring it needs is
     /// claimed per session.
@@ -449,12 +433,6 @@ pub trait ServeDraft:
         shared: &Self::Shared,
         locked: &mut Self::Locked,
     ) -> std::result::Result<Verifier<Self>, String>;
-    /// The draft model snapshots read.
-    fn model(shared: &Self::Shared) -> &Self::Model;
-    /// The draft history a persistent payload holds, where there is one.
-    fn history_capacity(_shared: &Self::Shared) -> u32 {
-        0
-    }
     /// `DiscardPendingTargetContext` of a cancelled verification.
     fn discard_pending(
         verifier: &mut Verifier<Self>,
@@ -547,7 +525,6 @@ impl ServeDraft for Draft {
         let stream = Stream::new().map_err(|e| engine(format!("HIP stream: {e}")))?;
         let scratch = DraftScratch::new(&stream, &draft_model, options.max_context)
             .map_err(|e| Error::runtime(format!("Failed to create DFlash session: {e}")))?;
-        let history_capacity = options.max_context.min(draft_model.config.sliding_window);
         let max_draft_tokens = dflash.max_draft_tokens.max(1);
         Ok(Some((
             DFlash {
@@ -556,7 +533,6 @@ impl ServeDraft for Draft {
                 options: dflash.clone(),
                 min_draft_tokens: dflash.min_draft_tokens.clamp(1, max_draft_tokens),
                 max_draft_tokens,
-                history_capacity,
                 copy_rows: 0,
             },
             DraftExec { stream, scratch },
@@ -629,14 +605,6 @@ impl ServeDraft for Draft {
             max_draft_tokens,
         )
         .map_err(|e| format!("Failed to create DFlash session: {e}"))
-    }
-
-    fn model(shared: &DFlash) -> &DFlashModel {
-        &shared.model
-    }
-
-    fn history_capacity(shared: &DFlash) -> u32 {
-        shared.history_capacity
     }
 
     fn discard_pending(
@@ -754,10 +722,6 @@ impl ServeDraft for MtpBackend {
         ))
     }
 
-    fn model(shared: &Mtp) -> &MtpModel {
-        &shared.model
-    }
-
     fn discard_pending(
         verifier: &mut Verifier<MtpBackend>,
         position: u32,
@@ -789,7 +753,6 @@ impl ServeDraft for MtpBackend {
 /// The serving runner; `D` is its draft's kind, [`Draft`] also without a
 /// draft.
 pub struct QwenRunner<D: ServeDraft = Draft> {
-    id: u64,
     /// Shared with the component cache's adapter, which creates states and
     /// copies their components.
     exec: Arc<Mutex<Exec<D>>>,
@@ -797,9 +760,6 @@ pub struct QwenRunner<D: ServeDraft = Draft> {
     /// The model identity of component checkpoints: the persistent
     /// compatibility identity with a disk cache, else a process identity.
     component_identity: Vec<u8>,
-    /// Snapshot captures and persistent serialisation; shared with the
-    /// threads that allocate a capture's storage ahead.
-    transfer: Arc<Mutex<Stream>>,
     config: ModelConfig,
     tokenizer: QwenTokenizer,
     /// The chat template prompts follow: the model's own Qwen3.6 one when
@@ -810,7 +770,6 @@ pub struct QwenRunner<D: ServeDraft = Draft> {
     /// The configured sessions (`session_count_`), for the draft cap of a
     /// seeded sampled request.
     sessions: usize,
-    persistence: Option<TextRunnerPersistenceDescriptor>,
     state_bytes: usize,
     /// The 35B-A3B's vision encoder; hashes the sidecar for image prompts
     /// on HTTP threads.
@@ -843,10 +802,6 @@ pub struct QwenState<D: ServeDraft = Draft> {
     /// generation continues. Verification still ends its accepted run at
     /// every stop token, which clips the draft window there.
     stop_at_eos: bool,
-    /// Storage of the next snapshot's recurrent state, allocated while the
-    /// prefill that reaches it runs ([`TextModelRunner::prepare_snapshot`]);
-    /// locked because a capture reads the state shared.
-    prepared: Mutex<Option<JoinHandle<std::result::Result<RecurrentCapture, String>>>>,
     /// The session's logits buffer holds the last executed row's logits
     /// (`logits_valid`), which a component capture keeps.
     logits_valid: bool,
@@ -903,10 +858,9 @@ impl<D: ServeDraft> QwenState<D> {
         (&mut self.session, self.verifier.as_mut())
     }
 
-    /// Host state before a component restore's loads: no frontier, nothing
-    /// prepared (`BeginRestore`).
+    /// Host state before a component restore's loads: no frontier
+    /// (`BeginRestore`).
     pub(crate) fn begin_component_restore(&mut self) {
-        self.discard_prepared();
         self.reset_pending = false;
         self.logits_valid = false;
         self.position = 0;
@@ -940,29 +894,6 @@ impl<D: ServeDraft> QwenState<D> {
     pub(crate) fn reset_for_component(&mut self) {
         text::TextRunnerState::invalidate(self);
         self.reset_pending = false;
-    }
-
-    /// The storage a [`TextModelRunner::prepare_snapshot`] allocated, once
-    /// its allocation finished.
-    fn take_prepared(&self) -> Option<RecurrentCapture> {
-        let handle = self
-            .prepared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()?;
-        handle.join().ok()?.ok()
-    }
-
-    /// Drops storage left unused once the state moves past the snapshot it
-    /// was allocated for.
-    fn discard_prepared(&mut self) {
-        let prepared = self
-            .prepared
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = prepared.take() {
-            let _ = handle.join();
-        }
     }
 
     fn set_frontier(&mut self, frontier: u32) {
@@ -1020,7 +951,6 @@ impl<D: ServeDraft> QwenState<D> {
 impl<D: ServeDraft> text::TextRunnerState for QwenState<D> {
     fn invalidate(&mut self) {
         self.logits_valid = false;
-        self.discard_prepared();
         if let Some(verifier) = self.verifier.as_mut() {
             verifier.reset();
         }
@@ -1053,29 +983,6 @@ impl<D: ServeDraft> text::TextRunnerState for QwenState<D> {
     }
 }
 
-/// An immutable continuation.
-pub struct QwenSnapshot<D: ServeDraft = Draft> {
-    runner: u64,
-    snapshot: Snapshot,
-    position: usize,
-    frontier: Option<u32>,
-    frontier_logits: Vec<f32>,
-    pending_tokens: Vec<u32>,
-    verifier: Option<VerifierSnapshot<D>>,
-}
-
-impl<D: ServeDraft> text::TextRunnerSnapshot for QwenSnapshot<D> {
-    fn payload_bytes(&self) -> usize {
-        self.snapshot.bytes()
-            + self.frontier_logits.len() * 4
-            + self.pending_tokens.len() * 4
-            + self
-                .verifier
-                .as_ref()
-                .map_or(0, VerifierSnapshot::<D>::payload_bytes)
-    }
-}
-
 /// The target and the draft's resources of a speculative step.
 pub(crate) fn spec_parts<'a, D: ServeDraft>(
     draft: Option<&'a D::Shared>,
@@ -1092,8 +999,7 @@ pub(crate) fn spec_parts<'a, D: ServeDraft>(
 }
 
 /// A fresh state on the model: a session, with the rollback pair and the
-/// verifier of a speculative runner (`CreateState`,
-/// `ContinuationAdapter::CreateSlot`).
+/// verifier of a speculative runner (`ContinuationAdapter::CreateSlot`).
 pub(crate) fn new_state<D: ServeDraft>(
     exec: &Mutex<Exec<D>>,
     draft: Option<&D::Shared>,
@@ -1137,7 +1043,6 @@ pub(crate) fn new_state<D: ServeDraft>(
         rollback_tokens: Vec::with_capacity(MAX_RESUME_TOKENS),
         rollback_logits: Vec::new(),
         stop_at_eos: true,
-        prepared: Mutex::new(None),
         logits_valid: false,
         component: ComponentSlot::default(),
     })
@@ -1187,7 +1092,7 @@ impl<D: ServeDraft> QwenRunner<D> {
             draft.is_some() && D::MTP,
             options.max_context,
         );
-        let persistence = if options.persistence {
+        if options.persistence {
             let fingerprint =
                 gguf_identity::identity_hex(std::slice::from_ref(&options.model_path))
                     .map_err(|e| Error::runtime(format!("Failed to fingerprint Qwen GGUF: {e}")))?;
@@ -1212,24 +1117,9 @@ impl<D: ServeDraft> QwenRunner<D> {
                 options.max_context,
                 dialect,
                 state_abi,
-                draft_identity.clone(),
-                true,
+                draft_identity,
             );
-            Some(TextRunnerPersistenceDescriptor {
-                compatibility_identity: compatibility_identity(
-                    &fingerprint,
-                    options.max_context,
-                    dialect,
-                    state_abi,
-                    draft_identity,
-                    false,
-                ),
-                payload_version: RUNNER_VERSION,
-            })
-        } else {
-            None
-        };
-        let transfer = Stream::new().map_err(|e| engine(format!("HIP stream: {e}")))?;
+        }
         let tokenizer = model.weights().tokenizer.clone();
         let (layers, kv) = (
             config.full_attention_layer_count() as usize,
@@ -1253,7 +1143,6 @@ impl<D: ServeDraft> QwenRunner<D> {
             D::fit(shared, &config, options.sessions.max(1), state_bytes);
         }
         Ok(Self {
-            id,
             device_probe: DeviceProbe::new().map_err(|e| engine(format!("device probe: {e}")))?,
             max_prompt_batch: model.max_prompt_batch() as usize,
             exec: Arc::new(Mutex::new(Exec {
@@ -1262,13 +1151,11 @@ impl<D: ServeDraft> QwenRunner<D> {
             })),
             draft: draft.map(Arc::new),
             component_identity,
-            transfer: Arc::new(Mutex::new(transfer)),
             config,
             tokenizer,
             dialect,
             max_context: options.max_context,
             sessions: options.sessions.max(1),
-            persistence,
             state_bytes,
             vision,
             image_cache: ImageCache::default(),
@@ -1304,12 +1191,6 @@ impl<D: ServeDraft> QwenRunner<D> {
     /// The template options of `request` in the model's dialect.
     fn request_options(&self, request: &ChatRequest) -> ChatTemplateOptions {
         request_options_for(self.dialect, request, self.max_context)
-    }
-
-    fn transfer(&self) -> MutexGuard<'_, Stream> {
-        self.transfer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn stop_tokens(&self) -> StopTokens {
@@ -1647,81 +1528,10 @@ impl<D: ServeDraft> QwenRunner<D> {
         }
         Ok(true)
     }
-
-    fn check_snapshot<'a>(&self, snapshot: &'a QwenSnapshot<D>) -> Result<&'a QwenSnapshot<D>> {
-        if snapshot.runner != self.id || snapshot.frontier.is_none() {
-            return Err(Error::invalid(
-                "Qwen snapshot does not belong to this model",
-            ));
-        }
-        if snapshot.verifier.is_some() != self.draft.is_some() {
-            return Err(Error::invalid(
-                "Qwen snapshot speculative mode does not match the destination",
-            ));
-        }
-        Ok(snapshot)
-    }
-
-    /// The compact layout of `snapshot`'s target state with its image grids.
-    fn compact_layout(&self, valid_context: u32, images: Vec<ImageGrid>) -> Result<CompactLayout> {
-        let c = &self.config;
-        let ssm = c.ssm_layer_count() as usize;
-        CompactLayout::new(
-            c.full_attention_layer_count(),
-            c.kv_size(),
-            self.max_context,
-            valid_context,
-            KvStorage::F16,
-            RecurrentStorage::F32,
-            ssm * c.ssm_qkv_size() as usize * c.ssm_conv_kernel as usize,
-            ssm * c.ssm_time_step_rank as usize
-                * c.ssm_state_size as usize
-                * c.ssm_value_size() as usize,
-            images,
-        )
-        .map_err(Error::invalid)
-    }
-
-    fn persistent_header(
-        &self,
-        snapshot: &QwenSnapshot<D>,
-    ) -> Result<(RunnerHeader, CompactLayout)> {
-        let invalid = || Error::invalid("Qwen persistent snapshot does not belong to this runner");
-        let frontier = snapshot.frontier.ok_or_else(invalid)?;
-        if snapshot.runner != self.id
-            || snapshot.verifier.is_some() != self.draft.is_some()
-            || snapshot.position != snapshot.snapshot.valid_context() as usize
-            || snapshot.pending_tokens.len() > MAX_RESUME_TOKENS
-            || snapshot.frontier_logits.len() != self.config.vocab_size as usize
-        {
-            return Err(invalid());
-        }
-        let compact = self.compact_layout(
-            snapshot.snapshot.valid_context(),
-            snapshot.snapshot.vision_layout().images.clone(),
-        )?;
-        let verifier_bytes = match (&snapshot.verifier, &self.draft) {
-            (Some(verifier), Some(shared)) => verifier
-                .persistent_bytes(D::model(shared), D::history_capacity(shared))
-                .map_err(Error::invalid)?,
-            _ => 0,
-        };
-        let header = RunnerHeader {
-            position: snapshot.position as u64,
-            frontier,
-            speculative: snapshot.verifier.is_some(),
-            pending_tokens: snapshot.pending_tokens.clone(),
-            logits_count: snapshot.frontier_logits.len(),
-            target_bytes: compact.total_bytes(),
-            verifier_bytes,
-        };
-        Ok((header, compact))
-    }
 }
 
 impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
     type State = QwenState<D>;
-    type Snapshot = QwenSnapshot<D>;
     type Sampler = SamplerState;
     type PromptContext = ImageContext;
 
@@ -1737,8 +1547,6 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
             max_context: self.max_context,
             capabilities: TextRunnerCapabilities {
                 incremental_prefill: true,
-                snapshot: true,
-                fork: true,
                 final_token_advance_required: !speculative,
                 incremental_text_is_exact: true,
                 multi_token_decode: speculative,
@@ -1748,7 +1556,6 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
                 in_pass_checkpoint: false,
                 ..TextRunnerCapabilities::default()
             },
-            persistence: self.persistence.clone(),
         }
     }
 
@@ -1883,10 +1690,6 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
 
     fn decode(&self, tokens: &[Token]) -> Result<Vec<u8>> {
         Ok(self.tokenizer.decode(tokens))
-    }
-
-    fn create_state(&self) -> Result<QwenState<D>> {
-        new_state(&self.exec, self.draft.as_deref(), self.state_bytes)
     }
 
     fn create_sampler(&self, config: &SamplingConfig, prompt: &[Token]) -> Result<SamplerState> {
@@ -2069,7 +1872,6 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
         max_tokens: usize,
         sampler: &mut SamplerState,
     ) -> Result<TextDecodeStep> {
-        state.discard_prepared();
         if state.verifier.is_none() {
             return default_decode_step(self, state, max_tokens, sampler);
         }
@@ -2082,9 +1884,6 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
         &self,
         decodes: &mut [TextRunnerDecode<'_, QwenState<D>, SamplerState>],
     ) -> Result<Vec<Result<TextDecodeStep>>> {
-        for decode in decodes.iter_mut() {
-            decode.state.discard_prepared();
-        }
         if self.draft.is_none()
             || decodes.len() < 2
             || decodes.len() > self.maximum_decode_batch_width()
@@ -2223,10 +2022,6 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
         Ok(state.position)
     }
 
-    fn uses_component_cache(&self) -> bool {
-        true
-    }
-
     /// `CreateComponentCacheResources`: the HIP backing of the Qwen adapter.
     /// Qwen's 256-row chunks are small, so preservation submits a bounded
     /// group before waiting instead of synchronizing every half-MiB range.
@@ -2303,271 +2098,6 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
         state.frontier = Some(greedy.sample(&state.frontier_logits)?);
         state.frontier_published = false;
         state.resume_tokens = std::mem::take(&mut state.rollback_tokens);
-        state.rollback_position = None;
-        Ok(())
-    }
-
-    fn snapshot_payload_bytes(&self, state: &QwenState<D>) -> Result<usize> {
-        if state.position > self.max_context as usize {
-            return Err(Error::length("Qwen snapshot exceeds the context length"));
-        }
-        let compact = self.compact_layout(state.position as u32, Vec::new())?;
-        let logits = if state.frontier_logits.is_empty() {
-            self.config.vocab_size as usize
-        } else {
-            state.frontier_logits.len()
-        };
-        let verifier = match (&state.verifier, &self.draft) {
-            (Some(verifier), Some(shared)) => verifier.snapshot_payload_bytes(D::model(shared)),
-            _ => 0,
-        };
-        // Device bytes of the live state, frontier logits, pending tokens,
-        // the image grids, the verifier.
-        Ok(compact.k().len() * 2
-            + compact.conv().len()
-            + compact.deltanet().len()
-            + logits * 4
-            + state.resume_tokens.len() * 4
-            + state
-                .session
-                .vision_layout()
-                .prefix(u32::try_from(state.position).unwrap_or(u32::MAX))
-                .images
-                .len()
-                * 12
-            + verifier)
-    }
-
-    /// Allocates the recurrent part of the snapshot the pool takes after the
-    /// coming prefill on a thread of its own: `hipMalloc` of its ~180 MB
-    /// took ~9 ms of the capture, and of the first token's latency.
-    fn prepare_snapshot(&self, state: &mut QwenState<D>) -> Result<()> {
-        let lens = state.session.recurrent_lens();
-        let prepared = state
-            .prepared
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        if prepared.is_some() {
-            return Ok(());
-        }
-        let transfer = self.transfer.clone();
-        let handle = std::thread::Builder::new()
-            .name("gufo-snapshot-alloc".into())
-            .spawn(move || {
-                let transfer = transfer.lock().unwrap_or_else(PoisonError::into_inner);
-                RecurrentCapture::allocate(&transfer, lens)
-            })
-            .map_err(|e| Error::runtime(format!("snapshot allocation thread: {e}")))?;
-        *prepared = Some(handle);
-        Ok(())
-    }
-
-    fn snapshot(&self, state: &QwenState<D>) -> Result<QwenSnapshot<D>> {
-        let frontier = state
-            .frontier
-            .ok_or_else(|| Error::logic("Qwen state has no exact frontier to snapshot"))?;
-        // Before locking the stream, which the allocating thread holds.
-        let prepared = state.take_prepared();
-        let transfer = self.transfer();
-        let position = u32::try_from(state.position)
-            .map_err(|_| Error::length("Qwen snapshot exceeds the context length"))?;
-        let snapshot = state
-            .session
-            .capture_with(&transfer, position, prepared)
-            .map_err(engine)?;
-        let frontier_logits = if state.frontier_logits.is_empty() {
-            state
-                .session
-                .copy_logits(&transfer, self.config.vocab_size as usize)
-                .map_err(engine)?
-        } else {
-            state.frontier_logits.clone()
-        };
-        let verifier = match (&state.verifier, &self.draft) {
-            (Some(verifier), Some(shared)) => Some(
-                verifier
-                    .snapshot(&transfer, D::model(shared))
-                    .map_err(engine)?,
-            ),
-            _ => None,
-        };
-        Ok(QwenSnapshot {
-            runner: self.id,
-            snapshot,
-            position: state.position,
-            frontier: Some(frontier),
-            frontier_logits,
-            pending_tokens: state.resume_tokens.clone(),
-            verifier,
-        })
-    }
-
-    fn restore_or_fork(&self, state: &mut QwenState<D>, snapshot: &QwenSnapshot<D>) -> Result<()> {
-        state.discard_prepared();
-        continuation::guard_all(state)?;
-        state.logits_valid = false;
-        let snapshot = self.check_snapshot(snapshot)?;
-        let frontier = snapshot
-            .frontier
-            .ok_or_else(|| Error::invalid("Qwen snapshot does not belong to this model"))?;
-        let mut exec = self.exec();
-        exec.model
-            .restore_snapshot(&mut state.session, &snapshot.snapshot)
-            .map_err(engine)?;
-        state.reset_pending = false;
-        state.position = snapshot.position;
-        state.set_frontier(frontier);
-        state.frontier_logits = snapshot.frontier_logits.clone();
-        state.resume_tokens = snapshot.pending_tokens.clone();
-        state.rollback_position = None;
-        if let Some(verifier_snapshot) = &snapshot.verifier {
-            let mut spec = self.spec(&mut exec)?;
-            let QwenState {
-                verifier, session, ..
-            } = state;
-            verifier
-                .as_mut()
-                .ok_or_else(|| {
-                    Error::invalid("cannot restore speculative state into a plain Qwen session")
-                })?
-                .restore(&mut spec, session, verifier_snapshot)
-                .map_err(engine)?;
-        }
-        Ok(())
-    }
-
-    fn persistent_snapshot_payload_bytes(&self, snapshot: &QwenSnapshot<D>) -> Result<usize> {
-        let (header, _) = self.persistent_header(snapshot)?;
-        header.total_bytes().map_err(Error::invalid)
-    }
-
-    fn serialize_persistent_snapshot(
-        &self,
-        snapshot: &QwenSnapshot<D>,
-        destination: &mut [u8],
-    ) -> Result<usize> {
-        let (header, compact) = self.persistent_header(snapshot)?;
-        if destination.len() != header.total_bytes().map_err(Error::invalid)? {
-            return Err(Error::invalid(
-                "Qwen persistent snapshot destination size is invalid",
-            ));
-        }
-        header.write(destination).map_err(Error::invalid)?;
-        let target = header.target();
-        let payload = &mut destination[target.clone()];
-        compact.write(payload).map_err(Error::invalid)?;
-        let transfer = self.transfer();
-        let error = |e| Error::runtime(format!("Qwen compact snapshot: {e}"));
-        let kv = snapshot.snapshot.kv();
-        let plane = kv.len() / 2;
-        transfer
-            .download_bytes(kv.slice(0..plane), &mut payload[compact.k()])
-            .map_err(error)?;
-        transfer
-            .download_bytes(kv.slice(plane..2 * plane), &mut payload[compact.v()])
-            .map_err(error)?;
-        transfer
-            .download_bytes(
-                snapshot.snapshot.conv().view(),
-                &mut payload[compact.conv()],
-            )
-            .map_err(error)?;
-        transfer
-            .download_bytes(
-                snapshot.snapshot.deltanet().view(),
-                &mut payload[compact.deltanet()],
-            )
-            .map_err(error)?;
-        for (chunk, value) in destination[header.logits()]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(&snapshot.frontier_logits)
-        {
-            *chunk = value.to_le_bytes();
-        }
-        if let (Some(verifier), Some(shared)) = (&snapshot.verifier, &self.draft) {
-            verifier
-                .serialize(
-                    &transfer,
-                    D::model(shared),
-                    D::history_capacity(shared),
-                    &mut destination[header.verifier()],
-                )
-                .map_err(|e| Error::runtime(format!("Qwen verifier serializer: {e}")))?;
-        }
-        Ok(destination.len())
-    }
-
-    fn restore_persistent_snapshot(&self, state: &mut QwenState<D>, payload: &[u8]) -> Result<()> {
-        state.discard_prepared();
-        continuation::guard_all(state)?;
-        state.logits_valid = false;
-        let header = RunnerHeader::parse(
-            payload,
-            RunnerLimits {
-                max_context: self.max_context,
-                vocab_size: self.config.vocab_size,
-                speculative: self.draft.is_some(),
-            },
-        )
-        .map_err(Error::invalid)?;
-        let target = &payload[header.target()];
-        let layout = CompactLayout::parse(target).map_err(Error::invalid)?;
-        let expected = self.compact_layout(layout.valid_context, Vec::new())?;
-        if layout.valid_context as u64 != header.position
-            || layout.attention_layers != expected.attention_layers
-            || layout.kv_width != expected.kv_width
-            || layout.max_context != expected.max_context
-            || layout.kv_storage != expected.kv_storage
-            || layout.recurrent_storage != expected.recurrent_storage
-            || layout.conv_elements != expected.conv_elements
-            || layout.deltanet_elements != expected.deltanet_elements
-        {
-            return Err(Error::invalid(
-                "Qwen compact snapshot is incompatible with the arena",
-            ));
-        }
-        let logits: Vec<f32> = payload[header.logits()]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| f32::from_le_bytes(b))
-            .collect();
-        let mut exec = self.exec();
-        exec.model
-            .restore_compact(
-                &mut state.session,
-                &target[layout.k()],
-                &target[layout.v()],
-                &target[layout.conv()],
-                &target[layout.deltanet()],
-                layout.valid_context,
-                &RopeLayout {
-                    images: layout.images.clone(),
-                },
-            )
-            .map_err(engine)?;
-        if header.speculative {
-            let mut spec = self.spec(&mut exec)?;
-            let QwenState {
-                verifier, session, ..
-            } = &mut *state;
-            verifier
-                .as_mut()
-                .ok_or_else(|| {
-                    Error::invalid(
-                        "cannot restore speculative persistent state into a plain Qwen session",
-                    )
-                })?
-                .restore_persistent(&mut spec, session, &payload[header.verifier()])
-                .map_err(Error::invalid)?;
-        }
-        state.reset_pending = false;
-        state.position = header.position as usize;
-        state.set_frontier(header.frontier);
-        state.frontier_logits = logits;
-        state.resume_tokens = header.pending_tokens;
         state.rollback_position = None;
         Ok(())
     }

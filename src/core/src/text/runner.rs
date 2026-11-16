@@ -1,12 +1,13 @@
 //! The model adapter the serving layer drives (`TextModelRunner`,
-//! `src/cli/serve/text_model_runner.hpp`): the runner pool, the continuation
-//! caches and the scheduler see only this trait, never a model's internals.
+//! `src/ext/text.hpp`): the runner pool, the component cache and the
+//! scheduler see only this trait, never a model's internals.
 //!
 //! Prefill and advance are the model's work units. `select_next` exposes an
 //! already computed frontier token separately, so streaming does not wait for
-//! the next forward pass. States are model-private and mutable; snapshots are
-//! immutable, model-private continuations. Serving code accounts for their
-//! bytes but never inspects them.
+//! the next forward pass. States are model-private and mutable. The component
+//! cache owns every state: the runner's adapter creates them as its slots and
+//! moves their components, which serving code accounts for but never
+//! inspects.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -133,18 +134,17 @@ impl TextExecutionPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextRunnerCapabilities {
     pub incremental_prefill: bool,
-    pub snapshot: bool,
-    pub fork: bool,
     pub final_token_advance_required: bool,
     pub incremental_text_is_exact: bool,
     pub multi_token_decode: bool,
     pub batched_multi_token_decode: bool,
     /// Zero means no physical width limit.
     pub batched_multi_token_decode_max_width: usize,
+    /// The runner retains continuations: finished and cancelled requests
+    /// publish their frontiers and checkpoints to the component cache.
     pub prefix_reuse: bool,
-    /// A prefill pass can capture boundaries on its way and keep going:
-    /// snapshots through [`TextModelRunner::prefill_through`], component
-    /// states through [`TextPrefillPass::boundaries`].
+    /// A prefill pass can capture boundaries on its way and keep going
+    /// ([`TextPrefillPass::boundaries`]).
     pub in_pass_checkpoint: bool,
     /// A prefill frontier between planned boundaries is a valid
     /// continuation: cancellation keeps it live, and a step that cancellation
@@ -166,8 +166,6 @@ impl Default for TextRunnerCapabilities {
     fn default() -> Self {
         Self {
             incremental_prefill: false,
-            snapshot: false,
-            fork: false,
             final_token_advance_required: true,
             incremental_text_is_exact: false,
             multi_token_decode: false,
@@ -183,23 +181,12 @@ impl Default for TextRunnerCapabilities {
     }
 }
 
-/// Model-owned compatibility identity for restart-safe snapshots. The bytes
-/// are canonical and opaque to serving code; they cover every model,
-/// tokenizer, template, layout, precision, context-policy and adapter
-/// property that can change what a restored continuation means.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TextRunnerPersistenceDescriptor {
-    pub compatibility_identity: Vec<u8>,
-    pub payload_version: u32,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextRunnerDescriptor {
     pub model_id: String,
     pub state_abi: String,
     pub max_context: u32,
     pub capabilities: TextRunnerCapabilities,
-    pub persistence: Option<TextRunnerPersistenceDescriptor>,
 }
 
 /// Byte claims made before state allocation; `None` means "not yet
@@ -210,8 +197,8 @@ pub struct TextRunnerResourceClaim {
     pub state_capacity_bytes: Option<usize>,
     pub per_request_state_bytes: Option<usize>,
     pub temporary_scratch_bytes: Option<usize>,
-    /// Bytes currently available for immutable retained snapshots; the pool
-    /// queries it again after creating every request state.
+    /// Bytes currently available for retained checkpoints, read after the
+    /// cache created every request state.
     pub retained_snapshot_capacity_bytes: Option<usize>,
     /// The most an explicit RAM-cache limit may claim; `None` makes the
     /// automatic `retained_snapshot_capacity_bytes` the ceiling too.
@@ -255,15 +242,6 @@ impl TextRunnerNgramRows {
     }
 }
 
-/// A [`TextModelRunner::prefill_through`] step and the checkpoint it
-/// captured on its way.
-pub struct TextPrefillThrough<S> {
-    pub step: TextPrefillStep,
-    pub checkpoint: S,
-    /// The capture's share of the step.
-    pub checkpoint_ms: f64,
-}
-
 /// How a runner wants its prompts scheduled while other states decode
 /// (`TextSchedulingProfile`, `src/sched/profile.hpp`). A runner without one
 /// gets passes bounded by the host's decode-active budget instead.
@@ -281,9 +259,9 @@ pub struct TextSchedulingProfile {
 }
 
 /// One prefill step as [`TextModelRunner::begin_prefill`] takes it: the
-/// arguments of [`prefill`](TextModelRunner::prefill) or, with a checkpoint,
-/// of [`prefill_through`](TextModelRunner::prefill_through), and what the
-/// host knows beyond the step's own prompt.
+/// arguments of [`prefill`](TextModelRunner::prefill), the in-pass
+/// checkpoints it captures, and what the host knows beyond the step's own
+/// prompt.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TextPrefillPass<'a> {
     /// The prompt up to the step's frontier, which may be a cache boundary
@@ -291,12 +269,9 @@ pub struct TextPrefillPass<'a> {
     pub prompt: &'a [Token],
     pub offset: usize,
     pub max_input_tokens: usize,
-    /// Captures the continuation at this position on the way, as a snapshot
-    /// ([`TextPrefillProgress::Through`]).
-    pub checkpoint: Option<usize>,
     /// Ascending positions the step captures in place as component states
-    /// of a runner on the component cache (`PrefillThrough` with an
-    /// `InPassConsumer`): at most `max_in_pass_checkpoints`, each with a
+    /// (`PrefillThrough` with an `InPassConsumer`): at most
+    /// `max_in_pass_checkpoints`, each with a
     /// [`prefill_checkpoint_bytes`](TextModelRunner::prefill_checkpoint_bytes)
     /// claim. Each capture must equal the state a pass ending at its
     /// boundary leaves. The step stops at each with
@@ -319,7 +294,7 @@ pub struct TextPrefillPass<'a> {
 
 /// Where a prefill step stands after [`TextModelRunner::begin_prefill`] or
 /// [`TextModelRunner::resume_prefill`].
-pub enum TextPrefillProgress<S> {
+pub enum TextPrefillProgress {
     /// The pass stopped between two layer groups. The state holds the rest
     /// of it and takes no call but `resume_prefill` and `invalidate` until
     /// the step ends; other states may decode meanwhile.
@@ -332,9 +307,6 @@ pub enum TextPrefillProgress<S> {
     Boundary(usize),
     /// The step ended, as [`prefill`](TextModelRunner::prefill) ends it.
     Done(TextPrefillStep),
-    /// The step ended with its checkpoint, as
-    /// [`prefill_through`](TextModelRunner::prefill_through) ends it.
-    Through(TextPrefillThrough<S>),
     /// Cancellation stopped the step, and the runner rolled the state back
     /// to the step's start (`interrupted`; requires `prefill_rollback`).
     Interrupted,
@@ -417,12 +389,6 @@ pub trait TextRunnerState: Send + 'static {
     fn measured_resources(&self) -> TextRunnerMeasuredResources {
         TextRunnerMeasuredResources::default()
     }
-
-    /// Names the storage this state's borrowed snapshots point into
-    /// ([`TextRunnerSnapshot::source`]); `None` while it lends none.
-    fn snapshot_owner(&self) -> Option<u64> {
-        None
-    }
 }
 
 /// gufo-cache's fake slot serves as the state of fake runners in serving
@@ -435,18 +401,6 @@ impl TextRunnerState for gufo_cache::testing::FakeSlot {
 
     fn set_stop_at_eos(&mut self, _stop_at_eos: bool) -> Result<()> {
         Ok(())
-    }
-}
-
-/// Immutable model-private continuation payload.
-pub trait TextRunnerSnapshot: Send + Sync + 'static {
-    fn payload_bytes(&self) -> usize;
-
-    /// The [`TextRunnerState::snapshot_owner`] of the state whose rows this
-    /// snapshot borrows: restoring into that state copies the least. An
-    /// allocation hint only; every state must still restore it.
-    fn source(&self) -> Option<u64> {
-        None
     }
 }
 
@@ -517,12 +471,11 @@ impl Default for ReasoningMarkup {
 }
 
 /// Methods taking `&self` may run concurrently: tokenization and prompt
-/// preparation on HTTP threads, `snapshot` on a capture worker while other
-/// states execute, and persistent serialisation on the disk writer. Work on
-/// states is serialised by the scheduler.
+/// preparation on HTTP threads, and the adapter's captures on capture
+/// workers and the disk writer while other states execute. Work on states
+/// is serialised by the scheduler.
 pub trait TextModelRunner: Send + Sync + 'static {
     type State: TextRunnerState;
-    type Snapshot: TextRunnerSnapshot;
     type Sampler: Sampler;
     type PromptContext: PromptContext;
 
@@ -631,15 +584,13 @@ pub trait TextModelRunner: Send + Sync + 'static {
     /// The bytes of `tokens`, which need not be valid UTF-8.
     fn decode(&self, tokens: &[Token]) -> Result<Vec<u8>>;
 
-    fn create_state(&self) -> Result<Self::State>;
-
     /// The request's sampler over `config`, with `prompt` as penalty history.
     fn create_sampler(&self, config: &SamplingConfig, prompt: &[Token]) -> Result<Self::Sampler>;
 
     /// An optional first-token preview that does not advance the state; the
     /// caller passes a copy of the sampler and normal decoding must produce
     /// the same token. Serving publishes it before capturing the prompt
-    /// snapshot.
+    /// checkpoint.
     fn preview_first_token(
         &self,
         state: &mut Self::State,
@@ -681,12 +632,11 @@ pub trait TextModelRunner: Send + Sync + 'static {
         max_input_tokens: usize,
     ) -> Result<TextPrefillStep>;
 
-    /// The payload bytes of the checkpoint at `boundary` that
-    /// [`prefill_through`](Self::prefill_through) with the same arguments
-    /// would capture, or `None` when that step cannot both capture it and
-    /// continue past it. Admission reserves the bytes before the step. A
-    /// component-cache runner claims every in-pass boundary here
-    /// ([`TextPrefillPass::boundaries`]), anywhere inside the step.
+    /// A claim for capturing `boundary` in place
+    /// ([`TextPrefillPass::boundaries`]) during the step with the same
+    /// arguments, or `None` when that step cannot both capture it and
+    /// continue past it. Admission happens before allocating checkpoint
+    /// state.
     fn prefill_checkpoint_bytes(
         &self,
         state: &Self::State,
@@ -697,24 +647,6 @@ pub trait TextModelRunner: Send + Sync + 'static {
     ) -> Result<Option<usize>> {
         let _ = (state, prompt, offset, max_input_tokens, boundary);
         Ok(None)
-    }
-
-    /// [`prefill`](Self::prefill) that also captures the continuation at
-    /// `boundary` (between `offset` and the step's end) in the same pass;
-    /// the checkpoint restores like a snapshot of a state prefilled to
-    /// exactly `boundary`.
-    fn prefill_through(
-        &self,
-        state: &mut Self::State,
-        prompt: &[Token],
-        offset: usize,
-        max_input_tokens: usize,
-        boundary: usize,
-    ) -> Result<TextPrefillThrough<Self::Snapshot>> {
-        let _ = (state, prompt, offset, max_input_tokens, boundary);
-        Err(Error::logic(
-            "text runner does not support in-pass checkpoints",
-        ))
     }
 
     /// How this runner's prompts are scheduled beside other states'
@@ -741,35 +673,20 @@ pub trait TextModelRunner: Send + Sync + 'static {
         &self,
         state: &mut Self::State,
         pass: TextPrefillPass<'_>,
-    ) -> Result<TextPrefillProgress<Self::Snapshot>> {
+    ) -> Result<TextPrefillProgress> {
         if !pass.boundaries.is_empty() {
             return Err(Error::logic(
                 "text runner does not support in-pass checkpoints",
             ));
         }
-        match pass.checkpoint {
-            None => self
-                .prefill(state, pass.prompt, pass.offset, pass.max_input_tokens)
-                .map(TextPrefillProgress::Done),
-            Some(boundary) => self
-                .prefill_through(
-                    state,
-                    pass.prompt,
-                    pass.offset,
-                    pass.max_input_tokens,
-                    boundary,
-                )
-                .map(TextPrefillProgress::Through),
-        }
+        self.prefill(state, pass.prompt, pass.offset, pass.max_input_tokens)
+            .map(TextPrefillProgress::Done)
     }
 
     /// Runs the next layer groups of the pass `state` holds paused, up to
     /// the next stop or the end of the step; after a
     /// [`Boundary`](TextPrefillProgress::Boundary), continues past it.
-    fn resume_prefill(
-        &self,
-        state: &mut Self::State,
-    ) -> Result<TextPrefillProgress<Self::Snapshot>> {
+    fn resume_prefill(&self, state: &mut Self::State) -> Result<TextPrefillProgress> {
         let _ = state;
         Err(Error::logic("text runner has no paused prefill pass"))
     }
@@ -811,35 +728,22 @@ pub trait TextModelRunner: Send + Sync + 'static {
 
     fn checkpoint_position(&self, state: &Self::State) -> Result<usize>;
 
-    /// The runner continues through the component cache (gufo-cache) instead
-    /// of opaque snapshots: the pool then creates its states as the
-    /// adapter's slots ([`create_cache_resources`](Self::create_cache_resources)).
-    /// Runners move to it one by one, as Gufo did between #1003 and #1014.
-    fn uses_component_cache(&self) -> bool {
-        false
-    }
-
     /// The component cache's adapter and backing (Gufo
     /// `CreateComponentCacheResources`), created once per pool on `ledger`.
-    /// The adapter's slot is this runner's state: it creates the states,
-    /// moves their components and guards their rows. `ram_bytes` is the RAM
-    /// budget the pool may select.
+    /// The cache owns every execution slot: the adapter's slot is this
+    /// runner's state, so the adapter creates the states, moves their
+    /// components and guards their rows. `ram_bytes` is the RAM budget the
+    /// pool may select.
     fn create_cache_resources(
         &self,
         ledger: &gufo_cache::ResourceLedger,
         ram_bytes: usize,
-    ) -> Result<ComponentCacheResources<Self::State>> {
-        let _ = (ledger, ram_bytes);
-        Err(Error::logic("text runner does not use the component cache"))
-    }
+    ) -> Result<ComponentCacheResources<Self::State>>;
 
     /// Brings a state whose components were restored at `position` prompt
     /// tokens into a consistent logical state (Gufo
     /// `ReconcileComponentState`): its position and decode frontier.
-    fn reconcile_state(&self, state: &mut Self::State, position: usize) -> Result<()> {
-        let _ = (state, position);
-        Ok(())
-    }
+    fn reconcile_state(&self, state: &mut Self::State, position: usize) -> Result<()>;
 
     /// The state can select a next token without more prefill (Gufo
     /// `HasDecodeFrontier`).
@@ -862,83 +766,6 @@ pub trait TextModelRunner: Send + Sync + 'static {
     fn prepare_cancellation(&self, state: &mut Self::State) -> Result<()> {
         let _ = state;
         Ok(())
-    }
-
-    fn snapshot_payload_bytes(&self, state: &Self::State) -> Result<usize> {
-        let _ = state;
-        Err(Error::logic("text runner does not support snapshot sizing"))
-    }
-
-    /// Called before a prefill step that ends where the caller captures a
-    /// snapshot of `state`, so the runner can allocate the capture's storage
-    /// while the step runs and [`snapshot`](Self::snapshot) only copies.
-    /// Storage left unused is the runner's to drop.
-    fn prepare_snapshot(&self, state: &mut Self::State) -> Result<()> {
-        let _ = state;
-        Ok(())
-    }
-
-    /// Captures an immutable continuation at `checkpoint_position(state)`.
-    /// May run on a capture worker while the state is frozen: it must not
-    /// mutate shared execution scratch, other states may execute meanwhile.
-    fn snapshot(&self, state: &Self::State) -> Result<Self::Snapshot> {
-        let _ = state;
-        Err(Error::logic("text runner does not support snapshots"))
-    }
-
-    /// [`snapshot`](Self::snapshot) for a disk export: complete before it
-    /// returns, so the export adds no device copy while the state resumes.
-    fn snapshot_for_persistence(&self, state: &Self::State) -> Result<Self::Snapshot> {
-        self.snapshot(state)
-    }
-
-    fn restore_or_fork(&self, state: &mut Self::State, snapshot: &Self::Snapshot) -> Result<()> {
-        let _ = (state, snapshot);
-        Err(Error::logic(
-            "text runner does not support snapshot restore/fork",
-        ))
-    }
-
-    /// The exact serialised size of a persistent snapshot, which may differ
-    /// from the in-memory layout (e.g. compact device state).
-    fn persistent_snapshot_payload_bytes(&self, snapshot: &Self::Snapshot) -> Result<usize> {
-        let _ = snapshot;
-        Err(Error::logic(
-            "text runner does not support persistent snapshots",
-        ))
-    }
-
-    /// Serialises into exactly sized staging; returns the bytes written.
-    fn serialize_persistent_snapshot(
-        &self,
-        snapshot: &Self::Snapshot,
-        destination: &mut [u8],
-    ) -> Result<usize> {
-        let _ = (snapshot, destination);
-        Err(Error::logic(
-            "text runner does not support persistent snapshots",
-        ))
-    }
-
-    /// Streams the serialised payload; reads only immutable snapshot storage
-    /// and may run on the persistence worker.
-    fn stream_persistent_snapshot(
-        &self,
-        snapshot: &Self::Snapshot,
-        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        let mut payload = vec![0; self.persistent_snapshot_payload_bytes(snapshot)?];
-        if self.serialize_persistent_snapshot(snapshot, &mut payload)? != payload.len() {
-            return Err(Error::runtime("persistent snapshot byte count mismatch"));
-        }
-        sink(&payload)
-    }
-
-    fn restore_persistent_snapshot(&self, state: &mut Self::State, payload: &[u8]) -> Result<()> {
-        let _ = (state, payload);
-        Err(Error::logic(
-            "text runner does not support persistent snapshots",
-        ))
     }
 }
 

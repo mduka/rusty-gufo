@@ -1,12 +1,16 @@
 //! The image, schedule and validation cases of the C++ test
-//! (`tests/models/qwen_image_21/model_test.cpp`); no device or checkpoint.
+//! (`tests/models/qwen_image_21/model_test.cpp`), Turbo's schedule and the
+//! adapter selection included; no device or checkpoint.
 
 #![allow(clippy::unwrap_used)]
 
+use gufo_core::json;
+use gufo_core::text::ErrorKind;
 use gufo_qwen_image_21::image::{
     decode_image, encode_png, flow_sigmas, initial_noise_seed, resize_image, validate_request,
 };
-use gufo_qwen_image_21::{Image, Request};
+use gufo_qwen_image_21::weights::read_sampling_config;
+use gufo_qwen_image_21::{Image, Lora, Request, SamplingConfig};
 
 fn small() -> Image {
     Image {
@@ -57,6 +61,119 @@ fn flow_schedule_ends_at_the_terminal_sigma_and_zero() {
     assert!((schedule[39] - 0.02).abs() < 1e-6);
     assert!(schedule.windows(2).all(|w| w[1].is_finite() && w[1] < w[0]));
     assert!(flow_sigmas(1, 4096).is_err());
+}
+
+/// Turbo's eight checkpoint sigmas from independent checkpoint metadata
+/// (not a call to the native schedule builder), the base schedule, and the
+/// configurations and step counts each refuses.
+#[test]
+fn turbo_schedule_comes_from_the_checkpoint() {
+    let turbo_index = json::parse(
+        br#"{"sample_sigmas":
+        [1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568]}"#,
+    )
+    .unwrap();
+    let turbo_scheduler = json::parse(
+        br#"{
+        "_class_name":"FlowMatchEulerDiscreteScheduler",
+        "base_image_seq_len":256,"max_image_seq_len":8192,
+        "base_shift":0.5,"max_shift":0.9,"num_train_timesteps":1000,
+        "time_shift_type":"exponential","shift":1.0,"shift_terminal":null,
+        "use_dynamic_shifting":false,"invert_sigmas":false,
+        "stochastic_sampling":false,"use_beta_sigmas":false,
+        "use_exponential_sigmas":false,"use_karras_sigmas":false}"#,
+    )
+    .unwrap();
+    let turbo = read_sampling_config(&turbo_index, &turbo_scheduler).unwrap();
+    let expected = vec![
+        1.0,
+        0.978453f32,
+        0.95418,
+        0.926626,
+        0.89508,
+        0.845148,
+        0.704534,
+        0.414568,
+        0.0,
+    ];
+    assert!(turbo.is_turbo() && turbo.default_steps() == 8);
+    assert_eq!(turbo.resolve_steps(0).unwrap(), 8);
+    assert_eq!(turbo.resolve_steps(8).unwrap(), 8);
+    assert_eq!(turbo.sigmas(0, 256).unwrap(), expected);
+    assert_eq!(turbo.sigmas(8, 8160).unwrap(), expected);
+    let base = SamplingConfig::default();
+    assert!(!base.is_turbo());
+    assert_eq!(base.resolve_steps(0).unwrap(), 40);
+    assert_eq!(
+        base.sigmas(0, 4096).unwrap(),
+        flow_sigmas(40, 4096).unwrap()
+    );
+    let mut base_scheduler = turbo_scheduler.clone();
+    base_scheduler.set("use_dynamic_shifting", true);
+    base_scheduler.set("shift_terminal", 0.02);
+    assert!(
+        !read_sampling_config(&json::Value::object(), &base_scheduler)
+            .unwrap()
+            .is_turbo()
+    );
+    let rejected = |index: &json::Value, scheduler: &json::Value| {
+        let error = read_sampling_config(index, scheduler).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Runtime, "{}", error.message());
+    };
+    rejected(&turbo_index, &base_scheduler);
+    rejected(&json::Value::object(), &turbo_scheduler);
+    for sigmas in [
+        "[]",
+        "[1,0.5]",
+        "[1,1,0.9,0.8,0.7,0.6,0.5,0.4]",
+        "[1,0.9,0.8,0.7,0.6,0.5,0.4,0]",
+        "[1,0.9,0.8,0.7,0.6,0.5,0.4,1e-100]",
+        "[1,0.9,0.8,0.7,0.6,0.5,0.4,\"x\"]",
+    ] {
+        let index = json::parse(format!(r#"{{"sample_sigmas":{sigmas}}}"#).as_bytes()).unwrap();
+        rejected(&index, &turbo_scheduler);
+    }
+    for steps in [2, 7, 9, 40, 100] {
+        let error = turbo.resolve_steps(steps).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+        assert_eq!(
+            error.message(),
+            "Qwen-Image-2.1-Turbo requires its fixed eight-step schedule"
+        );
+    }
+    // Zero (the default) passes request validation; the runner resolves it.
+    validate_request(&Request::default()).unwrap();
+}
+
+#[test]
+fn adapter_selections_are_validated_like_cpp() {
+    let lora = |name: &str, scale: f32| Lora {
+        name: name.into(),
+        scale,
+    };
+    validate_request(&Request {
+        prompt: "a red cube".into(),
+        loras: vec![lora("style", 0.8), lora("ink", -10.0)],
+        ..Request::default()
+    })
+    .unwrap();
+    let seventeen: Vec<Lora> = (0..17).map(|i| lora(&format!("a{i}"), 1.0)).collect();
+    for loras in [
+        seventeen,
+        vec![lora("", 1.0)],
+        vec![lora("style", 1.0), lora("style", 0.5)],
+        vec![lora("style", f32::NAN)],
+        vec![lora("style", f32::INFINITY)],
+        vec![lora("style", 10.5)],
+    ] {
+        let error = validate_request(&Request {
+            prompt: "a red cube".into(),
+            loras,
+            ..Request::default()
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+    }
 }
 
 #[test]

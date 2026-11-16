@@ -279,8 +279,8 @@ fn exhaustion(model: &mut Model, prompt: &[i32], mode: SessionMode) {
     println!("device exhaustion {mode:?}: host fallback exact");
 }
 
-/// A capture for the disk (`SnapshotForPersistence`) holds the bytes of a
-/// host snapshot and no more host memory than they need.
+/// A materialized capture (`SaveSnapshot` with `kMaterialized`) holds the
+/// bytes of a host snapshot and no more host memory than they need.
 fn persistence(model: &mut Model, prompt: &[i32], mode: SessionMode) {
     let mut source = model.create_session(mode, CONTEXT).unwrap();
     model.sync(&mut source, prompt).unwrap();

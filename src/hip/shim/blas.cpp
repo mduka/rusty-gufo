@@ -179,6 +179,32 @@ std::int32_t gufo_blas_sgemm(void* handle, std::int32_t trans_a,
                       a, lda, b, ldb, beta, c, ldc);
 }
 
+// hipblasSaxpy with unit strides: y += alpha * x over n elements.
+std::int32_t gufo_blas_saxpy(void* handle, std::int32_t n, const float* alpha,
+                             const float* x, float* y) noexcept {
+  return hipblasSaxpy(static_cast<hipblasHandle_t>(handle), n, alpha, x, 1, y,
+                      1);
+}
+
+// The handle's atomics mode as 1 (HIPBLAS_ATOMICS_ALLOWED) or 0, so Rust
+// needs no enum layout.
+std::int32_t gufo_blas_get_atomics(void* handle,
+                                   std::int32_t* allowed) noexcept {
+  hipblasAtomicsMode_t mode{};
+  const auto status =
+      hipblasGetAtomicsMode(static_cast<hipblasHandle_t>(handle), &mode);
+  if (status == HIPBLAS_STATUS_SUCCESS)
+    *allowed = mode == HIPBLAS_ATOMICS_ALLOWED ? 1 : 0;
+  return status;
+}
+
+std::int32_t gufo_blas_set_atomics(void* handle,
+                                   std::int32_t allowed) noexcept {
+  return hipblasSetAtomicsMode(
+      static_cast<hipblasHandle_t>(handle),
+      allowed ? HIPBLAS_ATOMICS_ALLOWED : HIPBLAS_ATOMICS_NOT_ALLOWED);
+}
+
 std::int32_t gufo_blas_sgemm_strided_batched(
     void* handle, std::int32_t trans_a, std::int32_t trans_b, std::int32_t m,
     std::int32_t n, std::int32_t k, const float* alpha, const float* a,

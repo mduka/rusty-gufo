@@ -3,6 +3,7 @@
 //! counters change only by the work of the running test.
 
 mod common;
+mod fake_cache;
 mod http_fixture;
 mod scheduler_fixture;
 
@@ -201,7 +202,9 @@ fn metrics_during_cache_admission() {
             snapshot_callback: Some(callback),
             ..Config::default()
         });
-        let scheduler = scheduler(&control, 2);
+        // Capture does not hold admission: only the full slot keeps the peer
+        // queued.
+        let scheduler = scheduler(&control, 1);
         let first = wait(&mut submit(&scheduler, &[1, 10], 1));
         assert_eq!(
             first.tokens,
@@ -267,7 +270,10 @@ fn request_totals_do_not_need_a_consumer() {
         }
     };
     {
-        let control = FakeControl::new(Config::default());
+        let control = FakeControl::new(Config {
+            snapshots: true,
+            ..Config::default()
+        });
         let scheduler = scheduler(&control, 1);
         record_server_metrics(&wait(&mut submit(&scheduler, &[1, 10], 1)));
         let cached_before = metrics::snapshot().cached_prompt_tokens;

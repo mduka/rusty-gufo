@@ -1,8 +1,8 @@
 //! The serving runner of Qwen3.8-Flash-Next, a port of
 //! `QwenFlashNextTextRunner` (`src/cli/serve/inference_backend.cpp`): one
 //! engine session per request, prefill through prompt sync, MTP decode
-//! steps (batched across requests), and host snapshots that restore in
-//! memory and persist to disk.
+//! steps (batched across requests). The component cache's adapter
+//! (`continuation.rs`) creates the states and moves their components.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,10 +16,9 @@ use gufo_core::sampling::{SamplerState, SamplingConfig, collect_logprobs};
 use gufo_core::text::{
     self, CancellationCheck, ChatRequest, Error, InitialOutputState, ReasoningTags, Result,
     TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner, TextPrefillPass,
-    TextPrefillProgress, TextPrefillStep, TextPrefillThrough, TextPreparedPrompt,
-    TextRunnerAdvance, TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor,
-    TextRunnerMeasuredResources, TextRunnerNgramRows, TextRunnerPersistenceDescriptor,
-    TextRunnerResourceClaim, TextRunnerSnapshot, TextSchedulingProfile, Token,
+    TextPrefillProgress, TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance,
+    TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerMeasuredResources,
+    TextRunnerNgramRows, TextRunnerResourceClaim, TextSchedulingProfile, Token,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus};
 use gufo_qwen::chat_template::{
@@ -32,7 +31,7 @@ use crate::checkpoint::MAX_PASS_CHECKPOINTS;
 use crate::continuation::{self, ComponentSlot, FlashNextAdapter, WriteFloor};
 use crate::engine::{
     AdvanceRequest, DecodeRequest, DecodeResult, Model, ModelOptions, PausedSync, ReachedBoundary,
-    SNAPSHOT_PAYLOAD_VERSION, Session, SessionSnapshot, Snapshotter, SyncProgress,
+    Session, Snapshotter, SyncProgress,
 };
 use crate::executor::SessionMode;
 use crate::rope_scaling::{resolve_rope_scaling, rope_position_policy};
@@ -43,7 +42,7 @@ static NEXT_RUNNER: AtomicU64 = AtomicU64::new(1);
 pub struct RunnerOptions {
     pub model_path: PathBuf,
     pub max_context: u32,
-    /// Persistent snapshots for a disk cache: fingerprints the artifacts.
+    /// A disk cache: the component identity fingerprints the artifacts.
     pub persistence: bool,
     pub mtp: Option<MtpOptions>,
     /// Serving sessions, the cost model's fixed concurrency (1..=8).
@@ -100,12 +99,11 @@ fn device_status(status: DeviceProbeStatus) -> text::DeviceStatus {
 }
 
 pub struct FlashNextRunner {
-    id: u64,
     /// Tells a lost GPU context from an ordinary failure.
     device_probe: DeviceProbe,
     /// Shared with the component cache's adapter.
     exec: Arc<Mutex<Model>>,
-    /// Captures without the model lock, on their own stream.
+    /// Sizes in-pass checkpoints without the model lock.
     snapshots: Snapshotter,
     tokenizer: QwenTokenizer,
     /// Hashes the sidecar for image prompts on HTTP threads.
@@ -124,7 +122,6 @@ pub struct FlashNextRunner {
     state_bytes: usize,
     deferred_bytes: usize,
     expanded_q8_0: usize,
-    persistence: Option<TextRunnerPersistenceDescriptor>,
     /// The component cache's model identity (`component_identity_`).
     component_identity: Vec<u8>,
     /// Sessions take the YaRN factor their positions need.
@@ -142,13 +139,10 @@ pub struct FlashNextState {
     reuse_mtp: bool,
     /// False for an `ignore_eos` request.
     stop_at_eos: bool,
-    /// The position at which the decode settles earlier snapshots
-    /// ([`SETTLE_AFTER_TOKENS`]).
-    settle_at: Option<usize>,
     /// A prefill step waiting between two layer groups; the state takes no
     /// other work until it ends.
     paused: Option<PausedPrefill>,
-    /// The component cache's side of the state; inert in the legacy cache.
+    /// The component cache's side of the state.
     pub(crate) component: ComponentSlot,
 }
 
@@ -160,7 +154,6 @@ impl FlashNextState {
             reset_pending: false,
             reuse_mtp: false,
             stop_at_eos: true,
-            settle_at: None,
             paused: None,
             component: ComponentSlot::default(),
         }
@@ -189,7 +182,6 @@ impl FlashNextState {
         self.position = 0;
         self.reset_pending = false;
         self.reuse_mtp = false;
-        self.settle_at = None;
     }
 }
 
@@ -225,31 +217,6 @@ struct PrefillStep {
     consumed: usize,
     next: usize,
     decode_ready: bool,
-    /// `prefill_through`'s checkpoint position.
-    boundary: Option<usize>,
-}
-
-/// Tokens a request generates before the frozen state of the snapshots
-/// captured so far moves into host memory: the copies then share the decode
-/// with the GPU instead of delaying a prefill or the first tokens. Snapshots
-/// of a shorter request settle in the next one.
-const SETTLE_AFTER_TOKENS: usize = 10;
-
-/// A session snapshot, borrowed or in host bytes.
-pub struct FlashNextSnapshot {
-    runner: u64,
-    snapshot: SessionSnapshot,
-    position: usize,
-}
-
-impl TextRunnerSnapshot for FlashNextSnapshot {
-    fn payload_bytes(&self) -> usize {
-        self.snapshot.len()
-    }
-
-    fn source(&self) -> Option<u64> {
-        self.snapshot.source()
-    }
 }
 
 /// Refuses work on a state whose prefill step waits between layer groups.
@@ -300,10 +267,6 @@ impl text::TextRunnerState for FlashNextState {
             per_request_state_bytes: Some(self.session.allocated_bytes()),
             temporary_scratch_bytes: Some(0),
         }
-    }
-
-    fn snapshot_owner(&self) -> Option<u64> {
-        self.session.snapshot_owner()
     }
 }
 
@@ -381,7 +344,7 @@ impl FlashNextRunner {
             max_draft_tokens,
             decode_concurrency,
         );
-        let persistence = if options.persistence {
+        if options.persistence {
             // A split artifact is identified by all its shards, in order.
             let fingerprint = |label: &str, path: &Path| {
                 GgufFiles::open(path)
@@ -403,20 +366,13 @@ impl FlashNextRunner {
                 &rope_position_policy(&model.config().rope_scaling),
             )
             .map_err(Error::invalid)?;
-            Some(TextRunnerPersistenceDescriptor {
-                compatibility_identity: component_identity.clone(),
-                payload_version: SNAPSHOT_PAYLOAD_VERSION,
-            })
-        } else {
-            None
-        };
+        }
         let mode = if use_mtp {
             SessionMode::Speculative
         } else {
             SessionMode::Autoregressive
         };
         Ok(Self {
-            id,
             device_probe: DeviceProbe::new().map_err(|e| engine(format!("device probe: {e}")))?,
             snapshots: model.snapshotter().map_err(engine)?,
             tokenizer: model.tokenizer().clone(),
@@ -432,7 +388,6 @@ impl FlashNextRunner {
             state_bytes: model.session_bytes(mode, options.max_context),
             deferred_bytes: model.deferred_scratch_bytes(),
             expanded_q8_0: model.expanded_q8_0_tensors(),
-            persistence,
             component_identity,
             dynamic_yarn: model.dynamic_yarn(),
             exec: Arc::new(Mutex::new(model)),
@@ -443,6 +398,13 @@ impl FlashNextRunner {
     /// expanded to F32 at load ([`Model::expanded_q8_0_tensors`]).
     pub fn expanded_q8_0_tensors(&self) -> usize {
         self.expanded_q8_0
+    }
+
+    /// The engine model the runner shares with its cache adapter, for
+    /// checks that drive a slot's session on the engine directly
+    /// ([`FlashNextAdapter::unguarded_session`]).
+    pub fn model(&self) -> &Arc<Mutex<Model>> {
+        &self.exec
     }
 
     fn exec(&self) -> MutexGuard<'_, Model> {
@@ -456,14 +418,6 @@ impl FlashNextRunner {
     fn is_stop(&self, token: i32) -> bool {
         let stops = self.tokenizer.stop_tokens();
         u32::try_from(token).is_ok_and(|token| stops.contains(token))
-    }
-
-    /// Settles earlier snapshots once the request's first tokens are out.
-    fn settle_after_start(&self, state: &mut FlashNextState) {
-        if state.settle_at.is_some_and(|at| state.position >= at) {
-            state.settle_at = None;
-            self.snapshots.settle_ahead();
-        }
     }
 
     /// Resets an invalidated state before it runs again; refuses a state
@@ -510,9 +464,9 @@ impl FlashNextRunner {
         }
     }
 
-    /// One prefill step (`Prefill`; with a checkpoint or boundaries
-    /// `PrefillThrough`) as passes split into `pass.layer_groups` layer
-    /// groups; one runs them through. A cache slot's step with boundaries
+    /// One prefill step (`Prefill`; with boundaries `PrefillThrough`) as
+    /// passes split into `pass.layer_groups` layer groups; one runs them
+    /// through. A cache slot's step with boundaries
     /// (ascending, past the frontier) stops after each pass that reached
     /// some and exposes them one by one ([`TextPrefillProgress::Boundary`]):
     /// the cache captures the slot there, and `resume_prefill` goes on.
@@ -520,78 +474,59 @@ impl FlashNextRunner {
         &self,
         state: &mut FlashNextState,
         pass: TextPrefillPass<'_>,
-    ) -> Result<TextPrefillProgress<FlashNextSnapshot>> {
+    ) -> Result<TextPrefillProgress> {
         check_running(state)?;
         let TextPrefillPass {
             prompt,
             offset,
             max_input_tokens,
-            checkpoint: boundary,
             boundaries,
             layer_groups,
             lookahead,
             ..
         } = pass;
         // Component boundaries (`PrefillThrough` with a consumer) pause the
-        // step at each; a snapshot checkpoint is collected.
+        // step at each.
         let in_pass = !boundaries.is_empty();
-        if in_pass && (boundary.is_some() || !state.component.is_guarded()) {
+        if in_pass && !state.component.is_guarded() {
             return Err(Error::logic("invalid component in-pass checkpoint request"));
         }
         if offset != state.position {
-            return Err(Error::logic(match boundary {
-                None => "Qwen3.8-Flash-Next prefill offset does not match retained state",
-                Some(_) => "in-pass checkpoint offset does not match state",
-            }));
+            return Err(Error::logic(
+                "Qwen3.8-Flash-Next prefill offset does not match retained state",
+            ));
         }
         let remaining = prompt.len().saturating_sub(offset);
-        let (consumed, following) = match boundary {
-            None => {
-                if remaining == 0 {
-                    return Err(Error::logic(
-                        "Qwen3.8-Flash-Next prefill has no remaining input",
-                    ));
-                }
-                let consumed = self.step_tokens(
-                    offset,
-                    max_input_tokens,
-                    remaining,
-                    if in_pass || remaining <= self.prefill_through_capacity {
-                        self.prefill_through_capacity
-                    } else {
-                        self.prefill_capacity
-                    },
-                );
-                // The next step most likely takes the same budget: its
-                // n-gram rows are read during this one and used only if it
-                // does. A step ending at a cache frontier continues into the
-                // host's lookahead.
-                let next = offset + consumed;
-                let rest = if next == prompt.len() {
-                    lookahead
-                } else {
-                    &prompt[next..]
-                };
-                let following = self.prefill_budget(max_input_tokens, rest.len());
-                (consumed, engine_tokens(&rest[..following])?)
-            }
-            Some(_) => (
-                self.step_tokens(
-                    offset,
-                    max_input_tokens,
-                    remaining,
-                    self.prefill_through_capacity,
-                ),
-                Vec::new(),
-            ),
-        };
+        if remaining == 0 {
+            return Err(Error::logic(
+                "Qwen3.8-Flash-Next prefill has no remaining input",
+            ));
+        }
+        let consumed = self.step_tokens(
+            offset,
+            max_input_tokens,
+            remaining,
+            if in_pass || remaining <= self.prefill_through_capacity {
+                self.prefill_through_capacity
+            } else {
+                self.prefill_capacity
+            },
+        );
+        // The next step most likely takes the same budget: its n-gram rows
+        // are read during this one and used only if it does. A step ending
+        // at a cache frontier continues into the host's lookahead.
         let next = offset + consumed;
+        let rest = if next == prompt.len() {
+            lookahead
+        } else {
+            &prompt[next..]
+        };
+        let following = engine_tokens(&rest[..self.prefill_budget(max_input_tokens, rest.len())])?;
         let prefix = engine_tokens(&prompt[..next])?;
         let step = PrefillStep {
             consumed,
             next,
             decode_ready: next == prompt.len(),
-            boundary,
         };
         self.guard_step(state, Step::Prefill(&prefix))?;
         let groups = layer_groups.max(1);
@@ -601,13 +536,7 @@ impl FlashNextRunner {
             if in_pass {
                 model.begin_sync_paused(&mut state.session, &prefix, &following, boundaries, groups)
             } else {
-                model.begin_sync(
-                    &mut state.session,
-                    &prefix,
-                    &following,
-                    boundary.as_slice(),
-                    groups,
-                )
+                model.begin_sync(&mut state.session, &prefix, &following, &[], groups)
             }
         };
         self.prefill_progress(state, progress, step)
@@ -650,10 +579,7 @@ impl FlashNextRunner {
     /// (`BoundaryScope`): every transfer reading it settles first, also
     /// after a refused capture, and a capture that returned with one pending
     /// fails the step. Returns the next boundary the pass reached, if any.
-    fn leave_boundary(
-        &self,
-        state: &mut FlashNextState,
-    ) -> Result<Option<TextPrefillProgress<FlashNextSnapshot>>> {
+    fn leave_boundary(&self, state: &mut FlashNextState) -> Result<Option<TextPrefillProgress>> {
         let Some(at) = state.component.boundary() else {
             return Ok(None);
         };
@@ -684,8 +610,8 @@ impl FlashNextRunner {
         state: &mut FlashNextState,
         progress: std::result::Result<SyncProgress, String>,
         step: PrefillStep,
-    ) -> Result<TextPrefillProgress<FlashNextSnapshot>> {
-        let payload = match progress {
+    ) -> Result<TextPrefillProgress> {
+        match progress {
             Ok(SyncProgress::Paused(sync)) => {
                 let reached = sync.reached().first().map(|reached| reached.index);
                 state.paused = Some(PausedPrefill { sync, step });
@@ -697,54 +623,22 @@ impl FlashNextRunner {
                     None => TextPrefillProgress::Paused,
                 });
             }
-            Ok(SyncProgress::Done(payload)) => payload,
+            Ok(SyncProgress::Done(_)) => {}
             Err(e) => {
                 state.position = 0;
-                return Err(engine(match step.boundary {
-                    None => format!("Qwen3.8-Flash-Next prefill failed: {e}"),
-                    Some(_) => format!("in-pass checkpoint failed: {e}"),
-                }));
+                return Err(engine(format!("Qwen3.8-Flash-Next prefill failed: {e}")));
             }
-        };
-        state.position = step.next;
-        if step.decode_ready {
-            state.settle_at = Some(step.next + SETTLE_AFTER_TOKENS);
         }
-        let prefill = TextPrefillStep {
+        state.position = step.next;
+        Ok(TextPrefillProgress::Done(TextPrefillStep {
             consumed_tokens: step.consumed,
             decode_ready: step.decode_ready,
-        };
-        let Some(boundary) = step.boundary else {
-            return Ok(TextPrefillProgress::Done(prefill));
-        };
-        let (snapshot, checkpoint_ms) = payload.into_iter().next().ok_or_else(|| {
-            state.position = 0;
-            engine("in-pass checkpoint failed: the prefill did not cross its checkpoint".into())
-        })?;
-        Ok(TextPrefillProgress::Through(TextPrefillThrough {
-            step: prefill,
-            checkpoint: FlashNextSnapshot {
-                runner: self.id,
-                snapshot,
-                position: boundary,
-            },
-            checkpoint_ms,
         }))
-    }
-
-    fn check_snapshot<'a>(&self, snapshot: &'a FlashNextSnapshot) -> Result<&'a SessionSnapshot> {
-        if snapshot.runner != self.id {
-            return Err(Error::invalid(
-                "Qwen3.8-Flash-Next snapshot does not belong to this model",
-            ));
-        }
-        Ok(&snapshot.snapshot)
     }
 }
 
 impl TextModelRunner for FlashNextRunner {
     type State = FlashNextState;
-    type Snapshot = FlashNextSnapshot;
     type Sampler = SamplerState;
     type PromptContext = ImageContext;
 
@@ -755,8 +649,6 @@ impl TextModelRunner for FlashNextRunner {
             max_context: self.max_context,
             capabilities: TextRunnerCapabilities {
                 incremental_prefill: true,
-                snapshot: true,
-                fork: true,
                 final_token_advance_required: false,
                 incremental_text_is_exact: true,
                 multi_token_decode: self.use_mtp,
@@ -776,7 +668,6 @@ impl TextModelRunner for FlashNextRunner {
                 prefill_alignment: self.prefill_alignment,
                 max_in_pass_checkpoints: MAX_PASS_CHECKPOINTS,
             },
-            persistence: self.persistence.clone(),
         }
     }
 
@@ -784,7 +675,7 @@ impl TextModelRunner for FlashNextRunner {
         let capacity = gufo_hip::device_memory()
             .ok()
             .map(|(free, _)| free.saturating_sub(self.deferred_bytes));
-        // Snapshots live in host memory, not in the device state pool.
+        // Checkpoints live in host memory, not in the device state pool.
         TextRunnerResourceClaim {
             resident_weights_bytes: Some(self.resident_bytes),
             state_capacity_bytes: capacity,
@@ -899,19 +790,6 @@ impl TextModelRunner for FlashNextRunner {
         Ok(self.tokenizer.decode(tokens))
     }
 
-    fn create_state(&self) -> Result<FlashNextState> {
-        let mode = if self.use_mtp {
-            SessionMode::Speculative
-        } else {
-            SessionMode::Autoregressive
-        };
-        let session = self
-            .exec()
-            .create_session(mode, self.max_context)
-            .map_err(|e| engine(format!("Failed to create Qwen3.8-Flash-Next session: {e}")))?;
-        Ok(FlashNextState::new(session))
-    }
-
     fn create_sampler(&self, config: &SamplingConfig, prompt: &[Token]) -> Result<SamplerState> {
         SamplerState::new(config.clone(), prompt)
     }
@@ -986,30 +864,6 @@ impl TextModelRunner for FlashNextRunner {
         )
     }
 
-    fn prefill_through(
-        &self,
-        state: &mut FlashNextState,
-        prompt: &[Token],
-        offset: usize,
-        max_input_tokens: usize,
-        boundary: usize,
-    ) -> Result<TextPrefillThrough<FlashNextSnapshot>> {
-        let pass = TextPrefillPass {
-            prompt,
-            offset,
-            max_input_tokens,
-            checkpoint: Some(boundary),
-            layer_groups: 1,
-            ..TextPrefillPass::default()
-        };
-        match self.start_prefill(state, pass)? {
-            TextPrefillProgress::Through(through) => Ok(through),
-            _ => Err(Error::logic(
-                "Qwen3.8-Flash-Next in-pass checkpoint ended without its checkpoint",
-            )),
-        }
-    }
-
     /// The pass of a running request may be split into layer groups that
     /// let other requests decode in between: a stopped pass parks the rows
     /// of the shared scratch it carries (`TextSchedulingProfile` of the C++
@@ -1026,14 +880,11 @@ impl TextModelRunner for FlashNextRunner {
         &self,
         state: &mut FlashNextState,
         pass: TextPrefillPass<'_>,
-    ) -> Result<TextPrefillProgress<FlashNextSnapshot>> {
+    ) -> Result<TextPrefillProgress> {
         self.start_prefill(state, pass)
     }
 
-    fn resume_prefill(
-        &self,
-        state: &mut FlashNextState,
-    ) -> Result<TextPrefillProgress<FlashNextSnapshot>> {
+    fn resume_prefill(&self, state: &mut FlashNextState) -> Result<TextPrefillProgress> {
         // After the cache captured a reached boundary: the next one the
         // pass reached, or the rest of the step.
         if let Some(boundary) = self.leave_boundary(state)? {
@@ -1090,7 +941,6 @@ impl TextModelRunner for FlashNextRunner {
             .evaluate(&mut state.session, token)
             .map_err(|e| engine(format!("Qwen3.8-Flash-Next decode failed: {e}")))?;
         state.position += 1;
-        self.settle_after_start(state);
         Ok(())
     }
 
@@ -1136,7 +986,6 @@ impl TextModelRunner for FlashNextRunner {
         // distribution.
         sampler.copy_draw_state_from(&working);
         state.position = state.session.position() as usize;
-        self.settle_after_start(state);
         let after = state.session.statistics();
         Ok(TextDecodeStep {
             selections: self.step_selections(&mut decoded),
@@ -1196,7 +1045,6 @@ impl TextModelRunner for FlashNextRunner {
                     result.map_err(|e| engine(format!("Flash-Next MTP failed: {e}")))?;
                 d.sampler.copy_draw_state_from(sampler);
                 d.state.position = d.state.session.position() as usize;
-                self.settle_after_start(d.state);
                 let after = d.state.session.statistics();
                 Ok(TextDecodeStep {
                     execution_plan: if active > 1 && !decoded.tokens.is_empty() {
@@ -1253,7 +1101,6 @@ impl TextModelRunner for FlashNextRunner {
             .map(|(a, result)| {
                 result.map_err(|e| engine(format!("Flash-Next advance failed: {e}")))?;
                 a.state.position = a.state.session.position() as usize;
-                self.settle_after_start(a.state);
                 Ok(())
             })
             .collect())
@@ -1271,10 +1118,6 @@ impl TextModelRunner for FlashNextRunner {
             cache_hits: totals.cache_hits,
             disk_reads: totals.disk_reads,
         }
-    }
-
-    fn uses_component_cache(&self) -> bool {
-        true
     }
 
     /// `CreateComponentCacheResources`: the HIP backing of the Flash-Next
@@ -1306,123 +1149,6 @@ impl TextModelRunner for FlashNextRunner {
     /// `ReconcileComponentState`: the restored position.
     fn reconcile_state(&self, state: &mut FlashNextState, position: usize) -> Result<()> {
         state.position = position;
-        Ok(())
-    }
-
-    fn snapshot_payload_bytes(&self, state: &FlashNextState) -> Result<usize> {
-        match self.snapshots.bytes(&state.session) {
-            0 => Err(Error::runtime(
-                "Qwen3.8-Flash-Next snapshot size is unavailable",
-            )),
-            bytes => usize::try_from(bytes)
-                .map_err(|_| Error::runtime("Qwen3.8-Flash-Next snapshot size is unavailable")),
-        }
-    }
-
-    fn snapshot(&self, state: &FlashNextState) -> Result<FlashNextSnapshot> {
-        check_running(state)?;
-        let snapshot = self
-            .snapshots
-            .capture(&state.session)
-            .map_err(|e| engine(format!("Qwen3.8-Flash-Next snapshot failed: {e}")))?;
-        Ok(FlashNextSnapshot {
-            runner: self.id,
-            snapshot,
-            position: state.position,
-        })
-    }
-
-    /// Host bytes from the start: a disk export then adds no device copy
-    /// while the session resumes (`SnapshotForPersistence`).
-    fn snapshot_for_persistence(&self, state: &FlashNextState) -> Result<FlashNextSnapshot> {
-        check_running(state)?;
-        let snapshot = self
-            .snapshots
-            .capture_host(&state.session)
-            .map_err(|e| engine(format!("Qwen3.8-Flash-Next snapshot failed: {e}")))?;
-        Ok(FlashNextSnapshot {
-            runner: self.id,
-            snapshot,
-            position: state.position,
-        })
-    }
-
-    fn restore_or_fork(
-        &self,
-        state: &mut FlashNextState,
-        snapshot: &FlashNextSnapshot,
-    ) -> Result<()> {
-        let session_snapshot = self.check_snapshot(snapshot)?;
-        let mut model = self.exec();
-        self.ready(&mut model, state)?;
-        if let Err(e) = model.restore_reusing_mtp(&mut state.session, session_snapshot) {
-            // A cache slot's invalidation takes the model lock.
-            drop(model);
-            text::TextRunnerState::invalidate(state);
-            return Err(engine(format!(
-                "Qwen3.8-Flash-Next snapshot restore failed: {e}"
-            )));
-        }
-        state.position = snapshot.position;
-        Ok(())
-    }
-
-    fn persistent_snapshot_payload_bytes(&self, snapshot: &FlashNextSnapshot) -> Result<usize> {
-        Ok(self.check_snapshot(snapshot)?.len())
-    }
-
-    fn serialize_persistent_snapshot(
-        &self,
-        snapshot: &FlashNextSnapshot,
-        destination: &mut [u8],
-    ) -> Result<usize> {
-        let payload = self.check_snapshot(snapshot)?;
-        if destination.len() != payload.len() {
-            return Err(Error::invalid(
-                "Qwen3.8-Flash-Next persistent snapshot serialization failed",
-            ));
-        }
-        payload
-            .copy_to(destination)
-            .map_err(|e| engine(format!("Qwen3.8-Flash-Next snapshot materialize: {e}")))?;
-        Ok(destination.len())
-    }
-
-    fn stream_persistent_snapshot(
-        &self,
-        snapshot: &FlashNextSnapshot,
-        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        let payload = self
-            .check_snapshot(snapshot)?
-            .to_bytes()
-            .map_err(|e| engine(format!("Qwen3.8-Flash-Next snapshot materialize: {e}")))?;
-        sink(&payload)
-    }
-
-    fn restore_persistent_snapshot(
-        &self,
-        state: &mut FlashNextState,
-        payload: &[u8],
-    ) -> Result<()> {
-        let mut model = self.exec();
-        self.ready(&mut model, state)?;
-        if let Err(e) = model.restore_snapshot_reusing_mtp(&mut state.session, payload) {
-            drop(model);
-            text::TextRunnerState::invalidate(state);
-            return Err(engine(format!(
-                "Qwen3.8-Flash-Next persistent snapshot restore failed: {e}"
-            )));
-        }
-        drop(model);
-        let position = state.session.position();
-        if position == 0 || position > self.max_context {
-            text::TextRunnerState::invalidate(state);
-            return Err(engine(
-                "Qwen3.8-Flash-Next persistent snapshot restored an invalid position".into(),
-            ));
-        }
-        state.position = position as usize;
         Ok(())
     }
 }

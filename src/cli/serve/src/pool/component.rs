@@ -1,20 +1,18 @@
-//! Requests of a runner served through the component cache (Gufo v0.34.0
+//! A request over a component cache lease (Gufo v0.34.0
 //! `TextRunnerPool::Request::Impl` over `ComponentTextCache::Lease`).
 //!
-//! The legacy continuation cache stays for runners without the opt-in
-//! ([`TextModelRunner::uses_component_cache`]); this path follows C++
-//! v0.34.0: passes end on the prefill alignment (#877) and outside
-//! indivisible inputs (#1011), the lease plans the optional checkpoints, a
-//! nearby stable boundary does not freeze the live frontier twice, and a
-//! prefill frontier off the alignment is never kept live. Prompt and
-//! boundary captures move the lease to a worker thread and back, as the
-//! legacy path moves the state. A runner with in-pass checkpoints captures
-//! planned checkpoints and prompt targets inside its passes (#963): the
-//! step stops at each boundary ([`TextPrefillProgress::Boundary`]) while
+//! Passes end on the prefill alignment (#877) and outside indivisible
+//! inputs (#1011), the lease plans the optional checkpoints, a nearby stable
+//! boundary does not freeze the live frontier twice, and a prefill frontier
+//! off the alignment is never kept live. Prompt and boundary captures move
+//! the lease to a worker thread and back. A runner with in-pass checkpoints
+//! captures planned checkpoints and prompt targets inside its passes (#963):
+//! the step stops at each boundary ([`TextPrefillProgress::Boundary`]) while
 //! the lease captures the slot there. Each step names the prompt tokens up
 //! to the next frontier (`prefill_lookahead`) and the whole prompt's end
 //! (#1069).
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::thread::JoinHandle;
 
 use gufo_core::text::{TextPrefillPass, TextPrefillProgress, TextRunnerNgramRows};
@@ -101,7 +99,7 @@ struct Restored {
 }
 
 pub(super) struct ComponentRequest<R: TextModelRunner> {
-    runner: Arc<R>,
+    pub(super) runner: Arc<R>,
     capabilities: TextRunnerCapabilities,
     /// `None` while a capture worker holds it.
     lease: Option<ComponentLease<R>>,
@@ -114,17 +112,17 @@ pub(super) struct ComponentRequest<R: TextModelRunner> {
     shared_checkpoints: Vec<usize>,
     generated: Vec<Token>,
     prefill_offset: usize,
-    decode_ready: bool,
+    pub(super) decode_ready: bool,
     /// The leased state's cumulative n-gram rows before this request ran.
     ngram_baseline: TextRunnerNgramRows,
     /// A failed model call may have partially mutated device state; never
     /// publish that state as a live continuation.
-    state_reusable: bool,
+    pub(super) state_reusable: bool,
     /// The caller's cancellation poll, checked before each prefill step; a
     /// step a partial-retention runner must finish runs without it.
     cancelled: Option<CancellationCheck>,
-    stopped: bool,
-    pending_selection: Option<TextDecodeSelection>,
+    pub(super) stopped: bool,
+    pub(super) pending_selection: Option<TextDecodeSelection>,
     sampler: R::Sampler,
     context: Option<Arc<R::PromptContext>>,
     retain_fallback: bool,
@@ -376,8 +374,14 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         self.lease.as_mut().ok_or_else(missing_lease)
     }
 
-    fn state_mut(&mut self) -> Result<&mut R::State> {
+    pub(super) fn state_mut(&mut self) -> Result<&mut R::State> {
         self.lease_mut()?.state_mut()
+    }
+
+    /// The leased state and the request's sampler, for a batched step.
+    pub(super) fn state_and_sampler(&mut self) -> Result<(&mut R::State, &mut R::Sampler)> {
+        let lease = self.lease.as_mut().ok_or_else(missing_lease)?;
+        Ok((lease.state_mut()?, &mut self.sampler))
     }
 
     /// The prompt context's stop for `position`; a context moving the wrong
@@ -1038,7 +1042,6 @@ impl<R: TextModelRunner> ComponentRequest<R> {
                 prompt: &prompt[..frontier],
                 offset,
                 max_input_tokens,
-                checkpoint: None,
                 boundaries: &boundaries,
                 layer_groups,
                 lookahead: &prompt[frontier..lookahead_end],
@@ -1079,11 +1082,6 @@ impl<R: TextModelRunner> ComponentRequest<R> {
                     }
                     self.state_reusable = true;
                     return Err(Error::runtime("generation cancelled"));
-                }
-                TextPrefillProgress::Through(_) => {
-                    return Err(Error::runtime(
-                        "text runner returned a prefill step of the wrong kind",
-                    ));
                 }
             }
         }
@@ -1395,7 +1393,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
     }
 
     /// Accepts a decode step's selections.
-    fn record_step(&mut self, step: &TextDecodeStep, max_tokens: usize) -> Result<()> {
+    pub(super) fn record_step(&mut self, step: &TextDecodeStep, max_tokens: usize) -> Result<()> {
         if step.selections.len() > max_tokens || (step.selections.is_empty() && !step.stop) {
             return Err(Error::runtime(
                 "text runner returned an invalid decode step",
@@ -1580,10 +1578,9 @@ impl<R: TextModelRunner> Drop for ComponentRequest<R> {
 }
 
 impl<R: TextModelRunner> TextRunnerPool<R> {
-    /// Builds the component cache of a runner with the opt-in
-    /// (`TextRunnerPool::Impl`): the RAM budget is the explicit limit or
-    /// the automatic one, within the ceiling the host keeps above its
-    /// reserve after the sessions allocate.
+    /// Builds the runner's component cache (`TextRunnerPool::Impl`): the RAM
+    /// budget is the explicit limit or the automatic one, within the ceiling
+    /// the host keeps above its reserve after the sessions allocate.
     pub(super) fn component_cache(
         runner: &Arc<R>,
         state_count: usize,
@@ -1638,243 +1635,5 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             );
         }
         Ok(cache)
-    }
-
-    /// When a text-only prompt repeats an idle live frontier's text, uses
-    /// that frontier's tokens for it, so a different split of a previous
-    /// answer does not lose the frontier (#1154, `AlignToLiveFrontier`).
-    /// Moves `cache_prefix_tokens` with the rewrite; `chat_template` allows
-    /// whitespace the template trimmed from the edges of a reply. Runners on
-    /// the continuation cache keep their prompt.
-    pub fn align_to_live_frontier(
-        &self,
-        prompt: &mut Vec<Token>,
-        cache_prefix_tokens: &mut usize,
-        chat_template: bool,
-    ) -> bool {
-        self.component.as_ref().is_some_and(|cache| {
-            cache.align_to_live_frontier(
-                prompt,
-                cache_prefix_tokens,
-                self.validated.descriptor.max_context as usize,
-                chat_template,
-            )
-        })
-    }
-
-    /// Leases a slot through the component cache (`TextRunnerPool::Acquire`).
-    pub(super) fn acquire_component(
-        &self,
-        cache: &ComponentTextCache<R>,
-        prompt: Vec<Token>,
-        options: AcquireOptions<R::PromptContext>,
-    ) -> Result<PoolRequest<R>> {
-        let AcquireOptions {
-            sampling,
-            is_cancelled,
-            context,
-            reuse_prompt,
-            cache_prefix_tokens,
-            stop_at_eos,
-            persist,
-        } = options;
-        sampling.validate()?;
-        if prompt.is_empty() {
-            return Err(Error::invalid("text runner prompt must not be empty"));
-        }
-        if prompt.len() > self.validated.descriptor.max_context as usize {
-            return Err(Error::length("text runner prompt exceeds model context"));
-        }
-        if cache_prefix_tokens > prompt.len() {
-            return Err(Error::invalid("cache prefix exceeds prompt length"));
-        }
-        let Some(_admission) = self.admission.lock(is_cancelled.as_ref()) else {
-            return Ok(PoolRequest::empty());
-        };
-        let Some(lease) = cache.acquire(
-            &prompt,
-            is_cancelled.as_ref(),
-            context.clone(),
-            reuse_prompt,
-            cache_prefix_tokens,
-            stop_at_eos,
-            persist,
-        )?
-        else {
-            return Ok(PoolRequest::empty());
-        };
-        let request = ComponentRequest::new(
-            self.validated.runner.clone(),
-            self.validated.descriptor.capabilities,
-            lease,
-            prompt,
-            &sampling,
-            context,
-            cache_prefix_tokens,
-            cache.capacity() > 1,
-            is_cancelled,
-        )?;
-        let mut request = PoolRequest::component(request);
-        if reuse_prompt {
-            let common = cache.cached_prefix_tokens(
-                request.prompt(),
-                request.component_context().as_deref(),
-                true,
-            );
-            if common >= request.prefill_position() + SHARED_PREFIX_MIN_TOKENS
-                && (common + SHARED_CHECKPOINT_SLACK < request.prompt_tokens()
-                    || (self.shared_prefix_max_boundaries != 0
-                        && common >= self.shared_prefix_min_tokens
-                        && common < request.prompt_tokens()))
-            {
-                request.share_checkpoint(common);
-            }
-        }
-        Ok(request)
-    }
-
-    /// `AdvanceBatch` over component requests.
-    pub(super) fn component_advance_batch(
-        &self,
-        requests: &mut [&mut PoolRequest<R>],
-        plan: &TextExecutionPlan,
-    ) -> Result<Vec<Result<()>>> {
-        self.check_batched_plan(requests.len(), plan)?;
-        for request in requests.iter() {
-            let component = request
-                .component
-                .as_ref()
-                .ok_or_else(|| Error::logic("invalid request in batched text advance"))?;
-            if !Arc::ptr_eq(&component.runner, &self.validated.runner)
-                || component.pending_selection.is_none()
-            {
-                return Err(Error::logic("invalid request in batched text advance"));
-            }
-        }
-        let mut components = Vec::with_capacity(requests.len());
-        for request in requests.iter_mut() {
-            let component = request
-                .component
-                .as_mut()
-                .ok_or_else(|| Error::logic("invalid request in batched text advance"))?;
-            component.capture_prompt_snapshot(true);
-            component.state_reusable = false;
-            components.push(component);
-        }
-        let mut advances = Vec::with_capacity(components.len());
-        for component in components.iter_mut() {
-            let token = component
-                .pending_selection
-                .as_ref()
-                .map(|s| s.token)
-                .ok_or_else(|| Error::logic("invalid request in batched text advance"))?;
-            advances.push(TextRunnerAdvance {
-                state: component.state_mut()?,
-                token,
-            });
-        }
-        let results = self.validated.runner.advance_batch(&mut advances)?;
-        drop(advances);
-        if results.len() != components.len() {
-            return Err(Error::runtime(
-                "text runner returned an invalid advance batch size",
-            ));
-        }
-        for (component, result) in components.iter_mut().zip(&results) {
-            if result.is_ok() {
-                component.pending_selection = None;
-                component.state_reusable = true;
-            }
-        }
-        Ok(results)
-    }
-
-    /// `DecodeBatch` over component requests.
-    pub(super) fn component_decode_batch(
-        &self,
-        requests: &mut [&mut PoolRequest<R>],
-        max_tokens: &[usize],
-    ) -> Result<Vec<Result<TextDecodeStep>>> {
-        for (request, &budget) in requests.iter().zip(max_tokens) {
-            let component = request
-                .component
-                .as_ref()
-                .ok_or_else(|| Error::logic("invalid request in batched text decode"))?;
-            if !Arc::ptr_eq(&component.runner, &self.validated.runner)
-                || !component.decode_ready
-                || component.stopped
-                || component.pending_selection.is_some()
-                || budget == 0
-            {
-                return Err(Error::logic("invalid request in batched text decode"));
-            }
-        }
-        let mut components = Vec::with_capacity(requests.len());
-        for request in requests.iter_mut() {
-            let component = request
-                .component
-                .as_mut()
-                .ok_or_else(|| Error::logic("invalid request in batched text decode"))?;
-            component.capture_prompt_snapshot(true);
-            component.state_reusable = false;
-            components.push(component);
-        }
-        let mut decodes = Vec::with_capacity(components.len());
-        for (component, &budget) in components.iter_mut().zip(max_tokens) {
-            let ComponentRequest { lease, sampler, .. } = &mut ***component;
-            let lease = lease.as_mut().ok_or_else(missing_lease)?;
-            decodes.push(TextRunnerDecode {
-                state: lease.state_mut()?,
-                max_tokens: budget,
-                sampler,
-            });
-        }
-        let steps = self.validated.runner.decode_batch(&mut decodes)?;
-        drop(decodes);
-        if steps.len() != components.len() {
-            return Err(Error::runtime(
-                "text runner returned an invalid decode batch size",
-            ));
-        }
-        for ((component, step), &budget) in components.iter_mut().zip(&steps).zip(max_tokens) {
-            let Ok(step) = step else {
-                continue;
-            };
-            let plan = step.execution_plan;
-            if plan.physical_width == 0
-                || plan.physical_width > max_tokens.len()
-                || (plan.kind == TextExecutionPlanKind::Serial && plan.physical_width != 1)
-            {
-                return Err(Error::runtime(
-                    "text runner returned an invalid execution width",
-                ));
-            }
-            if step.selections.len() > budget || (step.selections.is_empty() && !step.stop) {
-                return Err(Error::runtime(
-                    "text runner returned an invalid batched decode step",
-                ));
-            }
-            component.record_step(step, budget)?;
-        }
-        Ok(steps)
-    }
-}
-
-impl<R: TextModelRunner> PoolRequest<R> {
-    pub(super) fn component(request: ComponentRequest<R>) -> Self {
-        Self {
-            inner: None,
-            component: Some(Box::new(request)),
-        }
-    }
-
-    fn component_context(&self) -> Option<Arc<R::PromptContext>> {
-        self.component.as_ref().and_then(|c| c.context.clone())
-    }
-
-    /// The component cache's report of this request (`usage.gufo.component_cache`);
-    /// `None` for runners on the continuation cache.
-    pub fn component_cache_metrics(&self) -> Option<ComponentCacheMetrics> {
-        self.component.as_ref()?.component_cache_metrics()
     }
 }

@@ -6,11 +6,10 @@
 //! restore, the session's end) the rows are copied out once per set of
 //! borrowing snapshots (`Preserve`); without device headroom the affected
 //! snapshots move into host payloads instead. Byte readers materialize the
-//! unchanged host payload. Once a decode is under way, the frozen state moves
-//! into host memory on a thread of its own and its device blocks return to
-//! the pool, so later captures reuse them instead of committing device
-//! pages, as upstream's component cache keeps its captures in host memory;
-//! the rows stay borrowed. All of a session's snapshots live in its
+//! unchanged host payload. On request (`Snapshotter::settle_ahead`), the
+//! frozen state moves into host memory on a thread of its own and its device
+//! blocks return to the pool, so later captures reuse them instead of
+//! committing device pages; the rows stay borrowed. All of a session's snapshots live in its
 //! registry, behind the one lock every reader and writer of their rows takes.
 
 use std::collections::HashMap;

@@ -89,6 +89,7 @@ pub fn generations() -> Vec<Case> {
                 height: item.member_double("height", 0.0) as i32,
                 steps: item.member_double("steps", 0.0) as i32,
                 seed: item.member_double("seed", 0.0) as u64,
+                loras: Vec::new(),
             },
             all: item.member_str("observe", "") == "all",
         })

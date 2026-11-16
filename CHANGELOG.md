@@ -30,6 +30,11 @@ Notable user-facing changes are recorded here. Versions follow
   ignored on the embeddings, audio, image and video routes, and with
   `--api-key` the health routes public and `X-Api-Key` accepted, as in
   llama-server.
+* Qwen-Image-2.1 LoRA adapters, as in Gufo 0.34.0: `serve image --lora
+  NAME=PATH` and `--lora-default NAME:SCALE`, a `loras` list per request
+  (PEFT, DiffSynth, ComfyUI, Diffusers and kohya layouts, `.diff` deltas,
+  DoRA) and `GET /sdapi/v1/loras`, and the eight-step Qwen-Image-2.1-Turbo
+  checkpoint; an omitted `steps` takes the checkpoint's default.
 * Beside decoding requests, Qwen3.8 27B and dense Qwen3.5 prompts keep
   their full prefill pass and split it by layers, with a decode round for
   the other requests between layer groups, as in Gufo 0.34.0; `usage.gufo`
@@ -46,6 +51,16 @@ Notable user-facing changes are recorded here. Versions follow
   Qwen3.8 27B's WMMA kernel): long prompts many times faster; logits no
   longer bit-identical to Gufo's, the same tokens on the checked prompts but
   for one near tie.
+* **Breaking:** every text model continues conversations through Gufo
+  0.34.0's component cache: checkpoints share the rows they have in common,
+  `usage.gufo.component_cache` reports each request's reuse and captures,
+  and the cache logs `schema=component-cache-v1` lines. The disk directory
+  takes Gufo 0.34.0's format, which Gufo servers of the same model read too,
+  and belongs to one server at a time; checkpoint files of 0.1.0 (`*.kvc`)
+  are neither read nor removed. Nemotron 3.5 Bolt gains a disk tier.
+  `--cache-disk-staging-bytes` is ignored with a warning, and `usage.gufo`
+  drops `cache_shared_prefix_snapshots`, `cache_shared_prefix_bytes` and
+  `cache_shared_prefix_ms`.
 
 ## 0.1.0 (2026-11-12)
 

@@ -55,9 +55,6 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         requests: &mut [&mut PoolRequest<R>],
         plan: &TextExecutionPlan,
     ) -> Result<Vec<Result<()>>> {
-        if self.component.is_some() {
-            return self.component_advance_batch(requests, plan);
-        }
         self.check_batched_plan(requests.len(), plan)?;
         for request in requests.iter() {
             let inner = request
@@ -72,7 +69,10 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         }
         let mut inners = Vec::with_capacity(requests.len());
         for request in requests.iter_mut() {
-            let inner = request.inner_mut()?;
+            let inner = request
+                .inner
+                .as_mut()
+                .ok_or_else(|| Error::logic("invalid request in batched text advance"))?;
             inner.capture_prompt_snapshot(true);
             inner.state_reusable = false;
             inners.push(inner);
@@ -85,7 +85,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
                 .map(|s| s.token)
                 .ok_or_else(|| Error::logic("invalid request in batched text advance"))?;
             advances.push(TextRunnerAdvance {
-                state: inner.lease.state_mut()?,
+                state: inner.state_mut()?,
                 token,
             });
         }
@@ -124,9 +124,6 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
                 "text runner does not support the requested batched plan",
             ));
         }
-        if self.component.is_some() {
-            return self.component_decode_batch(requests, max_tokens);
-        }
         for (request, &budget) in requests.iter().zip(max_tokens) {
             let inner = request
                 .inner
@@ -143,16 +140,19 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         }
         let mut inners = Vec::with_capacity(requests.len());
         for request in requests.iter_mut() {
-            let inner = request.inner_mut()?;
+            let inner = request
+                .inner
+                .as_mut()
+                .ok_or_else(|| Error::logic("invalid request in batched text decode"))?;
             inner.capture_prompt_snapshot(true);
             inner.state_reusable = false;
             inners.push(inner);
         }
         let mut decodes = Vec::with_capacity(inners.len());
         for (inner, &budget) in inners.iter_mut().zip(max_tokens) {
-            let RequestInner { lease, sampler, .. } = &mut **inner;
+            let (state, sampler) = inner.state_and_sampler()?;
             decodes.push(TextRunnerDecode {
-                state: lease.state_mut()?,
+                state,
                 max_tokens: budget,
                 sampler,
             });
@@ -182,17 +182,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
                     "text runner returned an invalid batched decode step",
                 ));
             }
-            for selection in &step.selections {
-                if selection.stop {
-                    return Err(Error::runtime(
-                        "text runner batched decode contains an embedded stop selection",
-                    ));
-                }
-                inner.sampler.accept(selection.token);
-                inner.generated.push(selection.token);
-            }
-            inner.stopped = step.stop;
-            inner.state_reusable = true;
+            inner.record_step(step, budget)?;
         }
         Ok(steps)
     }

@@ -235,6 +235,68 @@ fn sgemm_and_strided_sgemm_scale_the_product() {
 }
 
 #[test]
+fn saxpy_and_accumulating_sgemm_without_atomics() {
+    let stream = Stream::new().unwrap();
+    let blas = Blas::with_default_atomics(&stream).unwrap();
+    let (x, y) = (f32_values(1000, 7), f32_values(1200, 13));
+    let x_dev = device(&stream, &x);
+    let mut y_dev = device(&stream, &y);
+    blas.saxpy(&stream, -0.75, x_dev.as_slice(), y_dev.as_mut_slice())
+        .unwrap();
+    let got = host(&stream, &y_dev);
+    let want: Vec<f64> = (0..y.len())
+        .map(|i| f64::from(y[i]) + x.get(i).map_or(0.0, |&v| -0.75 * f64::from(v)))
+        .collect();
+    assert_close(&got, &want);
+    // y shorter than x is refused.
+    let mut short = stream.alloc::<f32>(999).unwrap();
+    assert!(
+        blas.saxpy(&stream, 1.0, x_dev.as_slice(), short.as_mut_slice())
+            .is_err()
+    );
+
+    // C += alpha · op(A) · op(B) inside the scope, twice: both runs see the
+    // same reduction order, and the scope returns the calls' result.
+    let (m, n, k, alpha) = (40, 6, 96, 0.5f32);
+    let (a, b) = (f32_values(m * k, 3), f32_values(n * k, 5));
+    let (a_dev, b_dev) = (device(&stream, &a), device(&stream, &b));
+    let c = f32_values(m * n, 9);
+    let run = || {
+        let mut c_dev = device(&stream, &c);
+        blas.without_atomics(|blas| {
+            blas.sgemm_beta(
+                &stream,
+                Op::T,
+                Op::N,
+                m,
+                n,
+                k,
+                alpha,
+                a_dev.as_slice(),
+                k,
+                b_dev.as_slice(),
+                k,
+                1.0,
+                c_dev.as_mut_slice(),
+                m,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        host(&stream, &c_dev)
+    };
+    let first = run();
+    assert_eq!(run(), first);
+    let product = scaled_product(&a, &b, m, n, k, alpha);
+    let want: Vec<f64> = product
+        .iter()
+        .zip(&c)
+        .map(|(p, &c)| p + f64::from(c))
+        .collect();
+    assert_close(&first, &want);
+}
+
+#[test]
 fn interleaved_strided_outputs_are_disjoint() {
     // Three problems write rows `i * m .. (i + 1) * m` of every column of a
     // `3 * m`-row output, as the attention output's grouped projection does.

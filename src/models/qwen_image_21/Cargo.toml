@@ -17,6 +17,8 @@ models = []
 
 [dependencies]
 gufo-core.workspace = true
+# IEEE half widening of F16 LoRA adapter tensors.
+gufo-formats.workspace = true
 gufo-hip.workspace = true
 gufo-qwen-image-21-kernels = { path = "kernels" }
 png.workspace = true

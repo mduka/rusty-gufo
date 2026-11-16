@@ -45,7 +45,7 @@ use crate::generation_metrics::{
     generation_log_details, generation_timings, prefill_tokens_per_second, prompt_progress_json,
     server_timing,
 };
-use crate::image_api::{ImageService, handle_image_api_request};
+use crate::image_api::{ImageService, handle_image_api_request, handle_image_loras_request};
 use crate::image_url::ImageReadBudget;
 use crate::logging::{self, LogLevel};
 use crate::logprobs::{
@@ -817,6 +817,11 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
                 "image_service_unavailable",
             )),
         };
+    }
+    if path == "/sdapi/v1/loras"
+        && let Some(images) = &services.images
+    {
+        return Ok(handle_image_loras_request(request, images));
     }
     if path == "/v1/audio/speech/stream" {
         return match services.tts.as_ref().filter(|t| t.ready()) {

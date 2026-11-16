@@ -1,6 +1,6 @@
-//! Text serving (`src/cli/serve` in C++): the exact-prefix continuation cache
-//! over opaque model states, the restart-safe disk tier, the runner pool that
-//! leases states to requests and the single-owner scheduler that drives them.
+//! Text serving (`src/cli/serve` in C++): the component continuation cache
+//! with its restart-safe disk tier, the runner pool that leases states to
+//! requests and the single-owner scheduler that drives them.
 //! On top: the HTTP transport, the OpenAI-compatible and llama.cpp routes,
 //! and the audio, image, video and embeddings APIs over injectable model
 //! services.
@@ -16,8 +16,7 @@ pub mod audio_tts_api;
 pub mod audio_websocket;
 pub mod backend;
 pub mod component_text_cache;
-pub mod continuation_cache;
-pub mod disk_store;
+pub mod continuation_types;
 pub mod embedding_service;
 pub mod embeddings_api;
 pub mod generation_metrics;

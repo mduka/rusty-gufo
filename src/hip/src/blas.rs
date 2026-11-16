@@ -121,6 +121,15 @@ mod ffi {
             c: *mut f32,
             ldc: i32,
         ) -> i32;
+        pub fn gufo_blas_saxpy(
+            handle: *mut c_void,
+            n: i32,
+            alpha: *const f32,
+            x: *const f32,
+            y: *mut f32,
+        ) -> i32;
+        pub fn gufo_blas_get_atomics(handle: *mut c_void, allowed: *mut i32) -> i32;
+        pub fn gufo_blas_set_atomics(handle: *mut c_void, allowed: i32) -> i32;
         pub fn gufo_blas_sgemm_strided_batched(
             handle: *mut c_void,
             trans_a: i32,
@@ -844,6 +853,87 @@ impl Blas {
             )
         };
         Ok(blas_check(status, "hipblasSgemm")?)
+    }
+
+    /// `y += alpha · x` through `hipblasSaxpy` with unit strides over the
+    /// `x.len()` elements of `x` and the first `x.len()` of `y`.
+    pub fn saxpy(
+        &self,
+        stream: &Stream,
+        alpha: f32,
+        x: DeviceSlice<'_, f32>,
+        mut y: DeviceSliceMut<'_, f32>,
+    ) -> Result<(), LaunchError> {
+        l::begin(stream)?;
+        if stream.id() != self.stream_id {
+            return Err(HipError::refused("hipBLAS handle used on another stream").into());
+        }
+        let n = x.len();
+        l::require_in(stream, "x", &x, n)?;
+        l::require_out(stream, "y", &y, n)?;
+        let count = to_i32(n, "n")?;
+        if stream.is_recording()
+            && l::record(
+                stream,
+                "hipblasSaxpy",
+                &[
+                    Arg::buffer("x", Some(x.allocation()), x.address(), x.len()),
+                    Arg::buffer("y", Some(y.allocation()), y.address(), y.len()),
+                    Arg::scalar("n", n as u64),
+                    Arg::scalar("alpha", u64::from(alpha.to_bits())),
+                ],
+            )?
+            .is_some()
+        {
+            return Ok(());
+        }
+        // SAFETY: both operands belong to this handle's stream and hold at
+        // least `n` elements; `n` fits in i32.
+        let status =
+            unsafe { ffi::gufo_blas_saxpy(self.handle, count, &alpha, x.as_ptr(), y.as_mut_ptr()) };
+        Ok(blas_check(status, "hipblasSaxpy")?)
+    }
+
+    /// Runs `calls` with atomics disallowed on this handle, then restores
+    /// its previous mode (`hipblasGetAtomicsMode`/`hipblasSetAtomicsMode`
+    /// around the calls), for C++ code that fixes the reduction order of
+    /// single calls on a handle with the default mode (Qwen-Image-2.1's
+    /// LoRA merge). The mode is restored on unwinding as well.
+    pub fn without_atomics<R>(&self, calls: impl FnOnce(&Self) -> R) -> Result<R, HipError> {
+        /// Restores the mode unless the normal path already did.
+        struct Restore<'a> {
+            blas: &'a Blas,
+            allowed: i32,
+            armed: bool,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    // SAFETY: live handle; the mode value is 0 or 1.
+                    unsafe {
+                        let _ = ffi::gufo_blas_set_atomics(self.blas.handle, self.allowed);
+                    }
+                }
+            }
+        }
+        let mut allowed = 0;
+        // SAFETY: live handle and a valid out-pointer.
+        let status = unsafe { ffi::gufo_blas_get_atomics(self.handle, &mut allowed) };
+        blas_check(status, "hipblasGetAtomicsMode")?;
+        // SAFETY: live handle.
+        let status = unsafe { ffi::gufo_blas_set_atomics(self.handle, 0) };
+        blas_check(status, "hipblasSetAtomicsMode")?;
+        let mut restore = Restore {
+            blas: self,
+            allowed,
+            armed: true,
+        };
+        let result = calls(self);
+        restore.armed = false;
+        // SAFETY: live handle; `allowed` came from the handle.
+        let status = unsafe { ffi::gufo_blas_set_atomics(self.handle, allowed) };
+        blas_check(status, "hipblasSetAtomicsMode")?;
+        Ok(result)
     }
 
     /// `batch.count` problems `C_i = alpha · op(A_i) · op(B_i)` through

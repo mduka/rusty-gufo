@@ -11,7 +11,8 @@ for inference; everything around inference is free to change.
 
 | Models | Reference |
 | --- | --- |
-| Qwen3.8 27B, dense Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash, Qwen3-ASR, Qwen3-TTS, EmbeddingGemma 2, Qwen-Image-2.1 | Gufo [v0.28.1](https://github.com/gufo-org/gufo/releases/tag/v0.28.1) |
+| Qwen3.8 27B, dense Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash, Qwen3-ASR, Qwen3-TTS, EmbeddingGemma 2 | Gufo [v0.28.1](https://github.com/gufo-org/gufo/releases/tag/v0.28.1) |
+| Qwen-Image-2.1 with LoRA adapters, Qwen-Image-2.1-Turbo | Gufo 0.34.0 (`2845939b`), whose base-model images equal v0.28.1's |
 | Gemma 4 | [gemma4-gufo-extension](https://github.com/franzmoca/gemma4-gufo-extension) `a31ce42`, built on Gufo `0e2de43e` |
 | Nemotron 3.5 Bolt | [gufo-extensions/nemotron](https://github.com/gufo-extensions/nemotron) `62f85dc`, built on Gufo `0e2de43e` |
 | OmniVoice | [gufo-extensions/omnivoice](https://github.com/gufo-extensions/omnivoice) `4bf376c`, built on Gufo `0e2de43e` |
@@ -68,18 +69,19 @@ Against Gufo v0.28.1, for users and contributors alike. Everything not listed be
 
 | Area | Rust |
 | --- | --- |
-| Conversation cache | Rust keeps its own continuation cache (RAM and disk tiers, same-slot in-place restore) with Gufo's policies: the deepest checkpoint across RAM and disk, metadata-only startup, oversized checkpoints on disk only and the wait for checkpoints being published. It does not use Gufo's `src/cache` component. Disk checkpoints are written in 1 MiB pieces but serialised and restored as whole payloads, so a disk transfer stages the whole checkpoint in host memory. Two consequences show in the functional suites on Flash-Next: an exactly repeated request restores the state before the assistant's opening and prefills its 7 tokens again, where `src/cache` keeps the whole prompt (`sampling-defaults`); and after earlier suites have filled the cache, `cache-edits` misses an intermediate checkpoint (alone, it passes). Restoring a Flash-Next snapshot into another session copies all of its rows; Gufo tracks snapshot lineage and keeps rows both sessions already share. A Flash-Next capture freezes the mutable state on the device and leaves the rows in the session; once a request has generated 10 tokens, the frozen state of the snapshots captured so far moves into pageable host memory on a thread of its own and the device blocks return for the next captures. Gufo copies captures into pinned host memory, 2 GiB of which it commits at load and grows before each prefill; restoring the state from pageable memory takes about 1.5 ms longer. |
-| Flash-Next n-gram rows across cache checkpoints | Read through the page cache; the prefetch across checkpoint boundaries is not ported. |
+| Conversation cache | Gufo 0.34.0's component cache (`gufo-cache`), with its policies, logs, `usage.gufo.component_cache` report and disk format, for every text model; each model's adapter has its C++ adapter's components and identity. In Rust the adapter's slot is the runner's state, and the pool's in-pass captures stop the step at each boundary (`TextPrefillProgress::Boundary`) instead of calling back into the cache from inside the runner. A runner guards the rows a step may write once, before the step, where Gufo's hooks guard at each write. |
+| Component-cache backing | Pinned 64 KiB pages in segments of at least 128 MiB, committed ahead of each prefill on a helper thread until 1 or 2 GiB are free, or by a capture that finds no free space; nothing is committed at load (Gufo commits two segments before readiness), and free segments go back to the system beyond that target and after 30 s without cache work (Gufo keeps what it committed until exit). Pages HIP refuses to register are used pageable. Not ported: the io_uring long-term page pin (`long_term_pinned_bytes` stays 0) and the snapshot alias copy kernel (plain asynchronous copies). |
+| Component-cache transfers | Copies of an idle slot are settled copies on the cache's transfer streams without the model lock, as Gufo's. Flash-Next orders keys converted back to the native rotation and rows lent by another slot on the model's stream; Qwen 27B orders its copies behind the model's stream, which all its sessions share; Gemma 4 captures wait for the model stream's earlier work, also another session's prefill, where the extension waits only for that session's writes. |
+| Flash-Next n-gram rows across cache checkpoints | A step ending at a cache boundary reads the n-gram rows of the host's lookahead; the next step uses them only if it takes exactly those tokens, where Gufo also accepts a common prefix. Otherwise it reads them again. |
 | Image sessions and HIP graphs | Graph keys carry whether a session has an image RoPE table, so text graphs survive an image's arrival and image graphs are captured once per shape. |
 | JPEG decoding | `zune-jpeg` instead of libjpeg-turbo: pixels may differ by a few levels (another IDCT and upsampling), so outputs on JPEG images may differ. `tests/functional/embedding_images.py` therefore accepts a cosine of 0.999 between a JPEG's embedding and that of Pillow's decoded copy, where Gufo asks for 0.99999 (measured: 0.99983 against C++'s 0.999999). PNG and WebP decode as Gufo's do. |
 | Flash-Next quantized-GEMM scratch | Each routed call of the vendored tier allocates from scratch the executor passes (`qfn_mmq_set_scratch`), so a captured graph keeps memory that cannot be freed under it; Gufo's tier grows one arena per stream in blocks (Gufo #740). |
 | DeepSeek V4 Flash quantized-GEMM scratch | The vendored tier reuses its persistent scratch on the engine's stream; Gufo's C++ engine runs on the legacy stream, the only one where the tier reuses it. |
-| `--cache-ram-bytes off` with `--cache-disk` | Keeps no RAM checkpoint and pins no cache memory; the Rust pool still restores the disk checkpoints. Gufo's component cache instead keeps up to 512 MiB of backing for Qwen and Flash-Next captures (Gufo #783). |
 | Dense Qwen weights on the device (Gufo #708, Gufo #794) | A whole-file device image, filled through eight pinned staging buffers that drop the mapping's pages as they go; when the image would leave the device heap less than its dispatch reserve, or its allocation fails, the file falls back to a registered host copy. Gufo falls back to its per-tensor weight upload. |
 | Qwen-Image weight upload (Gufo #830) | `gufo_hip::FileUpload` owns each destination buffer from `copy` until `finish` hands it back, so no safe caller can reach memory a reader thread is still filling. The reader count, staging size, queue bound and the overlap of staging and copying are Gufo's `WeightUpload`. |
 | Video embedding input (Gufo #869) | The same FFmpeg libraries, loaded the same way on the first video; `gufo-ffmpeg` reaches struct fields through a C shim built against the build's headers and refuses libraries of another major version, where a mismatch would be undefined behaviour in C++. |
 | Generated-token logprobs (Gufo #814) | Streaming buffer limits count the logprob records at Rust struct sizes, a few bytes apart from C++. Requests that select the unmodified argmax verify in the batched path, which Gufo also uses unless batched verification is off. |
-| DFlash2 prompt features | The 27B target captures prompt features into one pinned buffer per model, which grows to the longest prompt and serves every session; Gufo pins about 400 MiB of host memory per session at startup. |
+| DFlash2 prompt features | The 27B target captures prompt features into one pinned buffer per model, which grows to the longest prompt and serves every session; Gufo pins about 400 MiB of host memory per session at startup. The cache does not charge the buffer, so `slot_pinned_bytes` reports 0. |
 | Message text that spells a control token | Tokenized as text by whole message span; Gufo decides per tokenized slice, so a prompt slice that cuts such a span can tokenize differently (and reuse less cache). |
 | Responses reasoning | Trimmed like the chat completion's reasoning, as llama.cpp does; Gufo keeps the newline before `</think>`. |
 | `--api-key` | Kept, as in llama-server: `Authorization: Bearer` or `X-Api-Key`, or on a WebSocket upgrade the `openai-insecure-api-key.KEY` subprotocol, on every route but `GET /`, `/health`, `/v1/health` and `/healthz`. Gufo 0.34.0 removed API-key authentication (Gufo #967). |
@@ -124,8 +126,9 @@ ratio of a Rust run's rounds to the pooled C++ rounds. Peak memory is
 everything a run takes from the machine: host memory the kernel cannot
 reclaim, which on the APU includes the GTT, plus VRAM. Device memory (VRAM
 plus GTT) is reported but not judged, as both sides keep some buffers in
-different places: C++ copies serving snapshots into pinned host memory it
-commits at load, Rust keeps them on the device until a decode is under way.
+different places: C++ commits pinned cache backing at load and keeps it,
+Rust commits it ahead of prefills and returns it when idle
+([component-cache backing](#implemented-differently)).
 
 ### Results
 
@@ -238,7 +241,8 @@ Rust is slower than C++ here, and the causes are open:
 - **Flash-Next serving, a repeated prompt** (against v0.27.0, below): +1.4
   to +1.7 ms to the first token, +0.5 to +1.4% to the tenth. Here the cause
   is known. The restore copies the snapshot's frozen state (about 118 MB) from
-  pageable host memory ([conversation cache](#implemented-differently)), which
+  pageable host memory (the continuation cache rusty-gufo had before it took
+  Gufo's component cache), which
   takes 3.5 to 4.6 ms; C++ copies it from the pinned host memory it commits at
   load, in 2.2 to 2.8 ms. Matching that needs pinned memory held for the
   cache, and Rust reserves no host memory up front. Pinning a buffer for each
@@ -259,7 +263,7 @@ C++.
 
 Against v0.27.0 on 2026-11-01, Flash-Next serving with MTP was measured from a
 GPU cooled to 45 °C, alternating and in swapped order, with the snapshot
-handling of the [conversation cache](#implemented-differently): time to the
+handling of the continuation cache rusty-gufo had then: time to the
 first and the tenth streamed token at concurrency 1, four servers per side. A
 new 443-token prompt takes 440.7 to 440.9 and 571.6 to 572.4 ms against C++'s
 441.0 to 442.8 and 572.8 to 575.0 ms (one server per side, whose first requests
@@ -307,15 +311,13 @@ not the runtime it loads; check that with `ldd`.
 
 ## Open work
 
-- **Conversation cache:** the parts of Gufo's `src/cache` behind the two
-  suite results under "Implemented differently"; a fallback to a retained RAM
-  snapshot when a deeper disk restore fails while RAM holds only a live
-  frontier (today the request prefills its whole prompt); and the functional
-  runners that still read Gufo's component-cache logs
-  ([functional tests](../../tests/functional/README.md)). The log check of
-  `disk-spacing` reports two stored Flash-Next checkpoints 381 tokens apart
-  (C++ passes it); Rust's events carry no checkpoint ids, and the cause is
-  open.
+- **Conversation cache:** an A/B of captures and restores against Gufo
+  0.34.0. Before captures were committed ahead of prefills, the functional
+  suites' usage data had Rust captures several times slower than C++'s and
+  RAM restores 1.5 to 2 times; a disk restore's CRC-64 runs on tables where
+  Gufo uses carry-less multiplication. Gemma 4's per-session copy fences and
+  the Flash-Next adapter's transfer-lifetime fault cases and
+  `CheckLearnedDraftPolicy` are not ported.
 - **27B DFlash2, short replies:** two requests that arrive together and end
   within a speculative cycle or two run one after the other
   (`serial-fallback`), where C++ verifies them in one batch, with the same

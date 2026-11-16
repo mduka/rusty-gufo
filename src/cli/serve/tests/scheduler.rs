@@ -1,6 +1,7 @@
 //! Port of `tests/cli/text_generation_scheduler_test.cpp`.
 
 mod common;
+mod fake_cache;
 mod scheduler_fixture;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1783,14 +1784,7 @@ fn captures_at_capacity_allow_queued_progress() {
 fn shutdown_cancels_runner_acquisition() {
     let control = FakeControl::new(Config::default());
     let pool = Arc::new(
-        TextRunnerPool::new(
-            Arc::new(FakeRunner {
-                control: control.clone(),
-            }),
-            1,
-            None,
-        )
-        .expect("pool"),
+        TextRunnerPool::new(Arc::new(FakeRunner::new(control.clone())), 1, None).expect("pool"),
     );
     let lease = pool.acquire(vec![1, 10]).expect("acquire");
     let scheduler = TextGenerationScheduler::new(
@@ -2039,6 +2033,7 @@ fn submit_with_progress(
 fn prompt_progress_precedes_streamed_tokens() {
     let control = FakeControl::new(Config {
         prefill_capacity: 2,
+        snapshots: true,
         ..Config::default()
     });
     let scheduler = scheduler(&control, 1);
@@ -2920,14 +2915,7 @@ fn scheduling_profile_requires_incremental_prefill() {
         ..Config::default()
     });
     let pool = Arc::new(
-        TextRunnerPool::new(
-            Arc::new(FakeRunner {
-                control: control.clone(),
-            }),
-            2,
-            None,
-        )
-        .expect("pool"),
+        TextRunnerPool::new(Arc::new(FakeRunner::new(control.clone())), 2, None).expect("pool"),
     );
     let refused = TextGenerationScheduler::new(
         pool,

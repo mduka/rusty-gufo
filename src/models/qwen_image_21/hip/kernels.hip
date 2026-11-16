@@ -1,5 +1,6 @@
 #include <hip/hip_bfloat16.h>
 
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -568,6 +569,24 @@ __global__ void Position(const B* x, const B* table, B* y, int height,
   y[i] = Bf16(float(x[i]) + Round(p0 + p1 + p2 + p3));
 }
 
+// ComfyUI weight_decompose: the row norm is taken before the update, with the
+// FP32 epsilon; strength 1 stores the scaled weight directly.
+__global__ void Dora(float* w, const float* delta, const float* magnitude,
+                     int cols, float strength) {
+  __shared__ float scratch[256];
+  const auto offset = static_cast<std::size_t>(blockIdx.x) * cols;
+  float square = 0;
+  for (int c = threadIdx.x; c < cols; c += blockDim.x)
+    square += w[offset + c] * w[offset + c];
+  const float scale =
+      magnitude[blockIdx.x] / (sqrtf(Sum(square, scratch)) + FLT_EPSILON);
+  for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+    const float value = w[offset + c];
+    const float calc = (value + delta[offset + c]) * scale;
+    w[offset + c] = strength == 1 ? calc : value + strength * (calc - value);
+  }
+}
+
 unsigned Blocks(std::size_t n) {
   return static_cast<unsigned>((n + 255) / 256);
 }
@@ -830,6 +849,14 @@ void LaunchVisionPosition(const void* input, const void* table, void* output,
              stream>>>(static_cast<const B*>(input),
                        static_cast<const B*>(table), static_cast<B*>(output),
                        static_cast<int>(height), static_cast<int>(width));
+}
+
+// LoraDora: one block of 256 threads per row.
+void LaunchLoraDora(float* weight, const float* delta, const float* magnitude,
+                    std::uint32_t rows, std::uint32_t cols, float strength,
+                    hipStream_t stream) {
+  Dora<<<rows, 256, 0, stream>>>(weight, delta, magnitude,
+                                 static_cast<int>(cols), strength);
 }
 
 }  // namespace gufo::models::qwen_image_21::hip

@@ -2,6 +2,7 @@
 //! and the runner pool's component path, on gufo-cache's fake adapter.
 
 mod component_fixture;
+mod fake_cache;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -10,7 +11,7 @@ use gufo_cache::ResourceCategory;
 use gufo_cache::testing::{DRAFT, TARGET};
 use gufo_core::text::Token;
 use gufo_serve::component_text_cache::{ComponentLease, ComponentTextCache};
-use gufo_serve::continuation_cache::SnapshotPurpose;
+use gufo_serve::continuation_types::SnapshotPurpose;
 
 use component_fixture::FakeRunner;
 
@@ -3654,7 +3655,7 @@ impl Hooks for InterruptedHooks {
         _runner: &FakeRunner,
         _state: &mut FakeSlot,
         pass: &TextPrefillPass<'_>,
-    ) -> Option<gufo_core::text::Result<TextPrefillProgress<component_fixture::FakeSnapshot>>> {
+    ) -> Option<gufo_core::text::Result<TextPrefillProgress>> {
         if pass.offset == 0 {
             return None;
         }

@@ -70,6 +70,7 @@ impl Fixture {
         write(
             &root.join("scheduler/scheduler_config.json"),
             r#"{
+      "_class_name":"FlowMatchEulerDiscreteScheduler",
       "base_image_seq_len":256,"max_image_seq_len":8192,"base_shift":0.5,
       "max_shift":0.9,"shift_terminal":0.02,"num_train_timesteps":1000,
       "time_shift_type":"exponential","use_dynamic_shifting":true,
@@ -195,6 +196,82 @@ fn files_and_groups() {
         assert_eq!(weight.range.end, file.len());
         assert_eq!(weights.bytes(weight), &file.bytes()[weight.range.clone()]);
     }
+}
+
+/// Qwen-Image-2.1-Turbo's layout: eight checkpoint sigmas with an unshifted
+/// scheduler, the combined `processor_config.json`, and one safetensors
+/// file per component instead of shards with an index.
+#[test]
+fn turbo_layout_loads_single_files_and_the_combined_processor() {
+    let fixture = Fixture::new("turbo");
+    let root = &fixture.root;
+    write(
+        &root.join("model_index.json"),
+        r#"{"_class_name":"QwenImage21Pipeline","sample_sigmas":
+      [1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568]}"#,
+    );
+    write(
+        &root.join("scheduler/scheduler_config.json"),
+        r#"{
+      "_class_name":"FlowMatchEulerDiscreteScheduler",
+      "base_image_seq_len":256,"max_image_seq_len":8192,"base_shift":0.5,
+      "max_shift":0.9,"shift":1.0,"shift_terminal":null,
+      "num_train_timesteps":1000,"time_shift_type":"exponential",
+      "use_dynamic_shifting":false,"invert_sigmas":false,
+      "stochastic_sampling":false,"use_beta_sigmas":false,
+      "use_exponential_sigmas":false,"use_karras_sigmas":false}"#,
+    );
+    let legacy = root.join("processor/preprocessor_config.json");
+    let processor = std::fs::read_to_string(&legacy).unwrap();
+    std::fs::remove_file(&legacy).unwrap();
+    write(
+        &root.join("processor/processor_config.json"),
+        &format!(r#"{{"image_processor":{processor},"video_processor":{{}}}}"#),
+    );
+    for (component, file, name) in [
+        (
+            "text_encoder",
+            "model.safetensors",
+            "model.language_model.a",
+        ),
+        (
+            "transformer",
+            "diffusion_pytorch_model.safetensors",
+            "a.weight",
+        ),
+    ] {
+        for entry in std::fs::read_dir(root.join(component)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.file_name().is_some_and(|f| f != "config.json") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        fixture.tensor(&format!("{component}/{file}"), name, true, false, 1);
+    }
+    let weights = Weights::load(root).unwrap();
+    assert!(weights.sampling().is_turbo());
+    assert_eq!(weights.sampling().default_steps(), 8);
+    assert_eq!(weights.files().len(), 3);
+    let names: Vec<&str> = weights.group("").iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names,
+        [
+            "text_encoder.model.language_model.a",
+            "transformer.a.weight",
+            "vae.quant_conv.a"
+        ]
+    );
+    // Without either processor file the configuration is missing.
+    std::fs::write(
+        root.join("processor/processor_config.json"),
+        r#"{"video_processor":{}}"#,
+    )
+    .unwrap();
+    let error = Weights::load(root).err().unwrap();
+    assert_eq!(
+        error.message(),
+        "missing Qwen-Image image processor configuration"
+    );
 }
 
 /// `Upload`: the streamed components read the descriptors the shards were

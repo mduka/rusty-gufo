@@ -1,18 +1,24 @@
 //! The generation (`hip/pipeline.cpp`): the Qwen3-VL text encoder with its
 //! vision tower and DeepStack taps, the reference images' VAE latents, the
 //! single-stream DiT with block-causal conditioning whose condition K/V is
-//! cached after the first step, the flow-matching Euler steps and the VAE
-//! decoder. Every operation and host computation follows the C++ order, so
-//! the device plans, allocations and results are the C++ ones.
+//! cached after the first step, the flow-matching Euler steps (base or
+//! Turbo schedule) and the VAE decoder, with LoRA adapters merged into the
+//! transformer weights per request. Every operation and host computation
+//! follows the C++ order, so the device plans, allocations and results are
+//! the C++ ones.
 
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use gufo_core::text::{Error, Result};
 
 use crate::host::fill_rows;
-use crate::image::{Image, Request, flow_sigmas, resize_image, validate_request};
+use crate::image::{
+    Image, Lora, LoraInfo, Request, SamplingConfig, resize_image, validate_request,
+};
+use crate::lora::{Adapter, Term};
 use crate::random::{Mt19937_64, Normal};
 use crate::runtime::{Activation, Matrix, Norm, Observer, Runtime};
 use crate::tokenizer::Tokenizer;
@@ -30,8 +36,13 @@ pub struct Metrics {
     pub prompt_ms: f64,
     pub denoise_ms: f64,
     pub vae_ms: f64,
+    /// Includes `lora_ms`.
     pub total_ms: f64,
     pub resident_weight_bytes: usize,
+    /// Denoising steps executed after resolving the default.
+    pub steps: i32,
+    /// Adapter switch, before prompt encoding.
+    pub lora_ms: f64,
 }
 
 /// `Result`.
@@ -912,26 +923,82 @@ fn denoise(
 
 /// `Model`: the checkpoint, its tokenizer and the device runtime; one
 /// generation at a time.
+/// The adapter state under the runtime's lock (`Model::Impl`).
+struct State {
+    runtime: Runtime,
+    /// Registered adapters; the runtime's terms point into their patches.
+    loras: BTreeMap<String, Arc<Adapter>>,
+    /// The set whose weights the runtime has built; `None` while a switch
+    /// is unfinished, so the next request completes it.
+    installed: Option<Vec<Lora>>,
+}
+
 pub struct Model {
     weights: Weights,
     tokenizer: Tokenizer,
-    runtime: Mutex<Runtime>,
+    state: Mutex<State>,
+    /// Published by a completed switch.
+    active: Mutex<Vec<Lora>>,
 }
 
 impl Model {
     pub fn load(root: &Path) -> Result<Self> {
         let weights = Weights::load(root)?;
         let tokenizer = Tokenizer::load(root)?;
-        let runtime = Mutex::new(Runtime::new()?);
+        let runtime = Runtime::new()?;
         Ok(Self {
             weights,
             tokenizer,
-            runtime,
+            state: Mutex::new(State {
+                runtime,
+                loras: BTreeMap::new(),
+                installed: Some(Vec::new()),
+            }),
+            active: Mutex::new(Vec::new()),
         })
     }
 
     pub fn tokenize(&self, text: &str) -> Vec<u32> {
         self.tokenizer.encode(text)
+    }
+
+    /// The checkpoint's denoising schedule (`Model::sampling`).
+    pub fn sampling(&self) -> &SamplingConfig {
+        self.weights.sampling()
+    }
+
+    /// `Model::AddLora`: validates an adapter file against the transformer
+    /// and registers it before serving; requests select it by name.
+    pub fn add_lora(&self, name: &str, path: &Path) -> Result<LoraInfo> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.loras.contains_key(name) {
+            return Err(Error::invalid(format!("duplicate LoRA adapter {name}")));
+        }
+        let weights = &self.weights;
+        let adapter = crate::lora::load_adapter(path, |tensor| {
+            weights
+                .get(tensor)
+                .map(|weight| weight.shape.clone())
+                .unwrap_or_default()
+        })?;
+        let info = LoraInfo {
+            format: adapter.format().to_owned(),
+            targets: adapter.patches().len(),
+            min_rank: adapter.min_rank(),
+            max_rank: adapter.max_rank(),
+        };
+        state.loras.insert(name.to_owned(), Arc::new(adapter));
+        Ok(info)
+    }
+
+    /// `Model::ActiveLoras`: the adapters merged into the transformer
+    /// weights now (does not wait for a generation); empty while a switch
+    /// is in progress or after one failed.
+    pub fn active_loras(&self) -> Vec<Lora> {
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// `Model::Generate`. Requests have independent noise and caches.
@@ -942,28 +1009,116 @@ impl Model {
         observer: Option<&mut (dyn Observer + '_)>,
     ) -> Result<Generation> {
         validate_request(request)?;
-        let mut rt = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        let steps = self.sampling().resolve_steps(request.steps)?;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *state;
         let mut cx = Context {
-            rt: &mut rt,
+            rt: &mut state.runtime,
             weights: &self.weights,
             cancelled,
             observer,
         };
         cx.cancel()?;
-        let result = generate(&mut cx, &self.tokenizer, request);
+        let total_start = Instant::now();
+        let lora_ms = select_loras(
+            &mut cx,
+            &state.loras,
+            &mut state.installed,
+            &self.active,
+            &request.loras,
+        )?;
+        let result = generate(
+            &mut cx,
+            &self.tokenizer,
+            self.sampling(),
+            request,
+            steps,
+            total_start,
+        );
         // Every launch of the request must finish before its buffers return
         // to the pool and the next request starts.
         let finished = cx.rt.finish_request();
-        let generation = result?;
+        let mut generation = result?;
         finished?;
+        generation.metrics.lora_ms = lora_ms;
         Ok(generation)
     }
+}
+
+/// `Model::Impl::SelectLoras`, under the runtime's lock. Switched weights
+/// rebuild from the checkpoint originals, so returning to an earlier set
+/// reproduces its weights exactly. Every target whose terms change is built
+/// here, so the merge cost is in `lora_ms` and not in denoising. Weights
+/// left unbuilt by a failed switch rebuild with the current terms on next
+/// use.
+fn select_loras(
+    cx: &mut Context<'_, '_>,
+    loras: &BTreeMap<String, Arc<Adapter>>,
+    installed: &mut Option<Vec<Lora>>,
+    active: &Mutex<Vec<Lora>>,
+    requested: &[Lora],
+) -> Result<f64> {
+    let selected: Vec<Lora> = requested
+        .iter()
+        .filter(|lora| lora.scale != 0.0)
+        .cloned()
+        .collect();
+    if installed.as_ref() == Some(&selected) {
+        return Ok(0.0);
+    }
+    let start = Instant::now();
+    let mut terms: BTreeMap<String, Vec<Term>> = BTreeMap::new();
+    for lora in &selected {
+        let adapter = loras
+            .get(&lora.name)
+            .ok_or_else(|| Error::invalid(format!("unknown LoRA adapter {}", lora.name)))?;
+        for (index, patch) in adapter.patches().iter().enumerate() {
+            terms.entry(patch.target.clone()).or_default().push(Term {
+                adapter: Arc::clone(adapter),
+                patch: index,
+                strength: lora.scale,
+            });
+        }
+    }
+    active
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    *installed = None;
+    let switched = (|| -> Result<()> {
+        let rebuild = cx.rt.set_loras(terms);
+        // Stream the dropped weights from the files in bounded batches, as
+        // on first load: rebuilding them through the mapping would fault
+        // every page into the process. Every adapter target is a
+        // transformer weight; the loop below then finds them resident and
+        // only falls back to the mapping when the files cannot be
+        // streamed.
+        if !rebuild.is_empty() {
+            cx.cancel()?;
+            cx.rt.upload_missing(cx.weights, "transformer.")?;
+        }
+        for name in &rebuild {
+            cx.cancel()?;
+            cx.rt.weight(cx.weights, name)?;
+        }
+        cx.rt.synchronize()
+    })();
+    if let Err(error) = switched {
+        let _ = cx.rt.synchronize();
+        return Err(error);
+    }
+    *installed = Some(selected.clone());
+    *active.lock().unwrap_or_else(PoisonError::into_inner) = selected;
+    Ok(milliseconds(start))
 }
 
 fn generate(
     cx: &mut Context<'_, '_>,
     tokenizer: &Tokenizer,
+    sampling: &SamplingConfig,
     request: &Request,
+    steps: i32,
+    total_start: Instant,
 ) -> Result<Generation> {
     let start = Instant::now();
     let mut metrics = Metrics::default();
@@ -988,13 +1143,13 @@ fn generate(
     let mut latent = cx.rt.upload(&noise, height * width, 64)?;
     cx.observe("noise", &latent)?;
     let denoise_start = Instant::now();
-    let sigmas = flow_sigmas(request.steps, (height * width) as i32)?;
+    let sigmas = sampling.sigmas(steps, (height * width) as i32)?;
     if let Some(observer) = cx.observer.as_deref_mut()
         && observer.wants("sigmas")
     {
         observer.write("sigmas", &sigmas, 1, sigmas.len());
     }
-    for step in 0..request.steps as usize {
+    for step in 0..steps as usize {
         let velocity = denoise(cx, &mut context, &latent, sigmas[step], step)?;
         latent = cx
             .rt
@@ -1007,8 +1162,9 @@ fn generate(
     let vae_start = Instant::now();
     let image = decode_vae(cx, &latent, height, width)?;
     metrics.vae_ms = milliseconds(vae_start);
-    metrics.total_ms = milliseconds(start);
+    metrics.total_ms = milliseconds(total_start);
     metrics.resident_weight_bytes = cx.rt.weight_bytes();
+    metrics.steps = steps;
     Ok(Generation { image, metrics })
 }
 

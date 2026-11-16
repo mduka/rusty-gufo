@@ -1,5 +1,6 @@
 //! Images in and out (`image.cpp`): RGBA decoding, PNG encoding, Pillow's
-//! RGBA Lanczos resize, request validation and the flow schedule.
+//! RGBA Lanczos resize, request validation and the flow schedules (base and
+//! Turbo).
 //!
 //! PNG decoding reproduces libpng's simplified read API with
 //! `PNG_FORMAT_RGBA`, which the C++ engine uses: palettes, low bit depths
@@ -28,15 +29,38 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
+/// A LoRA adapter registered with [`crate::Model::add_lora`], selected by
+/// name (`ImageLora`); the scale multiplies the adapter's own alpha/rank.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lora {
+    pub name: String,
+    pub scale: f32,
+}
+
+/// A registered adapter (`ImageLoraInfo`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoraInfo {
+    /// Layout name with features, e.g. `kohya+alpha+gate_up`.
+    pub format: String,
+    /// Base weights the adapter patches.
+    pub targets: usize,
+    pub min_rank: usize,
+    pub max_rank: usize,
+}
+
 /// `Request`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Request {
     pub prompt: String,
     pub images: Vec<Image>,
     pub width: i32,
     pub height: i32,
+    /// Zero selects the checkpoint's default (40 base, 8 Turbo); other
+    /// counts the checkpoint does not support are refused.
     pub steps: i32,
     pub seed: u64,
+    /// Applied in order; scale 0 entries are ignored.
+    pub loras: Vec<Lora>,
 }
 
 impl Default for Request {
@@ -46,8 +70,9 @@ impl Default for Request {
             images: Vec::new(),
             width: 1024,
             height: 1024,
-            steps: 40,
+            steps: 0,
             seed: 0,
+            loras: Vec::new(),
         }
     }
 }
@@ -112,7 +137,7 @@ pub fn validate_request(request: &Request) -> Result<()> {
             "image size must be multiples of 32, at most 4096 per side and 4 megapixels",
         ));
     }
-    if !(2..=100).contains(&request.steps) {
+    if request.steps != 0 && !(2..=100).contains(&request.steps) {
         return Err(Error::invalid("image steps must be between 2 and 100"));
     }
     if request.images.len() > 10 {
@@ -129,6 +154,28 @@ pub fn validate_request(request: &Request) -> Result<()> {
         return Err(Error::invalid(
             "reference images exceed 32 megapixels combined",
         ));
+    }
+    validate_loras(&request.loras)
+}
+
+/// The adapter selection of `ValidateRequest`: at most 16 distinct,
+/// non-empty names with finite scales of magnitude at most 10.
+pub fn validate_loras(loras: &[Lora]) -> Result<()> {
+    if loras.len() > 16 {
+        return Err(Error::invalid("image requests apply at most 16 LoRAs"));
+    }
+    for (i, lora) in loras.iter().enumerate() {
+        if lora.name.is_empty() {
+            return Err(Error::invalid("LoRA name must not be empty"));
+        }
+        if loras[..i].iter().any(|other| other.name == lora.name) {
+            return Err(Error::invalid(format!("duplicate LoRA {}", lora.name)));
+        }
+        if !lora.scale.is_finite() || lora.scale.abs() > 10.0 {
+            return Err(Error::invalid(
+                "LoRA scale must be finite and at most 10 in magnitude",
+            ));
+        }
     }
     Ok(())
 }
@@ -153,6 +200,54 @@ pub fn flow_sigmas(steps: i32, image_tokens: i32) -> Result<Vec<f32>> {
     }
     sigmas[steps] = 0.0;
     Ok(sigmas)
+}
+
+/// `SamplingConfig`: base flow matching, or the qualified
+/// checkpoint-supplied Turbo schedule (`sample_sigmas` of
+/// `model_index.json`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SamplingConfig {
+    pub sample_sigmas: Vec<f32>,
+}
+
+impl SamplingConfig {
+    pub fn is_turbo(&self) -> bool {
+        !self.sample_sigmas.is_empty()
+    }
+
+    pub fn default_steps(&self) -> i32 {
+        if self.is_turbo() { 8 } else { 40 }
+    }
+
+    /// `ResolveSteps`: zero selects the default; Turbo runs its eight steps
+    /// only.
+    pub fn resolve_steps(&self, requested: i32) -> Result<i32> {
+        let steps = if requested == 0 {
+            self.default_steps()
+        } else {
+            requested
+        };
+        if self.is_turbo() && steps != 8 {
+            return Err(Error::invalid(
+                "Qwen-Image-2.1-Turbo requires its fixed eight-step schedule",
+            ));
+        }
+        if !(2..=100).contains(&steps) {
+            return Err(Error::invalid("image steps must be between 2 and 100"));
+        }
+        Ok(steps)
+    }
+
+    /// `Sigmas`: the schedule of the resolved steps followed by 0.
+    pub fn sigmas(&self, requested: i32, image_tokens: i32) -> Result<Vec<f32>> {
+        let steps = self.resolve_steps(requested)?;
+        if !self.is_turbo() {
+            return flow_sigmas(steps, image_tokens);
+        }
+        let mut result = self.sample_sigmas.clone();
+        result.push(0.0);
+        Ok(result)
+    }
 }
 
 // ---- Decoding ----

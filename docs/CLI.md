@@ -97,15 +97,19 @@ of text, images, video and audio.
   help follow-up questions that build on the previous reasoning, at the cost
   of eating context.
 
-**Disk cache**
+**Prompt cache**
 
+- `--cache-ram-bytes` — the RAM budget for retained conversation checkpoints;
+  0 (the default) sizes it automatically, `off` keeps none. In practice: more
+  RAM keeps more conversations ready to continue without prefilling them
+  again ([limits](KV-CACHE.md#limits)).
 - `--cache-disk` — enable an on-disk cache of computed prompt state, reused
   across requests and restarts. In practice: repeated or shared prompts get
-  much faster; costs disk space.
+  much faster; costs disk space. One server owns a directory at a time.
 - `--cache-disk-bytes` — the maximum size of that cache on disk.
-- `--cache-disk-staging-bytes` — host RAM that bounds queued captures, disk writes
-  and each disk read; a checkpoint is staged whole, so it must fit. See
-  [the server guide](SERVER.md) for the defaults.
+- `--cache-disk-staging-bytes` — ignored, with a warning: disk writes and
+  restores stream every checkpoint through an internal 1 MiB buffer. Kept so
+  existing command lines still start.
 
 **Speculative decoding**
 
@@ -191,6 +195,20 @@ The command takes the shared server options but not `--sessions` or `--context`,
 
 ```sh
 gufo serve --port 8080 embedding --model ./models/embeddinggemma-2
+```
+
+### Images
+
+Use `gufo serve image --model DIR` for [Qwen-Image-2.1](models/qwen-image-2.1/README.md) or its eight-step Turbo checkpoint.
+
+- `--model` (`-m`) is the Diffusers model directory
+- `--served-model-name` is the model ID, `Qwen-Image-2.1` by default; repeat it to accept aliases, the first being primary
+- `--lora NAME=PATH` registers a LoRA adapter for the transformer at startup (repeatable); requests select it by name ([LoRA adapters](models/qwen-image-2.1/README.md#lora-adapters)). Names are 1 to 64 of `A-Z a-z 0-9 . _ -`; an adapter that does not fit the checkpoint stops startup
+- `--lora-default NAME:SCALE` applies a registered adapter to requests that omit `loras` (repeatable, in order)
+
+```sh
+gufo serve image --model "$MODEL_DIR" --lora voxel=/models/loras/voxel.safetensors \
+  --lora-default voxel:0.8
 ```
 
 ### Server options (all modalities)

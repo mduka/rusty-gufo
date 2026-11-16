@@ -64,8 +64,10 @@ requirement (`exact_required`). The SDK conversation suite checks cache bypass.
 
 HTTP workers submit requests through `TextGenerationBackend`. The text
 scheduler owns request state and serializes model execution. Model runners own
-weights, tokenization, prefill/decode, speculative verification and complete
-cache snapshots. HTTP handlers do not implement model kernels.
+weights, tokenization, prefill/decode, speculative verification and the
+component-cache adapter that describes their state; the cache owns every
+execution slot ([KV cache internals](KV-CACHE-INTERNALS.md)). HTTP handlers do
+not implement model kernels.
 
 ## Scheduling
 
@@ -92,8 +94,8 @@ the first 64 residual rows of its shared scratch). Every layer keeps the
 arithmetic of an unsplit pass: `gufo_serve::layered_prefill` checks a
 runner on real weights against lone runs, token and log probability.
 
-On the component cache (`src/cli/serve/src/pool/component.rs`, Gufo
-v0.34.0's request logic) a runner with `in_pass_checkpoint` captures the
+In the pool's request logic (`src/cli/serve/src/pool/component.rs`, Gufo
+v0.34.0's) a runner with `in_pass_checkpoint` captures the
 planned intermediate checkpoints and prompt targets a step covers inside its
 passes instead of ending a pass at each (Gufo #963), up to
 `max_in_pass_checkpoints` per step. The pool names them in

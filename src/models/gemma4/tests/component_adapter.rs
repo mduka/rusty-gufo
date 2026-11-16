@@ -905,7 +905,6 @@ fn step(
         layer_groups: 1,
         lookahead,
         prompt_end: prompt.len() + lookahead.len(),
-        ..TextPrefillPass::default()
     };
     let mut progress = runner.begin_prefill(state, pass).unwrap();
     loop {

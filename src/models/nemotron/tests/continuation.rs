@@ -335,13 +335,6 @@ fn check_refusals(runner: &NemotronRunner, adapter: &NemotronAdapter, streams: &
     sync(runner, &mut slot, &prompt);
     let checkpoint = capture(adapter, &slot, streams);
 
-    // Adapter slots restore only through the adapter.
-    let legacy = runner.snapshot(&slot).unwrap();
-    assert!(
-        runner.restore_or_fork(&mut slot, &legacy).is_err(),
-        "a snapshot restore bypassed the adapter"
-    );
-
     let mut inconsistent = checkpoint.positions.clone();
     if let Some(last) = inconsistent.last_mut() {
         last.valid_rows += 1;

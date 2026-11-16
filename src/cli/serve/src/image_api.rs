@@ -1,13 +1,17 @@
 //! OpenAI-style `/v1/images/generations` and `/v1/images/edits` over
-//! Qwen-Image-2.1 (`src/cli/serve/image_api.cpp`).
+//! Qwen-Image-2.1, and the stable-diffusion.cpp style adapter listing
+//! `GET /sdapi/v1/loras` (`src/cli/serve/image_api.cpp`).
 //!
 //! The service serialises generations behind a gate that polls
-//! cancellation every 20 ms. Generation ([`ImageRunner`]) and the PNG/JPEG
-//! codec ([`ImageCodec`]: `qwen_image_21::DecodeImage` and `EncodePng`) are
-//! injected; `gufo-qwen-image-21` implements them. `ValidateRequest` is
-//! pure and ported here.
+//! cancellation every 20 ms. Generation ([`ImageRunner`]), adapter
+//! registration ([`ImageLoras`]) and the PNG/JPEG codec ([`ImageCodec`]:
+//! `qwen_image_21::DecodeImage` and `EncodePng`) are injected;
+//! `gufo-qwen-image-21` implements them. `ValidateRequest` is pure and
+//! ported here.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -33,15 +37,38 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
+/// A LoRA adapter registered at startup, selected by name (`ImageLora`);
+/// the scale multiplies the adapter's own alpha/rank.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageLora {
+    pub name: String,
+    pub scale: f32,
+}
+
+/// A registered adapter (`ImageLoraInfo`); empty for runners that read no
+/// files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageLoraInfo {
+    pub format: String,
+    /// Base weights the adapter patches.
+    pub targets: usize,
+    pub min_rank: usize,
+    pub max_rank: usize,
+}
+
 /// `qwen_image_21::Request`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ImageRequest {
     pub prompt: String,
     pub images: Vec<Image>,
     pub width: i32,
     pub height: i32,
+    /// Zero selects the checkpoint's default; the runner refuses counts its
+    /// checkpoint does not support.
     pub steps: i32,
     pub seed: u64,
+    /// Applied in order; scale 0 entries are ignored.
+    pub loras: Vec<ImageLora>,
 }
 
 impl Default for ImageRequest {
@@ -51,8 +78,9 @@ impl Default for ImageRequest {
             images: Vec::new(),
             width: 1024,
             height: 1024,
-            steps: 40,
+            steps: 0,
             seed: 0,
+            loras: Vec::new(),
         }
     }
 }
@@ -63,8 +91,13 @@ pub struct ImageMetrics {
     pub prompt_ms: f64,
     pub denoise_ms: f64,
     pub vae_ms: f64,
+    /// Includes `lora_ms`.
     pub total_ms: f64,
     pub resident_weight_bytes: usize,
+    /// Denoising steps executed after resolving the default.
+    pub steps: i32,
+    /// Adapter switch, before prompt encoding.
+    pub lora_ms: f64,
 }
 
 /// `qwen_image_21::Result`.
@@ -84,6 +117,64 @@ pub type ImageRunner =
 pub trait ImageCodec: Send + Sync {
     fn decode(&self, bytes: &[u8]) -> Result<Image>;
     fn encode_png(&self, image: &Image) -> Result<Vec<u8>>;
+}
+
+/// Adapter support of a loaded image model (`ImageRunner::AddLora`,
+/// `ActiveLoras`).
+pub trait ImageLoras: Send + Sync {
+    /// Validates and registers an adapter file before serving.
+    fn add_lora(&self, name: &str, path: &Path) -> Result<ImageLoraInfo>;
+    /// The adapters applied to the weights now; empty while a switch is
+    /// unfinished.
+    fn active_loras(&self) -> Vec<ImageLora>;
+}
+
+/// Adapters registered at startup and the set applied when a request omits
+/// `loras` (`ImageLoraOptions`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImageLoraOptions {
+    pub files: Vec<(String, PathBuf)>,
+    pub defaults: Vec<ImageLora>,
+}
+
+/// `ValidateLoraOptions`: adapter names and defaults, without opening any
+/// file; failures are invalid-argument errors.
+pub fn validate_lora_options(loras: &ImageLoraOptions) -> Result<()> {
+    let mut names = std::collections::BTreeSet::new();
+    for (name, _) in &loras.files {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        {
+            return Err(Error::invalid(format!(
+                "LoRA name '{name}' must be 1-64 of [A-Za-z0-9._-]"
+            )));
+        }
+        if !names.insert(name.as_str()) {
+            return Err(Error::invalid(format!("duplicate --lora name '{name}'")));
+        }
+    }
+    for lora in &loras.defaults {
+        if !names.contains(lora.name.as_str()) {
+            return Err(Error::invalid(format!(
+                "--lora-default names unknown adapter '{}'",
+                lora.name
+            )));
+        }
+    }
+    validate_loras(&loras.defaults)
+}
+
+/// How `GET /sdapi/v1/loras` lists a registered adapter
+/// (`ImageLoraListing`), as in stable-diffusion.cpp: `path` is a unique
+/// selection ID (the file name, or `NAME/file name` when several adapters
+/// share it) and `display_path` the file name (the full path when shared).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageLoraListing {
+    pub path: String,
+    pub display_path: String,
 }
 
 /// `CheckImage`.
@@ -116,7 +207,7 @@ pub fn validate_request(request: &ImageRequest) -> Result<()> {
             "image size must be multiples of 32, at most 4096 per side and 4 megapixels",
         ));
     }
-    if !(2..=100).contains(&request.steps) {
+    if request.steps != 0 && !(2..=100).contains(&request.steps) {
         return Err(Error::invalid("image steps must be between 2 and 100"));
     }
     if request.images.len() > 10 {
@@ -134,6 +225,27 @@ pub fn validate_request(request: &ImageRequest) -> Result<()> {
             "reference images exceed 32 megapixels combined",
         ));
     }
+    validate_loras(&request.loras)
+}
+
+/// The adapter selection of `ValidateRequest`.
+fn validate_loras(loras: &[ImageLora]) -> Result<()> {
+    if loras.len() > 16 {
+        return Err(Error::invalid("image requests apply at most 16 LoRAs"));
+    }
+    for (i, lora) in loras.iter().enumerate() {
+        if lora.name.is_empty() {
+            return Err(Error::invalid("LoRA name must not be empty"));
+        }
+        if loras[..i].iter().any(|other| other.name == lora.name) {
+            return Err(Error::invalid(format!("duplicate LoRA {}", lora.name)));
+        }
+        if !lora.scale.is_finite() || lora.scale.abs() > 10.0 {
+            return Err(Error::invalid(
+                "LoRA scale must be finite and at most 10 in magnitude",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -142,6 +254,9 @@ pub struct ImageService {
     model_aliases: Vec<String>,
     runner: ImageRunner,
     codec: Arc<dyn ImageCodec>,
+    loras: ImageLoraOptions,
+    lora_info: BTreeMap<String, ImageLoraInfo>,
+    adapters: Option<Arc<dyn ImageLoras>>,
     busy: Mutex<bool>,
     released: Condvar,
 }
@@ -170,9 +285,93 @@ impl ImageService {
             model_aliases: Vec::new(),
             runner,
             codec,
+            loras: ImageLoraOptions::default(),
+            lora_info: BTreeMap::new(),
+            adapters: None,
             busy: Mutex::new(false),
             released: Condvar::new(),
         })
+    }
+
+    /// Registers the startup adapters with the model (`adapters`), which
+    /// validates each file; without a model every adapter is accepted
+    /// unread, like a callback runner. Names and defaults are checked
+    /// first ([`validate_lora_options`]).
+    pub fn with_loras(
+        mut self,
+        loras: ImageLoraOptions,
+        adapters: Option<Arc<dyn ImageLoras>>,
+    ) -> Result<Self> {
+        validate_lora_options(&loras)?;
+        for (name, path) in &loras.files {
+            let info = match &adapters {
+                Some(adapters) => adapters.add_lora(name, path)?,
+                None => ImageLoraInfo::default(),
+            };
+            logging::info(
+                "image",
+                &format!(
+                    "event=lora_registered name={name} file={} format={} targets={} rank={}-{}",
+                    file_name(path),
+                    info.format,
+                    info.targets,
+                    info.min_rank,
+                    info.max_rank
+                ),
+            );
+            self.lora_info.insert(name.clone(), info);
+        }
+        self.loras = loras;
+        self.adapters = adapters;
+        Ok(self)
+    }
+
+    /// The registered adapters and defaults.
+    pub fn loras(&self) -> &ImageLoraOptions {
+        &self.loras
+    }
+
+    /// `LoraListings`, parallel to `loras().files`.
+    pub fn lora_listings(&self) -> Vec<ImageLoraListing> {
+        let mut shared: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, path) in &self.loras.files {
+            *shared.entry(file_name(path)).or_default() += 1;
+        }
+        self.loras
+            .files
+            .iter()
+            .map(|(name, path)| {
+                let file = file_name(path);
+                if shared[&file] == 1 {
+                    ImageLoraListing {
+                        path: file.clone(),
+                        display_path: file,
+                    }
+                } else {
+                    ImageLoraListing {
+                        path: format!("{name}/{file}"),
+                        display_path: path.to_string_lossy().into_owned(),
+                    }
+                }
+            })
+            .collect()
+    }
+
+    pub fn has_lora(&self, name: &str) -> bool {
+        self.lora_info.contains_key(name)
+    }
+
+    /// Empty for a service without a model (no files are read).
+    pub fn lora_info(&self, name: &str) -> Option<&ImageLoraInfo> {
+        self.lora_info.get(name)
+    }
+
+    /// The adapters the model applies now; none without a model.
+    pub fn active_loras(&self) -> Vec<ImageLora> {
+        self.adapters
+            .as_ref()
+            .map(|adapters| adapters.active_loras())
+            .unwrap_or_default()
     }
 
     /// Further IDs requests may name; the model ID stays primary in
@@ -308,7 +507,10 @@ fn parse_multipart(request: &HttpRequest, codec: &dyn ImageCodec) -> Result<Pars
                 if data.len() > 64 << 10 {
                     return Err(Error::invalid("multipart field too large"));
                 }
-                let value = if matches!(field.name.as_str(), "n" | "seed" | "steps" | "stream") {
+                let value = if matches!(
+                    field.name.as_str(),
+                    "n" | "seed" | "steps" | "stream" | "loras"
+                ) {
                     parse_json(data)?
                 } else {
                     Value::from(String::from_utf8_lossy(data).into_owned())
@@ -348,6 +550,73 @@ fn string(fields: &Value, name: &str, fallback: &str) -> Result<String> {
         None => Ok(fallback.to_owned()),
         Some(Value::String(s)) => Ok(s.clone()),
         Some(_) => Err(Error::invalid(format!("{name} must be a string"))),
+    }
+}
+
+/// `path.filename().string()`.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// `ParseLoras`: the request's `loras`, or the defaults when it is absent.
+fn parse_loras(fields: &Value, service: &ImageService) -> Result<Vec<ImageLora>> {
+    let Some(value) = fields.find("loras") else {
+        return Ok(service.loras().defaults.clone());
+    };
+    if !value.is_array() {
+        return Err(Error::invalid("loras must be an array"));
+    }
+    let mut loras = Vec::new();
+    for entry in value.items() {
+        if !entry.is_object() {
+            return Err(Error::invalid("loras entries must be objects"));
+        }
+        if let Some((key, _)) = entry
+            .members()
+            .iter()
+            .find(|(key, _)| key != "name" && key != "scale")
+        {
+            return Err(Error::invalid(format!("unsupported LoRA parameter: {key}")));
+        }
+        let name = match entry.find("name") {
+            Some(Value::String(name)) => name.clone(),
+            _ => return Err(Error::invalid("LoRA name must be a string")),
+        };
+        if !service.has_lora(&name) {
+            return Err(Error::invalid(format!("unknown LoRA adapter: {name}")));
+        }
+        let mut scale = 1.0f32;
+        if let Some(value) = entry.find("scale") {
+            if !value.is_number() {
+                return Err(Error::invalid("LoRA scale must be a number"));
+            }
+            // Checked as a double: an out-of-range double has no float.
+            let number = value.as_double(0.0);
+            if !number.is_finite() || number.abs() > 10.0 {
+                return Err(Error::invalid(
+                    "LoRA scale must be finite and at most 10 in magnitude",
+                ));
+            }
+            scale = number as f32;
+        }
+        loras.push(ImageLora { name, scale });
+    }
+    Ok(loras)
+}
+
+/// `LoraList`: the applied adapters as `name:scale,...`, or `none`.
+fn lora_list(loras: &[ImageLora]) -> String {
+    let list: Vec<String> = loras
+        .iter()
+        .filter(|lora| lora.scale != 0.0)
+        .map(|lora| format!("{}:{}", lora.name, format_g(f64::from(lora.scale))))
+        .collect();
+    if list.is_empty() {
+        "none".to_owned()
+    } else {
+        list.join(",")
     }
 }
 
@@ -449,7 +718,7 @@ fn generate(request: &HttpRequest, service: &ImageService) -> Result<HttpRespons
     let quality = string(fields, "quality", "auto")?;
     if !matches!(quality.as_str(), "auto" | "standard" | "high") {
         return Err(Error::invalid(
-            "quality must be auto, standard or high (40 steps)",
+            "quality must be auto, standard or high; steps are checkpoint-specific",
         ));
     }
     if fields
@@ -493,9 +762,11 @@ fn generate(request: &HttpRequest, service: &ImageService) -> Result<HttpRespons
         generation.width = parse_dimension(width)?;
         generation.height = parse_dimension(height)?;
     }
-    generation.steps = number(fields, "steps", 40, 2, 100)? as i32;
+    // Omitted steps keep zero so the runner applies its checkpoint default.
+    generation.steps = number(fields, "steps", 0, 2, 100)? as i32;
     let fallback_seed = (entropy() << 21) ^ entropy();
     generation.seed = number(fields, "seed", fallback_seed, 0, (1 << 53) - 1)?;
+    generation.loras = parse_loras(fields, service)?;
     let count = number(fields, "n", 1, 1, 10)?;
     validate_request(&generation)?;
     let mut data = Value::array();
@@ -521,8 +792,16 @@ fn generate(request: &HttpRequest, service: &ImageService) -> Result<HttpRespons
             generation.width,
             generation.height,
             generation.images.len(),
-            generation.steps
+            m.steps
         );
+        if !service.loras().files.is_empty() {
+            let _ = write!(
+                details,
+                " loras={} lora_ms={}",
+                lora_list(&generation.loras),
+                format_g(m.lora_ms)
+            );
+        }
         let _ = write!(
             details,
             " prompt_ms={} denoise_ms={} vae_ms={} total_ms={} resident_weight_mib={}",
@@ -563,6 +842,48 @@ pub fn handle_image_api_request(
     })
 }
 
+/// `HandleImageLorasRequest`: `GET /sdapi/v1/loras` lists the registered
+/// adapters in registration order, in stable-diffusion.cpp's shape plus
+/// their default and active scales.
+pub fn handle_image_loras_request(request: &HttpRequest, service: &ImageService) -> HttpResponse {
+    if request.method != "GET" {
+        return error(400, "/sdapi/v1/loras requires GET", "invalid_method");
+    }
+    let active = service.active_loras();
+    // Shortest float text, so 0.8 is listed as 0.8.
+    let scale = |loras: &[ImageLora], name: &str| {
+        loras
+            .iter()
+            .find(|lora| lora.name == name)
+            .map_or(Value::Null, |lora| {
+                Value::from(lora.scale.to_string().parse::<f64>().unwrap_or_default())
+            })
+    };
+    let mut body = Value::array();
+    for ((name, _), listing) in service.loras().files.iter().zip(service.lora_listings()) {
+        let info = service.lora_info(name).cloned().unwrap_or_default();
+        let metadata = Value::object()
+            .with("format", info.format.as_str())
+            .with("targets", info.targets as f64)
+            .with(
+                "rank",
+                format!("{}-{}", info.min_rank, info.max_rank).as_str(),
+            );
+        body.push(
+            Value::object()
+                .with("name", name.as_str())
+                .with("alias", name.as_str())
+                .with("path", listing.path.as_str())
+                .with("display_path", listing.display_path.as_str())
+                .with("metadata", metadata)
+                .with("default_scale", scale(&service.loras().defaults, name))
+                .with("active_scale", scale(&active, name)),
+        );
+    }
+    HttpResponse::new(200, "OK", body.dump().unwrap_or_default())
+        .with_header("Content-Type", "application/json")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,6 +920,13 @@ mod tests {
             },
             ImageRequest {
                 steps: 1,
+                ..ImageRequest::default()
+            },
+            ImageRequest {
+                loras: vec![ImageLora {
+                    name: "style".into(),
+                    scale: 10.5,
+                }],
                 ..ImageRequest::default()
             },
             ImageRequest {

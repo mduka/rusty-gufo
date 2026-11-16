@@ -673,3 +673,25 @@ probes = [
   { height = 4, width = 6 },
   { height = 2, width = 2 },
 ]
+
+# --- LoRA adapters ------------------------------------------------------------
+
+[[launcher]]
+name = "lora_dora"
+cpp = "LaunchLoraDora"
+returns = "void"
+doc = "ComfyUI DoRA on the output axis, in place over FP32 rows: each row of `weight` becomes `(weight + delta) * magnitude / (row norm of weight + FLT_EPSILON)`, blended with `strength` (stored directly at strength 1)."
+params = [
+  { name = "weight", kind = "inout", elem = "f32", len = "rows * cols" },
+  { name = "delta", kind = "in", elem = "f32", len = "rows * cols" },
+  { name = "magnitude", kind = "in", elem = "f32", len = "rows" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "cols", kind = "scalar", type = "u32" },
+  { name = "strength", kind = "scalar", type = "f32" },
+]
+requires = ["rows >= 1", "rows <= 2147483647", "cols <= 2147483647"]
+probes = [
+  { rows = 5, cols = 80, strength = 0.6 },
+  { rows = 1, cols = 300, strength = 1.0 },
+  { rows = 3, cols = 1, strength = 1.0 },
+]

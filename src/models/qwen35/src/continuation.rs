@@ -456,8 +456,8 @@ impl ComponentSlot {
 }
 
 /// Calls `state`'s guard before rows `first..end` of every KV component are
-/// written (`BeforeWrite`); a state without a guard (legacy cache) has
-/// nothing to preserve.
+/// written (`BeforeWrite`); a state without a guard has nothing to
+/// preserve.
 pub(crate) fn guard_writes(
     state: &QwenState,
     first: usize,

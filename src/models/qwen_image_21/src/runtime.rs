@@ -18,6 +18,7 @@ use gufo_hip::{
 };
 use gufo_qwen_image_21_kernels as k;
 
+use crate::lora::{Tensor, Term};
 use crate::weights::{Weight, Weights};
 
 /// Freed blocks the pool keeps for reuse (`Pool::kMaxCachedBytes`).
@@ -329,6 +330,8 @@ struct StagedWeight {
 pub struct Runtime {
     pool: Arc<Mutex<Pool>>,
     device_weights: HashMap<String, Matrix>,
+    /// Adapter terms by target weight, merged whenever the target is stored.
+    loras: BTreeMap<String, Vec<Term>>,
     prefetched: Vec<&'static str>,
     packed_source: Option<Matrix>,
     packed_input: Option<Matrix>,
@@ -354,6 +357,7 @@ impl Runtime {
         Ok(Self {
             pool: Arc::default(),
             device_weights: HashMap::new(),
+            loras: BTreeMap::new(),
             prefetched: Vec::new(),
             packed_source: None,
             packed_input: None,
@@ -615,6 +619,9 @@ impl Runtime {
             k::float_to_bf16(&self.stream, raw.f32()?, m.bf16_mut()?, count)
                 .map_err(launch_error)?;
         }
+        if let Some(terms) = self.loras.get(name).cloned() {
+            self.merge_loras(&mut m, &terms)?;
+        }
         let packed_convolution = w.shape.len() == 4
             && w.shape[2] == 3
             && w.shape[3] == 3
@@ -640,6 +647,181 @@ impl Runtime {
         self.weight_bytes += count * 2;
         self.device_weights.insert(name.to_owned(), m.clone());
         Ok(m)
+    }
+
+    /// `Runtime::MergeLoras`: the terms apply in order to an FP32 copy of
+    /// the uploaded BF16 weight, which rounds back to BF16 (a second
+    /// rounding for an FP32 checkpoint tensor). Adapter tensors are widened
+    /// to FP32 on the host; the device scratch comes from the pool like any
+    /// other temporary.
+    fn merge_loras(&mut self, weight: &mut Matrix, terms: &[Term]) -> Result<()> {
+        let n = weight.size();
+        let mut scratch = self.raw(n * 4)?;
+        k::bf16_to_float(&self.stream, weight.bf16()?, scratch.f32_mut()?, n)
+            .map_err(launch_error)?;
+        for term in terms {
+            let patch = term.patch();
+            if patch.base_row + patch.rows > weight.rows || patch.cols != weight.cols {
+                return Err(logic(&format!(
+                    "LoRA patch shape mismatch: {}",
+                    patch.target
+                )));
+            }
+            let first = patch.first_row;
+            // The patch covers rows base_row..base_row + rows of the weight.
+            let count = patch.rows * patch.cols;
+            let rows = patch.base_row * patch.cols..patch.base_row * patch.cols + count;
+            let missing = || logic(&format!("LoRA patch without tensors: {}", patch.target));
+            if let Some(diff) = &patch.diff {
+                let diff = self.upload_lora(diff, first * patch.cols, count)?;
+                self.blas
+                    .saxpy(
+                        &self.stream,
+                        term.strength,
+                        diff.f32()?,
+                        scratch.f32_mut()?.range(rows),
+                    )
+                    .map_err(launch_error)?;
+                continue;
+            }
+            let (Some(up), Some(down)) = (&patch.up, &patch.down) else {
+                return Err(missing());
+            };
+            let up = self.upload_lora(up, first * patch.rank, patch.rows * patch.rank)?;
+            let down = self.upload_lora(down, 0, patch.rank * patch.cols)?;
+            let Some(magnitude) = &patch.magnitude else {
+                self.low_rank(
+                    scratch.f32_mut()?.range(rows),
+                    &up,
+                    &down,
+                    patch,
+                    patch.scale * term.strength,
+                )?;
+                continue;
+            };
+            let mut delta = self.raw(count * 4)?;
+            self.stream
+                .fill_bytes(delta.f32_mut()?, 0)
+                .map_err(hip_error)?;
+            self.low_rank(delta.f32_mut()?, &up, &down, patch, patch.scale)?;
+            let magnitude = self.upload_lora(magnitude, first, patch.rows)?;
+            k::lora_dora(
+                &self.stream,
+                scratch.f32_mut()?.range(rows),
+                delta.f32()?,
+                magnitude.f32()?,
+                dim(patch.rows)?,
+                dim(patch.cols)?,
+                term.strength,
+            )
+            .map_err(launch_error)?;
+        }
+        k::float_to_bf16(&self.stream, scratch.f32()?, weight.bf16_mut()?, n)
+            .map_err(launch_error)?;
+        Ok(())
+    }
+
+    /// Elements `first..first + count` of an adapter tensor, widened to
+    /// FP32 on the host and uploaded into a pool block.
+    fn upload_lora(&mut self, tensor: &Tensor, first: usize, count: usize) -> Result<Matrix> {
+        let values = tensor.floats(first, count)?;
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut device = self.raw(count * 4)?;
+        let staging = staging_buffers(&mut self.staging)?;
+        self.stream
+            .upload_bytes_staged(&bytes, device.f32_mut()?, staging)
+            .map_err(hip_error)?;
+        Ok(device)
+    }
+
+    /// `LoraLowRank`: `weight[rows × cols] += scale · up[rows × rank] ·
+    /// down[rank × cols]`, FP32 and row-major, as the column-major
+    /// `Wᵀ += scale · Dᵀ · Uᵀ`. Without atomics the reduction order is
+    /// fixed, so rebuilding a merged weight after an adapter switch is
+    /// bit-identical.
+    fn low_rank(
+        &self,
+        weight: DeviceSliceMut<'_, f32>,
+        up: &Matrix,
+        down: &Matrix,
+        patch: &crate::lora::Patch,
+        scale: f32,
+    ) -> Result<()> {
+        let blas_error = |e| Error::runtime(format!("Qwen-Image hipBLAS failed: {e}"));
+        self.blas
+            .without_atomics(|blas| {
+                blas.sgemm_beta(
+                    &self.stream,
+                    Op::N,
+                    Op::N,
+                    patch.cols,
+                    patch.rows,
+                    patch.rank,
+                    scale,
+                    down.f32()?,
+                    patch.cols,
+                    up.f32()?,
+                    patch.rank,
+                    1.0,
+                    weight,
+                    patch.cols,
+                )
+                .map_err(launch_error)
+            })
+            .map_err(blas_error)?
+    }
+
+    /// `Runtime::SetLoras`: replaces the adapter terms by target name.
+    /// Weights whose terms change are dropped and rebuild from the
+    /// checkpoint originals on next use. Returns the names to rebuild for
+    /// the switch: every target whose terms change or that is not
+    /// resident, and the dropped weights that lost their terms.
+    pub fn set_loras(&mut self, terms: BTreeMap<String, Vec<Term>>) -> Vec<String> {
+        let mut rebuild = Vec::new();
+        let released: Vec<String> = self
+            .loras
+            .keys()
+            .filter(|name| !terms.contains_key(*name))
+            .cloned()
+            .collect();
+        for name in released {
+            if self.drop_weight(&name) {
+                rebuild.push(name);
+            }
+        }
+        for (name, next) in &terms {
+            let unchanged = self.loras.get(name).is_some_and(|old| {
+                self.device_weights.contains_key(name)
+                    && old.len() == next.len()
+                    && old.iter().zip(next).all(|(a, b)| a.same(b))
+            });
+            if unchanged {
+                continue;
+            }
+            self.drop_weight(name);
+            rebuild.push(name.clone());
+        }
+        self.loras = terms;
+        rebuild
+    }
+
+    /// Releases a resident weight; false when it is not resident.
+    fn drop_weight(&mut self, name: &str) -> bool {
+        match self.device_weights.remove(name) {
+            Some(matrix) => {
+                self.weight_bytes -= matrix.size() * 2;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `Runtime::UploadMissing`: uploads every weight under `prefix` that is
+    /// not resident through the bounded file-streaming path, merging
+    /// adapter terms as on first load; false when the files cannot be
+    /// streamed ([`Runtime::weight`] then reads the mapping).
+    pub fn upload_missing(&mut self, weights: &Weights, prefix: &str) -> Result<bool> {
+        self.upload_group(weights, prefix)
     }
 
     /// `Runtime::PackedInput`: the packed copy of `x`, cached for the next

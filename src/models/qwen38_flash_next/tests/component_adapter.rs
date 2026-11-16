@@ -675,6 +675,9 @@ fn check_in_pass(mtp: bool) {
     let f = Fixture::new(mtp);
     let adapter = f.adapter.as_ref();
     let prompt = prompt(&f.runner);
+    // The runner's model drives the reference slot on the engine directly.
+    let model = f.runner.model().clone();
+    let engine = FlashNextAdapter::new(model.clone(), mtp, CONTEXT, b"in-pass".to_vec()).unwrap();
     let (mut a, _guard_a) = f.slot();
     let (mut b, _guard_b) = f.slot();
     for boundary in [2047usize, 8192, 8203] {
@@ -706,15 +709,22 @@ fn check_in_pass(mtp: bool) {
         .unwrap();
         assert!(step.decode_ready && a.session().position() as usize == end);
         let frozen = frozen.expect("the consumer ran");
-        let offset = prefill_before(&f, &mut b, &prompt, end);
-        let native = f
-            .runner
-            .prefill_through(&mut b, &prompt[..end], offset, end - offset, boundary)
+        // The native in-pass checkpoint (`SyncThrough`), restored as a
+        // session snapshot (`RestoreSnapshot`).
+        prefill_before(&f, &mut b, &prompt, end);
+        let tokens: Vec<i32> = prompt[..end].iter().map(|&t| t as i32).collect();
+        let (native, _) = model
+            .lock()
+            .unwrap()
+            .sync_through(engine.unguarded_session(&mut b).unwrap(), &tokens, boundary)
             .unwrap();
         same_logits(&a, &b);
-        f.runner
-            .restore_or_fork(&mut b, &native.checkpoint)
+        model
+            .lock()
+            .unwrap()
+            .restore(engine.unguarded_session(&mut b).unwrap(), &native)
             .unwrap();
+        f.runner.reconcile_state(&mut b, boundary).unwrap();
         assert!(
             frozen == f.capture(&b),
             "{name}: component in-pass bytes at {boundary} differ from the native restore"
@@ -931,7 +941,7 @@ fn check_slot_reuse(mtp: bool) {
             warm_bytes,
             "{name}: slot reassignment discarded reusable rollback"
         );
-        let mut fresh = f.runner.create_state().unwrap();
+        let (mut fresh, _fresh_guard) = f.slot();
         f.sync(&mut reused, &next, 0);
         f.sync(&mut fresh, &next, 0);
         same_logits(&reused, &fresh);

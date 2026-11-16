@@ -50,4 +50,3 @@ development notes are in its
   contract, which would remove the drafter's extra round trip.
 - Reusing the prefill routing buffers across chunks instead of allocating them
   per chunk.
-- A disk cache (persistent snapshots) for this model.

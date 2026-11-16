@@ -120,6 +120,12 @@ void LaunchScaleLatents(const void* input, void* output, const void* mean,
 void LaunchVisionPosition(const void* input, const void* table, void* output,
                           std::uint32_t height, std::uint32_t width,
                           hipStream_t stream);
+// ComfyUI DoRA on the output axis over FP32 rows: `weight` becomes the
+// strength blend of (weight + delta) * magnitude / (row norm of weight +
+// FLT_EPSILON).
+void LaunchLoraDora(float* weight, const float* delta, const float* magnitude,
+                    std::uint32_t rows, std::uint32_t cols, float strength,
+                    hipStream_t stream);
 
 }  // namespace gufo::models::qwen_image_21::hip
 #endif

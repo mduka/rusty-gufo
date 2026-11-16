@@ -70,7 +70,7 @@ PROJECTOR=models/nemotron-3.5-bolt/mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.
 - Conversations continue through the component cache: a checkpoint holds
   the attention rows in 256-row chunks, which later checkpoints of the same
   conversation share, and copies of the Mamba states, the frontier's logits
-  and the drafter's rings. With `--cache-disk-directory` checkpoints also go
+  and the drafter's rings. With `--cache-disk` checkpoints also go
   to disk and survive a restart; their components and compatibility identity
   are byte for byte the extension's.
 - Beside decoding sessions a prompt keeps its 2,048-token pass and splits it

@@ -1,39 +1,110 @@
 # KV cache internals
 
-Where the continuation cache lives in the code, the invariants it keeps and
-how to verify a change to it. What the cache does for users is in
+Where the component cache lives in the code, the invariants it keeps and how
+to verify a change to it. What the cache does for users is in
 [KV cache](../KV-CACHE.md).
+
+The cache is Gufo 0.34.0's component cache (`src/cache`, the serve
+orchestration in `src/cli/serve/component_text_cache.cpp` and the request
+logic of `text_model_runner.cpp`), the only continuation contract since Gufo
+#1014 and #1026. Every text model serves through it.
 
 ## Code map
 
 | Part | Where |
 | --- | --- |
-| Records, lookup, removal priorities | `ContinuationCache`, `src/cli/serve/src/continuation_cache.rs` |
-| Prefill checkpoints, captures, RAM budget | `TextRunnerPool`, `PoolRequest`, `src/cli/serve/src/pool/` |
-| Disk tier | `ContinuationDiskStore`, `src/cli/serve/src/disk_store/` |
+| Components, adapter trait, slot guard | `gufo-cache`: `types.rs`, `adapter.rs` (`Adapter`, `MutationGuard`) |
+| Leased slots, borrowed rows, idle spill | `gufo-cache`: `slot.rs` (`LeasedSlot`, `SlotLease`, `BorrowedRows`) |
+| Checkpoints, chunks, execution lineage | `gufo-cache`: `checkpoint.rs` (`Checkpoint`, `ExecutionHistory`) |
+| Prefix index over live, RAM and disk boundaries | `gufo-cache`: `prefix_index.rs` |
+| Capture planning, RAM retention | `gufo-cache`: `retention.rs` (`plan_captures`, `grid_limit`, `RetentionPolicy`) |
+| Resource ledger, committed backing | `gufo-cache`: `ledger.rs`, `backing.rs`, `resources.rs` |
+| Disk format, store, catalog | `gufo-cache`: `disk/` (manifests v2/v3, CRC-64, `DiskStore`, `DiskCatalog`) |
+| Disk staging, restores, persistence queue | `gufo-cache`: `streaming.rs` (`StreamedStore`, `PersistenceQueue`, `PrefetchCursor`) |
+| Pinned pages, transfer streams, copies | `gufo-hip`: `src/hip/src/cache_backing.rs` (feature `cache`; `PinnedPages`, `TransferPool`, `DeviceRows`, `CopyRuns`) |
+| Serving cache: slots, leases, captures, persistence, logs | `ComponentTextCache`, `src/cli/serve/src/component_text_cache.rs` |
+| Request logic: alignment, stops, planned and in-pass captures, commit and cancel | `PoolRequest`, `src/cli/serve/src/pool/` (`component.rs`, `acquire.rs`, `batch.rs`) |
+| Shared types (purposes, lookup, input identity) | `src/cli/serve/src/continuation_types.rs` |
 | Waiting for a peer's prefix | `wait_for_shared_prefix`, `src/cli/serve/src/scheduler/admission.rs` |
 | Waiting for a disk write | `wait_for_publication`, `src/cli/serve/src/scheduler/admission.rs`; `PublicationWaitEstimate`, `src/cli/serve/src/publication_wait.rs` |
-| Host snapshot budget | `host_snapshot_budget_bytes`, `host_snapshot_ceiling_bytes`, `src/core/src/text/runner.rs` |
+| Runner contract | `TextModelRunner`, `src/core/src/text/runner.rs` |
+| Host budget | `host_snapshot_budget_bytes`, `host_snapshot_ceiling_bytes`, `src/core/src/text/runner.rs` |
+| Model adapters | `src/models/<model>/src/continuation.rs` |
 | Flags | `src/cli/src/serve_cli.rs` |
 
-## Component cache (`gufo-cache`)
+`gufo-cache` forbids `unsafe` and makes no device calls: physical memory,
+streams and copies come from a provider, which `gufo-hip` implements. Its
+`testing` feature holds a fake adapter and fake streams for host tests.
 
-`src/cache` ports Gufo's component cache (`src/cache`, v0.34.0): an adapter
-describes a model's state as append rows, window rows and private state;
-checkpoints share complete chunks along an execution lineage and borrow
-completed rows from live slots until a guard preserves them; a prefix index,
-a retention policy, a disk tier in Gufo's component format and a
-persistence queue sit on top. Its backing commits pinned host pages only
-when a capture needs them and releases a segment when its last payload
-leaves the cache. The HIP side (pinned pages, transfer streams, copies) is
-`src/hip/src/cache_backing.rs` behind gufo-hip's `cache` feature. The server
-does not use it yet: runners move to it one by one, beside the continuation
-cache above.
+## Runner contract
 
-```sh
-cargo test --profile gpu-test -p gufo-cache
-cargo test --profile gpu-test -p gufo-hip --features gpu,cache-testing --test cache_backing
-```
+A runner's state is its adapter's slot (`Adapter::Slot = TextModelRunner::State`):
+
+- `create_cache_resources(&ledger, ram_bytes)` returns the adapter and its
+  backing (Gufo `CreateComponentCacheResources`); the adapter's `create_slot`
+  creates every state, so there is no separate state factory and no
+  `BindComponentState`.
+- `reconcile_state(state, position)` brings a restored state into a
+  consistent logical state (`ReconcileComponentState`); `has_decode_frontier`
+  and `can_continue` (#1069) say whether it selects a token without more
+  prefill and whether it continues a given prompt.
+- `capabilities.prefix_reuse` alone says whether a runner retains
+  continuations. `prefill_alignment` (#877) and `max_in_pass_checkpoints`
+  (#963) shape the request's stops; `in_pass_checkpoint`,
+  `partial_prefill_retention` and `prefill_rollback` enable the step forms
+  below.
+- `begin_prefill` takes a `TextPrefillPass`: the step's prompt, its budget,
+  its in-pass `boundaries`, the requested `layer_groups`, the `lookahead`
+  tokens up to the next frontier and the whole prompt's end. It returns
+  `TextPrefillProgress`: `Paused` between layer groups, `Boundary(index)`
+  while the state reads as an in-pass boundary (the pool captures it through
+  its lease and drains the transfers, then calls `resume_prefill`; Gufo's
+  `InPassConsumer` callback), `Done` or, after a rolled-back cancellation,
+  `Interrupted`.
+- `prefill_checkpoint_bytes` claims an in-pass boundary before the step, so
+  admission reserves its bytes first.
+
+The guard (`MutationGuard`) receives the slot by reference: a runner calls it
+before a step writes rows that a checkpoint may borrow, and restores, resets
+and drops guard every row. Gufo calls the guard from inside each write; the
+Rust runners know a step's lowest written row before it starts and guard
+once.
+
+## Model adapters
+
+Each adapter ports its C++ adapter's component order, sizes, byte layouts
+and compatibility identity, so a disk directory moves between rusty-gufo and
+the C++ build of the same model.
+
+| Model | Adapter | Components |
+| --- | --- | --- |
+| Qwen3.8 27B, dense Qwen3.5 | `qwen35`, Gufo `src/models/qwen/continuation_*` | metadata, logits, attention K/V append rows (256 per chunk, FP16), convolution and DeltaNet state, frontier; DFlash2 metadata, ring K/V and pending features. Rows are lent. |
+| Qwen3.6 35B-A3B | `qwen35moe`, the extension's `q35/model/continuation_*` | as the 27B; MTP metadata, last target row and the head's FP32 K/V as append rows one row behind the target, copied through device staging, never lent |
+| Qwen3.8 Flash-Next | `qwen38_flash_next`, Gufo `src/models/qwen38_flash_next/continuation_*` | tokens, logits, 160-byte metadata, convolution and recurrent state, K, V and pooled indexer append rows, the raw indexer tail, PLE history; with MTP the draft block's rows, residual and kept trunk rows. Rows are lent. |
+| DeepSeek V4 Flash | `deepseek_v4_flash`, Gufo #1003 | tokens, logits, 192-byte metadata, per layer the sliding window and compressor frontiers, compressed attention and ratio-4 indexer rows as append rows (one per `ratio` tokens), DSpark windows. Rows are copied at capture; a checkpoint inherits its parent's chunks. |
+| Gemma 4 | `gemma4`, the extension's `continuation_*` | tokens and global layers' K/V as append rows (256 per chunk), sliding layers' K/V as window rows (64 per chunk), logits, the frontier hidden state, image records. Rows are copied by a gather kernel (`copy_runs`). |
+| Nemotron 3.5 Bolt | `nemotron`, the extension's `continuation_*` | logits, 16-byte metadata, Mamba convolution and SSM state, attention K/V append rows; with LiLiCorr the drafter's rings and anchor rows. Rows are copied. |
+
+Transfers of an idle slot are settled copies on the cache's transfer streams,
+without the model lock, as Gufo copies on independent streams. Flash-Next
+orders two kinds on the model's stream under its lock: keys converted back
+to the native rotation (#905) and rows another slot lends. Qwen 27B copies
+order behind the model's stream, which all its sessions share. Gemma 4
+captures wait for the model stream's earlier work, also another session's
+prefill; the extension waits only for that session's writes.
+
+## Window rows
+
+A sliding attention window is a window-rows component
+(`ComponentKind::WindowRows` with `window_rows`, Gufo #1010) instead of
+private state. A checkpoint at row n keeps only the chunks from the one
+containing row n − `window_rows` to n and shares them with neighbouring
+checkpoints. Restore loads just those chunks, and the disk manifest records
+the window size (format version 3, written only when a window component is
+present; version 2 manifests remain readable). Retention counts the window
+as a fixed cost per checkpoint, like private state, and frees a chunk once no
+checkpoint's window reaches it. Gemma 4's sessions keep the window in a ring;
+a range that wraps it copies in two pieces.
 
 ## Invariants
 
@@ -41,65 +112,123 @@ These constraints are why several design choices are not preferences. Change
 them deliberately or not at all.
 
 **A checkpoint must contain the state at its exact token boundary.** Most
-runners stop prefill at that boundary before capturing it. Flash-Next can
-capture a text prompt's stable boundary within the final prefill pass: its
-recurrent kernels retain the boundary state, convolution and PLE retain their
-history, and a one-row head computes the boundary logits. Attention queries
-on either side keep the grouping of separate passes. The final batch can
-include up to 128 tokens beyond the normal 2,048-token chunk, so a prompt that
-ends just past a chunk needs no separate tail pass; the stable boundary must be
-within eight tokens of that batch's end.
-The cache reserves the full payload before enabling this capture. Disk,
-image, intermediate and learned-prefix checkpoints still stop prefill at
-their boundary.
+runners stop prefill at that boundary before capturing it. A runner with
+`in_pass_checkpoint` captures planned checkpoints and prompt targets inside
+the pass that covers them, at most `max_in_pass_checkpoints` per step, and
+each capture must equal the state a pass ending at its boundary leaves.
+Flash-Next captures up to four per pass anywhere past its first two rows: its
+recurrent kernels write each boundary's state into executor storage,
+convolution and PLE keep their history, the append-only caches below the
+boundary stay in the session, which the rest of the pass only appends to, and
+a one-row head computes the boundary logits. Gemma 4 captures one boundary
+per step: the session syncs to it with the rest of the step as lookahead,
+then adopts the looked-ahead rows. The cache reserves each capture's bytes
+before the step.
+
+**A checkpoint never splits an indivisible input.** A model whose prompt
+context declares spans through `PromptContext::prefill_stop`, such as image
+rows that must share one forward, never has a prefill step, planned
+checkpoint, stable checkpoint or shared-prefix boundary end inside one, and
+never restores a checkpoint inside one. Such a position moves to the span's
+first row, and a step that starts at a span takes it whole even beyond its
+token budget (Gufo #1011).
+
+**A checkpoint may hold less than a cold request would.** Each prefill step's
+prompt ends at its own frontier, and `TextPrefillPass::prompt_end` gives the
+whole prompt's end. A model that runs some work only near that end can skip
+it in steps ending at earlier cache boundaries, so their checkpoints lack
+those rows. Its `can_continue` then refuses prompts that would need them, and
+the cache serves those from a shallower boundary. By default every state
+continues every prompt.
+
+**Prefill continues only from aligned positions.** With
+`prefill_alignment` above one (Flash-Next: its compression ratio),
+intermediate pass ends and published prompt checkpoints round down to it,
+and a prefill frontier off the alignment is never kept live; the complete
+prompt is the exception, which only an unchanged retry restores (#877).
 
 **The reused frontier must be frozen before prefill.** Prefill mutates the
 leased state in place, so a frontier another request might branch from has to
-be captured first.
+be captured first. A frontier within 64 tokens before the turn's stable
+boundary is the exception: capturing both would double each tool-loop turn's
+synchronous cost, and an edit inside that gap falls back to an earlier
+boundary.
 
-Flash-Next copies its mutable recurrent, convolution and PLE state into
-private device storage at capture; the small indexer-ring, draft-residual and
-kept-row regions go into a second device block. Committed K/V and pooled
-rows remain in the live session while it appends, without a K/V copy.
-A same-session rewind allocates backing blocks for only the rows it would
-overwrite and copies them once for checkpoints sharing those rows. Appending
-allocates no K/V backing blocks. Restore keeps the still-live prefix without
-a K/V upload.
-Reset leaves append-only rows intact; the first write that would overwrite
-them preserves pending checkpoints. Session destruction preserves remaining
-rows before releasing device buffers. Byte readers assemble a complete
-payload before export. Forks copy the live prefix directly between device
-buffers, including detached rows in the shared backing blocks.
-A private HIP pool shared by the executor's sessions allocates and releases
-snapshot storage without synchronizing peer inference streams. Each fresh
-allocation commits device pages, about 4.5 ms per 111 MB on gfx1151, so a
-restore into a slot whose rows other checkpoints still borrow pays that cost
-for the rows it protects. A retained
-Flash-Next snapshot prefers its source execution slot when
-that slot is available, avoiding a full-prefix copy for a rewritten turn.
-A busy source never blocks a branch into another slot; other choices use LRU.
-RAM admission continues to charge the complete payload size, and the disk
-byte format is unchanged. Captures intended for disk complete all device
-copies before prefill resumes, so disk serialization does not introduce a
-background K/V transfer during inference.
+**Borrowed rows are preserved before they change.** A checkpoint may borrow
+completed rows from a live slot. Before a step overwrites them (a rewind, a
+reset that rewrites them, a restore of another checkpoint) the slot's guard
+copies them into backing once for every checkpoint that shares them;
+destroying a slot preserves its remaining rows first. Idle slots spill
+borrowed rows to backing in the background. Restore keeps rows that the slot
+already holds for the same execution lineage and copies only the different
+suffix; equal token histories alone do not prove identical rows, since
+prefill shapes can change rounding.
 
 **Admission is advisory, never fatal.** A refused reservation or a failed
 capture is a skipped optimisation. The request must still complete.
 
-**Disk eviction cannot skip a victim.** If unlinking the least recently used
-file fails, eviction stops rather than trying the next candidate, and the new
-checkpoint is dropped.
+**Eviction cannot skip a victim.** If removing an entry fails, the eviction
+loop stops rather than trying the next candidate, in both tiers.
+
+## Backing
+
+`CommittedBackingPool` divides the RAM budget's backing into 64 KiB blocks
+and the blocks into segments of at least 128 MiB that fit two of the largest
+payloads; a payload never spans two segments, so a joined transfer never
+crosses a registration (Gufo #1117). `gufo-hip` commits a segment as
+anonymous base pages registered with HIP, or pageable pages when HIP refuses.
+Nothing is committed at load; segments are committed ahead of a prefill on a
+helper thread up to a free target (2 GiB for prefills of at least 512 tokens,
+else 1 GiB, as Gufo's `PreparePrefill`) or by a capture that finds no free
+run, released beyond that target as checkpoints leave, and all released after
+30 s without prefill, capture or restore. A segment is admitted only while
+the host keeps 4 GiB available and, on hosts that charge registered pages to
+the device heap, while the heap keeps its dispatch reserve (Gufo #903). The
+io_uring long-term pin and the alias copy kernel are not ported.
 
 ## Verifying changes
+
+The cache and serving tests use fake adapters and runners and need no GPU or
+model:
+
+```sh
+cargo test --profile gpu-test -p gufo-cache
+cargo test --profile gpu-test -p gufo-serve --test component_text_cache \
+  --test pool --test scheduler
+cargo test --profile gpu-test -p gufo-hip --features gpu,cache-testing --test cache_backing
+```
+
+- `gufo-cache`'s tests port Gufo's `tests/cache/*`: ledger, checkpoints and
+  lineage, slots, idle spill, adapters, lifecycle, prefix index, retention,
+  tiered lookup, disk format and publication (crash and I/O faults),
+  streaming and backing.
+- `component_text_cache` ports `tests/cli/component_text_cache_test.cpp`:
+  live, RAM, disk and mixed restores, captures, persistence, retention under
+  byte and record pressure, window rows, in-pass checkpoints, prefill
+  lookahead and prompt end, indivisible inputs, the RAM cache off and the
+  re-tokenized live frontier (#1158).
+- `pool` and `scheduler` drive the runner pool and the scheduler with fake
+  runners on the fake adapter: prompt and stable boundaries, batching,
+  cancellation, shared prefixes and their waits, layer-split passes.
+- `cache_backing` (GPU) checks pinned pages, transfer-stream exhaustion and
+  quarantine, byte-exact copies and copies split at registration boundaries.
+
+Each model's `component_adapter` test (Gemma 4, Nemotron, Qwen 27B, Qwen3.6,
+Flash-Next) or adapter unit tests (DeepSeek, `--lib continuation`) capture and
+restore on real weights and compare tokens, log probabilities and component
+bytes with a directly prefilled session or with the C++ adapter's dump; each
+model's `CHECKS.md` lists them.
+
+Against a live server:
 
 - `tests/functional/` covers rotation through independent conversations, a long
   history interrupted by tiny side requests, edits/rewind, advancing boundaries,
   cancellation and disk restart. Uncached controls check the answers; CPU tests
   exercise byte and record pressure without loading models.
 - `tests/functional/continuation.py` covers cancellation, reasoning replay,
-  images and restart persistence against a live server. After a restart,
-  greedy and exact restores must reproduce their output; sampled restores may
-  re-prefill less than one disk step.
+  images and restart persistence. After a restart, greedy and exact restores
+  must reproduce their output; sampled restores may re-prefill less than one
+  disk step.
 - `tests/functional/cache_disk_spacing.py`, part of the `cache` suite, checks
   disk checkpoint spacing for a growing conversation, the restore after
   restart, and that a learned branch boundary is still written.
@@ -107,23 +236,7 @@ checkpoint is dropped.
   identical prompts, shared-system fan-out with short and long tasks, short or
   no shared prefixes, a retained conversation beside a newcomer and a
   cancelled leader at once, checking waits, prefill work and uncached answers.
-
-The cache tests use fake runners and need no GPU or model:
-
-```sh
-cargo test -p gufo-serve --test continuation_cache --test pool \
-  --test scheduler --test disk_store
-```
-
-- `continuation_cache` covers retention, admission, byte and record pressure,
-  removal priorities, edited tails, branch points and image identity.
-- `pool` covers prompt and stable boundaries on cold and warm requests,
-  intermediate checkpoints and history edits, learned boundaries in RAM and
-  on disk, coincident boundaries, worker captures, cancellation, the startup
-  line and the `entry_capacity` log.
-- `scheduler` sends identical prompts, shared-system fan-out and short shared
-  prefixes at once and checks waits, prefill work and outputs, as well as a
-  leader cancelled before its follower is admitted.
-- `disk_store` covers restart restore, compatibility identity, corruption,
-  byte and staging limits, LRU by file bytes, atomic private publication,
-  shared-prefix boundaries, images across restarts and checkpoint spacing.
+- A directory written by the C++ server of the same model restores in
+  rusty-gufo and the other way round: checked both ways on the 27B; a C++
+  Nemotron checkpoint restores in Rust, and the other adapters' component
+  bytes and identities match their C++ adapters'.

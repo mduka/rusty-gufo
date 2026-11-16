@@ -320,8 +320,10 @@
     {
       "id": "text-continuation",
       "paths": [
-        "src/cli/serve/src/continuation_cache.rs",
-        "src/cli/serve/src/disk_store/*",
+        "src/cache/*",
+        "src/cli/serve/src/component_text_cache.rs",
+        "src/cli/serve/src/continuation_types.rs",
+        "src/cli/serve/src/pool/*",
         "src/cli/serve/src/publication_wait.rs"
       ],
       "priority": 20,

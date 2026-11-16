@@ -12,10 +12,12 @@ use std::time::Duration;
 use gufo_core::json::Value;
 use gufo_core::sampling::{SamplingConfig, SamplingOverrides};
 use gufo_core::text::{ReasoningEffort, ReasoningOptions};
-use gufo_serve::disk_store::DEFAULT_CAPACITY_BYTES;
+use gufo_serve::image_api::{ImageLora, ImageLoraOptions, validate_lora_options};
 use gufo_serve::logging::LogLevel;
 use gufo_serve::openai_chat::{ApiCompat, ResponsesReasoningTarget};
-use gufo_serve::pool::{TextRunnerRamCacheOptions, parse_ram_cache_option};
+use gufo_serve::pool::{
+    TextRunnerDiskCacheOptions, TextRunnerRamCacheOptions, parse_ram_cache_option,
+};
 use gufo_serve::sampling_request::parse_sampling_config;
 use gufo_serve::scheduler::{
     DEFAULT_DECODE_ACTIVE_PREFILL_TOKENS, DEFAULT_MAX_BUFFERED_OUTPUT_BYTES,
@@ -224,6 +226,8 @@ pub enum Modality {
         model: PathBuf,
         /// The first is primary; empty serves `Qwen-Image-2.1`.
         served_model_names: Vec<String>,
+        /// `--lora` adapters and the `--lora-default` set.
+        loras: ImageLoraOptions,
     },
     Embedding {
         model: PathBuf,
@@ -450,9 +454,27 @@ fn add_speech_options<'a>(parser: &mut ArgParser<'a>, tts: bool, options: &'a mu
         );
 }
 
+/// A float as `std::from_chars` reads it: the whole text, no leading `+`,
+/// and values outside the float range refused (infinity and NaN spelled
+/// out are values).
+fn parse_float(text: &str) -> Option<f32> {
+    if text.is_empty() || text.starts_with('+') {
+        return None;
+    }
+    let value: f32 = text.parse().ok()?;
+    let body = text.strip_prefix('-').unwrap_or(text).to_ascii_lowercase();
+    if body.starts_with("inf") || body.starts_with("nan") {
+        return Some(value);
+    }
+    let mantissa = body.split('e').next().unwrap_or_default();
+    let underflow = value == 0.0 && mantissa.bytes().any(|c| matches!(c, b'1'..=b'9'));
+    (value.is_finite() && !underflow).then_some(value)
+}
+
 fn image_parser<'a>(
     model: &'a mut PathBuf,
     names: &'a mut Vec<String>,
+    loras: &'a mut ImageLoraOptions,
     server: &'a mut ServerOptions,
 ) -> ArgParser<'a> {
     let mut parser = ArgParser::new(
@@ -468,6 +490,38 @@ fn image_parser<'a>(
         model,
     );
     add_served_model_names(&mut parser, names);
+    let ImageLoraOptions { files, defaults } = loras;
+    parser
+        .add_custom_option(
+            "",
+            "--lora",
+            "NAME=PATH",
+            "Register a LoRA adapter for the Qwen-Image-2.1 transformer; requests select it by \
+             name (repeatable)",
+            "Model",
+            move |_, value| {
+                let (name, path) = split_name_value(value, "--lora")?;
+                files.push((name, PathBuf::from(path)));
+                Ok(())
+            },
+        )
+        .add_custom_option(
+            "",
+            "--lora-default",
+            "NAME:SCALE",
+            "Apply a registered --lora to requests that omit 'loras' (repeatable)",
+            "Model",
+            move |_, value| {
+                let usage = || "--lora-default expects NAME:SCALE".to_owned();
+                let separator = value.rfind(':').filter(|&s| s > 0).ok_or_else(usage)?;
+                let scale = parse_float(&value[separator + 1..]).ok_or_else(usage)?;
+                defaults.push(ImageLora {
+                    name: value[..separator].to_owned(),
+                    scale,
+                });
+                Ok(())
+            },
+        );
     add_server_options(&mut parser, server, false);
     parser
 }
@@ -610,7 +664,7 @@ impl LlmCli {
             max_buffered_output_bytes_total: DEFAULT_MAX_BUFFERED_OUTPUT_BYTES_TOTAL,
             cache_ram: TextRunnerRamCacheOptions::default(),
             cache_disk_directory: PathBuf::new(),
-            cache_disk_bytes: DEFAULT_CAPACITY_BYTES,
+            cache_disk_bytes: TextRunnerDiskCacheOptions::DEFAULT_CAPACITY_BYTES,
             // Zero: automatic, see `ContinuationDiskStoreOptions`.
             cache_disk_staging_bytes: 0,
             log_progress: false,
@@ -956,8 +1010,12 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
             "",
             "--cache-disk-staging-bytes",
             "N",
-            "RAM limit for queued snapshots and each disk read (default: 0 = auto, at most the \
-             disk budget and 1/8 available RAM)",
+            // Gufo v0.34.0's text; the component cache ignores the value
+            // for every model and says so (`event=option_ignored`).
+            "Flash-Next: pinned disk transfer buffer allocated at startup within the RAM \
+             ceiling, not a checkpoint size limit (default: 0 = 1 MiB). Other models: RAM limit \
+             for queued snapshots and each disk read (default: 0 = auto, at most the disk budget \
+             and 1/8 available RAM)",
             "Cache",
             cache_disk_staging_bytes,
         )
@@ -986,8 +1044,9 @@ pub fn serve_help(program_name: &str, subcommand: &str) -> String {
     match subcommand {
         "image" => {
             let (mut model, mut names) = (PathBuf::new(), Vec::new());
+            let mut loras = ImageLoraOptions::default();
             rename(
-                image_parser(&mut model, &mut names, &mut server),
+                image_parser(&mut model, &mut names, &mut loras, &mut server),
                 program_name,
                 "image",
             )
@@ -1229,8 +1288,9 @@ pub fn parse_serve_with(
     match subcommand.as_str() {
         "image" => {
             let (mut model, mut names) = (PathBuf::new(), Vec::new());
+            let mut loras = ImageLoraOptions::default();
             let (parsed, help_requested) = {
-                let mut parser = image_parser(&mut model, &mut names, &mut server);
+                let mut parser = image_parser(&mut model, &mut names, &mut loras, &mut server);
                 (parser.parse(&sub_args), parser.is_help_requested())
             };
             if let Err(message) = parsed {
@@ -1248,11 +1308,18 @@ pub fn parse_serve_with(
                 let _ = writeln!(err, "Error: --model <DIR> is required for image server");
                 return ServeParse::Exit(2);
             }
+            // Adapter names and defaults are usage errors: report them before
+            // any weights load.
+            if let Err(error) = validate_lora_options(&loras) {
+                let _ = writeln!(err, "Error: {}", error.message());
+                return ServeParse::Exit(2);
+            }
             run(
                 server,
                 Modality::Image {
                     model,
                     served_model_names: names,
+                    loras,
                 },
             )
         }
@@ -1991,7 +2058,7 @@ mod tests {
         );
         assert_eq!(options.cache_disk_directory, PathBuf::from("cache"));
         assert_eq!(options.cache_disk_bytes, 8 << 30);
-        assert_eq!(options.cache_disk_staging_bytes, 0, "automatic staging");
+        assert_eq!(options.cache_disk_staging_bytes, 0, "no staging option");
 
         // Defaults, and DSpark selected by its model alone.
         let request = run_request(
@@ -2220,6 +2287,90 @@ mod tests {
         assert_eq!(out, fixture("embedding.txt"));
     }
 
+    /// `tests/cli/serve_test.py`'s adapter cases: `--lora`/`--lora-default`
+    /// syntax, and names and defaults refused as usage errors before any
+    /// file is opened.
+    #[test]
+    fn image_lora_options() {
+        let request = run_request(
+            &[
+                "image",
+                "-m",
+                "img",
+                "--lora",
+                "style=/x/style.safetensors",
+                "--lora=ink=/y/ink.safetensors",
+                "--lora-default",
+                "style:0.8",
+                "--lora-default",
+                "ink:-1e-1",
+            ],
+            &[],
+        );
+        let Modality::Image { loras, .. } = request.modality else {
+            panic!("image modality");
+        };
+        assert_eq!(
+            loras.files,
+            [
+                ("style".to_owned(), PathBuf::from("/x/style.safetensors")),
+                ("ink".to_owned(), PathBuf::from("/y/ink.safetensors")),
+            ]
+        );
+        let lora = |name: &str, scale| ImageLora {
+            name: name.into(),
+            scale,
+        };
+        assert_eq!(loras.defaults, [lora("style", 0.8), lora("ink", -0.1)]);
+        let help = serve_help("gufo", "image");
+        assert!(help.contains("--lora <NAME=PATH>"));
+        assert!(help.contains("--lora-default <NAME:SCALE>"));
+        let usage = |args: &[&str], message: &str| {
+            let (parsed, _, err) = parse(args, &[]);
+            assert_eq!(parsed, ServeParse::Exit(2), "{args:?}");
+            assert!(err.contains(message), "{args:?}: {err}");
+        };
+        usage(
+            &["image", "--model", "x", "--lora", "bad"],
+            "--lora expects NAME=VALUE",
+        );
+        for spec in ["x", "x:", ":1", "x:1y", "x:+1", "x:1e40"] {
+            usage(
+                &["image", "--model", "x", "--lora-default", spec],
+                "--lora-default expects NAME:SCALE",
+            );
+        }
+        usage(
+            &["image", "--model", "/missing", "--lora", "a b=/x"],
+            "must be 1-64 of [A-Za-z0-9._-]",
+        );
+        usage(
+            &[
+                "image",
+                "--model",
+                "/missing",
+                "--lora",
+                "a=/x",
+                "--lora-default",
+                "b:1",
+            ],
+            "--lora-default names unknown adapter",
+        );
+        usage(
+            &[
+                "image",
+                "--model",
+                "/missing",
+                "--lora",
+                "a=/x",
+                "--lora-default",
+                "a:inf",
+            ],
+            "LoRA scale must be finite and at most 10 in magnitude",
+        );
+        usage(&["tts", "--lora", "a=b"], "Unknown option");
+    }
+
     #[test]
     fn media_modalities_resolve() {
         let request = run_request(&["image", "-m", "img", "--served-model-name", "pic"], &[]);
@@ -2228,6 +2379,7 @@ mod tests {
             Modality::Image {
                 model: "img".into(),
                 served_model_names: vec!["pic".into()],
+                loras: ImageLoraOptions::default(),
             }
         );
         // Every modality takes aliases after the primary ID, each once.

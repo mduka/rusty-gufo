@@ -546,6 +546,7 @@ name = "gufo-qwen-image-21"
 version = "0.1.0"
 dependencies = [
  "gufo-core",
+ "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
  "gufo-qwen-image-21-kernels",

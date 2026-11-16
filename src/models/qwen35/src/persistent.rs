@@ -1,9 +1,5 @@
-//! The persistent continuation payload of the Qwen serving runner, byte for
-//! byte as the C++ runner writes it, so that both servers share a disk cache:
-//! - `GQWRUN01` v3 (`SerializePersistentSnapshot` in
-//!   `src/cli/serve/inference_backend.cpp`): position, frontier token,
-//!   pending tokens, then the compact target state, the frontier logits and,
-//!   with speculation, the verifier state;
+//! The persistent snapshot payloads of the Qwen engine, byte for byte as
+//! the C++ engine writes them:
 //! - `GQKVSNP1` (`QwenGpuSnapshot::SerializeCompact`, `hip/arena.cpp`): the
 //!   live K and V rows, the convolution and DeltaNet state and the image
 //!   grids;
@@ -24,14 +20,6 @@ use std::ops::Range;
 use gufo_core::prompt_lookup::LookupState;
 pub use gufo_qwen::vision::ImageGrid;
 use gufo_qwen::vision::validate_image_grids;
-
-pub const RUNNER_MAGIC: [u8; 8] = *b"GQWRUN01";
-pub const RUNNER_VERSION: u32 = 3;
-pub const RUNNER_HEADER_BYTES: usize = 112;
-/// Pending tokens a snapshot can carry for resumption.
-pub const MAX_RESUME_TOKENS: usize = 9;
-const RUNNER_SPECULATIVE_FLAG: u32 = 1 << 0;
-const RUNNER_PENDING_TOKEN_FLAG: u32 = 1 << 1;
 
 pub const COMPACT_MAGIC: [u8; 8] = *b"GQKVSNP1";
 pub const COMPACT_HEADER_BYTES: usize = 80;
@@ -317,159 +305,6 @@ impl CompactLayout {
         }
         validate_image_grids(&layout.images, layout.max_context)?;
         Ok(layout)
-    }
-}
-
-/// The runner-level fields of a persistent snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunnerHeader {
-    /// Tokens the state covers.
-    pub position: u64,
-    /// The token whose logits follow the state.
-    pub frontier: u32,
-    pub speculative: bool,
-    pub pending_tokens: Vec<u32>,
-    pub logits_count: usize,
-    pub target_bytes: usize,
-    pub verifier_bytes: usize,
-}
-
-/// What a runner accepts on restore.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RunnerLimits {
-    pub max_context: u32,
-    pub vocab_size: u32,
-    pub speculative: bool,
-}
-
-impl RunnerHeader {
-    fn logits_bytes(&self) -> Result<usize, String> {
-        product(&[self.logits_count, 4], "Qwen persistent snapshot")
-    }
-
-    pub fn total_bytes(&self) -> Result<usize, String> {
-        checked(
-            &[
-                RUNNER_HEADER_BYTES,
-                self.target_bytes,
-                self.logits_bytes()?,
-                self.verifier_bytes,
-            ],
-            "Qwen persistent snapshot",
-        )
-    }
-
-    /// The compact target state.
-    pub fn target(&self) -> Range<usize> {
-        RUNNER_HEADER_BYTES..RUNNER_HEADER_BYTES + self.target_bytes
-    }
-
-    /// The frontier logits, little-endian f32.
-    pub fn logits(&self) -> Range<usize> {
-        let start = self.target().end;
-        start..start + self.logits_count * 4
-    }
-
-    /// The speculative verifier state; empty without speculation.
-    pub fn verifier(&self) -> Range<usize> {
-        let start = self.logits().end;
-        start..start + self.verifier_bytes
-    }
-
-    /// Zeroes `destination` and writes the header.
-    pub fn write(&self, destination: &mut [u8]) -> Result<(), String> {
-        let total = self.total_bytes()?;
-        if destination.len() != total || self.pending_tokens.len() > MAX_RESUME_TOKENS {
-            return Err("Qwen persistent snapshot destination size is invalid".into());
-        }
-        destination.fill(0);
-        destination[..8].copy_from_slice(&RUNNER_MAGIC);
-        put_u32(destination, 8, RUNNER_VERSION);
-        put_u32(destination, 12, RUNNER_HEADER_BYTES as u32);
-        put_u64(destination, 16, self.position);
-        put_u32(destination, 24, self.frontier);
-        let flags = if self.speculative {
-            RUNNER_SPECULATIVE_FLAG
-        } else {
-            0
-        } | if self.pending_tokens.is_empty() {
-            0
-        } else {
-            RUNNER_PENDING_TOKEN_FLAG
-        };
-        put_u32(destination, 28, flags);
-        put_u64(destination, 32, self.logits_count as u64);
-        put_u64(destination, 40, self.target_bytes as u64);
-        put_u64(destination, 48, total as u64);
-        put_u64(destination, 56, self.verifier_bytes as u64);
-        put_u32(destination, 64, self.pending_tokens.len() as u32);
-        for (index, &token) in self.pending_tokens.iter().enumerate() {
-            put_u32(destination, 72 + index * 4, token);
-        }
-        Ok(())
-    }
-
-    /// The header checks of `RestorePersistentSnapshot`.
-    pub fn parse(payload: &[u8], limits: RunnerLimits) -> Result<Self, String> {
-        if payload.len() < RUNNER_HEADER_BYTES
-            || payload[..8] != RUNNER_MAGIC
-            || get_u32(payload, 8) != RUNNER_VERSION
-            || get_u32(payload, 12) != RUNNER_HEADER_BYTES as u32
-        {
-            return Err("Qwen persistent snapshot header is invalid".into());
-        }
-        const WHAT: &str = "Qwen persistent snapshot";
-        let position = size(get_u64(payload, 16), WHAT)?;
-        let frontier = get_u32(payload, 24);
-        let flags = get_u32(payload, 28);
-        let logits_count = size(get_u64(payload, 32), WHAT)?;
-        let target_bytes = size(get_u64(payload, 40), WHAT)?;
-        let total_bytes = size(get_u64(payload, 48), WHAT)?;
-        let verifier_bytes = size(get_u64(payload, 56), WHAT)?;
-        let speculative = flags & RUNNER_SPECULATIVE_FLAG != 0;
-        let has_pending = flags & RUNNER_PENDING_TOKEN_FLAG != 0;
-        let pending_count = get_u32(payload, 64) as usize;
-        if position == 0
-            || position > limits.max_context as usize
-            || flags & !(RUNNER_SPECULATIVE_FLAG | RUNNER_PENDING_TOKEN_FLAG) != 0
-            || has_pending != (pending_count != 0)
-            || pending_count > MAX_RESUME_TOKENS
-            || get_u32(payload, 68) != 0
-            || get_u32(payload, 108) != 0
-            || speculative != limits.speculative
-            || frontier >= limits.vocab_size
-            || logits_count != limits.vocab_size as usize
-            || target_bytes == 0
-            || speculative != (verifier_bytes != 0)
-            || total_bytes != payload.len()
-        {
-            return Err("Qwen persistent snapshot metadata is invalid".into());
-        }
-        let mut pending_tokens = Vec::with_capacity(pending_count);
-        for index in 0..MAX_RESUME_TOKENS {
-            let token = get_u32(payload, 72 + index * 4);
-            if index < pending_count {
-                if token >= limits.vocab_size {
-                    return Err("Qwen snapshot pending token is invalid".into());
-                }
-                pending_tokens.push(token);
-            } else if token != 0 {
-                return Err("Qwen snapshot has nonzero reserved tokens".into());
-            }
-        }
-        let header = Self {
-            position: position as u64,
-            frontier,
-            speculative,
-            pending_tokens,
-            logits_count,
-            target_bytes,
-            verifier_bytes,
-        };
-        if header.total_bytes()? != payload.len() {
-            return Err("Qwen persistent snapshot payload size is invalid".into());
-        }
-        Ok(header)
     }
 }
 
@@ -1009,72 +844,6 @@ mod tests {
                 "invalid image position layout"
             );
         }
-    }
-
-    fn runner(speculative: bool) -> RunnerHeader {
-        RunnerHeader {
-            position: 7,
-            frontier: 3,
-            speculative,
-            pending_tokens: vec![4, 5],
-            logits_count: 10,
-            target_bytes: 100,
-            verifier_bytes: if speculative { 30 } else { 0 },
-        }
-    }
-
-    #[test]
-    fn runner_header_round_trips_and_rejects_foreign_state() {
-        let limits = RunnerLimits {
-            max_context: 16,
-            vocab_size: 10,
-            speculative: true,
-        };
-        let header = runner(true);
-        let mut bytes = vec![0xff; header.total_bytes().unwrap()];
-        header.write(&mut bytes).unwrap();
-        assert_eq!(bytes.len(), 112 + 100 + 40 + 30);
-        assert_eq!(get_u32(&bytes, 28), 3, "speculative and pending flags");
-        assert_eq!(RunnerHeader::parse(&bytes, limits).unwrap(), header);
-        assert_eq!(header.logits(), 212..252);
-        assert_eq!(header.verifier(), 252..282);
-
-        for limits in [
-            RunnerLimits {
-                speculative: false,
-                ..limits
-            },
-            RunnerLimits {
-                max_context: 6,
-                ..limits
-            },
-            RunnerLimits {
-                vocab_size: 11,
-                ..limits
-            },
-        ] {
-            assert_eq!(
-                RunnerHeader::parse(&bytes, limits).unwrap_err(),
-                "Qwen persistent snapshot metadata is invalid"
-            );
-        }
-        let mut reserved = bytes.clone();
-        put_u32(&mut reserved, 72 + 4 * 4, 1);
-        assert_eq!(
-            RunnerHeader::parse(&reserved, limits).unwrap_err(),
-            "Qwen snapshot has nonzero reserved tokens"
-        );
-        let mut token = bytes.clone();
-        put_u32(&mut token, 72, 10);
-        assert_eq!(
-            RunnerHeader::parse(&token, limits).unwrap_err(),
-            "Qwen snapshot pending token is invalid"
-        );
-        bytes[8] = 2;
-        assert_eq!(
-            RunnerHeader::parse(&bytes, limits).unwrap_err(),
-            "Qwen persistent snapshot header is invalid"
-        );
     }
 
     #[test]

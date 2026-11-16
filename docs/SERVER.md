@@ -142,7 +142,7 @@ checkpoint. Fixed-length benchmarks may continue through EOS.
 See the [DS4 benchmark and quality contract](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/deepseek-v4-flash/BENCHMARKS.md).
 
 Qwen3.8-Flash-Next uses the same scheduler, with independent recurrent, KV,
-indexer, sampling and MTP state per session. Prefix snapshots retain complete
+indexer, sampling and MTP state per session. Prefix checkpoints retain complete
 state; `--cache-disk` adds restart-safe reuse. MTP draft length adapts within the
 configured ceiling. Sampled MTP proposals use p/q acceptance and residual
 correction; greedy verification follows target argmax. Draft and verification
@@ -182,14 +182,14 @@ resized pixel vectors combined, evicting least-recently-used images; entry
 metadata is also bounded. `cache_prompt: false` bypasses this reuse as well as
 continuation reuse.
 Requests share immutable buffers, so eviction does not invalidate an in-flight
-request. This CPU cache is separate from the snapshot budget below and is not
+request. This CPU cache is separate from the RAM cache budget below and is not
 written to disk. A resized 1920×1080 screenshot takes about 6 MiB of RGB storage,
 plus its encoded bytes. The compressible test screenshots fit 21 entries in
 this budget; larger encoded files reduce that count. Warm history still pays
 for prompt rendering, tokenization and the existing pixel/position identity
 hash; a new screenshot still needs vision encoding and prefill.
 
-`--cache-ram-bytes 0` (the default) selects an automatic snapshot budget capped
+`--cache-ram-bytes 0` (the default) selects an automatic checkpoint budget capped
 at 32 GiB and half the available host RAM after model/state allocation, respecting
 container limits. Available RAM is `MemAvailable` minus `CmaFree`: free CMA
 pages, such as the kernel's KHO scratch area on Ubuntu 26.04, only hold
@@ -197,17 +197,29 @@ movable pages, not GPU allocations. 27B also checks HIP free memory. A
 positive value sets a byte cap that may exceed the automatic budget, up to the
 available host RAM minus 4 GiB; the startup line reports both as
 `automatic_bytes` and `max_bytes`.
-Disk staging and temporary disk-save buffers are separate from this RAM budget.
+The pinned disk staging buffer comes out of that ceiling, and `max_bytes`
+excludes it.
 The 128 checkpoint records are independent of `--sessions`; more than one can
 belong to a conversation.
-Payloads are allocated only when captured. Under pressure, optional copies
-give way before another conversation's last useful checkpoint.
+The cache pins pages for up to about 89% of its budget: before each prefill a
+helper thread commits them until 1 GiB is free (2 GiB before 512 prompt tokens
+or more), and a capture that finds no free space commits more; the rest covers
+cache metadata as it grows. Nothing is committed at load, and free pages go back to the system after
+30 s without cache work. Growth stops early while the host would keep less than
+4 GiB available. The pages hold checkpoint state and rows, partial tails and
+idle-session spill; there is no separate spill option.
+Under pressure, optional copies give way before another conversation's last
+useful checkpoint.
 
 `--cache-ram-bytes off` keeps no RAM cache. The server retains and captures no
-checkpoint in RAM; each session still reuses its own live state, and
-`--cache-disk` keeps working, its checkpoints going to disk alone. See
-[KV-CACHE.md](KV-CACHE.md#limits) for what off keeps and drops.
+checkpoint in RAM and pins no cache memory, except up to 512 MiB of backing
+that disk captures copy through when `--cache-disk` is set. Each session still
+reuses its own live state, and `--cache-disk` keeps working, its checkpoints
+going to disk alone. See [KV-CACHE.md](KV-CACHE.md#limits) for what off keeps
+and drops.
 
+Every text model continues through Gufo's component cache
+([what a checkpoint holds](KV-CACHE.md#what-kv-cache-means-here)).
 Qwen27B retains checkpoints in both AR and DFlash2 modes. A checkpoint
 includes target KV and recurrent state, image-prefix identity, sampled frontier
 and pending output tokens. DFlash2 also retains its independently positioned
@@ -234,7 +246,7 @@ also accounts for tokenization changes where adjacent user/tool turns join.
 Qwen requests retain this checkpoint with thinking enabled or disabled.
 Warm continuations preserve the reused frontier before prefill and save the
 new stable boundary too. A second full-prompt checkpoint enables exact retries
-without prefill; all copies share the same snapshot-memory budget.
+without prefill; all copies share the same RAM cache budget.
 Exact live continuations reuse generated tokens. The server reports cached
 and newly processed tokens separately; resuming from the checkpoint processes
 the short suffix. System instructions, tool definitions and image identities
@@ -273,19 +285,25 @@ encoding scratch is still allocated per image.
 `SIGINT` and `SIGTERM` cancel active requests and drain accepted disk writes
 before exiting. `--cache-disk DIR` defaults to 8 GiB retained on disk.
 
-`--cache-disk-staging-bytes 0` (the default) selects the
-smaller of one eighth of available host RAM after model/session loading
-(including cgroup limits) and the disk budget. This bounds queued
-captures/writes and each disk read separately; it allocates nothing upfront.
-Live model state and retained RAM snapshots have separate budgets.
-Snapshots that exceed either limit are skipped with their required size and
-available budget logged; live conversation reuse remains available. Existing
-files that exceed the current staging limit are preserved subject to disk LRU
-eviction and can be reused after restarting with sufficient staging.
-For Flash-Next/MTP at full 262K context, explicitly set
-`--cache-disk-staging-bytes 8589934592` (8 GiB) if RAM permits.
-Qwen27B at full context needs larger staging and `--cache-disk-bytes` limits;
-use the required size reported in the skip log.
+`--cache-disk-bytes` counts every file the cache manages,
+including temporary files of unfinished writes and files a crash left
+unreferenced. Restarting with a lower budget removes those first, then the
+oldest checkpoints by creation order, until the directory fits; use history does not
+survive a restart. One server owns the directory: a second one fails
+at startup, after loading its model but before committing its RAM budget, with
+an ownership error naming the directory. The lock does not wait: a restarted
+server fails if its predecessor is still draining disk writes when the new one
+finishes loading its model.
+Do not share a directory with another model server; the cache removes
+their checkpoint and temporary files too, including writes in progress.
+The directory uses Gufo 0.34.0's format, so a Gufo server of the same model
+reads it too. Checkpoint files of earlier rusty-gufo releases (`*.kvc`) are
+neither read nor removed; delete them by hand.
+The server ignores `--cache-disk-staging-bytes` and logs
+`event=option_ignored`. Writes and restores stream each checkpoint through an
+internal 1 MiB pinned buffer, piece by piece; in Gufo a larger buffer did not
+change restore or write speed and took pinned RAM and device heap from the
+cache and the sessions. Remove the option from command lines.
 
 ### Hardware compute queues
 
@@ -458,6 +476,7 @@ A text server (`gufo serve llm`) answers:
 | `GET` | `/v1/audio/speech/stream` | `gufo serve tts`: the vLLM-Omni incremental-text WebSocket |
 | `GET` | `/v1/audio/voices` | `gufo serve tts`: the voices a request may name |
 | `POST` | `/v1/images/generations`, `/v1/images/edits` | `gufo serve image` (Qwen-Image-2.1) |
+| `GET` | `/sdapi/v1/loras` | `gufo serve image`: the `--lora` adapters, as stable-diffusion.cpp lists them |
 
 As in llama.cpp, vLLM, TEI and Ollama, these routes ignore request fields they
 do not know, so a client that adds one still works. Known fields whose behavior
@@ -465,9 +484,13 @@ a route cannot provide, such as transcription timestamps or video image
 conditioning, are refused with 400 rather than dropped.
 
 Use `gufo serve image --model SNAPSHOT_DIR` for
-[Qwen-Image-2.1](models/qwen-image-2.1/README.md). Generation accepts JSON;
-editing accepts multipart PNG/JPEG references. Both return base64 PNG data
-and work through llama-swap's image routes.
+[Qwen-Image-2.1](models/qwen-image-2.1/README.md) and its eight-step Turbo
+checkpoint. Generation accepts JSON; editing accepts multipart PNG/JPEG
+references. Both return base64 PNG data and work through llama-swap's image
+routes. An omitted `steps` takes the checkpoint's default (40, Turbo 8). LoRA
+adapters registered with `--lora NAME=PATH` are selected per request with the
+`loras` field, which edit forms carry as JSON text; see
+[LoRA adapters](models/qwen-image-2.1/README.md#lora-adapters).
 
 Qwen3-TTS serving is enabled with a dedicated model process. All three 12Hz
 1.7B variants are supported; the variant is detected from the checkpoint's
@@ -1540,12 +1563,9 @@ The `debug` tier adds:
   that rejected it and the client, and `event=backpressure` once per stream
   naming which output budget refused a token (`request_buffer` or
   `total_buffer`) with the byte counts;
-- cache candidate detail behind the summarised lines: `event=candidate_skip`
-  gives the entry index, its token length and the first guard that failed
-  (`unavailable`, `input_identity`, `stable_prefix_boundary` or
-  `token_prefix`), and `event=capture_evicts` names the checkpoint a capture is
-  about to overwrite. A request that finds every slot busy emits its skip
-  records once, so a long wait does not repeat them on every 10ms poll.
+- `event=frontier_aligned` when a re-tokenized prompt takes an idle live
+  frontier's tokens for a previous answer, with the frontier's and the
+  prompt's token counts.
 
 Loader phases stay at INFO. The DeepSeek V4 Flash runtime writes its
 informational startup lines (the ROCm model-cache and managed-KV lines, DSpark
@@ -1582,9 +1602,11 @@ deliver its terminal usage chunk; proxy counters can then show zero despite
 generated tokens.
 The server's cancellation log retains the actual token counts.
 
-Routine cache replacement is quiet; failed captures, disk corruption and cache
-capacity refusals produce warnings. Cache capacity is a budget, not allocated
-memory.
+Cache decisions are INFO lines starting with `schema=component-cache-v1`
+([observing the cache](KV-CACHE.md#observing-it)); a disk directory over its
+budget, a failed disk reclamation, a trimmed or limited RAM cache and the
+ignored staging option produce warnings. The RAM cache budget is a cap:
+backing is committed as captures and prefills need it.
 
 Loading logs report elapsed time, model, context and session capacity,
 speculative mode and memory. `rss_mib` is process resident memory;

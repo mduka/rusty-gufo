@@ -42,7 +42,7 @@ Use `--think off` for non-thinking chat or `--reasoning-effort low` for
 lighter reasoning.
 
 The server exposes OpenAI-compatible chat, streaming, tools, reasoning controls,
-and RAM/disk continuation caches. Message text, reasoning and tool arguments
+and continuation from RAM and disk through the component cache. Message text, reasoning and tool arguments
 that spell a control token such as `</think>` reach the model as text, never
 as framing. See [server configuration](../../SERVER.md)
 and [CLI options](../../CLI.md). Images are unsupported.

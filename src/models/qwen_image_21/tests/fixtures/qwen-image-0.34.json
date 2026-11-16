@@ -1,0 +1,179 @@
+{
+ "comment": "Generations of Gufo v0.34.0's image server (release build, ROCm 10.1) in request order: Qwen/Qwen-Image-2.1-Turbo fc13ba19 and Qwen/Qwen-Image-2.1 b3179ad with e-n-v-y/Qwen-Image-2.1-Fix 5b2c7be6 registered as fix (base server: --lora-default fix:0.6). rgba_sha256 hashes the decoded PNG pixels. Recorded with the tools of the local reference fixtures (qwen-image-0.34/tools).",
+ "generations": [
+  {
+   "name": "t-gen-1024",
+   "model": "turbo",
+   "prompt": "A red ceramic teapot on a wooden table",
+   "width": 1024,
+   "height": 1024,
+   "steps": 0,
+   "executed_steps": 8,
+   "seed": 42,
+   "loras": [],
+   "rgba_sha256": "83515f1460ca2df4c5f703e89dd17a344cbe134cd893d7490fd8f81db9e363b7"
+  },
+  {
+   "name": "t-gen-transparent-n2",
+   "model": "turbo",
+   "prompt": "This is an RGBA image with transparency. A glass paperweight with a blue flower inside The image has alpha channel and the background is transparent.",
+   "width": 512,
+   "height": 768,
+   "steps": 8,
+   "executed_steps": 8,
+   "seed": 7,
+   "loras": [],
+   "rgba_sha256": "076e8b3785584419146fb9c59dd34de3dc11b77eb4cc07583511949bf7722715"
+  },
+  {
+   "name": "t-gen-transparent-n2~2",
+   "model": "turbo",
+   "prompt": "This is an RGBA image with transparency. A glass paperweight with a blue flower inside The image has alpha channel and the background is transparent.",
+   "width": 512,
+   "height": 768,
+   "steps": 8,
+   "executed_steps": 8,
+   "seed": 8,
+   "loras": [],
+   "rgba_sha256": "f1868f167d5cffd70a1ac82c26a84d0122fb49cc3727fa4153b9c9a7c30418e7"
+  },
+  {
+   "name": "t-lora",
+   "model": "turbo",
+   "prompt": "A cozy cabin in a snowy forest",
+   "width": 512,
+   "height": 512,
+   "steps": 0,
+   "executed_steps": 8,
+   "seed": 9,
+   "loras": [
+    {
+     "name": "fix",
+     "scale": 0.8
+    }
+   ],
+   "rgba_sha256": "3544c3e7463a29a0845c1431b33295153899d251c30c84f70e228b4d2d506044"
+  },
+  {
+   "name": "t-after-lora",
+   "model": "turbo",
+   "prompt": "A cozy cabin in a snowy forest",
+   "width": 512,
+   "height": 512,
+   "steps": 0,
+   "executed_steps": 8,
+   "seed": 9,
+   "loras": [],
+   "rgba_sha256": "635e3b3707074e8fd5e727e825d6e4d8d2c81cbbb874904c7af6f39afe477cb2"
+  },
+  {
+   "name": "b-plain",
+   "model": "base",
+   "prompt": "A portrait of an old fisherman, natural light",
+   "width": 512,
+   "height": 512,
+   "steps": 16,
+   "executed_steps": 16,
+   "seed": 3,
+   "loras": [],
+   "rgba_sha256": "1964ad5c42307c4a37fc10fc021601a5e9580fb3003f7f249418ea272c86fd1a"
+  },
+  {
+   "name": "b-lora-08",
+   "model": "base",
+   "prompt": "A portrait of an old fisherman, natural light",
+   "width": 512,
+   "height": 512,
+   "steps": 16,
+   "executed_steps": 16,
+   "seed": 3,
+   "loras": [
+    {
+     "name": "fix",
+     "scale": 0.8
+    }
+   ],
+   "rgba_sha256": "4a89049fe599bc8714b7fbe27139c28ee063dd09a4da8688fb45d296d3027a49"
+  },
+  {
+   "name": "b-lora-10",
+   "model": "base",
+   "prompt": "A portrait of an old fisherman, natural light",
+   "width": 512,
+   "height": 512,
+   "steps": 16,
+   "executed_steps": 16,
+   "seed": 3,
+   "loras": [
+    {
+     "name": "fix",
+     "scale": 1.0
+    }
+   ],
+   "rgba_sha256": "46a2bfddbadbf732a5c82b33aaed81885975c0a5aa7cc0fe19dcc88a1ce89c52"
+  },
+  {
+   "name": "b-lora-neg",
+   "model": "base",
+   "prompt": "A portrait of an old fisherman, natural light",
+   "width": 512,
+   "height": 512,
+   "steps": 16,
+   "executed_steps": 16,
+   "seed": 3,
+   "loras": [
+    {
+     "name": "fix",
+     "scale": -0.5
+    }
+   ],
+   "rgba_sha256": "6a8bc531cf5b1e3000f11c59a9fe5a19cd78bf734cebe673891fe78a104909e0"
+  },
+  {
+   "name": "b-default",
+   "model": "base",
+   "prompt": "A portrait of an old fisherman, natural light",
+   "width": 512,
+   "height": 512,
+   "steps": 16,
+   "executed_steps": 16,
+   "seed": 3,
+   "loras": [
+    {
+     "name": "fix",
+     "scale": 0.6
+    }
+   ],
+   "rgba_sha256": "c75a363a7e6cd7f32865b18c494978ff2c7ecc10bf4f30da667be899119f116f"
+  },
+  {
+   "name": "b-none",
+   "model": "base",
+   "prompt": "A portrait of an old fisherman, natural light",
+   "width": 512,
+   "height": 512,
+   "steps": 16,
+   "executed_steps": 16,
+   "seed": 3,
+   "loras": [],
+   "rgba_sha256": "1964ad5c42307c4a37fc10fc021601a5e9580fb3003f7f249418ea272c86fd1a"
+  },
+  {
+   "name": "b-1024-lora",
+   "model": "base",
+   "prompt": "A red ceramic teapot on a wooden table",
+   "width": 1024,
+   "height": 1024,
+   "steps": 8,
+   "executed_steps": 8,
+   "seed": 42,
+   "loras": [
+    {
+     "name": "fix",
+     "scale": 0.8
+    }
+   ],
+   "rgba_sha256": "6c17796a7c1a830c0467d0c6b73c291c6edb7fb04b00aedea2c82e6aff8285b2"
+  }
+ ]
+}

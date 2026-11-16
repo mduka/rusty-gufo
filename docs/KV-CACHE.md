@@ -14,27 +14,43 @@ inference and is not configurable.
 **Across requests.** Keeping that state alive after a response finishes, so
 the next turn of the same conversation does not recompute the prefix it shares
 with the previous one. This is what the rest of this document is about: the
-`ContinuationCache`, and the optional on-disk tier behind `--cache-disk`.
+component cache, and its optional on-disk tier behind `--cache-disk`.
 
-The second is where the important subtlety lives. What rusty-gufo retains is **not**
-literally K/V tensors. It is an opaque snapshot owned by the model runner
-(`TextModelRunner::snapshot`). For Qwen3.8-27B it holds the attention K/V rows
-together with the DeltaNet convolution and recurrent state, the frontier
-logits and any speculative verifier state. For Qwen3.8-Flash-Next it contains
-KV, GDN recurrent state, the indexer, position and sampling state. The cache
-accounts for the payload bytes but cannot inspect or interpret them.
+The second is where the important subtlety lives. What rusty-gufo retains is
+**not** only K/V tensors. Each model's adapter describes its state as
+components: append rows that are final once written, which checkpoints share;
+window rows of a sliding attention window, which neighbouring checkpoints
+share; and private state such as recurrent state or logits, which each
+checkpoint copies. The cache moves those bytes without interpreting them.
 
 That choice buys one retention, admission, eviction and persistence mechanism
 that is correct for every model, including hybrid-recurrent ones. It costs the
-ability to trim a checkpoint: a saved snapshot can only be reused **whole**,
-and only when its tokens are an exact prefix of the new prompt.
+ability to trim a checkpoint: private state exists only at its exact boundary,
+so a checkpoint is reused only when its tokens are an exact prefix of the new
+prompt.
 
-Gufo serves Qwen3.8-27B and Qwen3.8-Flash-Next through a separate component
-cache (`src/cache`) and keeps this snapshot cache for DeepSeek. rusty-gufo
-keeps the snapshot cache for every text model, with the same policies: the
-deepest checkpoint across RAM and disk, metadata-only startup, oversized
-checkpoints on disk only and the wait for checkpoints being published
-([differences from Gufo](development/PARITY.md#implemented-differently)).
+Every text model serves through the component cache, Gufo 0.34.0's
+(`src/cache`, ported as the `gufo-cache` crate) with Gufo's retention,
+admission and disk policies. Its backing and disk options are described under
+[component-cache budgets](#component-cache-budgets). What a checkpoint holds
+depends on the model:
+
+| Model | Shared rows | Private per checkpoint |
+| --- | --- | --- |
+| Qwen3.8 27B and dense Qwen3.5 | Attention K/V rows | Convolution and DeltaNet state, logits, the sampled frontier and pending output tokens; with DFlash2 the draft's ring K/V, pending target features and controller state |
+| Qwen3.6 35B-A3B | Attention K/V rows; with MTP the head's K/V rows | As the 27B; with DFlash2 the draft's rings, with MTP the head's metadata and last target row |
+| Qwen3.8 Flash-Next | Prompt tokens, attention K, V and pooled indexer rows; with MTP the draft block's rows | Convolution and recurrent state, the indexer's raw tail, PLE history, logits, metadata; with MTP the residual and kept trunk rows |
+| DeepSeek V4 Flash | Compressed attention and indexer rows, one per `ratio` tokens | Each layer's sliding window and compressor frontiers, logits, metadata, the DSpark windows |
+| Gemma 4 | Global layers' K/V rows; sliding layers' K/V rows as window rows | Logits, the frontier hidden state for the MTP drafter, image records |
+| Nemotron 3.5 Bolt | Attention K/V rows | Mamba convolution and SSM state, logits; with the drafter its rings and anchor rows |
+
+Qwen, Flash-Next and DeepSeek checkpoints keep a fixed private cost whatever
+their depth; on Nemotron the Mamba state dominates. Flash-Next and the Qwen
+models lend completed rows from the live session to a checkpoint until a write
+would overwrite them; DeepSeek, Gemma 4 and Nemotron copy their rows at
+capture. Component order, sizes, byte layouts and compatibility identities are
+those of the C++ adapters, so a disk directory written by Gufo 0.34.0 (or the
+model's C++ extension) restores in rusty-gufo and the other way round.
 
 ## Why it exists
 
@@ -44,9 +60,9 @@ turn *N*'s prompt is nearly all of turn *N−1*'s prompt. Without cross-request
 reuse, every turn pays for the whole conversation again and total cost grows
 quadratically with conversation length.
 
-Figures marked **(measured)** were taken with the C++ engine before the Rust
-port, whose cache policy this implementation keeps. They show the scale and
-have not been repeated since.
+Figures marked **(measured)** were taken with the C++ engine, whose cache
+this implementation ports. They show the scale and have not been repeated
+since.
 
 What reuse is worth, same conversation, second turn against a cold start
 **(measured)**:
@@ -65,7 +81,7 @@ same session replayed with reuse broken reprocessed 9.3x the tokens and took
 ```mermaid
 flowchart LR
   REQ[Request] --> LOOK{Deepest checkpoint<br/>in RAM or on disk}
-  LOOK -->|RAM, or equal depth| USE[Reuse live state<br/>or restore a snapshot]
+  LOOK -->|live, RAM, or equal depth| USE[Reuse a live frontier<br/>or restore a checkpoint]
   LOOK -->|disk deeper| DISK{Disk restore}
   DISK -->|restored| SUF
   DISK -->|rejected| USE
@@ -74,13 +90,12 @@ flowchart LR
   COLD --> ALL[Prefill the whole prompt]
 ```
 
-The in-memory tier is always on. The disk tier is opt-in, adds restart safety,
-and can additionally *learn* boundaries between conversations that merely share
-a prefix. A lookup takes the deepest usable checkpoint across both tiers, the
-RAM one on equal lengths, as Gufo's tiered `PrefixIndex` does: the disk
-probe reads only the store's metadata, and a store busy with a metadata update
-keeps the RAM choice. A deeper disk file that fails its checksum or restore
-gives way to a retained RAM snapshot beneath it.
+The in-memory tier is always on. The disk tier is opt-in and adds restart
+safety. One prefix index holds live frontiers, RAM checkpoints and the disk
+tier's manifests, read at startup without their payloads. A lookup takes the
+deepest usable boundary across them, a live or RAM one on equal lengths. A
+deeper disk checkpoint that fails its checksum or restore gives way to the next
+candidate, such as a retained RAM checkpoint beneath it.
 
 ## Finding reuse
 
@@ -91,8 +106,8 @@ the cache for the longest retained prefix of it, in two different forms.
 flowchart TD
   A[New prompt] --> B{Is a live frontier<br/>a prefix of it?}
   B -->|yes| C[Reuse that session in place<br/>no restore, no copy]
-  B -->|no| D{Is a retained snapshot<br/>a prefix of it?}
-  D -->|yes| E[Restore the snapshot<br/>into a free session]
+  B -->|no| D{Is a retained checkpoint<br/>a prefix of it?}
+  D -->|yes| E[Restore the checkpoint<br/>into a free session]
   D -->|no| F[Miss<br/>report reason and common prefix]
   C --> G[Prefill the suffix only]
   E --> G
@@ -101,15 +116,19 @@ flowchart TD
 
 A **live frontier** is where a session's state actually ended up after its last
 request, including the tokens it generated. It is preferred even when a
-snapshot matches the same length, because the state is already sitting there:
+checkpoint matches the same length, because the state is already sitting there:
 no restore and no device copy. This is why continuing the previous turn of a
 conversation is nearly free, and why reuse can cover generated tokens and not
-just prompt tokens. A request that continues no live frontier takes the least
-recently used idle session, so it does not replace the frontier of a
-conversation that has just replied.
+just prompt tokens. A request that continues no live frontier takes an idle
+session without one first, then one with a shallow frontier before a deep one,
+then the least recently used, so it does not replace the frontier of a
+conversation that has just replied. A frontier more than 4,096 tokens past
+every checkpoint of its prompt goes last: it is the only copy of that work.
 
-A **snapshot** is an immutable retained checkpoint. Reusing one means restoring
-it into a session, which costs a copy.
+A **checkpoint** is an immutable retained boundary. Reusing one means
+restoring it into a session: its private state and the rows the session does
+not hold already are copied in, while rows of a shared execution history stay
+where they are.
 
 Both require an **exact prefix match**. The cache still computes the longest
 common prefix on a miss and reports it, which is why a miss can say "we agreed
@@ -125,6 +144,11 @@ another user message, the boundary moves before that turn: agent clients send
 per-turn runtime context there and replace it with the next request. A user
 turn after an assistant reply is ordinary chat and keeps the boundary before
 the assistant framing.
+
+A re-tokenized conversation can split a previous answer differently from the
+tokens the model sampled. When a text-only prompt repeats an idle live
+frontier's text that way, the server uses the frontier's tokens for it, so the
+frontier is still continued (Gufo #1158).
 
 ### Worked example
 
@@ -183,10 +207,10 @@ sequenceDiagram
    request still prefilling and takes the longest exact token prefix with
    matching input identity.
 2. It waits only when the shared prefix is at least 512 tokens longer than
-   what the request could already restore, the resident request has not yet
-   prefilled past that point, and the runner supports snapshots. A
-   conversation continuing from its own retained turn therefore never waits
-   for a newcomer that shares only its system prompt.
+   what the request could already restore and the resident request has not
+   yet prefilled past that point. A conversation continuing from its own
+   retained turn therefore never waits for a newcomer that shares only its
+   system prompt.
 3. The resident request stops its prefill at the shared position and
    publishes a RAM checkpoint there (`PoolRequest::share_checkpoint`), as for
    intermediate checkpoints. A checkpoint it already plans within 64 tokens
@@ -219,19 +243,30 @@ gain was about 1 s of 9 s, which is why short prefixes do not wait.
 The unit of retention is a **checkpoint**, not a conversation. A single request
 can retain up to four intermediate checkpoints in addition to its branching
 fallback and complete prompt. Prefill stops at those positions and captures the
-whole model state before advancing. Positions lie on a 2,048-token grid spread
-across the prompt; the final grid point is within 2,048 tokens of its end.
-Warm continuations skip grid positions less than 2,048 tokens beyond the reused
-frontier, and every request skips grid positions within 128 tokens of its end:
-such a point would split the final prefill pass for a checkpoint next to the
-complete prompt. Capture runs asynchronously while that session is frozen, so other
-requests can continue; a single execution slot skips the extra worker. A
-request whose first token is already published decodes as soon as its capture
-finishes, before the next bounded prefill chunk of a peer.
-Coincident RAM and disk boundaries share one copy. Admission
-remains subject to the existing byte budget, and intermediate copies preserve
-the original branching fallback. These intermediate checkpoints live in RAM;
-the disk tier continues to retain prompt and learned shared-prefix boundaries.
+model state before advancing; Flash-Next and Gemma 4 capture them inside the
+prefill pass that covers them instead of ending the pass there. Positions lie
+on a 2,048-token grid spread across the prompt; the final grid point is within
+2,048 tokens of its end, and a grid point within 128 tokens after the end of a
+planned prefill pass moves to that end. Warm continuations skip grid positions
+less than 2,048 tokens beyond the reused frontier, and every request skips
+grid positions within 128 tokens of its end: such a point would split the
+final prefill pass for a checkpoint next to the complete prompt. A small RAM
+budget plans one grid point per twelve private states it holds, so optional
+edit boundaries do not crowd out the conversations it is meant to keep.
+Capture runs asynchronously while that session is frozen, so other requests
+can continue; a single execution slot skips the extra worker. A request whose
+first token is already published decodes as soon as its capture finishes,
+before the next bounded prefill chunk of a peer. Admission remains subject to
+the byte budget, and intermediate copies preserve the original branching
+fallback. These intermediate checkpoints live in RAM; the disk tier retains
+prompt and learned shared-prefix boundaries.
+
+A model that prefills from aligned positions only continues a prompt from
+those: Flash-Next prefills from multiples of its compression ratio, so
+intermediate pass ends and published prompt checkpoints round down to them,
+except the complete prompt, which only an unchanged retry restores (Gufo
+#877). A model whose prompt context declares indivisible inputs, such as
+image rows, never ends a prefill step or places a checkpoint inside one.
 
 ### Learned divergence points
 
@@ -249,24 +284,24 @@ conversation would restore 2,048 tokens and prefill the other 2,452 shared
 tokens again. The longer the tasks, the further the grid spreads.
 
 The point that matters, token 4,500, is unknown until a second prompt shows
-where the two differ. When a request arrives,
-`ContinuationCache::common_prefix_tokens` compares it with the tokens of every
-retained checkpoint and live frontier of the same input identity. If the
-longest common prefix adds at least 512 tokens to what the request can
-already restore, the request stops its prefill there and retains an extra
-checkpoint. Other conversations depend on it, so it is retained like a stable
-boundary, not as an optional copy, and the branch-point rule below keeps it
-while it is shared. From the third conversation on, every new one restores
+where the two differ. When a request arrives, the cache compares it with the
+tokens of every retained checkpoint and live frontier of the same input
+identity. If the longest common prefix adds at least 512 tokens to what the
+request can already restore, the request stops its prefill there and retains
+an extra checkpoint. Other conversations depend on it, so it is retained like a
+stable boundary, not as an optional copy, and the retention order below keeps
+it while it is shared. From the third conversation on, every new one restores
 the whole shared prefix and prefills only its own task. A divergence within
 the request's last 64 tokens, such as an edited final message, is covered by
 its own stable checkpoint and takes no extra copy. The same position from the
 same prefix family is captured once; records whose images differ from the
-prompt are not used to find it. Without disk, this needs no configuration.
+prompt are not used to find it. Learned divergence points are ordinary
+checkpoints: with `--cache-disk` they reach disk like any other and survive
+restarts. Without disk, this needs no configuration.
 
 Execution and retention have separate limits. `--sessions N` allocates N
 mutable execution states and controls active request concurrency. A separate
-pool holds **128 immutable checkpoint records**
-(`TextRunnerRamCacheOptions::MAX_ENTRIES`), regardless of session count.
+pool holds **128 immutable checkpoint records**, regardless of session count.
 These records allocate no extra execution states: with `--sessions 1`,
 several inactive conversations can still be remembered.
 
@@ -275,73 +310,76 @@ can occupy several records, and the byte budget may bind before all 128 are
 used. The server identifies related checkpoints by exact token prefixes and
 matching input identities, not a client-supplied conversation ID.
 
-When space is needed, RAM retention prefers removing:
+When the byte budget is short, RAM retention removes, in order:
 
-1. A full-prompt retry copy with a stable fallback still retained.
-2. An intermediate copy with a related stable continuation retained.
-3. An older stable boundary covered by a newer one. A checkpoint that two
-   retained conversations extend and then diverge after is the prefix they
-   share, not an older turn, and never counts as covered. A learned
-   divergence point stays protected after the older branch is gone, since a
-   client that rewrote the prompt there (a chat bridge replaying its last
-   user message) diverges there again; a deeper learned point of the same
-   family supersedes it, and republishing exactly that prefix keeps it.
-4. Remaining checkpoints, oldest-used first within each priority.
+1. Retry copies of a complete prompt.
+2. Cheap checkpoints, whose private state exceeds eight times the rows they
+   restore.
+3. Conversations not reused within one turnover of the RAM budget, least
+   recently used first. Such a conversation gives up covered near-duplicates,
+   then its leaf, then its shallowest history boundary, which other prompts
+   may share.
+4. Reused conversations, which give up covered records, then leaves.
 
-A continuation being admitted counts as the newer copy for the checkpoints it
-extends, so a new conversation replaces its own earlier copies first.
+A conversation's recency includes its retained descendants. In both of the
+last two steps, a fork that two continuations extended directly outlives those
+leaves. When every record is taken, removal follows the checkpoints'
+priorities, least recently used first; an optional retry or history copy that
+finds no eligible record takes the least recently used conversation that it
+and its descendants have not used within one turnover of the record table
+(Gufo #1104), and is skipped otherwise.
 
-Under entry pressure, an edited branch can first replace its incompatible
-tail, preserving earlier shared checkpoints. Optional history/retry copies
-are skipped rather than removing another prefix family's last useful copy.
-Retry copies cannot displace earlier history or stable boundaries either.
-An unchanged retry then restores the stable boundary and prefills only the
-assistant opening, such as `<|im_start|>assistant\n<think>\n`, again. If
-the prompt ends with a text-only user turn after a tool result or another user
-turn, Qwen templates place the stable boundary before that turn, so the retry
-prefills it too. The server logs `event=snapshot action=skipped` with that
-prompt's length.
-A new stable boundary can replace its own older boundary when that avoids
-removing another family's last copy. Sources are rechecked before replacement
-because another request may have changed the record.
+An unchanged retry restores the complete prompt while its stable fallback is
+retained, or else the stable boundary, prefilling only the assistant opening,
+such as `<|im_start|>assistant\n<think>\n`, again. If the prompt ends with a
+text-only user turn after a tool result or another user turn, Qwen templates
+place the stable boundary before that turn, so the retry prefills it too. A
+capture the budget refused is logged as
+`schema=component-cache-v1 event=capture_refused reason=byte_capacity` with
+that prompt's length.
 
-The original resume point stays protected during intermediate/retry admission.
-Earlier checkpoints remain best-effort: under pressure, edits and rewind may
-need more prefill. Rotation beyond the actual memory or record capacity can
-still lose reuse; this is not unlimited retention.
+The original resume point stays protected during intermediate and retry
+admission. Earlier checkpoints remain best-effort: under pressure, edits and
+rewind may need more prefill. Rotation beyond the actual memory or record
+capacity can still lose reuse; this is not unlimited retention.
 
 The actual selected limits are reported at startup:
 
 ```text
-event=snapshot_cache_configured sessions=1 snapshot_entries=128 capacity_bytes=8589934592 automatic_bytes=8589934592 max_bytes=12884901888 ram_cache=on
+schema=component-cache-v1 event=configured sessions=1 snapshot_entries=128 capacity_bytes=8589934592 staging_capacity_bytes=1048576 automatic_bytes=8589934592 max_bytes=13958643712 disk_capacity_bytes=0 slot_pinned_bytes=0 ram_cache=on disk_backing_bytes=0
 ```
 
 When the sessions leave no RAM for the cache above the 4 GiB host reserve,
 the server refuses to load with that reason and the remedies: fewer
-`--sessions`, a smaller `--context`, or `--cache-ram-bytes off`. When an
-explicit value is only partly available, the server loads with what the host
-allows and logs `event=ram_cache_trimmed` with the requested and the granted
-bytes; the same remedies restore the full budget.
+`--sessions`, a smaller `--context`, or `--cache-ram-bytes off`. `off` loads
+even when the host is already below its reserve before the sessions allocate.
+When an explicit value is only partly available, the server loads with what
+the host allows and logs `event=ram_cache_trimmed` with the requested and the
+granted bytes; the same remedies restore the full budget.
 
 ## Limits
 
-Independent limits can each bind first. Payload memory is allocated only when
-captured; RAM-retained snapshots and their captures in progress share the RAM budget.
+Independent limits can each bind first. RAM-retained checkpoints and their
+captures in progress share the RAM budget.
 
 | Limit | Default | Set by |
 | --- | --- | --- |
-| Retained snapshot bytes, RAM | smaller of 32 GiB and half the available host RAM; an explicit value up to the available host RAM minus 4 GiB; 27B also checks HIP free memory | `--cache-ram-bytes` |
+| Retained checkpoint bytes, RAM | smaller of 32 GiB and half the available host RAM; an explicit value up to the available host RAM minus 4 GiB; 27B also checks HIP free memory | `--cache-ram-bytes` |
 | RAM checkpoint records | 128, independent of `--sessions` | internal safety limit |
 | Disk bytes | 8 GiB | `--cache-disk-bytes` |
-| Disk staging bytes | smaller of an eighth of the available host RAM and the disk budget | `--cache-disk-staging-bytes` |
 
 `--cache-ram-bytes off` turns the RAM cache off. The server then keeps no
 checkpoint in RAM and computes no budget. Each session still reuses its own
-live state, and `--cache-disk` still works: every checkpoint goes to disk
-alone, and later requests restore from there. Off drops every RAM checkpoint,
-so there is no restore from RAM, no shared-prefix or branch checkpoint in RAM,
-and no retained history. The startup line reports `ram_cache=off
-capacity_bytes=0`.
+live state, `--cache-disk` still works, and the per-response
+`usage.gufo.component_cache` block stays present with zero captures. Off drops
+every RAM checkpoint, so there is no restore from RAM, no shared-prefix or
+branch checkpoint in RAM, and no retained history. With `--cache-disk`, each
+disk capture still copies through a bounded 512 MiB backing, which the startup
+line reports as `disk_backing_bytes`; without it no cache backing is
+committed. The startup line reports `ram_cache=off capacity_bytes=0`.
+Disk-only serving also needs metadata for its retained disk index and
+in-flight publications; it is accounted without an aggregate RAM admission
+limit, and persistence pins stay within the 512 MiB backing.
 
 `--cache-ram-bytes 0` selects automatic sizing. Zero does not disable reuse.
 A positive value replaces the automatic budget and may exceed it: it trades the
@@ -349,22 +387,23 @@ free half of host RAM for retention, but always leaves 4 GiB to the OS and other
 processes; larger values are clamped to that ceiling. For an 8 GiB cap, use
 `--cache-ram-bytes 8589934592`. The startup line reports the selected
 `capacity_bytes`, the `automatic_bytes` budget and the `max_bytes` an explicit
-value may claim. With a DFlash2 draft, Qwen3.8-27B captures prompt features
-into one pinned host buffer per model, which grows to the longest prompt and
-serves every session; it is not charged to `capacity_bytes`, and its growth
-after startup is not subtracted from the budgets
+value may claim; the internal 1 MiB disk staging buffer comes out of that
+ceiling, and `max_bytes` excludes it. With a DFlash2 draft, Qwen3.8-27B
+captures prompt features into one pinned host buffer per model, which grows to
+the longest prompt and serves every session; it is not charged to
+`capacity_bytes`, and the startup line reports `slot_pinned_bytes=0`
 ([implemented differently](development/PARITY.md#implemented-differently)).
 
 Both are sampled after weights and execution states are allocated, then fixed
-for the server run. DeepSeek V4 Flash, Flash-Next and Qwen3.8-27B use half the
-available host RAM, respecting container/cgroup limits. Available RAM is
-`MemAvailable` minus `CmaFree`: free CMA pages, such as the kernel's KHO
-scratch area on Ubuntu 26.04, only hold movable pages, not GPU allocations.
-Inactive page cache, such as recently read model files, counts as available
-because the kernel reclaims it before failing an allocation. Dirty and
-writeback pages do not. 27B also clamps the budget and the ceiling to HIP's
-free device memory. CPU and GPU allocations compete for the same physical RAM
-on Strix Halo, so HIP's free-memory estimate alone is not enough.
+for the server run. The models use half the available host RAM, respecting
+container/cgroup limits. Available RAM is `MemAvailable` minus `CmaFree`: free
+CMA pages, such as the kernel's KHO scratch area on Ubuntu 26.04, only hold
+movable pages, not GPU allocations. Inactive page cache, such as recently read
+model files, counts as available because the kernel reclaims it before failing
+an allocation. Dirty and writeback pages do not. 27B also clamps the budget and
+the ceiling to HIP's free device memory. CPU and GPU allocations compete for
+the same physical RAM on Strix Halo, so HIP's free-memory estimate alone is
+not enough.
 For example, 44 GiB available at load gives a 22 GiB automatic RAM cache and
 allows an explicit limit of up to 40 GiB, even when HIP reports more free
 memory.
@@ -372,25 +411,21 @@ Memory that another process claims after startup is not subtracted. When
 other GPU servers share the machine, such as an image or speech server, set an
 explicit `--cache-ram-bytes` that leaves room for their peak use; starting
 them first only accounts for what they hold at that moment.
-The RAM payload budget excludes weights, execution states, token metadata,
-disk staging and Qwen's separate CPU image-preprocessing cache (up to 128 MiB
-of retained encoded/RGB vectors plus bounded metadata). It also excludes temporary
-host buffers used to save checkpoints to disk; this is not a limit on total
-server memory.
+The RAM budget excludes weights, execution states and Qwen's separate CPU
+image-preprocessing cache (up to 128 MiB of retained encoded/RGB vectors plus
+bounded metadata); this is not a limit on total server memory.
 
 The 32 GiB automatic cap limits default growth on a lightly loaded machine.
-It leaves room for several 27B histories: two 3.7 GB checkpoints per history
-would consume about 30 GB for four conversations, before optional copies.
 The 128-record safety limit bounds metadata and lookup work without requiring
 more execution sessions. Neither guarantees a conversation count: roughly,
-divide the byte budget by the retained checkpoint bytes per conversation.
-For example, 8 GiB holds at most eight sets of two 512 MiB checkpoints, or
-two sets of two 2 GiB checkpoints, before extra copies and in-flight captures.
+divide the byte budget by the retained bytes per conversation. Rows a
+conversation's checkpoints share count once, so a deep conversation costs its
+rows plus one private state per checkpoint.
 
 Increasing context or sessions reduces the memory left after loading, and
-with it both budgets, exactly when snapshots grow. On Flash-Next with
+with it both budgets, exactly when checkpoints grow. On Flash-Next with
 `--sessions 2` at 262144 context, 14.8 GB remained after loading: a 7.76 GB
-automatic budget against 5.70 GB snapshots at 200k tokens, so only one deep
+automatic budget against 5.70 GB checkpoints at 200k tokens, so only one deep
 conversation stays retained **(measured)**. A newer conversation's stable
 boundary then replaces the older one's checkpoint; only optional intermediate
 and retry copies are refused. This is a hardware ratio, not a cache policy:
@@ -402,19 +437,49 @@ conversations:
   first.
 - Run fewer `--sessions`: each Flash-Next session at 262144 context holds about
   6.3 GB of state that the cache can use instead.
-- Add `--cache-disk` with `--cache-disk-staging-bytes` above the snapshot size,
-  so checkpoints that leave RAM can still be restored from disk.
+- Add `--cache-disk` so checkpoints that leave RAM can still be restored from
+  disk. Checkpoints of any size stream through the internal buffer.
 
 See Gufo #343.
 
-Snapshot size scales with retained tokens and differs sharply between models:
-roughly 0.5 GB at 5k tokens on Flash-Next, and 3.7 GB at 24k tokens on
-Qwen3.8-27B **(measured)**. Automatic disk staging therefore has no fixed cap:
-it follows available RAM and the disk budget, so `--cache-disk` keeps 27B
-checkpoints at moderate depth without an explicit limit. See Gufo #259.
+Checkpoint size scales with retained tokens and differs sharply between
+models: roughly 0.5 GB at 5k tokens on Flash-Next, and 3.7 GB at 24k tokens on
+Qwen3.8-27B **(measured)**. See Gufo #259.
 
-RAM eviction follows the checkpoint priorities above. Disk eviction remains
-global least-recently-used, without conversation or rebuild-cost awareness.
+RAM eviction follows the order above. Disk eviction remains global
+least-recently-used, without conversation or rebuild-cost awareness.
+
+### Component-cache budgets
+
+Every model uses the cache options with these meanings:
+
+| Option | Meaning |
+| --- | --- |
+| `--cache-ram-bytes` | The automatic and explicit sizing above, as a cap. Up to about 89% of it is backing for checkpoint state, rows, partial tails and idle-session spill, committed in pinned 64 KiB pages as needed; the rest is reserved for cache metadata, which grows with use. There is no separate spill budget. |
+| `--cache-disk-bytes` | Counts referenced, temporary and orphaned files. A lower budget at startup removes temporaries and orphans, then the oldest checkpoints by creation order: use history does not survive a restart. |
+| `--cache-disk-staging-bytes` | Ignored, with an `event=option_ignored` warning. Disk transfers use an internal 1 MiB pinned buffer; checkpoints of any size stream through it. Its size did not change restore or write speed in Gufo (#562), and a larger value only took pinned RAM and device heap. |
+| `--cache-disk DIR` | Owned by one server. A second one fails at startup, before committing its RAM budget, with an ownership error naming the directory. |
+
+Each Flash-Next checkpoint holds about 132 MB of private state, so below a
+budget of about 19 GB that state caps the checkpoint count under 128; only
+larger explicit budgets can reach the record limit.
+
+The backing is committed in segments of at least 128 MiB, large enough for two
+of the model's largest payloads; a payload stays within one segment. Nothing
+is committed at load. Before a prefill, a helper thread commits segments until
+the free committed backing reaches 2 GiB (prefills of at least 512 tokens) or
+1 GiB, as Gufo grows ahead of a prefill; a capture that still finds no free
+space commits a segment itself and pays for it on its own thread. A segment
+whose checkpoints all left the cache stays committed while the free backing is
+within that target, and goes back to the system beyond it; after 30 s without
+prefill, capture or restore, every free segment goes back
+([implemented differently](development/PARITY.md#implemented-differently)).
+A step is skipped while the host would keep less than 4 GiB available, or
+while registering the segment's pages would take the device heap below its
+4 GiB dispatch reserve (`schema=component-cache-v1 event=backing_limited`);
+the cache then works within what it has committed, evicting as at a full
+budget, and tries again a second later. Pages that HIP refuses to pin are used
+pageable.
 
 ## The disk tier
 
@@ -422,15 +487,28 @@ global least-recently-used, without conversation or rebuild-cost awareness.
 written before a restart restored a 24,866-token prompt in 1.8 s against about
 50 s for a cold prefill **(measured)**.
 
-Entries are keyed by the model's compatibility identity, the input identity
-and the exact tokens; files are checksummed, published atomically and
-owner-only, and interrupted or invalid files are removed at startup. Startup
-reads each file's header, identity and tokens only, so its cost no longer
-grows with the stored bytes: the payload checksum is verified when an entry
-is restored, which removes a corrupt file and tries the next candidate. Each
-checkpoint is one file, written in 1 MiB pieces; it is serialised and
-restored as a whole payload, so a disk transfer stages the whole checkpoint
-in host memory.
+The directory holds Gufo's component format: a `LOCK` file held for the
+server's lifetime and, under `v2/`, a manifest per checkpoint (its
+compatibility identity, input identity, tokens and components) with chunk
+files of shared rows and files of private state, all checksummed and
+published atomically. A checkpoint shares the chunk files of the checkpoints it
+extends. Startup reads the manifests, not the payloads; a restore checks each
+file's checksum before the model sees it, and a corrupt checkpoint gives way
+to the next candidate. Writes and restores stream each checkpoint through the
+1 MiB staging buffer piece by piece. Files of the earlier rusty-gufo format
+(`*.kvc` in the directory itself) are neither read nor removed; delete them by
+hand.
+
+A Flash-Next checkpoint is thousands of files: 157K tokens are 4.45 GB in
+18,672 files, mostly 256 KiB. Four helper threads hint the files ahead of the
+restore, which still reads, checks and copies them in order. That restore took
+1.3–1.4 s with the files on disk and 0.85 s from the page cache, against
+8.7–9.9 s when one thread hinted each file in turn **(measured, NVMe under
+dm-crypt)**.
+
+A checkpoint larger than the RAM budget still reaches the disk tier: the rows
+the session lends go to the disk writer directly, and only private state and
+partial tails pass through RAM backing.
 
 **A request waits for a checkpoint still being written** when its prompt
 extends it, the checkpoint saves more than 4096 tokens over what a lookup
@@ -443,27 +521,16 @@ before any prefill was measured. Agent loops whose next turn arrives while the
 previous checkpoint is written to disk restore it instead of prefilling the
 conversation again.
 
-It also **learns shared-prefix boundaries** that survive restarts. On
-admission, the store looks up where the prompt leaves the token paths of
-stored entries without an entry there. The four longest such positions of at
-least 128 tokens that lie beyond what the request restored become extra
-prefill stops whose snapshots are written to disk
-(`cache_shared_prefix_snapshots`). RAM learns a
-divergence point from the second conversation and restores it from the third
-(see above); the disk index needs more conversations, and in one run its
-boundary became usable from the fifth **(measured)**. When both tiers choose the
-same position, one capture feeds both. See Gufo #267.
-
 **Disk checkpoints are spaced at least 2048 tokens apart.** A conversation
 advances a few hundred tokens per turn, so writing every turn serialises, fsyncs
-and retains a nearly identical snapshot. A checkpoint less than 2048 tokens past
-the longest stored entry that is still a prefix of it is skipped and logged as
-`min_step`; the RAM tier still retains it. When RAM does not retain it either,
-the device state is not copied at all, so a skipped checkpoint costs no capture
-time on the request path. Learned shared-prefix boundaries are
-exempt, because they sit close to a deeper entry by construction. On a
-Qwen3.8-27B functional run this cut disk writes from 31 to 5 and written bytes
-from 6.97 GiB to 1.37 GiB **(measured)**.
+and retains a nearly identical checkpoint. A checkpoint less than 2048 tokens
+past the longest stored entry that is still a prefix of it is not written and
+is logged as `event=persistence_refused reason=min_step`; the RAM tier still
+retains it. When RAM does not retain it either, the device state is not copied
+at all, so a skipped checkpoint costs no capture time on the request path.
+Learned shared-prefix boundaries are exempt, because they sit close to a deeper
+entry by construction. On a Qwen3.8-27B functional run this cut disk writes
+from 31 to 5 and written bytes from 6.97 GiB to 1.37 GiB **(measured)**.
 
 The trade-off is what a disk-only restore resumes from. After a restart, or
 once RAM evicted the conversation, a request restores the nearest stored entry
@@ -476,6 +543,10 @@ unaffected.
 Disk entries are evicted by global LRU on last access, so one active run whose
 checkpoints are all recent will displace every other conversation in age order
 **(measured)**. See Gufo #275.
+
+Do not share a directory with another model server: the cache removes files
+it does not reference, including another server's checkpoints and writes in
+progress.
 
 ## What invalidates reuse
 
@@ -513,23 +584,24 @@ a top-level `cache_persist`; see [the server guide](SERVER.md).
 
 ## Observing it
 
+Cache lines start with `schema=component-cache-v1`:
+
 | Log line | Meaning |
 | --- | --- |
-| `event=snapshot_cache_configured` | retained capacity at startup, with the automatic budget and the most an explicit `--cache-ram-bytes` may claim; `ram_cache=on` or `ram_cache=off` at the end of the line |
+| `event=configured` | RAM, staging and disk budgets at startup, with the automatic budget and the most an explicit `--cache-ram-bytes` may claim; `ram_cache=on` or `ram_cache=off`, and `disk_backing_bytes` for the backing an off cache keeps for disk captures |
 | `event=ram_cache_trimmed` | an explicit `--cache-ram-bytes` exceeds what the host keeps above its 4 GiB reserve after the sessions allocated; reports `requested_bytes` and the granted `capacity_bytes` |
-| `event=disk_cache_configured` | disk and staging capacity at startup |
-| `event=snapshot action=removed reason=entry_capacity` | a retained prefix was evicted because every entry was taken |
-| `event=snapshot action=skipped reason=entry_capacity` | no checkpoint record could be replaced safely for this capture |
-| `event=snapshot action=skipped reason=byte_capacity` | a checkpoint did not fit the RAM budget |
-| `event=disk_cache action=removed reason=lru` | a disk entry was evicted to stay inside `--cache-disk-bytes` |
-| `event=disk_cache action=skipped reason=staging_capacity` | a checkpoint did not fit `--cache-disk-staging-bytes` beside queued writes and was never written |
-| `event=disk_cache action=skipped reason=min_step` | a checkpoint was less than 2048 tokens past a stored prefix; RAM still retains it |
-
-`event=snapshot` lines also carry the checkpoint's `bytes` and `tokens` and the
-`retained_bytes`, `reserved_bytes` and `capacity_bytes` of the RAM budget;
-disk lines carry `file_bytes`, `payload_bytes`, `tokens`, `retained_bytes`,
-`capacity_bytes`, `staging_capacity_bytes` and `staging_used_bytes`. Routine
-replacement and byte-pressure removal in RAM are not logged.
+| `event=option_ignored option=--cache-disk-staging-bytes` | the staging option is ignored; disk transfers use the internal buffer |
+| `event=backing_prepared`, `event=backing_grown`, `event=backing_released reason=idle` | committed backing: the pool was created, grew ahead of a prefill or for a capture (`acquire_ms`), or gave idle segments back; each reports `committed_bytes` |
+| `event=backing_limited reason=host_reserve` or `reason=device_heap_reserve` | the backing stopped growing below its budget, because the host would keep less than 4 GiB available or the device heap less than its dispatch reserve |
+| `event=acquire` | a request's reuse (`live`, `ram`, `disk` or `none`), the restored tokens and bytes and `restore_ms` |
+| `event=captured`, `event=capture_refused`, `event=capture_failed` | a checkpoint was captured (`capture_ms`), refused by the RAM budget, or failed |
+| `event=snapshot_skipped` | a planned checkpoint was not retained: `reason=0` byte capacity, `1` capture failure, `2` a payload that does not match its reservation |
+| `event=retention` | a record admitted, refused, removed or touched, with numeric `action`, `reason` and `purpose`, its `tokens` and the bytes freed |
+| `event=disk_restore` | a disk restore's bytes and pieces with its stream, filesystem, checksum and staging times |
+| `event=published` | a checkpoint finished disk publication; `checkpoint_id` identifies the capture and `tokens` its boundary |
+| `event=persistence_refused reason=min_step` | a captured checkpoint is too close to an existing publication; includes `checkpoint_id` and `tokens` |
+| `event=disk_evicted reason=budget` | startup removed the oldest checkpoints (creation order) to fit a lowered `--cache-disk-bytes` |
+| `event=disk_over_budget` | the directory still exceeds `--cache-disk-bytes` after startup reclamation and eviction; publication is refused until it fits |
 
 Per-request outcomes appear in the completion log as `cache` (`memory`,
 `disk` or `miss`), `cached_tokens`, `cache_restore_ms`,
@@ -538,12 +610,27 @@ Per-request outcomes appear in the completion log as `cache` (`memory`,
 `usage.gufo` object reports `cache_hit`, `cache_disk_hit`,
 `cache_miss_reason`, `cache_common_prefix_tokens` and
 `cache_checkpoint_tokens` (the last three on a miss), `cache_restore_bytes`,
-`cache_restore_ms`, `cache_snapshot_bytes`, `cache_disk_queued_bytes`,
-`cache_shared_prefix_snapshots` and `shared_prefix_wait_ms` (time spent
-waiting for a concurrent request, part of `queue_ms`). The llama.cpp-compatible
-`timings` object has `prompt_n` (newly processed) and `cache_n` (reused). Miss
-reasons are `no_checkpoint`, `prefix_changed`, `input_changed` and
-`disabled`.
+`cache_restore_ms` (bytes and milliseconds restored on a hit),
+`cache_snapshot_bytes`, `cache_snapshot_ms` (the checkpoints this request
+retained and the time to capture them, also reported when a stop or cancel
+path retains the prefix), `cache_disk_queued_bytes`, `cache_disk_enqueue_ms`
+(checkpoint bytes handed to disk publication and their enqueue time) and
+`shared_prefix_wait_ms` (time spent waiting for a concurrent request, part of
+`queue_ms`). `cache_shared_bytes` is deprecated and always 0. The
+llama.cpp-compatible `timings` object has `prompt_n` (newly processed) and
+`cache_n` (reused). Miss reasons are `no_checkpoint` (no stored prompt shares
+a token with the request), `no_compatible_boundary` (one does, but no
+restorable boundary covers it; `cache_common_prefix_tokens` is then the
+longest agreement and `cache_checkpoint_tokens` the deepest compatible
+boundary), and `disabled`.
+
+`usage.gufo.component_cache` reports the request's reuse, the deepest live,
+RAM and disk boundaries it found, the selected and prefilled tokens, its
+captures with their bytes and `captured_checkpoint_ids`, idle-session spill,
+and the cache's ledger by category. Match the request-local checkpoint IDs to
+`checkpoint_id` in publication and refusal lines: an earlier request's
+asynchronous write may finish after the current response. IDs belong to one
+server lifetime; correlate each restart separately.
 
 Reading them:
 

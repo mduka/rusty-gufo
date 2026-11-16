@@ -1,24 +1,34 @@
 //! `ScheduledBackend`, the facade half of the C++ `InferenceBackend`, over a
 //! runner that echoes its prompt.
 
+mod fake_cache;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+use gufo_cache::ResourceLedger;
+use gufo_cache::testing::FakeAdapter;
 
 use gufo_core::json_constraint::{
     ConstraintVocabulary, JsonConstraint, Piece, TokenConstraint, ToolFormat,
 };
 use gufo_core::sampling::{ReasoningBudget, SamplingConfig, SamplingOverrides, TextModelPreset};
 use gufo_core::text::{
-    CancellationCheck, ChatMessage, ChatRequest, ChatRole, ChatTool, ErrorKind, InitialOutputState,
-    NoPromptContext, OutputGrammar, ReasoningMarkup, ReasoningOptions, ReasoningTags, Result,
-    Sampler, TextDecodeSelection, TextExecutionPlan, TextModelRunner, TextPrefillStep,
-    TextRunnerDescriptor, TextRunnerResourceClaim, TextRunnerSnapshot, TextRunnerState, Token,
-    ToolChoice,
+    CancellationCheck, ChatMessage, ChatRequest, ChatRole, ChatTool, ComponentCacheResources,
+    ErrorKind, InitialOutputState, NoPromptContext, OutputGrammar, ReasoningMarkup,
+    ReasoningOptions, ReasoningTags, Result, Sampler, TextDecodeSelection, TextExecutionPlan,
+    TextModelRunner, TextPrefillStep, TextRunnerDescriptor, TextRunnerResourceClaim,
+    TextRunnerState, Token, ToolChoice,
 };
 use gufo_serve::backend::{self, FinishReason, TextGenerationBackend, TokenPiece};
 use gufo_serve::pool::TextRunnerPool;
 use gufo_serve::scheduled_backend::ScheduledBackend;
 use gufo_serve::scheduler::{TextPrefillPolicy, TextSchedulerPolicy};
+
+use fake_cache::{
+    FakeCacheOptions, ObservedAdapter, ObservedSlot, Observer, SlotFields,
+    make_fake_cache_resources,
+};
 
 /// Generates its prompt back, one byte per token, then stops. The prompt is
 /// the messages' content with their server framing.
@@ -49,25 +59,32 @@ impl Default for EchoRunner {
     }
 }
 
+/// The prompt being echoed and the bytes generated so far; the slot's rows
+/// are the executed tokens.
 #[derive(Default)]
-struct EchoState {
+struct EchoFields {
     prompt: Vec<Token>,
     generated: usize,
 }
 
-impl TextRunnerState for EchoState {
-    fn invalidate(&mut self) {
+impl SlotFields for EchoFields {
+    fn reset(&mut self) {
         *self = Self::default();
     }
 }
 
-struct NoSnapshot;
+type EchoState = ObservedSlot<EchoFields>;
 
-impl TextRunnerSnapshot for NoSnapshot {
-    fn payload_bytes(&self) -> usize {
-        0
+impl TextRunnerState for EchoState {
+    fn invalidate(&mut self) {
+        let _ = ObservedSlot::invalidate(self);
+        self.fields.reset();
     }
 }
+
+struct Unobserved;
+
+impl Observer for Unobserved {}
 
 #[derive(Clone)]
 struct NoSampler;
@@ -78,7 +95,6 @@ impl Sampler for NoSampler {
 
 impl TextModelRunner for EchoRunner {
     type State = EchoState;
-    type Snapshot = NoSnapshot;
     type Sampler = NoSampler;
     type PromptContext = NoPromptContext;
 
@@ -91,8 +107,12 @@ impl TextModelRunner for EchoRunner {
         }
     }
 
+    /// The component cache needs a RAM budget for its slots' metadata.
     fn resource_claim(&self) -> TextRunnerResourceClaim {
-        TextRunnerResourceClaim::default()
+        TextRunnerResourceClaim {
+            retained_snapshot_capacity_bytes: Some(1 << 25),
+            ..TextRunnerResourceClaim::default()
+        }
     }
 
     fn supported_plans(&self) -> Vec<TextExecutionPlan> {
@@ -166,8 +186,30 @@ impl TextModelRunner for EchoRunner {
         Ok(tokens.iter().map(|&t| t as u8).collect())
     }
 
-    fn create_state(&self) -> Result<EchoState> {
-        Ok(EchoState::default())
+    fn create_cache_resources(
+        &self,
+        ledger: &ResourceLedger,
+        _ram_bytes: usize,
+    ) -> Result<ComponentCacheResources<EchoState>> {
+        let adapter =
+            ObservedAdapter::<EchoFields>::new(FakeAdapter::new(64), Arc::new(Unobserved));
+        Ok(make_fake_cache_resources(
+            ledger,
+            Arc::new(adapter),
+            FakeCacheOptions {
+                private_blocks: 64,
+                row_backing_bytes: 1024,
+                total_row_bytes: 1 << 20,
+                ..FakeCacheOptions::default()
+            },
+        )?)
+    }
+
+    /// A restored checkpoint is a prompt prefix.
+    fn reconcile_state(&self, state: &mut EchoState, _position: usize) -> Result<()> {
+        state.fields.prompt = state.target();
+        state.fields.generated = 0;
+        Ok(())
     }
 
     fn create_sampler(&self, config: &SamplingConfig, _: &[Token]) -> Result<NoSampler> {
@@ -183,8 +225,9 @@ impl TextModelRunner for EchoRunner {
         offset: usize,
         _: usize,
     ) -> Result<TextPrefillStep> {
-        state.prompt = prompt.to_vec();
-        state.generated = 0;
+        state.append(&prompt[offset..])?;
+        state.fields.prompt = prompt.to_vec();
+        state.fields.generated = 0;
         Ok(TextPrefillStep {
             consumed_tokens: prompt.len() - offset,
             decode_ready: true,
@@ -192,7 +235,7 @@ impl TextModelRunner for EchoRunner {
     }
 
     fn select_next(&self, state: &mut EchoState, _: &mut NoSampler) -> Result<TextDecodeSelection> {
-        let Some(&token) = state.prompt.get(state.generated) else {
+        let Some(&token) = state.fields.prompt.get(state.fields.generated) else {
             return Ok(TextDecodeSelection {
                 stop: true,
                 ..TextDecodeSelection::default()
@@ -206,13 +249,14 @@ impl TextModelRunner for EchoRunner {
         })
     }
 
-    fn advance(&self, state: &mut EchoState, _: Token) -> Result<()> {
-        state.generated += 1;
+    fn advance(&self, state: &mut EchoState, token: Token) -> Result<()> {
+        state.append(&[token])?;
+        state.fields.generated += 1;
         Ok(())
     }
 
     fn checkpoint_position(&self, state: &EchoState) -> Result<usize> {
-        Ok(state.prompt.len() + state.generated)
+        Ok(state.fields.prompt.len() + state.fields.generated)
     }
 }
 

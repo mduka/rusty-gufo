@@ -12,7 +12,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -24,7 +23,7 @@ use gufo_core::text::{
     ReasoningTags, Result, TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner,
     TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance,
     TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerResourceClaim,
-    TextRunnerSnapshot, TextSchedulingProfile, Token, ToolChoice,
+    TextSchedulingProfile, Token, ToolChoice,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus};
 
@@ -34,7 +33,6 @@ use crate::chat_template::{
 use crate::continuation::{self, ComponentSlot, NemotronAdapter};
 use crate::engine::{
     InputRows, MAX_BATCH, Model, ModelOptions, PREFILL_CHUNK, PassProgress, Session,
-    SessionSnapshot,
 };
 use crate::logit_head::{LogitHead, LogitHeadFilter, head_filter_for, sample_with_head};
 use crate::speculative::{DraftHistory, Frontier, speculative_step};
@@ -102,8 +100,6 @@ struct RoundRate {
     seconds: f64,
     measured: bool,
 }
-
-static NEXT_RUNNER: AtomicU64 = AtomicU64::new(1);
 
 pub struct RunnerOptions {
     pub model_path: PathBuf,
@@ -364,22 +360,7 @@ impl text::TextRunnerState for NemotronState {
     }
 }
 
-/// Host copy of a session, with its frontier distribution when it has one.
-pub struct NemotronSnapshot {
-    runner: u64,
-    session: SessionSnapshot,
-    /// Empty without a decode frontier.
-    logits: Vec<f32>,
-}
-
-impl TextRunnerSnapshot for NemotronSnapshot {
-    fn payload_bytes(&self) -> usize {
-        self.session.bytes() + self.logits.len() * 4
-    }
-}
-
 pub struct NemotronRunner {
-    id: u64,
     model: Arc<Model>,
     vision: Option<Arc<VisionEncoder>>,
     framing: Option<ImageFraming>,
@@ -503,7 +484,6 @@ impl NemotronRunner {
         )
         .into_bytes();
         Ok(Self {
-            id: NEXT_RUNNER.fetch_add(1, Ordering::Relaxed),
             device_probe: DeviceProbe::new().map_err(|e| runtime(format!("device probe: {e}")))?,
             component_identity,
             model,
@@ -857,7 +837,7 @@ impl NemotronRunner {
         offset: usize,
         max_input_tokens: usize,
         groups: usize,
-    ) -> Result<TextPrefillProgress<NemotronSnapshot>> {
+    ) -> Result<TextPrefillProgress> {
         state.require_unpaused()?;
         if offset != state.session.position() as usize {
             return Err(Error::logic("Nemotron prefill offset does not match state"));
@@ -896,7 +876,7 @@ impl NemotronRunner {
         &self,
         state: &mut NemotronState,
         mut step: PausedPrefill,
-    ) -> Result<TextPrefillProgress<NemotronSnapshot>> {
+    ) -> Result<TextPrefillProgress> {
         let yields = step.groups > 1;
         loop {
             match std::mem::replace(&mut step.stage, PrefillStage::Encoded) {
@@ -989,7 +969,7 @@ impl NemotronRunner {
         mut step: PausedPrefill,
         image: usize,
         progress: std::result::Result<EncodeProgress, String>,
-    ) -> Result<TextPrefillProgress<NemotronSnapshot>> {
+    ) -> Result<TextPrefillProgress> {
         match progress.map_err(|e| runtime(format!("Nemotron {e}")))? {
             EncodeProgress::Paused(job) => step.stage = PrefillStage::Encoding { image, job },
             EncodeProgress::Done(embedding) => {
@@ -1007,7 +987,7 @@ impl NemotronRunner {
         state: &mut NemotronState,
         mut step: PausedPrefill,
         progress: std::result::Result<PassProgress, String>,
-    ) -> Result<TextPrefillProgress<NemotronSnapshot>> {
+    ) -> Result<TextPrefillProgress> {
         if let Ok(PassProgress::Paused) = progress {
             step.stage = PrefillStage::Pass;
             state.paused = Some(step);
@@ -1048,7 +1028,6 @@ impl NemotronRunner {
 
 impl TextModelRunner for NemotronRunner {
     type State = NemotronState;
-    type Snapshot = NemotronSnapshot;
     type Sampler = SamplerState;
     type PromptContext = VisionContext;
 
@@ -1064,8 +1043,6 @@ impl TextModelRunner for NemotronRunner {
             max_context: self.context,
             capabilities: TextRunnerCapabilities {
                 incremental_prefill: true,
-                snapshot: true,
-                fork: true,
                 final_token_advance_required: true,
                 incremental_text_is_exact: true,
                 multi_token_decode: drafting,
@@ -1076,7 +1053,6 @@ impl TextModelRunner for NemotronRunner {
                 in_pass_checkpoint: false,
                 ..TextRunnerCapabilities::default()
             },
-            persistence: None,
         }
     }
 
@@ -1224,10 +1200,6 @@ impl TextModelRunner for NemotronRunner {
         Ok(text)
     }
 
-    fn create_state(&self) -> Result<NemotronState> {
-        NemotronState::create(&self.model, self.context)
-    }
-
     fn create_sampler(&self, config: &SamplingConfig, prompt: &[Token]) -> Result<SamplerState> {
         SamplerState::new(config.clone(), prompt)
     }
@@ -1272,8 +1244,8 @@ impl TextModelRunner for NemotronRunner {
         &self,
         state: &mut NemotronState,
         pass: TextPrefillPass<'_>,
-    ) -> Result<TextPrefillProgress<NemotronSnapshot>> {
-        if pass.checkpoint.is_some() {
+    ) -> Result<TextPrefillProgress> {
+        if !pass.boundaries.is_empty() {
             return Err(Error::logic(
                 "text runner does not support in-pass checkpoints",
             ));
@@ -1287,10 +1259,7 @@ impl TextModelRunner for NemotronRunner {
         )
     }
 
-    fn resume_prefill(
-        &self,
-        state: &mut NemotronState,
-    ) -> Result<TextPrefillProgress<NemotronSnapshot>> {
+    fn resume_prefill(&self, state: &mut NemotronState) -> Result<TextPrefillProgress> {
         let Some(paused) = state.paused.take() else {
             return Err(Error::logic("text runner has no paused prefill pass"));
         };
@@ -1532,10 +1501,6 @@ impl TextModelRunner for NemotronRunner {
         Ok(state.session.position() as usize)
     }
 
-    fn uses_component_cache(&self) -> bool {
-        true
-    }
-
     /// `CreateComponentCacheResources`: the HIP backing of the Nemotron
     /// adapter.
     fn create_cache_resources(
@@ -1572,70 +1537,5 @@ impl TextModelRunner for NemotronRunner {
 
     fn has_decode_frontier(&self, state: &NemotronState) -> bool {
         state.session.position() > 0
-    }
-
-    fn snapshot_payload_bytes(&self, state: &NemotronState) -> Result<usize> {
-        let frontier = if state.session.position() > 0 {
-            state.frontier.logits.len() * 4
-        } else {
-            0
-        };
-        Ok(state.session.snapshot_bytes() + frontier)
-    }
-
-    fn snapshot(&self, state: &NemotronState) -> Result<NemotronSnapshot> {
-        state.require_unpaused()?;
-        let session = state
-            .session
-            .save()
-            .map_err(|e| runtime(format!("Nemotron snapshot failed: {e}")))?;
-        // The frontier of a position that ends a prompt or a decoded token:
-        // the host copy when current, else the session's device row.
-        let logits = if state.session.position() == 0 {
-            Vec::new()
-        } else if state.logits_ready {
-            state.frontier.logits.clone()
-        } else {
-            let mut logits = vec![0.0f32; state.frontier.logits.len()];
-            state
-                .session
-                .read_logits(&mut logits)
-                .map_err(|e| runtime(format!("Nemotron snapshot failed: {e}")))?;
-            logits
-        };
-        Ok(NemotronSnapshot {
-            runner: self.id,
-            session,
-            logits,
-        })
-    }
-
-    fn restore_or_fork(
-        &self,
-        state: &mut NemotronState,
-        snapshot: &NemotronSnapshot,
-    ) -> Result<()> {
-        if snapshot.runner != self.id {
-            return Err(Error::invalid(
-                "Nemotron snapshot does not belong to this model",
-            ));
-        }
-        // `BeforeRestore`: the cache's states restore through the adapter.
-        if state.component.guarded() {
-            return Err(Error::logic("Nemotron slots restore through the adapter"));
-        }
-        state.require_unpaused()?;
-        if let Err(error) = state.session.restore(&snapshot.session) {
-            state.logits_ready = false;
-            return Err(runtime(format!(
-                "Nemotron snapshot restore failed: {error}"
-            )));
-        }
-        state.frontier.head.candidates.clear();
-        state.logits_ready = !snapshot.logits.is_empty();
-        if state.logits_ready {
-            state.frontier.logits.copy_from_slice(&snapshot.logits);
-        }
-        Ok(())
     }
 }

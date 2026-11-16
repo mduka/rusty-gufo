@@ -1,8 +1,7 @@
-//! The serving runner of Gemma 4 (the extension's `runner.cpp`) on the text
-//! runner API this server keeps, Gufo v0.28.1's `TextModelRunner`, in the
-//! shape of `Gemma4TextRunner` (`src/cli/serve/inference_backend.cpp` of
-//! franzmoca/gufo's `feat/gemma` branch, which carries the extension onto
-//! v0.28.1).
+//! The serving runner of Gemma 4 (the extension's `runner.cpp`) on this
+//! server's `TextModelRunner`, in the shape of `Gemma4TextRunner`
+//! (`src/cli/serve/inference_backend.cpp` of franzmoca/gufo's `feat/gemma`
+//! branch, which carries the extension onto Gufo v0.28.1).
 //!
 //! One engine session per request: prefill syncs the session to each step's
 //! prefix (the engine reuses what it holds), decoding runs MTP cycles (the
@@ -26,7 +25,7 @@ use gufo_core::text::{
     ReasoningMarkup, ReasoningTags, Result, TextDecodeSelection, TextDecodeStep, TextExecutionPlan,
     TextModelRunner, TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextPreparedPrompt,
     TextRunnerAdvance, TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor,
-    TextRunnerMeasuredResources, TextRunnerResourceClaim, TextRunnerSnapshot, Token, ToolChoice,
+    TextRunnerMeasuredResources, TextRunnerResourceClaim, Token, ToolChoice,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus, DeviceTensor};
 
@@ -343,16 +342,6 @@ impl text::TextRunnerState for Gemma4State {
             per_request_state_bytes: Some(self.session.allocated_bytes()),
             temporary_scratch_bytes: Some(0),
         }
-    }
-}
-
-/// Gemma 4 continues through the component cache: no opaque snapshot of a
-/// session exists.
-pub enum Gemma4Snapshot {}
-
-impl TextRunnerSnapshot for Gemma4Snapshot {
-    fn payload_bytes(&self) -> usize {
-        match *self {}
     }
 }
 
@@ -753,7 +742,6 @@ impl Gemma4Runner {
 
 impl TextModelRunner for Gemma4Runner {
     type State = Gemma4State;
-    type Snapshot = Gemma4Snapshot;
     type Sampler = SamplerState;
     type PromptContext = ImageContext;
 
@@ -774,7 +762,6 @@ impl TextModelRunner for Gemma4Runner {
                 in_pass_checkpoint: true,
                 ..TextRunnerCapabilities::default()
             },
-            persistence: None,
         }
     }
 
@@ -940,16 +927,6 @@ impl TextModelRunner for Gemma4Runner {
         Ok(self.model.decode(&engine_tokens(tokens)?))
     }
 
-    /// A state outside the component cache (serving creates its states as
-    /// the adapter's slots).
-    fn create_state(&self) -> Result<Gemma4State> {
-        let session = self
-            .model
-            .create_session(self.max_context)
-            .map_err(|e| runtime(format!("Gemma 4 session allocation failed: {e}")))?;
-        Ok(Gemma4State::new(session))
-    }
-
     /// The request's sampler, its reasoning budget widened by the thought
     /// header (`CoverThoughtHeader`, which the extension applies before the
     /// first step: the sampler has accepted no output then either).
@@ -1017,10 +994,7 @@ impl TextModelRunner for Gemma4Runner {
         &self,
         state: &mut Gemma4State,
         pass: TextPrefillPass<'_>,
-    ) -> Result<TextPrefillProgress<Gemma4Snapshot>> {
-        if pass.checkpoint.is_some() {
-            return Err(Error::logic("Gemma 4 captures no opaque snapshots"));
-        }
+    ) -> Result<TextPrefillProgress> {
         let boundary = match pass.boundaries {
             [] => {
                 return self
@@ -1059,10 +1033,7 @@ impl TextModelRunner for Gemma4Runner {
 
     /// Ends a step paused at its in-pass boundary: the session adopts the
     /// rows the boundary's forward evaluated past it.
-    fn resume_prefill(
-        &self,
-        state: &mut Gemma4State,
-    ) -> Result<TextPrefillProgress<Gemma4Snapshot>> {
+    fn resume_prefill(&self, state: &mut Gemma4State) -> Result<TextPrefillProgress> {
         let Some(step) = state.in_pass.take() else {
             return Err(Error::logic("Gemma 4 has no paused prefill step"));
         };
@@ -1281,10 +1252,6 @@ impl TextModelRunner for Gemma4Runner {
 
     fn checkpoint_position(&self, state: &Gemma4State) -> Result<usize> {
         Ok(state.session.position() as usize)
-    }
-
-    fn uses_component_cache(&self) -> bool {
-        true
     }
 
     /// `CreateComponentCacheResources`: checkpoint rows and private states

@@ -1,6 +1,7 @@
 //! A text runner on gufo-cache's fake adapter, served through the component
-//! cache without a device (`tests/cli/fake_cache_resources.hpp` and the
-//! `Runner` of `tests/cli/component_text_cache_test.cpp`).
+//! cache without a device (the `Runner` of
+//! `tests/cli/component_text_cache_test.cpp`; resources from
+//! [`crate::fake_cache`]).
 //!
 //! The runner's state is the adapter's [`FakeSlot`]: target and draft rows
 //! advance with every prefilled or generated token, and the next token is a
@@ -12,199 +13,23 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::ThreadId;
 
-use gufo_cache::resources::{CaptureBuffer, CaptureStorage, CopyRows};
-use gufo_cache::testing::{FakeAdapter, FakeSlot, FakeStream};
-use gufo_cache::{
-    Adapter, AssignedBacking, Completion, HostMemory, Payload, PayloadRequest, Region,
-    ResourceCategory, ResourceCharge, ResourceLedger, ResourceReservation, Rows, SlotLease, Stream,
-    TransferResult,
-};
+use gufo_cache::testing::{FakeAdapter, FakeSlot};
+use gufo_cache::{Adapter, Completion, ResourceLedger, Rows};
 use gufo_core::sampling::SamplingConfig;
 use gufo_core::text::{
     ChatRequest, ComponentCacheResources, ContinuationInputPrefix, Error, PromptContext, Result,
     Sampler, TextDecodeSelection, TextExecutionPlan, TextModelRunner, TextPrefillPass,
     TextPrefillProgress, TextPrefillStep, TextRunnerCapabilities, TextRunnerDescriptor,
-    TextRunnerNgramRows, TextRunnerResourceClaim, TextRunnerSnapshot, Token,
+    TextRunnerNgramRows, TextRunnerResourceClaim, Token,
 };
 
-pub type FakeAdapterDyn = dyn Adapter<Slot = FakeSlot>;
+pub use crate::fake_cache::{FakeCacheOptions, make_fake_cache_resources};
+
 pub type FakeResources = ComponentCacheResources<FakeSlot>;
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Host backing of [`make_fake_cache_resources`] (`FakeCacheOptions`).
-#[derive(Clone)]
-pub struct FakeCacheOptions {
-    pub private_blocks: usize,
-    pub row_backing_bytes: usize,
-    pub total_row_bytes: usize,
-    /// Idle work (another thread than the creating one) gets no transfer
-    /// stream while this is set.
-    pub defer_idle: Option<Arc<AtomicBool>>,
-    pub captures: Option<Arc<AtomicUsize>>,
-}
-
-impl Default for FakeCacheOptions {
-    fn default() -> Self {
-        Self {
-            private_blocks: 128,
-            row_backing_bytes: 16,
-            total_row_bytes: 2048 * 16,
-            defer_idle: None,
-            captures: None,
-        }
-    }
-}
-
-struct Block {
-    pool: ResourceCharge,
-    region: Region,
-    private_state: bool,
-}
-
-/// One allocated block: committed on finish, or assigned backing of
-/// borrowed rows.
-struct BlockStorage {
-    reservation: ResourceReservation,
-    owner: Region,
-    request: PayloadRequest,
-}
-
-impl CaptureStorage<FakeAdapterDyn> for BlockStorage {
-    fn finish(self: Box<Self>) -> gufo_cache::Result<Payload> {
-        let mut reservation = self.reservation;
-        Payload::committed(reservation.convert()?, self.owner)
-    }
-
-    fn borrow(
-        self: Box<Self>,
-        lease: &mut SlotLease<FakeAdapterDyn>,
-        source: Option<Region>,
-    ) -> gufo_cache::Result<Payload> {
-        let bytes = self.owner.prefix(self.request.bytes)?;
-        let rows = lease.borrow(
-            self.request.component,
-            self.request.first,
-            self.request.end,
-            AssignedBacking {
-                reservation: self.reservation,
-                owner: self.owner,
-                bytes,
-            },
-            source,
-        )?;
-        Payload::borrowed(rows)
-    }
-}
-
-/// Host-memory backing for a fake adapter, so serving tests run the
-/// component cache without a device. Physical backing commits once, before
-/// any request, as fixed blocks of one allocation (adjacent blocks join);
-/// assigned owners account for the whole block.
-pub fn make_fake_cache_resources(
-    ledger: &ResourceLedger,
-    adapter: Arc<FakeAdapter>,
-    options: FakeCacheOptions,
-) -> gufo_cache::Result<FakeResources> {
-    let row_backing = options.total_row_bytes;
-    let row_bytes = options.row_backing_bytes;
-    let row_blocks = row_backing / row_bytes;
-    let memory = HostMemory::zeroed(row_backing + options.private_blocks * 64);
-    let mut blocks = Vec::with_capacity(row_blocks + options.private_blocks);
-    for i in 0..row_blocks + options.private_blocks {
-        let private_state = i >= row_blocks;
-        let size = if private_state { 64 } else { row_bytes };
-        let offset = if private_state {
-            row_backing + (i - row_blocks) * 64
-        } else {
-            i * row_bytes
-        };
-        let pool = ledger
-            .reserve(ResourceCategory::BackingFree, size)?
-            .convert()?;
-        blocks.push(Block {
-            pool,
-            region: Region::of(memory.clone(), offset, size)?,
-            private_state,
-        });
-    }
-    let blocks = Arc::new(blocks);
-    let foreground: ThreadId = std::thread::current().id();
-    let defer_idle = options.defer_idle.clone();
-    let captures = options.captures.clone();
-    let allocate_blocks = blocks.clone();
-    let copy_observed_rows: CopyRows =
-        Arc::new(
-            |source: &Region, destination: &Region, stream: &mut dyn Stream| {
-                let fake = stream.downcast_mut::<FakeStream>().ok_or(
-                    gufo_cache::Error::InvalidArgument("fake copy needs a fake stream"),
-                )?;
-                let (source, destination) = (source.clone(), destination.clone());
-                fake.submit(move || match source.to_vec() {
-                    Ok(bytes) if destination.copy_from(&bytes).is_ok() => TransferResult::Succeeded,
-                    _ => TransferResult::Failed,
-                })
-            },
-        );
-    Ok(FakeResources {
-        owner: Some(blocks.clone()),
-        adapter: adapter as Arc<FakeAdapterDyn>,
-        stream: Arc::new(move || {
-            if defer_idle
-                .as_ref()
-                .is_some_and(|defer| defer.load(Ordering::Relaxed))
-                && std::thread::current().id() != foreground
-            {
-                return None;
-            }
-            Some(Box::new(FakeStream::delayed()) as Box<dyn Stream>)
-        }),
-        allocate: Arc::new(move |request: &PayloadRequest| {
-            for block in allocate_blocks.iter() {
-                if request.bytes > block.region.len()
-                    || (request.category == ResourceCategory::PrivateState) != block.private_state
-                {
-                    continue;
-                }
-                // Occupied blocks are normal, not allocation failures.
-                if block
-                    .pool
-                    .info()
-                    .is_ok_and(|info| info.category != ResourceCategory::BackingFree)
-                {
-                    continue;
-                }
-                let Ok(reservation) = block.pool.reserve_backing(request.category) else {
-                    continue;
-                };
-                if let Some(captures) = &captures {
-                    captures.fetch_add(1, Ordering::Relaxed);
-                }
-                return Ok(CaptureBuffer::new(
-                    block.region.clone(),
-                    Box::new(BlockStorage {
-                        reservation,
-                        owner: block.region.clone(),
-                        request: *request,
-                    }),
-                ));
-            }
-            Err(gufo_cache::Error::Exhausted)
-        }),
-        staging: Arc::new(|size| Ok(HostMemory::region(size))),
-        prepare_prefill: None,
-        can_capture: None,
-        commit_backing: None,
-        pinned_bytes: None,
-        copy_observed_rows: Some(copy_observed_rows),
-        backing_metrics: None,
-        transfer_batch_size: 4,
-        reassignment_batch_size: 1,
-    })
 }
 
 /// A prompt context with an input identity, prefix identities and
@@ -244,15 +69,6 @@ pub struct FakeSampler;
 
 impl Sampler for FakeSampler {
     fn accept(&mut self, _token: Token) {}
-}
-
-/// The fake runner keeps no legacy snapshots.
-pub struct FakeSnapshot;
-
-impl TextRunnerSnapshot for FakeSnapshot {
-    fn payload_bytes(&self) -> usize {
-        0
-    }
 }
 
 /// Behaviour a test changes (the C++ tests' `Runner` subclasses). `None`
@@ -302,7 +118,7 @@ pub trait Hooks: Send + Sync {
         _runner: &FakeRunner,
         _state: &mut FakeSlot,
         _pass: &TextPrefillPass<'_>,
-    ) -> Option<Result<TextPrefillProgress<FakeSnapshot>>> {
+    ) -> Option<Result<TextPrefillProgress>> {
         None
     }
 
@@ -485,7 +301,7 @@ impl FakeRunner {
     /// Advances the in-pass step to its next boundary, or to its end
     /// (`PrefillThrough`): rows up to each boundary, which the step then
     /// exposes, then the tail.
-    fn through_progress(&self, state: &mut FakeSlot) -> Result<TextPrefillProgress<FakeSnapshot>> {
+    fn through_progress(&self, state: &mut FakeSlot) -> Result<TextPrefillProgress> {
         let mut paused = lock(&self.paused);
         let pass = paused
             .as_mut()
@@ -524,7 +340,6 @@ impl FakeRunner {
 
 impl TextModelRunner for FakeRunner {
     type State = FakeSlot;
-    type Snapshot = FakeSnapshot;
     type Sampler = FakeSampler;
     type PromptContext = FakeContext;
 
@@ -543,7 +358,6 @@ impl TextModelRunner for FakeRunner {
                 max_in_pass_checkpoints: 64,
                 ..TextRunnerCapabilities::default()
             },
-            persistence: None,
         };
         self.hooks.descriptor(self, base)
     }
@@ -585,12 +399,6 @@ impl TextModelRunner for FakeRunner {
 
     fn decode(&self, tokens: &[Token]) -> Result<Vec<u8>> {
         self.hooks.decode(tokens).unwrap_or_else(|| Ok(Vec::new()))
-    }
-
-    fn create_state(&self) -> Result<FakeSlot> {
-        Err(Error::logic(
-            "the fake runner serves through the component cache",
-        ))
     }
 
     fn create_sampler(&self, _config: &SamplingConfig, _prompt: &[Token]) -> Result<FakeSampler> {
@@ -638,7 +446,7 @@ impl TextModelRunner for FakeRunner {
         &self,
         state: &mut FakeSlot,
         pass: TextPrefillPass<'_>,
-    ) -> Result<TextPrefillProgress<FakeSnapshot>> {
+    ) -> Result<TextPrefillProgress> {
         // The lookahead continues the step's prompt in the host's buffer.
         assert!(
             pass.lookahead.is_empty()
@@ -677,7 +485,7 @@ impl TextModelRunner for FakeRunner {
         self.through_progress(state)
     }
 
-    fn resume_prefill(&self, state: &mut FakeSlot) -> Result<TextPrefillProgress<FakeSnapshot>> {
+    fn resume_prefill(&self, state: &mut FakeSlot) -> Result<TextPrefillProgress> {
         self.through_progress(state)
     }
 
@@ -718,10 +526,6 @@ impl TextModelRunner for FakeRunner {
             return position;
         }
         Ok(self.position(state))
-    }
-
-    fn uses_component_cache(&self) -> bool {
-        true
     }
 
     fn create_cache_resources(

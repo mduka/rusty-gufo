@@ -21,11 +21,13 @@ mod common;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gufo_cache::{Adapter, ComponentId, MutationGuard, Result as CacheResult, Rows};
 use gufo_core::sampling::{SamplerState, SamplingConfig, TokenLogprobs};
 use gufo_core::text::{
     ChatMessage, ChatRequest, ChatRole, ImageDetail, ImagePart, TextModelRunner, TextPrefillPass,
     TextPrefillProgress, Token,
 };
+use gufo_nemotron::continuation::NemotronAdapter;
 use gufo_nemotron::engine::{Model, ModelOptions, yield_points};
 use gufo_nemotron::runner::{NemotronRunner, NemotronState};
 use gufo_nemotron::vision_encoder::{VisionEncoder, VisionEncoderOptions};
@@ -141,7 +143,32 @@ fn decode(
 /// An image prompt prefilled whole, then split into layer groups with its
 /// encoder pausing, while another state decodes one token in every pause:
 /// both give the outputs they give alone.
+/// Lets every write through: these states serve no cache.
+struct NoGuard;
+
+impl MutationGuard<NemotronState> for NoGuard {
+    fn before_overwrite(
+        &self,
+        _: &NemotronState,
+        _: ComponentId,
+        _: Rows,
+        _: Rows,
+    ) -> CacheResult<()> {
+        Ok(())
+    }
+
+    fn before_release(&self, _: &NemotronState, _: ComponentId, _: Rows, _: Rows) {}
+}
+
 fn check_image(runner: &NemotronRunner) -> bool {
+    // States as the component cache creates its slots.
+    let adapter = NemotronAdapter::new(
+        Arc::clone(runner.model()),
+        CONTEXT,
+        b"layered-prefill".to_vec(),
+    )
+    .unwrap();
+    let create_state = || adapter.create_slot(Arc::new(NoGuard)).unwrap();
     let png = common::encode_png(&common::synthetic(1280, 960));
     let mut message = ChatMessage::new(ChatRole::User, "Describe the picture in one sentence.");
     message.images.push(ImagePart {
@@ -168,7 +195,6 @@ fn check_image(runner: &NemotronRunner) -> bool {
                 prompt: &prompt,
                 offset,
                 max_input_tokens: 2048,
-                checkpoint: None,
                 layer_groups: groups,
                 ..TextPrefillPass::default()
             };
@@ -191,7 +217,7 @@ fn check_image(runner: &NemotronRunner) -> bool {
         pauses
     };
     let prefilled_other = || {
-        let mut state = runner.create_state().unwrap();
+        let mut state = create_state();
         let mut offset = 0;
         while offset < other_prompt.len() {
             offset += runner
@@ -202,7 +228,7 @@ fn check_image(runner: &NemotronRunner) -> bool {
         state
     };
 
-    let mut whole = runner.create_state().unwrap();
+    let mut whole = create_state();
     assert_eq!(
         prefill(&mut whole, 1, &mut || {}),
         0,
@@ -223,7 +249,7 @@ fn check_image(runner: &NemotronRunner) -> bool {
     let mut other = prefilled_other();
     let mut other_sampler = greedy(&other_prompt);
     let mut other_output = Output::new();
-    let mut split = runner.create_state().unwrap();
+    let mut split = create_state();
     let pauses = prefill(&mut split, 8, &mut || {
         if other_output.len() < alone_output.len() {
             other_output.extend(decode(runner, &mut other, &mut other_sampler));

@@ -1,8 +1,8 @@
 //! The serving runner of DeepSeek V4 Flash, a port of `DeepSeekTextRunner`
 //! (upstream `src/cli/serve/inference_backend.cpp`): one engine session
 //! per request, prefill through checkpoint sync, DSpark speculative cycles
-//! (batched across requests), and host snapshots that restore in memory and
-//! persist to disk.
+//! (batched across requests), and continuations through the component
+//! cache, whose adapter ([`crate::continuation`]) owns the sessions.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,8 +18,7 @@ use gufo_core::text::{
     Result, TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner,
     TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance,
     TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerMeasuredResources,
-    TextRunnerPersistenceDescriptor, TextRunnerResourceClaim, TextRunnerSnapshot,
-    TextSchedulingProfile, Token, ToolChoice,
+    TextRunnerResourceClaim, TextSchedulingProfile, Token, ToolChoice,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus};
 
@@ -30,7 +29,7 @@ use crate::chat_template::{
 use crate::continuation::{self, ComponentSlot, DeepSeekAdapter};
 use crate::dspark_sampler::DsparkSampler;
 use crate::engine::Engine;
-use crate::graph::{PAYLOAD_VERSION, prefill_capacity};
+use crate::graph::prefill_capacity;
 use crate::session::{DsparkItem, Session, SyncProgress};
 use crate::shape::MODEL_SHAPE_NAME;
 use crate::tokenizer::Vocab;
@@ -44,12 +43,12 @@ pub struct RunnerOptions {
     pub model_path: PathBuf,
     /// Tokens per session; 0 serves the GGUF's native context.
     pub max_context: u32,
-    /// Persistent snapshots for a disk cache: fingerprints the artifacts.
+    /// A disk cache: the component identity fingerprints the artifacts.
     pub persistence: bool,
     /// The DSpark support model; `None` decodes autoregressively.
     pub dspark_model_path: Option<PathBuf>,
     /// At most this many support tokens per DSpark cycle; also part of the
-    /// persistence identity without DSpark, as in the C++ runner.
+    /// durable identity without DSpark, as in the C++ runner.
     pub max_draft_tokens: u32,
 }
 
@@ -169,8 +168,7 @@ pub struct DeepSeekRunner {
     max_context: u32,
     use_dspark: bool,
     max_draft_tokens: u32,
-    persistence: Option<TextRunnerPersistenceDescriptor>,
-    /// What component checkpoints depend on: the persistent compatibility
+    /// What component checkpoints depend on: the durable compatibility
     /// identity, or this process's without a disk cache.
     component_identity: Vec<u8>,
     /// Tells a lost GPU context from an ordinary failure.
@@ -256,17 +254,6 @@ const MAX_BATCH_WIDTH: usize = 8;
 /// ones included: its anchor and verified block, at most the emitted cap.
 const DSPARK_WRITE_ROWS: usize = 33;
 
-/// The legacy snapshot type: DeepSeek continues through the component
-/// cache, so none is ever made (Gufo #1026 dropped `SaveSnapshot` from the
-/// runner contract).
-pub struct DeepSeekSnapshot(());
-
-impl TextRunnerSnapshot for DeepSeekSnapshot {
-    fn payload_bytes(&self) -> usize {
-        0
-    }
-}
-
 impl text::TextRunnerState for DeepSeekState {
     /// `Invalidate`: the adapter's reset, rows released and the session
     /// cleared; a pending transfer leaves the frontier merely invalid.
@@ -330,7 +317,7 @@ impl DeepSeekRunner {
             .map_err(|e| Error::invalid(format!("Unsupported DeepSeek chat template: {e}")))?;
         let use_dspark = options.dspark_model_path.is_some();
         let max_draft_tokens = options.max_draft_tokens.max(1);
-        let persistence = if options.persistence {
+        let component_identity = if options.persistence {
             let fingerprint = |label: &str, path: &Path| {
                 gguf_identity::identity_hex(&[path.to_path_buf()])
                     .map_err(|e| engine_error(format!("Failed to fingerprint {label} GGUF: {e}")))
@@ -345,26 +332,14 @@ impl DeepSeekRunner {
                     "DSpark disk cache requires a support SHA-256 fingerprint",
                 ));
             }
-            Some(TextRunnerPersistenceDescriptor {
-                compatibility_identity: compatibility_identity(
-                    &artifact,
-                    &support,
-                    max_context,
-                    max_draft_tokens,
-                )?,
-                payload_version: PAYLOAD_VERSION,
-            })
+            compatibility_identity(&artifact, &support, max_context, max_draft_tokens)?
         } else {
-            None
-        };
-        let component_identity = match &persistence {
-            Some(persistence) => persistence.compatibility_identity.clone(),
-            None => process_identity(
+            process_identity(
                 NEXT_RUNNER.fetch_add(1, Ordering::Relaxed),
                 max_context,
                 use_dspark,
                 max_draft_tokens,
-            ),
+            )
         };
         Ok(Self {
             device_probe: DeviceProbe::new()
@@ -373,7 +348,6 @@ impl DeepSeekRunner {
             max_context,
             use_dspark,
             max_draft_tokens,
-            persistence,
             component_identity,
             exec: Arc::new(Mutex::new(engine)),
         })
@@ -388,7 +362,7 @@ impl DeepSeekRunner {
         offset: usize,
         max_input_tokens: usize,
         groups: usize,
-    ) -> Result<TextPrefillProgress<DeepSeekSnapshot>> {
+    ) -> Result<TextPrefillProgress> {
         state.check_running()?;
         if offset != state.position {
             return Err(Error::logic(
@@ -435,7 +409,7 @@ impl DeepSeekRunner {
         state: &mut DeepSeekState,
         progress: std::result::Result<SyncProgress, crate::session::SessionError>,
         step: PausedStep,
-    ) -> Result<TextPrefillProgress<DeepSeekSnapshot>> {
+    ) -> Result<TextPrefillProgress> {
         match progress.map_err(|e| engine_error(format!("DeepSeek prefill failed: {e}")))? {
             SyncProgress::Paused => {
                 state.paused_step = Some(step);
@@ -661,7 +635,6 @@ impl DeepSeekRunner {
 
 impl TextModelRunner for DeepSeekRunner {
     type State = DeepSeekState;
-    type Snapshot = DeepSeekSnapshot;
     type Sampler = SamplerState;
     type PromptContext = NoPromptContext;
 
@@ -672,8 +645,6 @@ impl TextModelRunner for DeepSeekRunner {
             max_context: self.max_context,
             capabilities: TextRunnerCapabilities {
                 incremental_prefill: true,
-                snapshot: true,
-                fork: true,
                 final_token_advance_required: false,
                 incremental_text_is_exact: true,
                 multi_token_decode: self.use_dspark,
@@ -684,7 +655,6 @@ impl TextModelRunner for DeepSeekRunner {
                 // Alignment and checkpoint count as C++ leaves them.
                 ..TextRunnerCapabilities::default()
             },
-            persistence: self.persistence.clone(),
         }
     }
 
@@ -798,14 +768,6 @@ impl TextModelRunner for DeepSeekRunner {
         Ok(text)
     }
 
-    fn create_state(&self) -> Result<DeepSeekState> {
-        let session = self
-            .exec()
-            .create_session(self.max_context, self.use_dspark)
-            .map_err(|e| engine_error(format!("Failed to create DeepSeek session: {e}")))?;
-        Ok(DeepSeekState::new(session))
-    }
-
     fn create_sampler(&self, config: &SamplingConfig, prompt: &[Token]) -> Result<SamplerState> {
         SamplerState::new(config.clone(), prompt)
     }
@@ -873,8 +835,8 @@ impl TextModelRunner for DeepSeekRunner {
         &self,
         state: &mut DeepSeekState,
         pass: TextPrefillPass<'_>,
-    ) -> Result<TextPrefillProgress<DeepSeekSnapshot>> {
-        if pass.checkpoint.is_some() {
+    ) -> Result<TextPrefillProgress> {
+        if !pass.boundaries.is_empty() {
             return Err(Error::logic(
                 "DeepSeek does not support in-pass checkpoints",
             ));
@@ -888,10 +850,7 @@ impl TextModelRunner for DeepSeekRunner {
         )
     }
 
-    fn resume_prefill(
-        &self,
-        state: &mut DeepSeekState,
-    ) -> Result<TextPrefillProgress<DeepSeekSnapshot>> {
+    fn resume_prefill(&self, state: &mut DeepSeekState) -> Result<TextPrefillProgress> {
         let step = state
             .paused_step
             .take()
@@ -1088,10 +1047,6 @@ impl TextModelRunner for DeepSeekRunner {
     fn checkpoint_position(&self, state: &DeepSeekState) -> Result<usize> {
         state.check_running()?;
         Ok(state.position)
-    }
-
-    fn uses_component_cache(&self) -> bool {
-        true
     }
 
     /// `CreateComponentCacheResources`: the HIP backing of the DeepSeek

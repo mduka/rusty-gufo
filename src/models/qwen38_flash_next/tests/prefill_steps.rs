@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::{CONTEXT, trunk_path};
+use common::{CONTEXT, state, trunk_path};
 use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_core::text::TextModelRunner;
 use gufo_qwen38_flash_next::engine::{Model, ModelOptions};
@@ -58,7 +58,7 @@ fn unaligned_continuation_steps_end_on_the_selection_block() {
         let mut prompt = pattern[..5].to_vec();
         prompt[0] += generate;
         let head = prompt.clone();
-        let mut state = runner.create_state().unwrap();
+        let mut state = state(&runner);
         let tokens: Vec<u32> = head.iter().map(|&t| t as u32).collect();
         let mut position = 0;
         while position < tokens.len() {

@@ -36,7 +36,7 @@ use crate::backend::{
     FinishReason, GenerationResult, PromptProgress, SessionState, StreamCallbacks, TokenCallback,
     TokenPiece,
 };
-use crate::continuation_cache::InputIdentity;
+use crate::continuation_types::InputIdentity;
 use crate::gpu_share::GpuShare;
 use crate::logging::{self, LogLevel};
 use crate::logprobs::{DecodedLogprobs, LogprobDecoder};

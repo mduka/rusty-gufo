@@ -3,8 +3,12 @@
 #![allow(dead_code)]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use gufo_cache::{ComponentId, MutationGuard, ResourceLedger, ResourceLimits, Rows};
 use gufo_core::sampling::SamplingConfig;
+use gufo_core::text::TextModelRunner;
+use gufo_qwen38_flash_next::runner::{FlashNextRunner, FlashNextState};
 
 /// The context of the C++ QUALITY checks.
 pub const CONTEXT: u32 = 6145;
@@ -194,3 +198,29 @@ const NAMES: [&str; 25] = [
     "all-filters",
     "all-floors",
 ];
+
+/// The guard of a slot no checkpoint borrows from: its writes need no
+/// preservation.
+pub struct NoGuard;
+
+impl MutationGuard<FlashNextState> for NoGuard {
+    fn before_overwrite(
+        &self,
+        _slot: &FlashNextState,
+        _id: ComponentId,
+        _first: Rows,
+        _end: Rows,
+    ) -> gufo_cache::Result<()> {
+        Ok(())
+    }
+
+    fn before_release(&self, _slot: &FlashNextState, _id: ComponentId, _first: Rows, _end: Rows) {}
+}
+
+/// A state of `runner` outside a cache: a slot its adapter creates, as the
+/// cache creates every serving state.
+pub fn state(runner: &FlashNextRunner) -> FlashNextState {
+    let ledger = ResourceLedger::new(ResourceLimits::UNLIMITED);
+    let resources = runner.create_cache_resources(&ledger, 0).unwrap();
+    resources.adapter.create_slot(Arc::new(NoGuard)).unwrap()
+}

@@ -36,7 +36,7 @@ they stay in Gufo's repository at v0.28.1 (and in the extensions'
 repositories) and are linked from the pages here. Measurements of rusty-gufo
 go to [performance](../../PERFORMANCE.md) ([benchmarking](../BENCHMARKING.md)).
 Gufo's records of its component cache (`src/cache`) describe the C++ engine;
-rusty-gufo keeps its own continuation cache
+rusty-gufo ports that cache, so they describe its policies, not its timings
 ([differences](../PARITY.md#implemented-differently)).
 
 Keep executable fixtures with their tests. New logit/trace dumps and local

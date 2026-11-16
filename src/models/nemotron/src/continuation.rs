@@ -280,7 +280,7 @@ pub(crate) struct Restore {
 #[derive(Default)]
 pub(crate) struct ComponentSlot {
     /// The slot's guard, with the attention components it covers; `None`
-    /// for states of the snapshot cache.
+    /// until the adapter makes the state a slot.
     guard: Option<SlotGuardHandle>,
     tracking: Arc<Tracking>,
     restore: Option<Restore>,
@@ -342,7 +342,8 @@ fn guard_rows(state: &NemotronState, first: Rows, end: Rows) -> CacheResult<()> 
 
 /// Called before a pass writes attention rows `first..end` of `state`
 /// (`BeforeWrite`); a session awaiting its reset guards every row first
-/// (`BeforeReset`). A state of the snapshot cache has nothing to guard.
+/// (`BeforeReset`). A state the adapter did not create has nothing to
+/// guard.
 pub(crate) fn guard_writes(state: &NemotronState, first: usize, end: usize) -> text::Result<()> {
     let Some(handle) = &state.component.guard else {
         return Ok(());

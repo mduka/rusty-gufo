@@ -1,13 +1,13 @@
 [package]
 name = "gufo-serve"
 version = "0.1.0"
-description = "The HTTP server: OpenAI, Anthropic and llama-server APIs, scheduler, runner pool and continuation caches"
+description = "The HTTP server: OpenAI, Anthropic and llama-server APIs, scheduler, runner pool and continuation cache"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 # The package holds the Rust sources and their tests.
-include = ["Cargo.toml", "src/**/*.rs", "tests/**/*.rs", "examples/*.rs"]
+include = ["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]
 
 [dependencies]
 chrono.workspace = true

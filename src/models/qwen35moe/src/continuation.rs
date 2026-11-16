@@ -508,8 +508,8 @@ fn mtp_cursor<D: ServeDraft>(state: &QwenState<D>) -> Option<u32> {
 /// component are written (`BeforeWrite`), and before the MTP head's rows
 /// from `first` or its cursor, whichever is lower, to the end of the context
 /// (`BeforeDraftWrite`: a pass writes the head's rows from its cursor, a
-/// prime from the prompt's start). A state without a guard (legacy cache)
-/// has nothing to preserve.
+/// prime from the prompt's start). A state without a guard has nothing to
+/// preserve.
 pub(crate) fn guard_writes<D: ServeDraft>(
     state: &QwenState<D>,
     first: usize,

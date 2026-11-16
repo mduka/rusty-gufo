@@ -26,7 +26,8 @@ use gufo_serve::gpu_share::GpuShare;
 use gufo_serve::http::HttpServerOptions;
 use gufo_serve::http::server::{HttpServer, HttpServices, LoadingResponder};
 use gufo_serve::image_api::{
-    Image as ServeImage, ImageCodec, ImageMetrics, ImageResult, ImageRunner, ImageService,
+    Image as ServeImage, ImageCodec, ImageLora, ImageLoraInfo, ImageLoraOptions, ImageLoras,
+    ImageMetrics, ImageResult, ImageRunner, ImageService,
 };
 use gufo_serve::logging;
 use gufo_serve::pool::{TextRunnerDiskCacheOptions, TextRunnerPool};
@@ -188,7 +189,8 @@ pub fn run(args: &[String]) -> u8 {
         Modality::Image {
             model,
             served_model_names,
-        } => match load_image(&model, &served_model_names) {
+            loras,
+        } => match load_image(&model, &served_model_names, loras) {
             Ok(service) => services.images = Some(Arc::new(service)),
             Err(code) => return code,
         },
@@ -368,7 +370,11 @@ fn served_ids(names: &[String]) -> (String, Vec<String>) {
     }
 }
 
-fn load_image(model: &Path, names: &[String]) -> std::result::Result<ImageService, u8> {
+fn load_image(
+    model: &Path,
+    names: &[String],
+    loras: ImageLoraOptions,
+) -> std::result::Result<ImageService, u8> {
     let (name, aliases) = served_ids(names);
     let name = if name.is_empty() {
         "Qwen-Image-2.1"
@@ -385,16 +391,19 @@ fn load_image(model: &Path, names: &[String]) -> std::result::Result<ImageServic
             Arc::new(QwenImageCodec),
         )
     } else {
-        image_runner(model)
-            .and_then(|runner| ImageService::new(name, runner, Arc::new(QwenImageCodec)))
-            .map(|service| service.with_model_aliases(aliases))
+        image_runner(model).and_then(|(runner, adapters)| {
+            ImageService::new(name, runner, Arc::new(QwenImageCodec))?
+                .with_model_aliases(aliases)
+                .with_loras(loras, Some(adapters))
+        })
     };
     match service {
         Ok(service) => {
-            load_log.complete(
-                &format!("model={name} weights=mapped upload=on_demand"),
-                true,
-            );
+            let mut loaded = format!("model={name} weights=mapped upload=on_demand");
+            if !service.loras().files.is_empty() {
+                loaded += &format!(" loras={}", service.loras().files.len());
+            }
+            load_log.complete(&loaded, true);
             Ok(service)
         }
         Err(error) => {
@@ -404,10 +413,12 @@ fn load_image(model: &Path, names: &[String]) -> std::result::Result<ImageServic
     }
 }
 
-/// Qwen-Image-2.1 on the Rust engine, in the shape `ImageService` takes.
-fn image_runner(model: &Path) -> Result<ImageRunner> {
-    let model = qwen_image::Model::load(model)?;
-    Ok(Box::new(move |request, cancelled| {
+/// Qwen-Image-2.1 on the Rust engine, in the shapes `ImageService` takes:
+/// the generation and the adapter registry of one model.
+fn image_runner(model: &Path) -> Result<(ImageRunner, Arc<dyn ImageLoras>)> {
+    let model = Arc::new(qwen_image::Model::load(model)?);
+    let adapters: Arc<dyn ImageLoras> = Arc::new(QwenImageLoras(Arc::clone(&model)));
+    let runner: ImageRunner = Box::new(move |request, cancelled| {
         let native = qwen_image::Request {
             prompt: request.prompt.clone(),
             images: request
@@ -423,6 +434,14 @@ fn image_runner(model: &Path) -> Result<ImageRunner> {
             height: request.height,
             steps: request.steps,
             seed: request.seed,
+            loras: request
+                .loras
+                .iter()
+                .map(|lora| qwen_image::Lora {
+                    name: lora.name.clone(),
+                    scale: lora.scale,
+                })
+                .collect(),
         };
         let cancelled = cancelled.map(|check| &**check as &dyn Fn() -> bool);
         let generation = model.generate(&native, cancelled, None)?;
@@ -439,9 +458,38 @@ fn image_runner(model: &Path) -> Result<ImageRunner> {
                 vae_ms: metrics.vae_ms,
                 total_ms: metrics.total_ms,
                 resident_weight_bytes: metrics.resident_weight_bytes,
+                steps: metrics.steps,
+                lora_ms: metrics.lora_ms,
             },
         })
-    }))
+    });
+    Ok((runner, adapters))
+}
+
+/// The adapter registry of a loaded Qwen-Image-2.1 model.
+struct QwenImageLoras(Arc<qwen_image::Model>);
+
+impl ImageLoras for QwenImageLoras {
+    fn add_lora(&self, name: &str, path: &Path) -> Result<ImageLoraInfo> {
+        let info = self.0.add_lora(name, path)?;
+        Ok(ImageLoraInfo {
+            format: info.format,
+            targets: info.targets,
+            min_rank: info.min_rank,
+            max_rank: info.max_rank,
+        })
+    }
+
+    fn active_loras(&self) -> Vec<ImageLora> {
+        self.0
+            .active_loras()
+            .into_iter()
+            .map(|lora| ImageLora {
+                name: lora.name,
+                scale: lora.scale,
+            })
+            .collect()
+    }
 }
 
 /// PNG/JPEG decoding and PNG encoding of the Qwen-Image engine.

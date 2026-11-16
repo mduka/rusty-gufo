@@ -4,11 +4,8 @@
 //! frontiers, RAM checkpoints and disk publications, retention, the disk
 //! tier and its persistence queue, and the leases the runner pool drives.
 //!
-//! A runner that opts in ([`TextModelRunner::uses_component_cache`]) is
-//! served through this cache instead of [`crate::continuation_cache`]; the
-//! pool keeps both side by side until every model moved (Gufo #1003 to
-//! #1014). A lease offers the pool the same operations as a continuation
-//! cache lease; its captures are component checkpoints.
+//! Every text runner continues through this cache: its adapter describes the
+//! state as components, and a lease's captures are component checkpoints.
 
 use std::cell::{Cell, RefCell};
 use std::io::Read as _;
@@ -45,7 +42,7 @@ use gufo_core::text::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::continuation_cache::{ContinuationLookup, SnapshotEventReason, SnapshotPurpose};
+use crate::continuation_types::{ContinuationLookup, SnapshotEventReason, SnapshotPurpose};
 use crate::logging::{self, LogLevel};
 use crate::pool::{TextRunnerDiskCacheOptions, TextRunnerRamCacheOptions};
 use crate::publication_wait::PendingPublication;
@@ -423,15 +420,7 @@ fn host_reserve_message(sessions: usize, requested: usize, available: usize) -> 
 
 /// `SnapshotEventReason` as Gufo numbers it in `snapshot_skipped` lines.
 fn reason_number(reason: SnapshotEventReason) -> u32 {
-    match reason {
-        SnapshotEventReason::ByteCapacity => 0,
-        SnapshotEventReason::CaptureFailure => 1,
-        SnapshotEventReason::ReservationMismatch => 2,
-        // Continuation-cache reasons Gufo's component cache has no number
-        // for.
-        SnapshotEventReason::EntryCapacity => 3,
-        SnapshotEventReason::ExactReplacement => 4,
-    }
+    reason as u32
 }
 
 fn retention_purpose(purpose: SnapshotPurpose) -> RetentionPurpose {

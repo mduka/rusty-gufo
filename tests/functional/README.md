@@ -116,15 +116,6 @@ python3 tests/functional/over_ram_qwen.py \
   --source-revision BUILD_SHA --out /tmp/qwen-over-ram
 ```
 
-These runners, and `publication_wait.py`, `cache_startup.py`,
-`cache_lifecycle.py --require-over-ram`, `image_history.py` and
-`qwen_prefill_cancel.py --deep-peers`, still read upstream's component-cache
-log lines and usage fields (`schema=component-cache-v1`, `event=published`,
-`usage.gufo.component_cache`), which the Rust continuation cache does not
-write ([differences](../../docs/development/PARITY.md#implemented-differently)). They fail
-against this build until they read its `event=disk_cache`,
-`event=snapshot_cache_configured` and `event=publication_wait` lines.
-
 Each starts its own loopback server, retains responses, loaded mode, actual draft
 counts and process/host memory samples, and removes only its owned disk cache
 after retaining an inventory. Use a new output directory for every invocation.
@@ -424,13 +415,10 @@ must perform zero drafts. `state-edges` requires actual draft execution when
 enabled, so a loaded-but-unused sidecar cannot qualify that mode. Use the normal
 draft limit for this suite. Audio and image/video generation have separate tests.
 
-Gufo wrote four cache workloads for its component cache (`src/cache`), which
-rusty-gufo does not have ([differences](../../docs/development/PARITY.md#implemented-differently)).
 Both `run.py --suite all` and `openai_sdk.py --suite all` exclude
 `cache-compaction`, `cache-transforms`, `cache-pressure` and
-`cache-messages-loop`. The disk lifecycle runner is standalone and is never
-invoked by `all`. Explicitly selecting one of the four still runs its strict
-assertions and may fail on the Rust continuation cache.
+`cache-messages-loop`, which need their own RAM, disk and restart settings.
+The disk lifecycle runner is standalone and is never invoked by `all`.
 
 | Suite | Checks |
 | --- | --- |

@@ -1,18 +1,23 @@
 #![allow(dead_code)]
 
 //! The fake runner and helpers of `tests/cli/text_generation_scheduler_test.cpp`,
-//! shared by the scheduler and server metrics tests.
+//! shared by the scheduler and server metrics tests. The runner's state is a
+//! slot of gufo-cache's fake adapter on the component cache: prefill and
+//! advance append rows, and the frontier a checkpoint restores is recalled
+//! by the slot's recurrent hash.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use gufo_cache::ResourceLedger;
+use gufo_cache::testing::FakeAdapter;
 use gufo_core::sampling::{SamplingConfig, TokenLogprob, TokenLogprobs};
 use gufo_core::text::{
-    ChatRequest, DeviceStatus, Error, GenerationErrorCode, NoPromptContext, Result, Sampler,
-    TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner, TextPrefillPass,
-    TextPrefillProgress, TextPrefillStep, TextRunnerAdvance, TextRunnerCapabilities,
-    TextRunnerDecode, TextRunnerDescriptor, TextRunnerResourceClaim, TextRunnerSnapshot,
+    ChatRequest, ComponentCacheResources, DeviceStatus, Error, GenerationErrorCode,
+    NoPromptContext, Result, Sampler, TextDecodeSelection, TextDecodeStep, TextExecutionPlan,
+    TextModelRunner, TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextRunnerAdvance,
+    TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerResourceClaim,
     TextRunnerState, TextSchedulingProfile, Token, default_advance_batch, default_decode_batch,
     default_decode_step,
 };
@@ -21,6 +26,11 @@ use gufo_serve::pool::TextRunnerPool;
 use gufo_serve::scheduler::{
     RequestMetadata, SchedulerRequest, TextGenerationScheduler, TextPrefillPolicy,
     TextSchedulerPolicy,
+};
+
+use crate::fake_cache::{
+    FakeCacheOptions, Frontiers, ObservedAdapter, ObservedSlot, Observer, SlotFields,
+    make_fake_cache_resources,
 };
 
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -85,10 +95,20 @@ pub struct Config {
     pub stop_after: Option<usize>,
     /// Selects EOS after this many decoded tokens, unless `ignore_eos`.
     pub eos_after: Option<usize>,
+    /// Requests share nothing unless asked; a capture observer implies it.
+    pub snapshots: bool,
+    /// Runs as each capture reads the private state.
     pub snapshot_callback: Option<Arc<dyn Fn() + Send + Sync>>,
     pub scheduling: Option<TextSchedulingProfile>,
     /// Each decode advance inside a yield takes this long.
     pub yield_advance_delay: Duration,
+}
+
+impl Config {
+    /// The runner retains continuations (`Retains`).
+    pub fn retains(&self) -> bool {
+        self.snapshots || self.snapshot_callback.is_some()
+    }
 }
 
 impl Default for Config {
@@ -108,6 +128,7 @@ impl Default for Config {
             max_context: 128,
             stop_after: None,
             eos_after: None,
+            snapshots: false,
             snapshot_callback: None,
             scheduling: None,
             yield_advance_delay: Duration::ZERO,
@@ -235,21 +256,47 @@ impl FakeControl {
     }
 }
 
-pub struct FakeState {
-    pub control: Arc<FakeControl>,
+/// What a checkpoint restores besides the adapter's rows.
+#[derive(Debug, Clone, Default)]
+pub struct FakeFrontier {
     pub label: Token,
     pub position: usize,
     pub decode_count: usize,
     pub frontier: Option<Token>,
+}
+
+/// The fake runner's fields in its slot.
+pub struct FakeFields {
+    pub frontier: FakeFrontier,
     pub stop_at_eos: bool,
     /// A layered pass between its groups.
     pub pass: Option<FakePass>,
 }
 
+impl Default for FakeFields {
+    fn default() -> Self {
+        Self {
+            frontier: FakeFrontier::default(),
+            stop_at_eos: true,
+            pass: None,
+        }
+    }
+}
+
+impl SlotFields for FakeFields {
+    /// The request's `stop_at_eos` stays; executed work goes.
+    fn reset(&mut self) {
+        self.frontier = FakeFrontier::default();
+        self.pass = None;
+    }
+}
+
+pub type FakeState = ObservedSlot<FakeFields>;
+
 /// A layered pass of the fake: its rows apply once every group has run.
 pub struct FakePass {
     pub prompt_len: usize,
-    pub consumed: usize,
+    pub rows: Vec<Token>,
     pub groups: usize,
     /// The group it stopped before.
     pub group: usize,
@@ -257,30 +304,36 @@ pub struct FakePass {
 
 impl TextRunnerState for FakeState {
     fn invalidate(&mut self) {
-        self.control.record_invalidation();
-        self.label = 0;
-        self.position = 0;
-        self.decode_count = 0;
-        self.frontier = None;
-        self.pass = None;
+        let _ = ObservedSlot::invalidate(self);
+        self.fields.reset();
     }
 
     fn set_stop_at_eos(&mut self, stop_at_eos: bool) -> Result<()> {
-        self.stop_at_eos = stop_at_eos;
+        self.fields.stop_at_eos = stop_at_eos;
         Ok(())
     }
 }
 
-pub struct SnapshotState {
-    pub label: Token,
-    pub position: usize,
-    pub decode_count: usize,
-    pub frontier: Option<Token>,
-}
+/// `ObservedAdapter`: counts the slots and the invalidations of executed
+/// ones, and runs the snapshot callback as a capture reads private state.
+struct ControlObserver(Arc<FakeControl>);
 
-impl TextRunnerSnapshot for SnapshotState {
-    fn payload_bytes(&self) -> usize {
-        40
+impl Observer for ControlObserver {
+    fn slot_created(&self) {
+        self.0.states_created.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn invalidated(&self, executed: bool) {
+        // Assigning a cold slot also resets it; only discarded work counts.
+        if executed {
+            self.0.record_invalidation();
+        }
+    }
+
+    fn private_captured(&self) {
+        if let Some(callback) = &self.0.config.snapshot_callback {
+            callback();
+        }
     }
 }
 
@@ -296,9 +349,26 @@ impl Sampler for FakeSampler {
 
 pub struct FakeRunner {
     pub control: Arc<FakeControl>,
+    frontiers: Frontiers<FakeFrontier>,
 }
 
 impl FakeRunner {
+    pub fn new(control: Arc<FakeControl>) -> Self {
+        Self {
+            control,
+            frontiers: Frontiers::default(),
+        }
+    }
+
+    fn remember(&self, state: &FakeState) {
+        self.frontiers
+            .remember(state.recurrent_hash(), &state.fields.frontier);
+    }
+
+    fn recall(&self, state: &mut FakeState) {
+        state.fields.frontier = self.frontiers.recall(state.recurrent_hash());
+    }
+
     /// Logs a prefill pass and holds it at the prefill gate; the tokens it
     /// consumes.
     fn start_prefill(
@@ -308,22 +378,26 @@ impl FakeRunner {
         offset: usize,
         max_input_tokens: usize,
     ) -> Result<usize> {
-        if offset != state.position || prompt.is_empty() || state.pass.is_some() {
+        if offset != state.fields.frontier.position
+            || prompt.is_empty()
+            || state.fields.pass.is_some()
+        {
             return Err(Error::logic("invalid scheduler fake prefill"));
         }
-        state.label = prompt[0];
+        let label = prompt[0];
+        state.fields.frontier.label = label;
         let consumed = max_input_tokens
             .min(prompt.len() - offset)
             .min(self.control.config.prefill_capacity);
         let mut gate = self.control.gate();
         gate.events.push(Event {
             kind: EventKind::Prefill,
-            label: state.label,
+            label,
             count: consumed,
         });
-        if gate.block_prefill_label == Some(state.label) && !gate.prefill_gate_entered {
+        if gate.block_prefill_label == Some(label) && !gate.prefill_gate_entered {
             gate.prefill_gate_entered = true;
-            gate.prefill_gate_label = state.label;
+            gate.prefill_gate_label = label;
             self.control.condition.notify_all();
             let (_gate, timeout) = self
                 .control
@@ -337,23 +411,45 @@ impl FakeRunner {
         Ok(consumed)
     }
 
+    /// The rows of a prefill pass enter the state.
+    fn apply_prefill(
+        &self,
+        state: &mut FakeState,
+        prompt_len: usize,
+        rows: &[Token],
+    ) -> Result<TextPrefillStep> {
+        state.append(rows)?;
+        let frontier = &mut state.fields.frontier;
+        frontier.position += rows.len();
+        let ready = frontier.position == prompt_len;
+        if ready {
+            frontier.frontier = Some(frontier.label * 100);
+        }
+        self.remember(state);
+        Ok(TextPrefillStep {
+            consumed_tokens: rows.len(),
+            decode_ready: ready,
+        })
+    }
+
     /// Stops a layered pass before its next group, or ends it.
-    fn next_group(&self, state: &mut FakeState) -> TextPrefillProgress<SnapshotState> {
-        let Some(pass) = state.pass.as_ref() else {
-            return TextPrefillProgress::Done(TextPrefillStep::default());
+    fn next_group(&self, state: &mut FakeState) -> Result<TextPrefillProgress> {
+        let Some(pass) = state.fields.pass.as_ref() else {
+            return Ok(TextPrefillProgress::Done(TextPrefillStep::default()));
         };
         if pass.group >= pass.groups {
-            let (prompt_len, consumed) = (pass.prompt_len, pass.consumed);
-            state.pass = None;
-            return TextPrefillProgress::Done(apply_prefill(state, prompt_len, consumed));
+            let pass = state.fields.pass.take().expect("pass");
+            return self
+                .apply_prefill(state, pass.prompt_len, &pass.rows)
+                .map(TextPrefillProgress::Done);
         }
         let mut gate = self.control.gate();
         gate.events.push(Event {
             kind: EventKind::Yield,
-            label: state.label,
+            label: state.fields.frontier.label,
             count: pass.group,
         });
-        if gate.block_yield_label == Some(state.label) && !gate.yield_gate_entered {
+        if gate.block_yield_label == Some(state.fields.frontier.label) && !gate.yield_gate_entered {
             gate.yield_gate_entered = true;
             self.control.condition.notify_all();
             let _ = self
@@ -362,50 +458,32 @@ impl FakeRunner {
                 .wait_timeout_while(gate, TEST_TIMEOUT, |g| !g.release_yield);
         }
         self.control.yielding.store(true, Ordering::Relaxed);
-        TextPrefillProgress::Paused
-    }
-}
-
-/// The rows of a prefill pass enter the state.
-fn apply_prefill(state: &mut FakeState, prompt_len: usize, consumed: usize) -> TextPrefillStep {
-    state.position += consumed;
-    let ready = state.position == prompt_len;
-    if ready {
-        state.frontier = Some(state.label * 100);
-    }
-    TextPrefillStep {
-        consumed_tokens: consumed,
-        decode_ready: ready,
+        Ok(TextPrefillProgress::Paused)
     }
 }
 
 impl TextModelRunner for FakeRunner {
     type State = FakeState;
-    type Snapshot = SnapshotState;
     type Sampler = FakeSampler;
     type PromptContext = NoPromptContext;
 
     fn descriptor(&self) -> TextRunnerDescriptor {
         let c = &self.control.config;
-        let snapshots = c.snapshot_callback.is_some();
         TextRunnerDescriptor {
             model_id: "scheduler-fake".into(),
             state_abi: "scheduler-fake-v1".into(),
             max_context: c.max_context,
             capabilities: TextRunnerCapabilities {
                 incremental_prefill: c.incremental_prefill,
-                snapshot: snapshots,
-                fork: snapshots,
                 final_token_advance_required: c.final_token_advance_required,
                 incremental_text_is_exact: c.incremental_text_is_exact,
                 multi_token_decode: c.multi_token_decode,
                 batched_multi_token_decode: c.batched_multi_token_decode,
                 batched_multi_token_decode_max_width: 4,
-                prefix_reuse: c.prefix_reuse,
+                prefix_reuse: c.prefix_reuse && c.retains(),
                 in_pass_checkpoint: false,
                 ..TextRunnerCapabilities::default()
             },
-            persistence: None,
         }
     }
 
@@ -415,13 +493,7 @@ impl TextModelRunner for FakeRunner {
             state_capacity_bytes: Some(8 * 64),
             per_request_state_bytes: Some(64),
             temporary_scratch_bytes: Some(0),
-            retained_snapshot_capacity_bytes: Some(
-                if self.control.config.snapshot_callback.is_some() {
-                    4096
-                } else {
-                    0
-                },
-            ),
+            retained_snapshot_capacity_bytes: Some(1 << 25),
             retained_snapshot_ceiling_bytes: None,
             requires_device_runtime_lock: true,
         }
@@ -454,17 +526,30 @@ impl TextModelRunner for FakeRunner {
             .into_bytes())
     }
 
-    fn create_state(&self) -> Result<FakeState> {
-        self.control.states_created.fetch_add(1, Ordering::Relaxed);
-        Ok(FakeState {
-            control: self.control.clone(),
-            label: 0,
-            position: 0,
-            decode_count: 0,
-            frontier: None,
-            stop_at_eos: true,
-            pass: None,
-        })
+    fn create_cache_resources(
+        &self,
+        ledger: &ResourceLedger,
+        _ram_bytes: usize,
+    ) -> Result<ComponentCacheResources<FakeState>> {
+        let adapter = ObservedAdapter::<FakeFields>::new(
+            FakeAdapter::new(64),
+            Arc::new(ControlObserver(self.control.clone())),
+        );
+        Ok(make_fake_cache_resources(
+            ledger,
+            Arc::new(adapter),
+            FakeCacheOptions {
+                private_blocks: 512,
+                row_backing_bytes: 1024,
+                total_row_bytes: 1 << 24,
+                ..FakeCacheOptions::default()
+            },
+        )?)
+    }
+
+    fn reconcile_state(&self, state: &mut FakeState, _position: usize) -> Result<()> {
+        self.recall(state);
+        Ok(())
     }
 
     fn create_sampler(&self, config: &SamplingConfig, _prompt: &[Token]) -> Result<FakeSampler> {
@@ -488,7 +573,7 @@ impl TextModelRunner for FakeRunner {
         &self,
         state: &mut FakeState,
         pass: TextPrefillPass<'_>,
-    ) -> Result<TextPrefillProgress<SnapshotState>> {
+    ) -> Result<TextPrefillProgress> {
         if self.control.config.scheduling.is_none() || pass.layer_groups <= 1 {
             return self
                 .prefill(state, pass.prompt, pass.offset, pass.max_input_tokens)
@@ -496,28 +581,30 @@ impl TextModelRunner for FakeRunner {
         }
         let consumed =
             self.start_prefill(state, pass.prompt, pass.offset, pass.max_input_tokens)?;
-        state.pass = Some(FakePass {
+        state.fields.pass = Some(FakePass {
             prompt_len: pass.prompt.len(),
-            consumed,
+            rows: pass.prompt[pass.offset..pass.offset + consumed].to_vec(),
             groups: pass.layer_groups,
             group: 1,
         });
-        Ok(self.next_group(state))
+        self.next_group(state)
     }
 
-    fn resume_prefill(&self, state: &mut FakeState) -> Result<TextPrefillProgress<SnapshotState>> {
+    fn resume_prefill(&self, state: &mut FakeState) -> Result<TextPrefillProgress> {
         self.control.yielding.store(false, Ordering::Relaxed);
+        let label = state.fields.frontier.label;
         let pass = state
+            .fields
             .pass
             .as_mut()
             .ok_or_else(|| Error::logic("scheduler fake has no paused pass"))?;
         self.control.gate().events.push(Event {
             kind: EventKind::Resume,
-            label: state.label,
+            label,
             count: pass.group,
         });
         pass.group += 1;
-        Ok(self.next_group(state))
+        self.next_group(state)
     }
 
     fn prefill(
@@ -528,7 +615,7 @@ impl TextModelRunner for FakeRunner {
         max_input_tokens: usize,
     ) -> Result<TextPrefillStep> {
         let consumed = self.start_prefill(state, prompt, offset, max_input_tokens)?;
-        Ok(apply_prefill(state, prompt.len(), consumed))
+        self.apply_prefill(state, prompt.len(), &prompt[offset..offset + consumed])
     }
 
     fn select_next(
@@ -536,7 +623,8 @@ impl TextModelRunner for FakeRunner {
         state: &mut FakeState,
         sampler: &mut FakeSampler,
     ) -> Result<TextDecodeSelection> {
-        let frontier = state
+        let fake = &state.fields.frontier;
+        let frontier = fake
             .frontier
             .ok_or_else(|| Error::logic("scheduler fake has no frontier"))?;
         let logprobs = sampler.logprobs.map(|_| TokenLogprobs {
@@ -549,12 +637,12 @@ impl TextModelRunner for FakeRunner {
         let config = &self.control.config;
         let stop = config
             .stop_after
-            .is_some_and(|count| state.decode_count >= count);
+            .is_some_and(|count| fake.decode_count >= count);
         if stop
-            || (state.stop_at_eos
+            || (state.fields.stop_at_eos
                 && config
                     .eos_after
-                    .is_some_and(|count| state.decode_count >= count))
+                    .is_some_and(|count| fake.decode_count >= count))
         {
             return Ok(TextDecodeSelection {
                 stop: true,
@@ -565,7 +653,7 @@ impl TextModelRunner for FakeRunner {
         }
         let pieces = &self.control.config.output_pieces;
         if !pieces.is_empty() {
-            let index = (frontier - state.label * 100) as usize;
+            let index = (frontier - fake.label * 100) as usize;
             return Ok(match pieces.get(index) {
                 Some(piece) => TextDecodeSelection {
                     stop: false,
@@ -615,33 +703,10 @@ impl TextModelRunner for FakeRunner {
         }
     }
 
-    fn snapshot_payload_bytes(&self, _state: &FakeState) -> Result<usize> {
-        Ok(40)
-    }
-
-    fn snapshot(&self, state: &FakeState) -> Result<SnapshotState> {
-        if let Some(callback) = &self.control.config.snapshot_callback {
-            callback();
-        }
-        Ok(SnapshotState {
-            label: state.label,
-            position: state.position,
-            decode_count: state.decode_count,
-            frontier: state.frontier,
-        })
-    }
-
-    fn restore_or_fork(&self, state: &mut FakeState, snapshot: &SnapshotState) -> Result<()> {
-        state.label = snapshot.label;
-        state.position = snapshot.position;
-        state.decode_count = snapshot.decode_count;
-        state.frontier = snapshot.frontier;
-        Ok(())
-    }
-
     fn advance(&self, state: &mut FakeState, token: Token) -> Result<()> {
         let started = Instant::now();
-        if state.frontier != Some(token) {
+        let label = state.fields.frontier.label;
+        if state.fields.frontier.frontier != Some(token) {
             return Err(Error::logic("scheduler fake frontier mismatch"));
         }
         if self.control.yielding.load(Ordering::Relaxed) {
@@ -649,12 +714,12 @@ impl TextModelRunner for FakeRunner {
         }
         {
             let mut gate = self.control.gate();
-            if gate.block_advance_label == Some(state.label)
-                && state.decode_count == 0
+            if gate.block_advance_label == Some(label)
+                && state.fields.frontier.decode_count == 0
                 && !gate.advance_gate_entered
             {
                 gate.advance_gate_entered = true;
-                gate.advance_gate_label = state.label;
+                gate.advance_gate_label = label;
                 self.control.condition.notify_all();
                 let (released, timeout) = self
                     .control
@@ -666,24 +731,27 @@ impl TextModelRunner for FakeRunner {
                     return Err(Error::runtime("advance gate timed out"));
                 }
             }
-            if gate.throw_advance_label == Some(state.label) {
+            if gate.throw_advance_label == Some(label) {
                 return Err(Error::runtime("injected scheduler runner failure"));
             }
-            if gate.panic_advance_label == Some(state.label) {
+            if gate.panic_advance_label == Some(label) {
                 // Released first: the gate stays usable after the panic.
                 drop(gate);
                 panic!("injected scheduler runner panic");
             }
             gate.events.push(Event {
                 kind: EventKind::Advance,
-                label: state.label,
+                label,
                 count: 1,
             });
         }
-        state.position += 1;
-        state.decode_count += 1;
-        state.frontier = Some(token + 1);
-        if state.label == 1 {
+        state.append(&[token])?;
+        let frontier = &mut state.fields.frontier;
+        frontier.position += 1;
+        frontier.decode_count += 1;
+        frontier.frontier = Some(token + 1);
+        self.remember(state);
+        if label == 1 {
             self.control
                 .first_request_advance_ns
                 .fetch_add(started.elapsed().as_nanos() as i64, Ordering::Relaxed);
@@ -700,7 +768,7 @@ impl TextModelRunner for FakeRunner {
         if !self.control.config.multi_token_decode {
             return default_decode_step(self, state, max_tokens, sampler);
         }
-        if state.frontier.is_none() {
+        if state.fields.frontier.frontier.is_none() {
             return Err(Error::logic("scheduler fake has no multi-token frontier"));
         }
         let count = max_tokens.min(3);
@@ -741,13 +809,16 @@ impl TextModelRunner for FakeRunner {
         &self,
         advances: &mut [TextRunnerAdvance<'_, FakeState>],
     ) -> Result<Vec<Result<()>>> {
-        let labels = advances.iter().map(|a| a.state.label).collect();
+        let labels = advances
+            .iter()
+            .map(|a| a.state.fields.frontier.label)
+            .collect();
         self.control.gate().advance_batches.push(labels);
         Ok(default_advance_batch(self, advances))
     }
 
     fn checkpoint_position(&self, state: &FakeState) -> Result<usize> {
-        Ok(state.position)
+        Ok(state.fields.frontier.position)
     }
 }
 
@@ -759,9 +830,7 @@ pub fn make_scheduler(
     prefill_policy: TextPrefillPolicy,
     scheduler_policy: TextSchedulerPolicy,
 ) -> Scheduler {
-    let runner = Arc::new(FakeRunner {
-        control: control.clone(),
-    });
+    let runner = Arc::new(FakeRunner::new(control.clone()));
     let pool = Arc::new(TextRunnerPool::new(runner, capacity, None).expect("pool"));
     TextGenerationScheduler::new(pool, prefill_policy, scheduler_policy).expect("scheduler")
 }
