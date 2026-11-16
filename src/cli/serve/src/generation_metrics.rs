@@ -79,6 +79,16 @@ pub fn generation_log_details(result: &GenerationResult) -> String {
             result.lookup_accepted_tokens, result.lookup_tokens
         );
     }
+    if result.ngram_rows > 0 {
+        let _ = write!(
+            out,
+            " ngram_rows={} ngram_dedup_rows={} ngram_cache_hits={} ngram_disk_reads={}",
+            result.ngram_rows,
+            result.ngram_dedup_rows,
+            result.ngram_cache_hits,
+            result.ngram_disk_reads
+        );
+    }
     if result.cache_snapshot_bytes > 0 {
         let _ = write!(out, " cache_snapshot_bytes={}", result.cache_snapshot_bytes);
     }

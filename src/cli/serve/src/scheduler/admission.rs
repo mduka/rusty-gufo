@@ -338,6 +338,7 @@ impl<R: TextModelRunner> Worker<R> {
             return Ok(());
         }
         let result = &mut work.result;
+        result.component_cache = request.component_cache_metrics();
         result.cache_hit = request.cache_hit();
         let lookup = request.cache_lookup();
         result.cache_miss_reason = lookup.miss_reason.into();

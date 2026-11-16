@@ -1,6 +1,8 @@
 //! A leased request: checkpoint sharing, prefill, decode, commit and
 //! cancellation.
 
+use gufo_core::text::{TextPrefillPass, TextPrefillProgress};
+
 use super::*;
 
 impl<R: TextModelRunner> Drop for PoolRequest<R> {
@@ -15,11 +17,14 @@ impl<R: TextModelRunner> Drop for PoolRequest<R> {
 
 impl<R: TextModelRunner> PoolRequest<R> {
     pub(super) fn empty() -> Self {
-        Self { inner: None }
+        Self {
+            inner: None,
+            component: None,
+        }
     }
 
     pub fn is_active(&self) -> bool {
-        self.inner.is_some()
+        self.inner.is_some() || self.component.is_some()
     }
 
     pub(super) fn inner_mut(&mut self) -> Result<&mut RequestInner<R>> {
@@ -27,51 +32,78 @@ impl<R: TextModelRunner> PoolRequest<R> {
     }
 
     pub fn cache_hit(&self) -> bool {
+        if let Some(c) = &self.component {
+            return c.cache_hit();
+        }
         self.inner.as_ref().is_some_and(|i| i.lease.cache_hit())
     }
 
     pub fn cache_lookup(&self) -> ContinuationLookup {
+        if let Some(c) = &self.component {
+            return c.cache_lookup();
+        }
         self.inner
             .as_ref()
             .map_or_else(ContinuationLookup::default, |i| i.lease.lookup())
     }
 
     pub fn cached_prompt_tokens(&self) -> usize {
+        if let Some(c) = &self.component {
+            return c.cached_prompt_tokens();
+        }
         self.inner.as_ref().map_or(0, |i| i.lease.cached_tokens())
     }
 
     pub fn cache_restore_bytes(&self) -> usize {
+        if let Some(c) = &self.component {
+            return c.cache_restore_bytes();
+        }
         self.inner
             .as_ref()
             .map_or(0, |i| i.lease.restored_snapshot_bytes())
     }
 
     pub fn cache_restore_ms(&self) -> f64 {
+        if let Some(c) = &self.component {
+            return c.cache_restore_ms();
+        }
         self.inner.as_ref().map_or(0.0, |i| i.lease.restore_ms())
     }
 
     pub fn cache_disk_hit(&self) -> bool {
+        if let Some(c) = &self.component {
+            return c.cache_disk_hit();
+        }
         self.inner
             .as_ref()
             .is_some_and(|i| i.lease.restored_from_disk())
     }
 
     pub fn prompt_tokens(&self) -> usize {
-        self.inner.as_ref().map_or(0, |i| i.prompt.len())
+        self.prompt().len()
     }
 
     /// The prompt this request prefills.
     pub fn prompt(&self) -> &[Token] {
+        if let Some(c) = &self.component {
+            return c.prompt();
+        }
         self.inner.as_ref().map_or(&[], |inner| &inner.prompt)
     }
 
     /// Prompt tokens already in the model state, restored or prefilled.
     pub fn prefill_position(&self) -> usize {
+        if let Some(c) = &self.component {
+            return c.prefill_position();
+        }
         self.inner.as_ref().map_or(0, |inner| inner.prefill_offset)
     }
 
     /// The input identity of the prompt's first `token_count` tokens.
     pub fn input_identity(&self, token_count: usize) -> &[u8] {
+        if let Some(c) = &self.component {
+            return c.input_identity(token_count);
+        }
         self.inner
             .as_ref()
             .map_or(&[], |inner| inner.input_identity(token_count))
@@ -85,6 +117,9 @@ impl<R: TextModelRunner> PoolRequest<R> {
     /// requests depend on it, waiting now or arriving later, so it is
     /// retained with continuation priority rather than as an optional copy.
     pub fn share_checkpoint(&mut self, common_tokens: usize) -> usize {
+        if let Some(c) = self.component.as_mut() {
+            return c.share_checkpoint(common_tokens);
+        }
         let Some(inner) = self.inner.as_mut() else {
             return 0;
         };
@@ -141,11 +176,17 @@ impl<R: TextModelRunner> PoolRequest<R> {
     }
 
     pub fn prefill_complete(&self) -> bool {
+        if let Some(c) = &self.component {
+            return c.prefill_complete();
+        }
         self.inner.as_ref().is_some_and(|i| i.decode_ready)
     }
 
     /// Captures the prompt snapshot now if it is due, and waits for it.
     pub fn capture_prompt_snapshot(&mut self) {
+        if let Some(c) = self.component.as_mut() {
+            c.capture_prompt_snapshot(true);
+        }
         if let Some(inner) = self.inner.as_mut() {
             inner.capture_prompt_snapshot(true);
         }
@@ -154,6 +195,9 @@ impl<R: TextModelRunner> PoolRequest<R> {
     /// Starts a due capture and polls it without blocking other requests;
     /// true once no capture is outstanding.
     pub fn prepare_prompt_snapshot(&mut self) -> bool {
+        if let Some(c) = self.component.as_mut() {
+            return c.prepare_prompt_snapshot();
+        }
         match self.inner.as_mut() {
             Some(inner) => {
                 inner.capture_prompt_snapshot(false);
@@ -164,6 +208,9 @@ impl<R: TextModelRunner> PoolRequest<R> {
     }
 
     pub fn snapshot_pending(&self) -> bool {
+        if let Some(c) = &self.component {
+            return c.snapshot_pending();
+        }
         self.inner
             .as_ref()
             .and_then(|i| i.capture.as_ref())
@@ -171,6 +218,9 @@ impl<R: TextModelRunner> PoolRequest<R> {
     }
 
     pub fn preview_first_token(&mut self) -> Result<Option<TextDecodeSelection>> {
+        if let Some(c) = self.component.as_mut() {
+            return c.preview_first_token();
+        }
         let Some(inner) = self.inner.as_mut() else {
             return Ok(None);
         };
@@ -192,12 +242,32 @@ impl<R: TextModelRunner> PoolRequest<R> {
     }
 
     pub fn prepare_batch_execution(&mut self) -> Result<()> {
+        if let Some(c) = self.component.as_mut() {
+            return c.prepare_batch_execution();
+        }
         let inner = self.inner_mut()?;
         let runner = inner.runner.clone();
         runner.prepare_batch_execution(inner.state_mut()?)
     }
 
     pub fn prefill(&mut self, max_input_tokens: usize) -> Result<TextPrefillStep> {
+        self.prefill_layered(max_input_tokens, 1, &mut || {})
+    }
+
+    /// [`prefill`](Self::prefill) for a runner with a scheduling profile:
+    /// the pass may split into at most `layer_groups` layer groups, and
+    /// `yield_round` runs between them (`Prefill(budget, layer_groups,
+    /// yield)`). The runner has returned when it runs, so it may step other
+    /// requests; it must not touch this one.
+    pub fn prefill_layered(
+        &mut self,
+        max_input_tokens: usize,
+        layer_groups: usize,
+        yield_round: &mut dyn FnMut(),
+    ) -> Result<TextPrefillStep> {
+        if let Some(c) = self.component.as_mut() {
+            return c.prefill_layered(max_input_tokens, layer_groups, yield_round);
+        }
         let inner = self.inner_mut()?;
         if inner.pending_selection.is_some() {
             return Err(Error::logic(
@@ -274,24 +344,44 @@ impl<R: TextModelRunner> PoolRequest<R> {
         let runner = inner.runner.clone();
         let RequestInner { lease, prompt, .. } = &mut *inner;
         let mut captured = None;
-        let mut step = if in_pass {
-            let through = runner.prefill_through(
-                lease.state_mut()?,
-                &prompt[..model_len],
-                offset,
-                max_input_tokens,
-                snapshot_position,
-            )?;
-            captured = Some((through.checkpoint, through.checkpoint_ms));
-            through.step
-        } else {
-            let state = lease.state_mut()?;
-            if prepare {
-                // Best effort: a capture without it allocates as before.
-                let _ = runner.prepare_snapshot(state);
-            }
-            runner.prefill(state, &prompt[..model_len], offset, max_input_tokens)?
+        if prepare {
+            // Best effort: a capture without it allocates as before.
+            let _ = runner.prepare_snapshot(lease.state_mut()?);
+        }
+        let pass = TextPrefillPass {
+            prompt: &prompt[..model_len],
+            offset,
+            max_input_tokens,
+            checkpoint: in_pass.then_some(snapshot_position),
+            layer_groups,
+            ..TextPrefillPass::default()
         };
+        let mut progress = runner.begin_prefill(lease.state_mut()?, pass)?;
+        let mut step = loop {
+            match progress {
+                TextPrefillProgress::Paused => {
+                    yield_round();
+                    progress = runner.resume_prefill(lease.state_mut()?)?;
+                }
+                TextPrefillProgress::Done(step) => break step,
+                TextPrefillProgress::Through(through) => {
+                    captured = Some((through.checkpoint, through.checkpoint_ms));
+                    break through.step;
+                }
+                // Component boundaries and rollbacks belong to the
+                // component cache.
+                TextPrefillProgress::Boundary(_) | TextPrefillProgress::Interrupted => {
+                    return Err(Error::runtime(
+                        "text runner returned a prefill step of the wrong kind",
+                    ));
+                }
+            }
+        };
+        if captured.is_some() != in_pass {
+            return Err(Error::runtime(
+                "text runner returned a prefill step of the wrong kind",
+            ));
+        }
         let maximum_consumed = remaining.min(max_input_tokens);
         if step.consumed_tokens == 0 || step.consumed_tokens > maximum_consumed {
             return Err(Error::runtime(
@@ -350,6 +440,9 @@ impl<R: TextModelRunner> PoolRequest<R> {
     }
 
     pub fn select_next(&mut self) -> Result<TextDecodeSelection> {
+        if let Some(c) = self.component.as_mut() {
+            return c.select_next();
+        }
         let inner = self.inner_mut()?;
         if !inner.decode_ready {
             return Err(Error::logic(
@@ -380,6 +473,9 @@ impl<R: TextModelRunner> PoolRequest<R> {
     }
 
     pub fn advance(&mut self) -> Result<()> {
+        if let Some(c) = self.component.as_mut() {
+            return c.advance();
+        }
         let inner = self.inner_mut()?;
         let Some(token) = inner.pending_selection.as_ref().map(|s| s.token) else {
             return Err(Error::logic(
@@ -396,6 +492,9 @@ impl<R: TextModelRunner> PoolRequest<R> {
     }
 
     pub fn decode_step(&mut self, max_tokens: usize) -> Result<TextDecodeStep> {
+        if let Some(c) = self.component.as_mut() {
+            return c.decode_step(max_tokens);
+        }
         let inner = self.inner_mut()?;
         if !inner.decode_ready {
             return Err(Error::logic(
@@ -443,6 +542,9 @@ impl<R: TextModelRunner> PoolRequest<R> {
     /// keep the immutable prompt frontier and the final live state, others
     /// their reported checkpoint.
     pub fn commit(&mut self) -> Result<CommitMetrics> {
+        if let Some(c) = self.component.take() {
+            return c.commit();
+        }
         let inner = self.inner_mut()?;
         if !inner.decode_ready {
             return Err(Error::logic(
@@ -494,6 +596,9 @@ impl<R: TextModelRunner> PoolRequest<R> {
     /// Releases a cancelled request, keeping only completed model work and an
     /// already captured prompt snapshot. Neither advances nor samples.
     pub fn cancel(&mut self) -> CommitMetrics {
+        if let Some(c) = self.component.take() {
+            return c.cancel();
+        }
         let Some(inner) = self.inner.as_mut() else {
             return CommitMetrics::default();
         };
@@ -557,6 +662,9 @@ impl<R: TextModelRunner> PoolRequest<R> {
 
     /// Discards the request's state.
     pub fn invalidate(&mut self) {
+        if let Some(mut c) = self.component.take() {
+            c.invalidate();
+        }
         if let Some(mut inner) = self.inner.take() {
             let _ = inner.join_capture();
             inner.clear_cancellation();

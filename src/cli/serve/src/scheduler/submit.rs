@@ -37,10 +37,15 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             loop_working: AtomicBool::new(false),
         });
         let capabilities = pool.descriptor().capabilities;
+        let work_policy = Policy::new(PolicyOptions {
+            decode_active_tokens: prefill_policy.decode_active_tokens,
+            incremental_prefill: capabilities.incremental_prefill,
+            profile: pool.runner().scheduling_profile(),
+        })?;
         let worker = Worker {
             shared: shared.clone(),
             pool: pool.clone(),
-            prefill_policy,
+            policy: work_policy,
             incremental_prefill_supported: capabilities.incremental_prefill,
             final_token_advance_required: capabilities.final_token_advance_required,
             incremental_text_is_exact: capabilities.incremental_text_is_exact,
@@ -52,6 +57,11 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             consecutive_active_prefill_chunks: 0,
             last_prefill_request_id: 0,
             publication_estimate: PublicationWaitEstimate::default(),
+            prefilling_view: Vec::new(),
+            decoding_view: Vec::new(),
+            yield_rounds: 0,
+            yield_ms: 0.0,
+            prefill_segment: Instant::now(),
             gpu_share: policy.gpu_share.clone(),
             retained: RefCell::new(Vec::new()),
         };
@@ -170,15 +180,32 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
     /// state is admitted, so streaming responses fail before their headers.
     pub fn submit(
         &self,
-        prompt: Vec<Token>,
+        mut prompt: Vec<Token>,
         max_tokens: usize,
         sampling: &SamplingConfig,
         is_cancelled: Option<CancellationCheck>,
         publish_token_pieces: bool,
-        metadata: RequestMetadata<R::PromptContext>,
+        mut metadata: RequestMetadata<R::PromptContext>,
     ) -> Result<SchedulerRequest> {
         if prompt.is_empty() {
             return Err(Error::invalid("text scheduler prompt must not be empty"));
+        }
+        // A client replays the previous answer as text, and the next
+        // prompt's tokenization of it need not match the sampled tokens
+        // (#1154). Comparing that text needs exact per-token decoding.
+        if metadata.cache_prompt
+            && metadata.prompt_context.is_none()
+            && self
+                .pool
+                .descriptor()
+                .capabilities
+                .incremental_text_is_exact
+        {
+            self.pool.align_to_live_frontier(
+                &mut prompt,
+                &mut metadata.cache_prefix_tokens,
+                metadata.chat_template,
+            );
         }
         let context = self.pool.descriptor().max_context as usize;
         if prompt.len() >= context {

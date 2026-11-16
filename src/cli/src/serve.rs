@@ -31,6 +31,7 @@ use gufo_serve::image_api::{
 use gufo_serve::logging;
 use gufo_serve::pool::{TextRunnerDiskCacheOptions, TextRunnerPool};
 use gufo_serve::scheduled_backend::ScheduledBackend;
+use gufo_serve::scheduler::TextPrefillPolicy;
 use gufo_serve::tts_model::{
     ConditioningCapabilities, ModelVariant as TtsVariant, SynthesisResult as TtsResult, TtsRunner,
 };
@@ -735,14 +736,25 @@ fn start_backend<R: TextModelRunner>(
     options: &LlmOptions,
     session_count: usize,
 ) -> Result<ScheduledBackend<R>> {
+    // A runner with a scheduling profile splits prompt passes beside
+    // decoders by layers and gets the fixed 512-token budget for short
+    // prompts, as every model in Gufo v0.34.0, which ignores the option.
+    let mut prefill = options.prefill;
+    if runner.scheduling_profile().is_some() && prefill != TextPrefillPolicy::default() {
+        logging::warn(
+            "scheduling",
+            "event=deprecated_option option=--prefill-chunk action=ignored \
+             reason=layered_prefill",
+        );
+        prefill = TextPrefillPolicy::default();
+    }
     let pool = TextRunnerPool::with_ram_cache(
         Arc::new(runner),
         session_count,
         disk_cache,
         options.cache_ram,
     )?;
-    let backend =
-        ScheduledBackend::new(Arc::new(pool), options.prefill, options.scheduler.clone())?;
+    let backend = ScheduledBackend::new(Arc::new(pool), prefill, options.scheduler.clone())?;
     backend.set_model_ids(options.served_model_names.clone());
     // As `gufo --version` prints it.
     backend.set_served_artifact(

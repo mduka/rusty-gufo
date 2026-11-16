@@ -5,6 +5,8 @@
 
 use std::time::Duration;
 
+use crate::sched::PrefillRate;
+
 /// A checkpoint queued or being written that a request's prompt extends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingPublication {
@@ -24,14 +26,12 @@ impl PendingPublication {
     }
 }
 
-/// The prefill cost of recent steps (`PublicationWaitEstimate`): an estimate
-/// of the useful work a wait saves, not a lifetime average that an old
-/// warmup or tiny cached continuations would dominate.
+/// How long admission may wait for a pending publication
+/// (`PublicationWaitEstimate`): at most as long as recomputing its gain
+/// would take at the recent prefill rate.
 #[derive(Debug, Default)]
 pub struct PublicationWaitEstimate {
-    /// Tokens and milliseconds of the last eight qualifying steps.
-    samples: [(f64, f64); 8],
-    next: usize,
+    rate: PrefillRate,
 }
 
 impl PublicationWaitEstimate {
@@ -40,24 +40,18 @@ impl PublicationWaitEstimate {
     /// Records one prefill step that ran alone; short or untimed steps say
     /// little about the cost per token.
     pub fn observe(&mut self, tokens: usize, milliseconds: f64) {
-        if tokens < 256 || !milliseconds.is_finite() || milliseconds < 1.0 {
-            return;
-        }
-        self.samples[self.next] = (tokens as f64, milliseconds);
-        self.next = (self.next + 1) % self.samples.len();
+        self.rate.observe(tokens, milliseconds);
+    }
+
+    /// The recent prefill rate of steps that ran alone.
+    pub fn rate(&self) -> &PrefillRate {
+        &self.rate
     }
 
     /// How long prefilling `gain` tokens takes at the recent rate, capped at
     /// [`MAXIMUM_WAIT`](Self::MAXIMUM_WAIT); `None` before any sample.
     pub fn limit(&self, gain: usize) -> Option<Duration> {
-        let (tokens, milliseconds) = self
-            .samples
-            .iter()
-            .fold((0.0, 0.0), |(t, m), &(tokens, ms)| (t + tokens, m + ms));
-        if tokens == 0.0 {
-            return None;
-        }
-        let cost = gain as f64 * (milliseconds / tokens);
+        let cost = self.rate.estimate_ms(gain)?;
         Some(Duration::from_secs_f64(
             (cost / 1e3).min(Self::MAXIMUM_WAIT.as_secs_f64()),
         ))

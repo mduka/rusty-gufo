@@ -42,7 +42,11 @@ of text, images, video and audio.
   262144 tokens through static YaRN, which applies to every request. Required
   above 262144 and rejected at or below it.
 - `--prefill-chunk` — prompt tokens processed between active decode steps in
-  HTTP serving. Model runtimes choose their own internal prefill batch sizes.
+  HTTP serving, for models that do not split prompt passes by layers. Model
+  runtimes choose their own internal prefill batch sizes. Models that split
+  their passes (Qwen3.8 27B, dense Qwen3.5) ignore it with a warning: beside
+  decoding requests they keep their full pass and run a decode round between
+  layer groups ([server](SERVER.md)). Gufo 0.34.0 ignores it for every model.
 - `--max-tokens` — maximum number of tokens a request may generate. In practice:
   stops a model that rambles forever.
 

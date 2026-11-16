@@ -14,6 +14,7 @@ use gufo_core::text::{
     CancellationCheck, ChatRequest, Error, GenerationErrorCode, ReasoningOptions, Result, Token,
 };
 
+pub use crate::component_text_cache::ComponentCacheMetrics;
 pub use crate::logprobs::{DecodedLogprobs, TokenPiece};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -71,9 +72,9 @@ pub struct GenerationResult {
     pub cache_snapshot_bytes: usize,
     /// Bytes admitted to background persistence; the cache logs completion.
     pub cache_disk_queued_bytes: usize,
-    /// Shared-prefix snapshots queued while prefilling this request.
-    pub cache_shared_prefix_snapshots: usize,
-    pub cache_shared_prefix_bytes: usize,
+    /// The component cache's report (`usage.gufo.component_cache`), for
+    /// runners served through it.
+    pub component_cache: Option<ComponentCacheMetrics>,
     pub completion_tokens: usize,
     /// Generated reasoning tokens, without the closing delimiter.
     pub reasoning_tokens: usize,
@@ -85,11 +86,22 @@ pub struct GenerationResult {
     /// lookup).
     pub lookup_tokens: usize,
     pub lookup_accepted_tokens: usize,
+    /// Hashed n-gram embedding rows gathered for this request, split by how
+    /// each was served.
+    pub ngram_rows: usize,
+    pub ngram_dedup_rows: usize,
+    pub ngram_cache_hits: usize,
+    pub ngram_disk_reads: usize,
     pub prefill_tokens: usize,
     pub prefill_chunks: usize,
     pub active_decode_prefill_chunks: usize,
     pub max_prefill_chunk_tokens: usize,
     pub max_consecutive_active_prefill_chunks: usize,
+    /// Most layer groups the scheduler asked one of this request's passes to
+    /// be split into, counted for passes with a decode round between groups.
+    pub max_prefill_layer_groups: usize,
+    /// Decode rounds other requests ran between those groups.
+    pub prefill_yield_rounds: usize,
     pub configured_active_prefill_tokens: usize,
     pub queue_depth_at_submit: usize,
     pub client_queue_depth_at_submit: usize,
@@ -104,7 +116,6 @@ pub struct GenerationResult {
     pub cache_restore_ms: f64,
     pub cache_snapshot_ms: f64,
     pub cache_disk_enqueue_ms: f64,
-    pub cache_shared_prefix_ms: f64,
     pub ttft_ms: f64,
     pub mean_inter_token_ms: f64,
     pub max_inter_token_ms: f64,
@@ -138,8 +149,7 @@ impl Default for GenerationResult {
             cache_restore_bytes: 0,
             cache_snapshot_bytes: 0,
             cache_disk_queued_bytes: 0,
-            cache_shared_prefix_snapshots: 0,
-            cache_shared_prefix_bytes: 0,
+            component_cache: None,
             completion_tokens: 0,
             reasoning_tokens: 0,
             draft_rounds: 0,
@@ -147,11 +157,17 @@ impl Default for GenerationResult {
             draft_accepted_tokens: 0,
             lookup_tokens: 0,
             lookup_accepted_tokens: 0,
+            ngram_rows: 0,
+            ngram_dedup_rows: 0,
+            ngram_cache_hits: 0,
+            ngram_disk_reads: 0,
             prefill_tokens: 0,
             prefill_chunks: 0,
             active_decode_prefill_chunks: 0,
             max_prefill_chunk_tokens: 0,
             max_consecutive_active_prefill_chunks: 0,
+            max_prefill_layer_groups: 1,
+            prefill_yield_rounds: 0,
             configured_active_prefill_tokens: 0,
             queue_depth_at_submit: 0,
             client_queue_depth_at_submit: 0,
@@ -164,7 +180,6 @@ impl Default for GenerationResult {
             cache_restore_ms: 0.0,
             cache_snapshot_ms: 0.0,
             cache_disk_enqueue_ms: 0.0,
-            cache_shared_prefix_ms: 0.0,
             ttft_ms: 0.0,
             mean_inter_token_ms: 0.0,
             max_inter_token_ms: 0.0,

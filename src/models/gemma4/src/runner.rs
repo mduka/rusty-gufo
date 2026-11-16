@@ -645,6 +645,7 @@ impl TextModelRunner for Gemma4Runner {
                 batched_multi_token_decode_max_width: MAX_BATCH,
                 prefix_reuse: true,
                 in_pass_checkpoint: false,
+                ..TextRunnerCapabilities::default()
             },
             persistence: self.persistence.clone(),
         }

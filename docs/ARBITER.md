@@ -54,8 +54,11 @@ gufo serve asr --arbiter A ──status (presence)─────────▶
 - **Text generation keeps to its share.** After each step (a decode batch or
   a prefill chunk), the scheduler pauses for `step × (1 / share − 1)`, in
   slices of at most 5 ms. It continues as soon as the share rises or the
-  server stops. While a share applies, prefill runs in bounded chunks, so a
-  long prompt does not hold the device for seconds.
+  server stops. While a share applies, a long prompt does not hold the
+  device for seconds: a model that splits prompt passes by layers (Qwen3.8
+  27B, Qwen3.8 Flash-Next, dense Qwen3.5) keeps its pass and pauses between layer groups, so
+  its output stays that of an unthrottled server; other models prefill in
+  bounded chunks.
 - **Failures lift the grant.** A lease lapses unless the arbiter renews it.
   When the connection drops, the server returns to full speed at once and
   reconnects with backoff. A server never goes below a 5% share, whatever an

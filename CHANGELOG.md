@@ -27,6 +27,13 @@ Notable user-facing changes are recorded here. Versions follow
   ignored on the embeddings, audio, image and video routes, and with
   `--api-key` the health routes public and `X-Api-Key` accepted, as in
   llama-server.
+* Beside decoding requests, Qwen3.8 27B and dense Qwen3.5 prompts keep
+  their full prefill pass and split it by layers, with a decode round for
+  the other requests between layer groups, as in Gufo 0.34.0; `usage.gufo`
+  reports `max_prefill_layer_groups` and `prefill_yield_rounds`, and
+  `--prefill-chunk` no longer applies to these models (a warning says so).
+  Under an arbiter grant they pause between layer groups instead of
+  prefilling bounded chunks, so TTS pressure no longer changes their output.
 * **Breaking:** request heads are parsed per RFC 9112 (httparse): double
   spaces in the request line or control bytes in fields get 400, more than 100
   header fields 431. `--draft-tokens`, `--min-draft-tokens` and

@@ -413,6 +413,7 @@ impl TextModelRunner for FlashNextRunner {
                 batched_multi_token_decode_max_width: if self.use_mtp { 8 } else { 0 },
                 prefix_reuse: true,
                 in_pass_checkpoint: true,
+                ..TextRunnerCapabilities::default()
             },
             persistence: self.persistence.clone(),
         }

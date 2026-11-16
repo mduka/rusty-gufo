@@ -11,6 +11,7 @@ include = ["Cargo.toml", "src/**/*.rs", "tests/**/*.rs", "examples/*.rs"]
 
 [dependencies]
 chrono.workspace = true
+gufo-cache.workspace = true
 gufo-audio-decode.workspace = true
 gufo-core.workspace = true
 httparse.workspace = true
@@ -22,6 +23,8 @@ toml.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+gufo-cache = { workspace = true, features = ["testing"] }
+gufo-core = { workspace = true, features = ["cache-testing"] }
 tempfile.workspace = true
 
 [lints]

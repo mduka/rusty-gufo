@@ -24,6 +24,7 @@ use gufo_core::text::{
     TextRunnerDescriptor, TextRunnerResourceClaim, TextRunnerSnapshot, TextRunnerState, Token,
 };
 
+use crate::component_text_cache::{ComponentCacheMetrics, ComponentTextCache};
 use crate::continuation_cache::{
     ContinuationCache, ContinuationLookup, InputIdentity, Lease, SnapshotEvent,
     SnapshotEventAction, SnapshotEventReason, SnapshotPurpose, SnapshotSupport,
@@ -39,6 +40,7 @@ use crate::publication_wait::PendingPublication;
 
 mod acquire;
 mod batch;
+mod component;
 mod events;
 mod request;
 mod snapshots;
@@ -133,8 +135,10 @@ pub fn parse_ram_cache_option(
 }
 
 /// What a finished request published.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CommitMetrics {
+    /// The component cache's report, for runners served through it.
+    pub component_cache: Option<ComponentCacheMetrics>,
     pub snapshot_bytes: usize,
     pub snapshot_ms: f64,
     pub disk_queued_bytes: usize,
@@ -144,6 +148,9 @@ pub struct CommitMetrics {
     pub shared_prefix_bytes: usize,
     pub shared_prefix_failures: usize,
     pub shared_prefix_ms: f64,
+    /// The n-gram embedding rows the request gathered, read before the
+    /// commit returned the leased state (`Request::ngram_rows`).
+    pub ngram_rows: gufo_core::text::TextRunnerNgramRows,
 }
 
 /// Options of `TextRunnerPool::acquire`.
@@ -296,7 +303,10 @@ impl<R: TextModelRunner> Capture<R> {
 
 pub struct TextRunnerPool<R: TextModelRunner> {
     validated: Arc<Validated<R>>,
-    cache: ContinuationCache<R::State, R::Snapshot>,
+    /// The continuation cache of a runner without the component-cache
+    /// opt-in; `None` when `component` serves the runner.
+    cache: Option<ContinuationCache<R::State, R::Snapshot>>,
+    component: Option<ComponentTextCache<R>>,
     admission: AdmissionGate,
     disk_store: Option<Arc<ContinuationDiskStore>>,
     shared_prefix_min_tokens: usize,
@@ -306,6 +316,8 @@ pub struct TextRunnerPool<R: TextModelRunner> {
 /// One request's lease on a runner state.
 pub struct PoolRequest<R: TextModelRunner> {
     inner: Option<RequestInner<R>>,
+    /// The request of a runner served through the component cache.
+    component: Option<Box<component::ComponentRequest<R>>>,
 }
 
 /// Intermediate prefill checkpoints a request keeps at most, on a grid of
@@ -398,6 +410,27 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         ram_cache: TextRunnerRamCacheOptions,
     ) -> Result<Self> {
         let validated = Arc::new(validate_runner(runner, state_count)?);
+        if validated.runner.uses_component_cache() {
+            let component = Self::component_cache(
+                &validated.runner,
+                state_count,
+                disk_cache.as_ref(),
+                ram_cache,
+            )?;
+            let disk = disk_cache.as_ref();
+            return Ok(Self {
+                validated,
+                cache: None,
+                component: Some(component),
+                admission: AdmissionGate {
+                    held: Mutex::new(false),
+                    released: Condvar::new(),
+                },
+                disk_store: None,
+                shared_prefix_min_tokens: disk.map_or(0, |d| d.shared_prefix_min_tokens),
+                shared_prefix_max_boundaries: disk.map_or(0, |d| d.shared_prefix_max_boundaries),
+            });
+        }
         let factory_validated = validated.clone();
         let factory = move || {
             let state = factory_validated.runner.create_state()?;
@@ -517,7 +550,8 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         }
         let mut pool = Self {
             validated,
-            cache,
+            cache: Some(cache),
+            component: None,
             admission: AdmissionGate {
                 held: Mutex::new(false),
                 released: Condvar::new(),
@@ -567,11 +601,32 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
     }
 
     pub fn capacity(&self) -> usize {
-        self.cache.capacity()
+        match &self.component {
+            Some(component) => component.capacity(),
+            None => self.legacy().capacity(),
+        }
+    }
+
+    /// The continuation cache of a runner without the component-cache
+    /// opt-in. Every public method serves component runners before reaching
+    /// it.
+    pub(super) fn legacy(&self) -> &ContinuationCache<R::State, R::Snapshot> {
+        match &self.cache {
+            Some(cache) => cache,
+            None => unreachable!("component-cache pools dispatch before the continuation cache"),
+        }
+    }
+
+    /// True when the component cache serves this runner.
+    pub fn uses_component_cache(&self) -> bool {
+        self.component.is_some()
     }
 
     /// Waits until every accepted disk write finished.
     pub fn flush_disk(&self) {
+        if let Some(component) = &self.component {
+            component.flush_disk();
+        }
         if let Some(store) = &self.disk_store {
             store.flush();
         }

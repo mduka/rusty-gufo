@@ -4,8 +4,11 @@
 //! Submitters never execute model code. One scheduler thread owns
 //! admission, runner leases, prefill and decode work units, cancellation
 //! and reclamation. Pending requests queue per client and are admitted in
-//! round-robin order; prefill runs one chunk at a time, bounded while any
-//! request decodes, and every due decoder runs before further prefill.
+//! round-robin order. The [policy](crate::sched::Policy) picks each work
+//! unit: prefill runs one chunk at a time, bounded while any request decodes
+//! (or, for a runner with a scheduling profile, a full pass split by layers
+//! with a decode round between groups), and every due decoder runs before
+//! further prefill.
 //! Decode is batched across requests at the smallest plan that covers them.
 //! Output pieces reach the waiting thread through bounded per-request
 //! queues. A panic on the scheduler thread fails every request, resident
@@ -40,6 +43,10 @@ use crate::logprobs::{DecodedLogprobs, LogprobDecoder};
 use crate::metrics;
 use crate::pool::{AcquireOptions, PoolRequest, SHARED_PREFIX_MIN_TOKENS, TextRunnerPool};
 use crate::publication_wait::{PendingPublication, PublicationWaitEstimate};
+use crate::sched::{
+    self, DecodeWork, DecodingRequest, Policy, PolicyOptions, PrefillWork, PrefillingRequest,
+    WorkQueues,
+};
 use crate::stop_sequences::{MAX_STOP_SEQUENCES, StopSequenceFilter, validate_stop_sequences};
 
 mod admission;
@@ -52,14 +59,16 @@ mod worker;
 pub use request::*;
 use worker::*;
 
-pub const DEFAULT_DECODE_ACTIVE_PREFILL_TOKENS: usize = 512;
+pub use crate::sched::DEFAULT_DECODE_ACTIVE_PREFILL_TOKENS;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_BUFFERED_OUTPUT_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_BUFFERED_OUTPUT_BYTES_TOTAL: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextPrefillPolicy {
-    /// The prefill chunk while any request decodes (`--prefill-chunk`).
+    /// The prefill chunk while any request decodes (`--prefill-chunk`). A
+    /// runner with a scheduling profile splits its passes by layers instead
+    /// and gets [`DEFAULT_DECODE_ACTIVE_PREFILL_TOKENS`], as in Gufo v0.34.0.
     pub decode_active_tokens: usize,
 }
 
@@ -192,6 +201,9 @@ pub struct RequestMetadata<C> {
     pub stop_at_eos: bool,
     /// Publishes prompt progress to a streaming waiter.
     pub return_progress: bool,
+    /// A chat template rendered the prompt: whitespace it trimmed from the
+    /// edges of a replayed reply is no edit (#1158).
+    pub chat_template: bool,
 }
 
 impl<C> Default for RequestMetadata<C> {
@@ -207,6 +219,7 @@ impl<C> Default for RequestMetadata<C> {
             stop_sequences: Vec::new(),
             stop_at_eos: true,
             return_progress: false,
+            chat_template: false,
         }
     }
 }

@@ -55,6 +55,9 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         requests: &mut [&mut PoolRequest<R>],
         plan: &TextExecutionPlan,
     ) -> Result<Vec<Result<()>>> {
+        if self.component.is_some() {
+            return self.component_advance_batch(requests, plan);
+        }
         self.check_batched_plan(requests.len(), plan)?;
         for request in requests.iter() {
             let inner = request
@@ -120,6 +123,9 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             return Err(Error::invalid(
                 "text runner does not support the requested batched plan",
             ));
+        }
+        if self.component.is_some() {
+            return self.component_decode_batch(requests, max_tokens);
         }
         for (request, &budget) in requests.iter().zip(max_tokens) {
             let inner = request

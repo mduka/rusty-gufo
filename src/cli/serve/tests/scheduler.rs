@@ -9,10 +9,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use gufo_core::sampling::SamplingConfig;
-use gufo_core::text::{ErrorKind, GenerationErrorCode, Token};
+use gufo_core::text::{ErrorKind, GenerationErrorCode, TextSchedulingProfile, Token};
 use gufo_serve::backend::{
     FinishReason, GenerationResult, PromptProgress, StreamCallbacks, TokenPiece,
 };
+use gufo_serve::gpu_share::GpuShare;
 use gufo_serve::logging::{self, LogLevel};
 use gufo_serve::pool::TextRunnerPool;
 use gufo_serve::scheduler::{
@@ -2673,5 +2674,434 @@ fn completed_streams_outlive_their_scheduler() {
                 result.tokens == expected_tokens(1, 1) && !output.is_empty() && !result.cancelled
             );
         }
+    }
+}
+
+// Layer-split prompt passes (#1039).
+
+fn profile(pass_tokens: usize, max_layer_groups: usize, width: usize) -> TextSchedulingProfile {
+    TextSchedulingProfile {
+        pass_tokens,
+        max_layer_groups,
+        max_yield_decode_width: width,
+    }
+}
+
+/// The decoder advances inside each of `prompt`'s yields.
+fn advances_per_yield(events: &[Event], prompt: Token) -> Vec<Vec<Token>> {
+    let mut rounds = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        if event.kind != EventKind::Yield || event.label != prompt {
+            continue;
+        }
+        rounds.push(
+            events[index + 1..]
+                .iter()
+                .take_while(|e| e.kind != EventKind::Resume)
+                .filter(|e| e.kind == EventKind::Advance)
+                .map(|e| e.label)
+                .collect::<Vec<_>>(),
+        );
+    }
+    rounds
+}
+
+#[test]
+fn layered_prefill_decodes_between_groups() {
+    let control = FakeControl::with_gate(
+        Config {
+            scheduling: Some(profile(4, 3, 1)),
+            ..Config::default()
+        },
+        |g| g.block_advance_label = Some(1),
+    );
+    let scheduler = chunked(&control, 2, 1);
+    let mut request_a = submit(&scheduler, &[1], 30);
+    control.wait_for_advance(1);
+    let mut request_b = submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25], 2);
+    control.release_advance();
+    let result_a = wait(&mut request_a);
+    let result_b = wait(&mut request_b);
+    assert!(
+        result_a.tokens == expected_tokens(1, 30) && result_b.tokens == expected_tokens(2, 2),
+        "layered prefill preserves both trajectories"
+    );
+    let events = control.events();
+    let passes: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::Prefill && e.label == 2)
+        .collect();
+    assert!(
+        passes.iter().all(|e| e.count <= 4),
+        "a profiled pass keeps the profile's width"
+    );
+    assert_eq!(passes.len(), 2, "a profiled prompt takes full-width passes");
+    // Uncalibrated, each pass is split into the most groups: two yields,
+    // each advancing the decoder once.
+    let rounds = advances_per_yield(&events, 2);
+    assert_eq!(rounds.len(), 4, "each pass yields between its layer groups");
+    for round in &rounds {
+        assert_eq!(
+            round,
+            &[1],
+            "each yield runs one decode round for the other request"
+        );
+    }
+    assert!(
+        result_b.max_prefill_layer_groups == 3
+            && result_b.prefill_yield_rounds == 4
+            && result_b.active_decode_prefill_chunks == 2
+            && result_b.max_prefill_chunk_tokens == 4,
+        "layered prefill metrics describe the split passes"
+    );
+    assert!(
+        result_a.max_prefill_layer_groups == 1 && result_a.prefill_yield_rounds == 0,
+        "a lone prompt runs unsplit"
+    );
+}
+
+#[test]
+fn one_pass_prompt_prefills_before_longer_peer() {
+    let control = FakeControl::with_gate(
+        Config {
+            scheduling: Some(profile(4, 3, 1)),
+            ..Config::default()
+        },
+        |g| g.block_advance_label = Some(1),
+    );
+    let scheduler = chunked(&control, 3, 2);
+    let mut decoder = submit(&scheduler, &[1], 30);
+    control.wait_for_advance(1);
+    // Both arrive while the decoder runs: the long prompt first, then one
+    // that a single pass finishes.
+    let mut long_prompt = submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25, 26, 27], 2);
+    let mut short_prompt = submit(&scheduler, &[3, 30, 31], 2);
+    control.release_advance();
+    assert!(
+        wait(&mut decoder).tokens == expected_tokens(1, 30)
+            && wait(&mut long_prompt).tokens == expected_tokens(2, 2)
+            && wait(&mut short_prompt).tokens == expected_tokens(3, 2),
+        "reordered prompts keep their trajectories"
+    );
+    let order: Vec<Token> = control
+        .events()
+        .iter()
+        .filter(|e| e.kind == EventKind::Prefill && e.label != 1)
+        .map(|e| e.label)
+        .collect();
+    assert_eq!(
+        order.first(),
+        Some(&3),
+        "beside a decoder, a prompt one pass finishes goes before a longer peer"
+    );
+}
+
+#[test]
+fn layered_prefill_time_excludes_yield_rounds() {
+    let control = FakeControl::with_gate(
+        Config {
+            scheduling: Some(profile(4, 3, 1)),
+            yield_advance_delay: Duration::from_millis(25),
+            ..Config::default()
+        },
+        |g| g.block_advance_label = Some(1),
+    );
+    let scheduler = chunked(&control, 2, 1);
+    let mut request_a = submit(&scheduler, &[1], 30);
+    control.wait_for_advance(1);
+    let mut request_b = submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25], 2);
+    control.release_advance();
+    wait(&mut request_a);
+    let result_b = wait(&mut request_b);
+    // Four rounds of at least 25 ms ran inside the prompt's passes; the fake
+    // passes themselves take microseconds.
+    assert!(
+        result_b.prefill_yield_rounds == 4 && result_b.prefill_ms < 50.0,
+        "a prompt's prefill time excludes the decode rounds between groups: {} rounds, {} ms",
+        result_b.prefill_yield_rounds,
+        result_b.prefill_ms
+    );
+}
+
+#[test]
+fn layered_prefill_alone_runs_unsplit() {
+    let control = FakeControl::new(Config {
+        scheduling: Some(profile(4, 3, 1)),
+        ..Config::default()
+    });
+    let scheduler = chunked(&control, 2, 2);
+    let result = wait(&mut submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25], 2));
+    assert!(
+        result.tokens == expected_tokens(2, 2)
+            && result.prefill_chunks == 1
+            && result.max_prefill_layer_groups == 1,
+        "a lone prompt keeps one unsplit pass"
+    );
+    assert!(
+        control.events().iter().all(|e| e.kind != EventKind::Yield),
+        "a lone prompt never yields"
+    );
+}
+
+#[test]
+fn decoder_finishes_inside_yield() {
+    let control = FakeControl::with_gate(
+        Config {
+            scheduling: Some(profile(8, 4, 1)),
+            ..Config::default()
+        },
+        |g| g.block_advance_label = Some(1),
+    );
+    let scheduler = chunked(&control, 2, 2);
+    let mut request_a = submit(&scheduler, &[1], 2);
+    control.wait_for_advance(1);
+    let mut request_b = submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25], 2);
+    control.release_advance();
+    let result_a = wait(&mut request_a);
+    let result_b = wait(&mut request_b);
+    assert!(
+        result_a.tokens == expected_tokens(1, 2) && result_b.tokens == expected_tokens(2, 2),
+        "a decoder may complete inside a yield"
+    );
+    // A needs one more token after its gated first one, so the first yield
+    // finishes it and the later yields find no decoder.
+    let rounds = advances_per_yield(&control.events(), 2);
+    assert!(
+        rounds.len() == 3 && rounds[0] == [1] && rounds[1].is_empty() && rounds[2].is_empty(),
+        "yields after the last decoder finished decode nothing: {rounds:?}"
+    );
+    assert_eq!(
+        result_b.prefill_yield_rounds, 1,
+        "only rounds that decoded are counted"
+    );
+}
+
+#[test]
+fn layered_prefill_batches_decoders_per_round() {
+    for width in [1, 2] {
+        let control = FakeControl::with_gate(
+            Config {
+                scheduling: Some(profile(8, 3, width)),
+                supports_batched_advance: true,
+                ..Config::default()
+            },
+            |g| g.block_advance_label = Some(1),
+        );
+        let scheduler = chunked(&control, 4, 2);
+        let mut request_a = submit(&scheduler, &[1], 30);
+        control.wait_for_advance(1);
+        let mut request_b = submit(&scheduler, &[2], 30);
+        let mut request_d = submit(&scheduler, &[4], 30);
+        let mut request_c = submit(&scheduler, &[3, 30, 31, 32, 33, 34, 35], 2);
+        control.release_advance();
+        assert!(
+            wait(&mut request_a).tokens == expected_tokens(1, 30)
+                && wait(&mut request_b).tokens == expected_tokens(2, 30)
+                && wait(&mut request_d).tokens == expected_tokens(4, 30)
+                && wait(&mut request_c).tokens == expected_tokens(3, 2),
+            "batched yield rounds preserve every trajectory"
+        );
+        let rounds = advances_per_yield(&control.events(), 3);
+        assert_eq!(rounds.len(), 2, "the prompt's pass yields twice");
+        // Three decoders, at most `width` per step: every round still steps
+        // each of them once, as between ordinary prefill chunks.
+        for mut round in rounds {
+            round.sort_unstable();
+            assert_eq!(round, [1, 2, 4], "a yield round decodes every decoder once");
+        }
+    }
+}
+
+#[test]
+fn scheduling_profile_requires_incremental_prefill() {
+    let control = FakeControl::new(Config {
+        incremental_prefill: false,
+        scheduling: Some(profile(4, 2, 1)),
+        ..Config::default()
+    });
+    let pool = Arc::new(
+        TextRunnerPool::new(
+            Arc::new(FakeRunner {
+                control: control.clone(),
+            }),
+            2,
+            None,
+        )
+        .expect("pool"),
+    );
+    let refused = TextGenerationScheduler::new(
+        pool,
+        TextPrefillPolicy::default(),
+        TextSchedulerPolicy::default(),
+    );
+    assert!(
+        refused.is_err_and(|e| e.kind() == ErrorKind::InvalidArgument),
+        "a profile without incremental prefill is rejected"
+    );
+}
+
+#[test]
+fn prompt_cancelled_inside_yield() {
+    let control = FakeControl::with_gate(
+        Config {
+            scheduling: Some(profile(4, 3, 1)),
+            ..Config::default()
+        },
+        |g| {
+            g.block_advance_label = Some(1);
+            g.block_yield_label = Some(2);
+        },
+    );
+    let scheduler = chunked(&control, 2, 2);
+    let mut decoder = submit(&scheduler, &[1], 30);
+    control.wait_for_advance(1);
+    let mut prompt = submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25], 2);
+    control.release_advance();
+    // The scheduler thread holds before the first yield's round.
+    control.wait_for_yield();
+    prompt.cancel();
+    control.release_yield();
+    let result = wait(&mut prompt);
+    assert!(
+        result.cancelled,
+        "a prompt cancelled between its layer groups ends"
+    );
+    assert_eq!(
+        wait(&mut decoder).tokens,
+        expected_tokens(1, 30),
+        "the decoder keeps its trajectory after the cancellation"
+    );
+    let events = control.events();
+    assert!(
+        event_index(&events, EventKind::Prefill, 2, 1) == events.len()
+            && event_index(&events, EventKind::Advance, 2, 0) == events.len(),
+        "the cancelled prompt takes no further pass and never decodes"
+    );
+}
+
+#[test]
+fn finished_capture_rejoins_yields() {
+    let entered = Arc::new(Semaphore::default());
+    let release = Arc::new(Semaphore::default());
+    let finished = Arc::new(Semaphore::default());
+    let captures = Arc::new(AtomicUsize::new(0));
+    // The second capture (B's prompt) is held until the test releases it.
+    let callback = {
+        let (entered, release, finished, captures) = (
+            entered.clone(),
+            release.clone(),
+            finished.clone(),
+            captures.clone(),
+        );
+        Arc::new(move || {
+            if captures.fetch_add(1, Ordering::SeqCst) == 1 {
+                entered.release();
+                release.acquire();
+                finished.release();
+            }
+        }) as Arc<dyn Fn() + Send + Sync>
+    };
+    let control = FakeControl::with_gate(
+        Config {
+            max_context: 4096,
+            preview_first_token: true,
+            scheduling: Some(profile(8, 3, 1)),
+            snapshot_callback: Some(callback),
+            ..Config::default()
+        },
+        |g| {
+            g.block_advance_label = Some(1);
+            g.block_prefill_label = Some(3);
+        },
+    );
+    let scheduler = chunked(&control, 3, 2);
+    let mut a = submit(&scheduler, &[1, 10], 30);
+    control.wait_for_advance(1);
+    let mut b = submit(&scheduler, &[2, 20], 30);
+    let mut c = submit(&scheduler, &[3, 30, 31, 32, 33, 34, 35], 2);
+    control.release_advance();
+    // B is capturing; C's pass starts and holds before its first yield.
+    assert!(entered.try_acquire_for(TEST_TIMEOUT), "B's capture starts");
+    control.wait_for_prefill(3);
+    release.release();
+    assert!(
+        finished.try_acquire_for(TEST_TIMEOUT),
+        "B's capture finishes"
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    control.release_prefill();
+    assert!(
+        wait(&mut a).tokens == expected_tokens(1, 30)
+            && wait(&mut b).tokens == expected_tokens(2, 30)
+            && wait(&mut c).tokens == expected_tokens(3, 2),
+        "a capture finishing mid-pass keeps every trajectory"
+    );
+    // B left capture before the first yield, so every round steps A and B.
+    let rounds = advances_per_yield(&control.events(), 3);
+    assert_eq!(rounds.len(), 2, "C's pass yields twice");
+    for mut round in rounds {
+        round.sort_unstable();
+        assert_eq!(
+            round,
+            [1, 2],
+            "a decoder whose capture finished mid-pass rejoins the yields"
+        );
+    }
+}
+
+/// Under a GPU grant, a profiled runner keeps its pass and pauses between
+/// layer groups instead of taking bounded chunks: the same passes as
+/// without the grant, so the same outputs. Runners without a profile still
+/// get bounded chunks.
+#[test]
+fn gpu_share_pauses_between_layer_groups() {
+    for profiled in [true, false] {
+        let control = FakeControl::new(Config {
+            scheduling: profiled.then(|| profile(8, 3, 1)),
+            ..Config::default()
+        });
+        let share = Arc::new(GpuShare::default());
+        share.grant(0.5, Duration::from_secs(60));
+        let scheduler = make_scheduler(
+            &control,
+            2,
+            TextPrefillPolicy {
+                decode_active_tokens: 2,
+            },
+            TextSchedulerPolicy {
+                gpu_share: Some(share.clone()),
+                ..TextSchedulerPolicy::default()
+            },
+        );
+        let result = wait(&mut submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25], 2));
+        assert_eq!(result.tokens, expected_tokens(2, 2));
+        let events = control.events();
+        let passes: Vec<usize> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::Prefill)
+            .map(|e| e.count)
+            .collect();
+        let yields = events.iter().filter(|e| e.kind == EventKind::Yield).count();
+        if profiled {
+            // Uncalibrated: ceil(3 * 7 / 8) = 3 groups for the whole prompt
+            // in one pass.
+            assert!(
+                passes == [7] && yields == 2,
+                "a profiled prompt keeps its pass under a grant: {passes:?}, {yields} yields"
+            );
+            assert!(
+                result.prefill_yield_rounds == 0 && result.max_prefill_layer_groups == 1,
+                "pauses for the share are no decode rounds"
+            );
+        } else {
+            assert!(
+                passes == [2, 2, 2, 1] && yields == 0,
+                "an unprofiled prompt takes bounded chunks under a grant: {passes:?}"
+            );
+        }
+        assert!(
+            share.yielded() > Duration::ZERO,
+            "the server paused for the grant"
+        );
     }
 }

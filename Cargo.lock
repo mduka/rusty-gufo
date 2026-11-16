@@ -334,6 +334,7 @@ dependencies = [
 name = "gufo-core"
 version = "0.1.0"
 dependencies = [
+ "gufo-cache",
  "gufo-formats",
  "image-webp",
  "png",
@@ -674,6 +675,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "gufo-audio-decode",
+ "gufo-cache",
  "gufo-core",
  "httparse",
  "rustix",

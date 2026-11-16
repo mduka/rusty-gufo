@@ -2,6 +2,7 @@
 //! calls and structured output, the finish reason and usage.
 
 use super::*;
+use crate::component_text_cache::component_cache_json;
 
 /// A Responses message item as a chat message: `input_text`/`output_text`
 /// parts become text, `input_image` parts image URLs (HTTPS or data URLs)
@@ -660,7 +661,11 @@ pub(super) fn usage(result: &GenerationResult) -> Value {
     } else {
         0.0
     };
-    let mut metrics = Value::object().with("cache_hit", result.cache_hit);
+    let mut metrics = Value::object();
+    if let Some(component) = &result.component_cache {
+        metrics.set("component_cache", component_cache_json(component));
+    }
+    metrics.set("cache_hit", result.cache_hit);
     if !result.cache_miss_reason.is_empty() {
         metrics.set("cache_miss_reason", result.cache_miss_reason.as_str());
         metrics.set(
@@ -680,15 +685,6 @@ pub(super) fn usage(result: &GenerationResult) -> Value {
         .with("cache_snapshot_ms", result.cache_snapshot_ms)
         .with("cache_disk_enqueue_ms", result.cache_disk_enqueue_ms)
         .with("cache_disk_hit", result.cache_disk_hit)
-        .with(
-            "cache_shared_prefix_snapshots",
-            result.cache_shared_prefix_snapshots,
-        )
-        .with(
-            "cache_shared_prefix_bytes",
-            result.cache_shared_prefix_bytes,
-        )
-        .with("cache_shared_prefix_ms", result.cache_shared_prefix_ms)
         .with("draft_rounds", result.draft_rounds)
         .with("prefill_tokens", result.prefill_tokens)
         .with("prefill_chunks", result.prefill_chunks)
@@ -697,6 +693,8 @@ pub(super) fn usage(result: &GenerationResult) -> Value {
             result.active_decode_prefill_chunks,
         )
         .with("max_prefill_chunk_tokens", result.max_prefill_chunk_tokens)
+        .with("max_prefill_layer_groups", result.max_prefill_layer_groups)
+        .with("prefill_yield_rounds", result.prefill_yield_rounds)
         .with("queue_depth_at_submit", result.queue_depth_at_submit)
         .with("shared_prefix_wait_ms", result.shared_prefix_wait_ms)
         .with(

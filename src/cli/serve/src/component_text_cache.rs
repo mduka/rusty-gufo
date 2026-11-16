@@ -1,0 +1,3322 @@
+//! The component cache's serving orchestration (Gufo v0.34.0
+//! `src/cli/serve/component_text_cache.{hpp,cpp}`): execution slots whose
+//! states are the runner's adapter slots, the prefix index over live
+//! frontiers, RAM checkpoints and disk publications, retention, the disk
+//! tier and its persistence queue, and the leases the runner pool drives.
+//!
+//! A runner that opts in ([`TextModelRunner::uses_component_cache`]) is
+//! served through this cache instead of [`crate::continuation_cache`]; the
+//! pool keeps both side by side until every model moved (Gufo #1003 to
+//! #1014). A lease offers the pool the same operations as a continuation
+//! cache lease; its captures are component checkpoints.
+
+use std::cell::{Cell, RefCell};
+use std::io::Read as _;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use gufo_cache::checkpoint::{CheckpointRequest, PayloadRequest};
+use gufo_cache::disk::{
+    CompatibilityDigest, DiskCatalog, DiskComponent, DiskDescription, DiskFileId, DiskManifest,
+    DiskPayload, DiskReadPin, DiskStore,
+};
+use gufo_cache::prefix_index::{
+    IndexEntryId, LiveFrontier, PrefixCandidate, PrefixIndex, PrefixLookup, PrefixQuery,
+};
+use gufo_cache::resources::CaptureBuffer;
+use gufo_cache::retention::{
+    CapturePlanRequest, RetentionEvent, RetentionEventSink, RetentionPolicy, RetentionPurpose,
+    RetentionRequest, grid_limit, plan_captures,
+};
+use gufo_cache::streaming::{
+    PersistenceJob, PersistenceQueue, PersistenceQueueConfig, PersistenceQueueStats,
+    PersistenceSource, StreamedStore, TransferTiming, minimum_staging_bytes,
+};
+use gufo_cache::{
+    Adapter, BorrowedLocation, Checkpoint, CheckpointId, CheckpointPurpose, Completion,
+    ComponentKind, ComponentPosition, ExecutionHistory, IdleSpillConfig, InputPrefix, LeasedSlot,
+    Region, ResourceCategory, ResourceCharge, ResourceLedger, ResourceLimits, ResourceSnapshot,
+    Rows, SlotId, SlotLease, SpillMetrics, StopToken, Stream, TransferResult, first_chunk_row,
+};
+use gufo_core::json::Value;
+use gufo_core::text::{
+    CancellationCheck, ComponentCacheResources, Error, HOST_SNAPSHOT_HEADROOM_BYTES, PromptContext,
+    Result, TextModelRunner, TextRunnerState, Token,
+};
+use sha2::{Digest, Sha256};
+
+use crate::continuation_cache::{ContinuationLookup, SnapshotEventReason, SnapshotPurpose};
+use crate::logging::{self, LogLevel};
+use crate::pool::{TextRunnerDiskCacheOptions, TextRunnerRamCacheOptions};
+use crate::publication_wait::PendingPublication;
+
+type DynAdapter<R> = dyn Adapter<Slot = <R as TextModelRunner>::State>;
+type CacheResult<T> = gufo_cache::Result<T>;
+type CacheInput = gufo_cache::InputIdentity;
+
+const SCHEMA: &str = "schema=component-cache-v1";
+const PERSISTENCE_DEPTH: usize = 8;
+/// Backing that disk captures copy through when the RAM cache is off. It
+/// equals the small explicit budget used before off existed, and it retains
+/// nothing.
+const DISK_ONLY_BACKING_BYTES: usize = 512 << 20;
+/// A frontier this far beyond every checkpoint of its prompt is the only
+/// copy of that work.
+const UNCOVERED_TOKENS: usize = 4096;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn elapsed_ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1e3
+}
+
+/// What one request's cache use reports (`ComponentCacheMetrics`,
+/// `usage.gufo.component_cache`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComponentCacheMetrics {
+    pub reuse: &'static str,
+    pub selection_reason: u32,
+    pub deepest_live: usize,
+    pub deepest_ram: usize,
+    pub deepest_disk: usize,
+    pub selected: usize,
+    pub restored_bytes: usize,
+    pub prefilled: usize,
+    pub captures: usize,
+    pub captured_bytes: usize,
+    pub borrowed_capacity_bytes: usize,
+    pub copied_payload_bytes: usize,
+    pub captured_checkpoint_ids: Vec<u64>,
+    pub disk_queued_bytes: usize,
+    pub disk_enqueue_ms: f64,
+    pub ledger: ResourceSnapshot,
+    pub persistence: Option<PersistenceQueueStats>,
+    pub spill: SpillMetrics,
+}
+
+impl Default for ComponentCacheMetrics {
+    fn default() -> Self {
+        Self {
+            reuse: "none",
+            selection_reason: 0,
+            deepest_live: 0,
+            deepest_ram: 0,
+            deepest_disk: 0,
+            selected: 0,
+            restored_bytes: 0,
+            prefilled: 0,
+            captures: 0,
+            captured_bytes: 0,
+            borrowed_capacity_bytes: 0,
+            copied_payload_bytes: 0,
+            captured_checkpoint_ids: Vec::new(),
+            disk_queued_bytes: 0,
+            disk_enqueue_ms: 0.0,
+            ledger: ResourceSnapshot::default(),
+            persistence: None,
+            spill: SpillMetrics::default(),
+        }
+    }
+}
+
+/// `usage.gufo.component_cache` (`ComponentCacheJson`).
+pub fn component_cache_json(value: &ComponentCacheMetrics) -> Value {
+    let mut result = Value::object()
+        .with("schema", "component-cache-v1")
+        .with("reuse", value.reuse)
+        .with("selection_reason", value.selection_reason as usize)
+        .with("deepest_live_tokens", value.deepest_live)
+        .with("deepest_ram_tokens", value.deepest_ram)
+        .with("deepest_disk_tokens", value.deepest_disk)
+        .with("selected_tokens", value.selected)
+        .with("restored_bytes", value.restored_bytes)
+        .with("prefilled_tokens", value.prefilled)
+        .with("captures", value.captures)
+        .with("captured_capacity_bytes", value.captured_bytes)
+        .with("borrowed_capacity_bytes", value.borrowed_capacity_bytes)
+        .with("copied_payload_bytes", value.copied_payload_bytes);
+    let mut checkpoints = Value::array();
+    for id in &value.captured_checkpoint_ids {
+        checkpoints.push(*id);
+    }
+    result.set("captured_checkpoint_ids", checkpoints);
+    let spill = Value::object()
+        .with("idle_bytes", value.spill.idle_bytes)
+        .with("foreground_bytes", value.spill.foreground_bytes)
+        .with("idle_copy_ms", value.spill.idle_copy_ns as f64 / 1e6)
+        .with(
+            "foreground_copy_ms",
+            value.spill.foreground_copy_ns as f64 / 1e6,
+        )
+        .with("stream_wait_ms", value.spill.stream_wait_ns as f64 / 1e6)
+        .with(
+            "residual_wait_ms",
+            value.spill.residual_wait_ns as f64 / 1e6,
+        )
+        .with("reassignments", value.spill.reassignments)
+        .with("idle_failures", value.spill.idle_failures);
+    result.set("global_spill", spill);
+    // Contemporaneous global gauges, not request-local attribution.
+    let ledger = &value.ledger;
+    result.set("global_ledger_bytes", ledger.total_bytes);
+    result.set("global_ram_bytes", ledger.ram_bytes);
+    result.set("global_peak_ledger_bytes", ledger.peak_total_bytes);
+    result.set("global_peak_ram_bytes", ledger.peak_ram_bytes);
+    result.set(
+        "global_persistence_pinned_bytes",
+        ledger.persistence_pinned_bytes,
+    );
+    result.set(
+        "global_peak_persistence_pinned_bytes",
+        ledger.peak_persistence_pinned_bytes,
+    );
+    const NAMES: [&str; 7] = [
+        "backing_free",
+        "backing_assigned",
+        "backing_materialized",
+        "private_state",
+        "private_tail",
+        "metadata",
+        "transfer_staging",
+    ];
+    let mut categories = Value::object();
+    for (i, name) in NAMES.iter().enumerate() {
+        categories.set(
+            name,
+            Value::object()
+                .with("bytes", ledger.bytes[i])
+                .with("reserved_bytes", ledger.reserved_bytes[i])
+                .with("peak_bytes", ledger.peak_bytes[i]),
+        );
+    }
+    result.set("global_categories", categories);
+    if let Some(stats) = &value.persistence {
+        // Queue capacities sum source ownership per job; the ledger above
+        // counts shared physical allocations once.
+        let queue = Value::object()
+            .with("accepted_jobs", stats.accepted)
+            .with("coalesced_jobs", stats.coalesced)
+            .with("superseded_jobs", stats.superseded)
+            .with("skipped_jobs", stats.skipped)
+            .with("published_jobs", stats.completed)
+            .with("failed_jobs", stats.failed)
+            .with("pending_jobs", stats.pending)
+            .with("peak_pending_jobs", stats.peak_pending)
+            .with("pinned_source_capacity_bytes", stats.pinned_bytes)
+            .with("peak_pinned_source_capacity_bytes", stats.peak_pinned_bytes)
+            .with("transferred_bytes", stats.timing.bytes)
+            .with("yield_ms", stats.timing.yield_ns as f64 / 1e6)
+            .with("filesystem_ms", stats.timing.filesystem_ns as f64 / 1e6)
+            .with("fsync_ms", stats.timing.fsync_ns as f64 / 1e6)
+            .with("checksum_ms", stats.timing.checksum_ns as f64 / 1e6);
+        result.set("global_persistence", queue);
+    }
+    result
+}
+
+/// A captured checkpoint on its way to retention (`ComponentSnapshot`): a
+/// resident checkpoint or a disk-only capture.
+pub struct ComponentSnapshot {
+    pub(crate) checkpoint: Option<Arc<Checkpoint>>,
+    pub(crate) durable: Option<Arc<DurableCapture>>,
+    pub(crate) bytes: usize,
+}
+
+impl ComponentSnapshot {
+    pub fn payload_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The resident checkpoint's ID, or the disk-only capture's.
+    pub fn checkpoint_id(&self) -> Option<u64> {
+        self.checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.id().0)
+            .or_else(|| {
+                self.durable
+                    .as_ref()
+                    .map(|durable| durable.manifest.checkpoint.0)
+            })
+    }
+}
+
+/// A capture written to disk without a RAM checkpoint: its manifest and the
+/// sources the persistence job takes.
+pub(crate) struct DurableCapture {
+    _metadata: ResourceCharge,
+    branch: Option<Arc<u8>>,
+    _ancestor_pin: DiskReadPin,
+    manifest: DiskManifest,
+    sources: Mutex<Vec<PersistenceSource>>,
+}
+
+/// The identity of the prompt's inputs (`Inputs`).
+fn inputs<C: PromptContext + ?Sized>(count: usize, context: Option<&C>) -> Result<CacheInput> {
+    let Some(context) = context else {
+        return Ok(CacheInput::plain(count as Rows, Vec::new()));
+    };
+    let prefixes = context
+        .cache_prefixes()
+        .iter()
+        .map(|prefix| InputPrefix {
+            token_count: prefix.token_count as Rows,
+            identity: prefix.identity.clone(),
+        })
+        .collect();
+    Ok(CacheInput::new(
+        count as Rows,
+        context.cache_identity().to_vec(),
+        prefixes,
+    )?)
+}
+
+/// The input identity of the first `boundary` tokens (`At`); boundaries past
+/// the prompt keep its complete identity.
+fn at(input: &CacheInput, boundary: usize) -> gufo_cache::Identity {
+    input
+        .at((boundary as Rows).min(input.token_count()))
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default()
+}
+
+fn payload_bytes(manifest: &DiskManifest) -> usize {
+    manifest
+        .components
+        .iter()
+        .map(|c| {
+            c.chunks.iter().map(|p| p.bytes).sum::<u64>()
+                + c.tail.map_or(0, |p| p.bytes)
+                + c.private_state.map_or(0, |p| p.bytes)
+        })
+        .sum::<u64>() as usize
+}
+
+/// A published checkpoint that is still resident restores from RAM, so its
+/// candidate carries no disk description; its availability still marks
+/// every component durable.
+fn published(candidate: &PrefixCandidate) -> bool {
+    if candidate.durable.is_some() {
+        return true;
+    }
+    candidate.availability.as_ref().is_some_and(|availability| {
+        !availability.components.is_empty() && availability.components.iter().all(|c| c.durable)
+    })
+}
+
+fn same_branch(a: &Option<Arc<u8>>, b: &Option<Arc<u8>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn check(mut completion: Completion) -> CacheResult<()> {
+    if completion.wait() != TransferResult::Succeeded {
+        return Err(gufo_cache::Error::Runtime(
+            "component cache transfer failed".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Transfers of one capture or restore, at most `capacity` in flight
+/// (`TransferBatch`). Jobs keep their streams and completions together; on
+/// any error, dropping the batch drains every remaining transfer.
+struct TransferBatch {
+    jobs: Vec<(Completion, Box<dyn Stream>)>,
+    capacity: usize,
+}
+
+impl TransferBatch {
+    fn new(capacity: usize) -> CacheResult<Self> {
+        if capacity == 0 || capacity > 16 {
+            return Err(gufo_cache::Error::InvalidArgument(
+                "invalid cache transfer batch size",
+            ));
+        }
+        Ok(Self {
+            jobs: Vec::with_capacity(capacity),
+            capacity,
+        })
+    }
+
+    /// `acquire` returns `None` while the shared pool is exhausted: this
+    /// batch settles its own leases before retrying, so a wide batch never
+    /// fails a transfer a narrower one would have completed.
+    fn add(
+        &mut self,
+        acquire: &dyn Fn() -> Option<Box<dyn Stream>>,
+        submit: impl FnOnce(&mut dyn Stream) -> CacheResult<Completion>,
+    ) -> CacheResult<()> {
+        if self.jobs.len() == self.capacity {
+            self.finish()?;
+        }
+        let mut stream = acquire();
+        if stream.is_none() && !self.jobs.is_empty() {
+            self.finish()?;
+            stream = acquire();
+        }
+        let mut stream = stream.ok_or(gufo_cache::Error::Runtime(
+            "component cache transfer pool exhausted".into(),
+        ))?;
+        let completion = submit(stream.as_mut())?;
+        self.jobs.push((completion, stream));
+        Ok(())
+    }
+
+    fn finish(&mut self) -> CacheResult<()> {
+        for (completion, stream) in self.jobs.drain(..) {
+            check(completion)?;
+            drop(stream);
+        }
+        Ok(())
+    }
+}
+
+/// Retention events as `schema=component-cache-v1 event=retention` lines.
+struct Events;
+
+impl RetentionEventSink for Events {
+    fn emit(&self, e: &RetentionEvent) {
+        logging::info(
+            "cache",
+            &format!(
+                "{SCHEMA} event=retention action={} reason={} tokens={} purpose={} rank={} \
+                 unique_bytes_freed={} ledger_bytes={}",
+                e.action as u8,
+                e.reason as u8,
+                e.boundary,
+                e.purpose as u8,
+                e.rank,
+                e.unique_bytes_freed,
+                e.ledger_bytes
+            ),
+        );
+    }
+}
+
+/// Why a load with the RAM cache on is refused when the sessions leave the
+/// cache nothing above the host reserve (`HostReserveMessage`).
+fn host_reserve_message(sessions: usize, requested: usize, available: usize) -> String {
+    const MIB: usize = 1 << 20;
+    format!(
+        "{sessions} {} {} MiB for the RAM cache above the {} MiB host reserve{}. Use fewer \
+         --sessions, a smaller --context, or --cache-ram-bytes off to serve without RAM \
+         checkpoints",
+        if sessions == 1 {
+            "session leaves"
+        } else {
+            "sessions leave"
+        },
+        available / MIB,
+        HOST_SNAPSHOT_HEADROOM_BYTES / MIB as u64,
+        if requested == 0 {
+            String::new()
+        } else {
+            format!(" ({} MiB requested)", requested / MIB)
+        }
+    )
+}
+
+/// `SnapshotEventReason` as Gufo numbers it in `snapshot_skipped` lines.
+fn reason_number(reason: SnapshotEventReason) -> u32 {
+    match reason {
+        SnapshotEventReason::ByteCapacity => 0,
+        SnapshotEventReason::CaptureFailure => 1,
+        SnapshotEventReason::ReservationMismatch => 2,
+        // Continuation-cache reasons Gufo's component cache has no number
+        // for.
+        SnapshotEventReason::EntryCapacity => 3,
+        SnapshotEventReason::ExactReplacement => 4,
+    }
+}
+
+fn retention_purpose(purpose: SnapshotPurpose) -> RetentionPurpose {
+    match purpose {
+        SnapshotPurpose::Retry => RetentionPurpose::Retry,
+        SnapshotPurpose::History => RetentionPurpose::History,
+        SnapshotPurpose::BranchPoint => RetentionPurpose::BranchPoint,
+        SnapshotPurpose::Continuation => RetentionPurpose::Continuation,
+    }
+}
+
+/// Per-slot cache state under the cache's mutex (`Impl::Entry`). While a
+/// lease holds the slot (`busy`), the lease owns its execution history.
+#[derive(Default)]
+struct Entry {
+    live: Option<IndexEntryId>,
+    history: Option<ExecutionHistory>,
+    /// Identity of uninterrupted native execution; token equality alone
+    /// does not establish that a durable chunk belongs to this execution.
+    branch: Option<Arc<u8>>,
+    durable: Option<Arc<DiskDescription>>,
+    /// The live frontier's prompt, to tell whether a checkpoint covers it.
+    live_tokens: Vec<Token>,
+    live_input: gufo_cache::Identity,
+    /// Edges of replies within `live_tokens`, where a chat template trims
+    /// whitespace from message content: where a reply begins, and where it
+    /// ends or its final token begins. Kept across live continuations.
+    reply_starts: Vec<usize>,
+    reply_ends: Vec<usize>,
+    /// Acquisition order; cold assignment replaces the oldest frontier.
+    used: u64,
+    busy: bool,
+}
+
+/// Everything the cache's mutex protects.
+struct State {
+    retention: RetentionPolicy,
+    catalog: Option<DiskCatalog>,
+    entries: Vec<Entry>,
+    clock: u64,
+    /// Queue ownership plus transient submissions before superseded
+    /// callbacks release their serving handles.
+    pending: Vec<Option<Arc<Checkpoint>>>,
+    pending_durable: Vec<Option<Arc<DurableCapture>>>,
+}
+
+impl State {
+    fn index(&self) -> &PrefixIndex {
+        self.retention.index()
+    }
+
+    fn idle(&self) -> bool {
+        self.entries.iter().all(|entry| !entry.busy)
+    }
+}
+
+struct Shared<R: TextModelRunner> {
+    // Drop order: the queue and streaming first, then retention (and the
+    // index), then the slots, the disk store, the resources and the ledger.
+    queue: Option<PersistenceQueue>,
+    streaming: Option<Arc<StreamedStore>>,
+    state: Arc<Mutex<State>>,
+    slots: Vec<LeasedSlot<DynAdapter<R>>>,
+    /// Durable descriptions in the index keep using the store's
+    /// publication pins until index and retention teardown finished.
+    _disk: Option<Arc<DiskStore>>,
+    resources: ComponentCacheResources<R::State>,
+    runner: Arc<R>,
+    identity: gufo_cache::Identity,
+    digest: CompatibilityDigest,
+    nonce: [u8; 16],
+    disk_step: usize,
+    /// The cache's own RAM budget; the ledger limit adds what slots pinned.
+    /// Zero when the RAM cache is off.
+    budget: usize,
+    ram_enabled: bool,
+    ledger: ResourceLedger,
+    _metadata: ResourceCharge,
+}
+
+impl<R: TextModelRunner> Drop for Shared<R> {
+    fn drop(&mut self) {
+        // Settle immutable-source readers before slots, resources and index
+        // unwind.
+        if let Some(queue) = &self.queue {
+            queue.drain();
+        }
+        for slot in &self.slots {
+            slot.stop_idle_spill();
+        }
+    }
+}
+
+impl<R: TextModelRunner> Shared<R> {
+    fn adapter(&self) -> &Arc<DynAdapter<R>> {
+        &self.resources.adapter
+    }
+
+    fn alignment(&self) -> usize {
+        self.runner
+            .descriptor()
+            .capabilities
+            .prefill_alignment
+            .max(1)
+    }
+
+    fn query<'a>(&self, tokens: &'a [Token], input: gufo_cache::Identity) -> PrefixQuery<'a> {
+        PrefixQuery::new(self.identity.clone(), tokens, input)
+    }
+
+    /// A payload file name: SHA-256 of the publication nonce, the kind and
+    /// the ID (`File`).
+    fn file(&self, kind: u64, id: u64) -> DiskFileId {
+        let mut hash = Sha256::new();
+        hash.update(self.nonce);
+        let mut suffix = [0u8; 16];
+        suffix[..8].copy_from_slice(&kind.to_le_bytes());
+        suffix[8..].copy_from_slice(&id.to_le_bytes());
+        hash.update(suffix);
+        let bytes = hash.finalize();
+        let mut file = DiskFileId::default();
+        file.copy_from_slice(&bytes[..16]);
+        file
+    }
+
+    /// The deepest published or pending boundary below `tokens` lies within
+    /// the minimum disk step (`WithinDiskStep`).
+    fn within_disk_step(&self, tokens: &[Token], input: &gufo_cache::Identity) -> bool {
+        let state = lock(&self.state);
+        let found = state
+            .index()
+            .lookup(&self.query(tokens, input.clone()))
+            .unwrap_or_default();
+        let mut prior = 0;
+        for candidate in &found.candidates {
+            if published(candidate) {
+                prior = prior.max(candidate.boundary as usize);
+            }
+        }
+        let compatible = |prefix: &[Token], prefix_input: &[u8]| {
+            prefix_input == input.as_slice()
+                && prefix.len() <= tokens.len()
+                && tokens.starts_with(prefix)
+        };
+        for checkpoint in state.pending.iter().flatten() {
+            if compatible(checkpoint.tokens(), checkpoint.input()) {
+                prior = prior.max(checkpoint.boundary() as usize);
+            }
+        }
+        for capture in state.pending_durable.iter().flatten() {
+            if compatible(&capture.manifest.tokens, &capture.manifest.input) {
+                prior = prior.max(capture.manifest.tokens.len());
+            }
+        }
+        prior != 0 && tokens.len() - prior < self.disk_step
+    }
+
+    /// Queues a resident checkpoint for disk (`Persist`); the bytes queued.
+    fn persist_checkpoint(&self, checkpoint: &Arc<Checkpoint>) -> CacheResult<usize> {
+        // Grid captures support RAM edits during prefill. Persist semantic
+        // prompt and learned boundaries: an early grid must not consume the
+        // spacing allowance of the first complete turn.
+        let Some(queue) = &self.queue else {
+            return Ok(0);
+        };
+        if checkpoint.purpose() == CheckpointPurpose::Grid {
+            return Ok(0);
+        }
+        if checkpoint.purpose() != CheckpointPurpose::Learned {
+            let state = lock(&self.state);
+            let compatible_prefix = |tokens: &[Token], input: &[u8]| {
+                input == checkpoint.input().as_slice()
+                    && tokens.len() as Rows <= checkpoint.boundary()
+                    && checkpoint.tokens().starts_with(tokens)
+            };
+            let found = state
+                .index()
+                .lookup(&self.query(checkpoint.tokens(), checkpoint.input().clone()))?;
+            let mut prior = 0;
+            for candidate in &found.candidates {
+                if published(candidate) {
+                    prior = prior.max(candidate.boundary as usize);
+                }
+            }
+            for queued in state.pending.iter().flatten() {
+                if compatible_prefix(queued.tokens(), queued.input()) {
+                    prior = prior.max(queued.boundary() as usize);
+                }
+            }
+            for queued in state.pending_durable.iter().flatten() {
+                if compatible_prefix(&queued.manifest.tokens, &queued.manifest.input) {
+                    prior = prior.max(queued.manifest.tokens.len());
+                }
+            }
+            if prior != 0 && checkpoint.boundary() as usize - prior < self.disk_step {
+                logging::info(
+                    "cache",
+                    &format!(
+                        "{SCHEMA} event=persistence_refused reason=min_step tokens={} \
+                         checkpoint_id={}",
+                        checkpoint.boundary(),
+                        checkpoint.id().0
+                    ),
+                );
+                return Ok(0);
+            }
+        }
+        let mut manifest = DiskManifest {
+            checkpoint: checkpoint.id(),
+            lineage: checkpoint.lineage(),
+            compatibility: self.digest,
+            input: checkpoint.input().clone(),
+            tokens: checkpoint.tokens().to_vec(),
+            components: Vec::new(),
+            purpose: checkpoint.purpose(),
+            rank: checkpoint.rank(),
+        };
+        let mut sources = Vec::new();
+        let private_id = checkpoint.id().0;
+        let mut append = |payload: &gufo_cache::Payload,
+                          bytes: usize,
+                          private_file: bool,
+                          file: DiskFileId|
+         -> CacheResult<DiskPayload> {
+            if let Some(rows) = payload.borrowed_storage() {
+                // Read rows still in a slot from there: idle preservation
+                // only runs while no request is busy, and a waiting job keeps
+                // its pins.
+                sources.push(PersistenceSource::borrowed(
+                    private_file,
+                    file,
+                    bytes as u64,
+                    1,
+                    rows,
+                    self.resources.copy_observed_rows.clone(),
+                )?);
+                return Ok(DiskPayload {
+                    file,
+                    bytes: bytes as u64,
+                    checksum: 0,
+                });
+            }
+            let owner = payload.owner()?.ok_or(gufo_cache::Error::Logic(
+                "persistence source is not immutable",
+            ))?;
+            sources.push(PersistenceSource::committed(
+                private_file,
+                file,
+                bytes as u64,
+                1,
+                payload.committed_charge()?,
+                owner.clone(),
+                PersistenceSource::host_copy(owner),
+            )?);
+            Ok(DiskPayload {
+                file,
+                bytes: bytes as u64,
+                checksum: 0,
+            })
+        };
+        for c in checkpoint.components() {
+            let d = &c.descriptor;
+            let mut component = DiskComponent {
+                descriptor: *d,
+                position: c.position,
+                ..DiskComponent::default()
+            };
+            if let Some(private_state) = &c.private_state {
+                component.private_state = Some(append(
+                    private_state,
+                    d.state_bytes,
+                    true,
+                    self.file(2 + u64::from(d.id.0), private_id),
+                )?);
+            }
+            for chunk in &c.chunks {
+                component.chunks.push(append(
+                    chunk.storage(),
+                    (chunk.end() - chunk.first()) as usize * d.row_bytes,
+                    false,
+                    self.file(0, chunk.id().0),
+                )?);
+            }
+            if let Some(tail) = &c.tail {
+                component.tail = Some(append(
+                    tail,
+                    (c.position.valid_rows % d.rows_per_chunk) as usize * d.row_bytes,
+                    true,
+                    self.file(0x1_0000_0000 + u64::from(d.id.0), private_id),
+                )?);
+            }
+            manifest.components.push(component);
+        }
+        let bytes = payload_bytes(&manifest);
+        let job = PersistenceJob::new(&self.ledger, self.file(1, private_id), &manifest, sources)?;
+        let slot = {
+            let mut state = lock(&self.state);
+            let Some(slot) = state.pending.iter().position(Option::is_none) else {
+                return Ok(0);
+            };
+            state.pending[slot] = Some(checkpoint.clone());
+            slot
+        };
+        if !queue.try_submit(job) {
+            let mut state = lock(&self.state);
+            if state.pending[slot]
+                .as_ref()
+                .is_some_and(|queued| Arc::ptr_eq(queued, checkpoint))
+            {
+                state.pending[slot] = None;
+            }
+            return Ok(0);
+        }
+        Ok(bytes)
+    }
+
+    /// Queues a disk-only capture (`Persist`); the bytes queued.
+    fn persist_durable(&self, capture: &Arc<DurableCapture>) -> CacheResult<usize> {
+        let Some(queue) = &self.queue else {
+            return Ok(0);
+        };
+        let sources = std::mem::take(&mut *lock(&capture.sources));
+        if sources.is_empty() {
+            return Ok(0);
+        }
+        if self.within_disk_step(&capture.manifest.tokens, &capture.manifest.input)
+            && capture.manifest.purpose != CheckpointPurpose::Learned
+        {
+            return Ok(0);
+        }
+        let job = PersistenceJob::new(
+            &self.ledger,
+            self.file(1, capture.manifest.checkpoint.0),
+            &capture.manifest,
+            sources,
+        )?;
+        let slot = {
+            let mut state = lock(&self.state);
+            let Some(slot) = state.pending_durable.iter().position(Option::is_none) else {
+                return Ok(0);
+            };
+            state.pending_durable[slot] = Some(capture.clone());
+            slot
+        };
+        if !queue.try_submit(job) {
+            let mut state = lock(&self.state);
+            if state.pending_durable[slot]
+                .as_ref()
+                .is_some_and(|queued| Arc::ptr_eq(queued, capture))
+            {
+                state.pending_durable[slot] = None;
+            }
+            return Ok(0);
+        }
+        Ok(payload_bytes(&capture.manifest))
+    }
+}
+
+/// A queue's completed job: release its pending handle, track the
+/// publication and attach it to the resident checkpoint or index it.
+fn persistence_completed(
+    state: &Mutex<State>,
+    identity: &gufo_cache::Identity,
+    id: CheckpointId,
+    success: bool,
+) {
+    let mut guard = lock(state);
+    let state = &mut *guard;
+    for checkpoint in &mut state.pending {
+        if checkpoint.as_ref().is_some_and(|c| c.id() == id) {
+            *checkpoint = None;
+        }
+    }
+    let mut completed = None;
+    for capture in &mut state.pending_durable {
+        if capture
+            .as_ref()
+            .is_some_and(|c| c.manifest.checkpoint == id)
+        {
+            completed = capture.take();
+        }
+    }
+    if !success {
+        logging::info(
+            "cache",
+            &format!(
+                "{SCHEMA} event=persistence_incomplete checkpoint_id={}",
+                id.0
+            ),
+        );
+        return;
+    }
+    let Some(catalog) = state.catalog.as_mut() else {
+        return;
+    };
+    let index = state.retention.index_mut();
+    if catalog.track(id, index).is_err() {
+        return;
+    }
+    let Some(description) = catalog.find(id) else {
+        return;
+    };
+    let tokens = description.manifest().tokens.clone();
+    if let Some(completed) = &completed {
+        for entry in &mut state.entries {
+            if same_branch(&entry.branch, &completed.branch)
+                && entry
+                    .durable
+                    .as_ref()
+                    .is_none_or(|d| d.manifest().tokens.len() < tokens.len())
+            {
+                entry.durable = Some(description.clone());
+            }
+        }
+    }
+    let index = state.retention.index_mut();
+    let query = PrefixQuery::new(
+        identity.clone(),
+        &tokens,
+        description.manifest().input.clone(),
+    );
+    let found = index.lookup(&query).unwrap_or_default();
+    let mut attached = false;
+    for candidate in &found.candidates {
+        if candidate.checkpoint.as_ref().is_some_and(|c| c.id() == id) {
+            let _ = index.attach_durable(candidate.entry, description.clone());
+            attached = true;
+        }
+    }
+    if !attached {
+        let _ = index.insert_durable(identity, description.clone(), 0);
+    }
+    logging::info(
+        "cache",
+        &format!(
+            "{SCHEMA} event=published tokens={} checkpoint_id={} payload_bytes={}",
+            tokens.len(),
+            id.0,
+            payload_bytes(description.manifest())
+        ),
+    );
+}
+
+/// A fresh publication nonce for this server's file names.
+fn random_nonce() -> Result<[u8; 16]> {
+    let mut nonce = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut nonce))
+        .map_err(|_| Error::runtime("cannot obtain cache publication nonce"))?;
+    Ok(nonce)
+}
+
+/// Serving state of the component cache for one runner.
+pub struct ComponentTextCache<R: TextModelRunner> {
+    shared: Arc<Shared<R>>,
+}
+
+impl<R: TextModelRunner> ComponentTextCache<R> {
+    /// Ledger room for index and request metadata when the RAM cache is
+    /// off. It caps accounting only; the memory is not reserved.
+    pub const OFF_METADATA_BYTES: usize = 64 << 20;
+
+    /// Slots allocate under the larger of `ram_bytes` and `ceiling_bytes`, so
+    /// a smaller budget does not refuse what they pin. The RAM limit then
+    /// becomes the budget plus those pins, within the host ceiling. With
+    /// `ram_enabled` false, `ram_bytes` is ignored: no checkpoint stays in
+    /// RAM and no backing is committed, unless a disk cache needs some to
+    /// stage captures.
+    pub fn new(
+        runner: Arc<R>,
+        count: usize,
+        ram_bytes: usize,
+        disk: Option<&TextRunnerDiskCacheOptions>,
+        automatic_ram: bool,
+        ceiling_bytes: usize,
+        ram_enabled: bool,
+    ) -> Result<Self> {
+        let slot_ceiling = ram_bytes.max(ceiling_bytes);
+        let mut ram = ram_bytes;
+        // Disk transfers lease one fixed pinned staging buffer. A larger one
+        // only takes pinned RAM from the cache and the sessions. Off disables
+        // checkpoint retention, not metadata accounting (#934): disk recovery
+        // and publication admit their bookkeeping from startup, and
+        // persistence pins stay bounded by the disk-capture backing.
+        let staging = if disk.is_some() {
+            gufo_cache::streaming::DEFAULT_DISK_STAGING_BYTES
+        } else {
+            0
+        };
+        let ledger = ResourceLedger::new(if ram_enabled {
+            ResourceLimits::new(slot_ceiling + staging, slot_ceiling, staging, slot_ceiling)
+        } else {
+            ResourceLimits::new(usize::MAX, usize::MAX, staging, DISK_ONLY_BACKING_BYTES)
+        });
+        let mut resources = runner.create_cache_resources(&ledger, ram)?;
+        let identity = resources.adapter.compatibility_identity();
+        let index = PrefixIndex::new(&ledger)?;
+        let mut retention = RetentionPolicy::new(
+            &ledger,
+            index,
+            Some(Arc::new(Events)),
+            RetentionPolicy::RECORD_LIMIT,
+        )?;
+        let metadata = ledger
+            .reserve(ResourceCategory::Metadata, std::mem::size_of::<Shared<R>>())?
+            .convert()?;
+        let digest: CompatibilityDigest = Sha256::digest(&identity).into();
+        let nonce = random_nonce()?;
+        retention.index_mut().register(
+            identity.clone(),
+            resources.adapter.components(),
+            Some(digest),
+        )?;
+        let mut store = None;
+        if let Some(options) = disk {
+            let row_bytes = minimum_staging_bytes(resources.adapter.components());
+            if ledger.limits().staging_bytes < row_bytes {
+                return Err(Error::logic(format!(
+                    "a {row_bytes}-byte cache row exceeds the disk staging buffer"
+                )));
+            }
+            if options.staging_capacity_bytes != 0 {
+                logging::warn(
+                    "cache",
+                    &format!(
+                        "{SCHEMA} event=option_ignored option=--cache-disk-staging-bytes \
+                         requested_bytes={} staging_capacity_bytes={}",
+                        options.staging_capacity_bytes,
+                        ledger.limits().staging_bytes
+                    ),
+                );
+            }
+            // Take directory ownership before slots and backing commit, so a
+            // second server fails without claiming its RAM budget first.
+            store = Some(Arc::new(DiskStore::open(
+                &ledger,
+                &options.directory,
+                options.capacity_bytes as u64,
+            )?));
+        }
+        let state = Arc::new(Mutex::new(State {
+            retention,
+            catalog: None,
+            entries: (0..count).map(|_| Entry::default()).collect(),
+            clock: 0,
+            pending: (0..2 * PERSISTENCE_DEPTH).map(|_| None).collect(),
+            pending_durable: (0..2 * PERSISTENCE_DEPTH).map(|_| None).collect(),
+        }));
+        let mut slots = Vec::with_capacity(count);
+        for i in 0..count {
+            let preservation = (resources.stream)()
+                .ok_or_else(|| Error::runtime("component cache transfer pool exhausted"))?;
+            let idle_state = state.clone();
+            slots.push(LeasedSlot::new(
+                &ledger,
+                resources.adapter.clone(),
+                preservation,
+                SlotId(i as u64 + 1),
+                Some(IdleSpillConfig {
+                    piece_bytes: 1 << 20,
+                    acquire_stream: resources.stream.clone(),
+                    device_idle: Arc::new(move || lock(&idle_state).idle()),
+                    reassignment_batch_size: resources.reassignment_batch_size,
+                }),
+            )?);
+        }
+        let mut automatic_bytes = 0;
+        let mut max_bytes = 0;
+        let mut slot_pinned_bytes = 0;
+        let mut pinned = 0;
+        let mut limit = 0;
+        if ram_enabled && resources.commit_backing.is_some() {
+            let claim = runner.resource_claim();
+            // The claim measures the host after the slots allocated, so bytes
+            // they pinned are missing from it: add them back, in full to the
+            // ceiling and half to the automatic budget. The ledger charges
+            // them on top of the cache's own budget.
+            pinned = resources.pinned_bytes.as_ref().map_or(0, |pinned| pinned());
+            let measured = claim.retained_snapshot_capacity_bytes.unwrap_or(0);
+            let automatic = measured + pinned / 2;
+            let ceiling = claim.retained_snapshot_ceiling_bytes.unwrap_or(measured) + pinned;
+            automatic_bytes = TextRunnerRamCacheOptions::AUTOMATIC_MAX_BYTES.min(automatic);
+            // Staging is pinned host memory too, so the host keeps its
+            // reserve only if both fit under the ceiling.
+            let staging = ledger.limits().staging_bytes;
+            let requested = ram;
+            max_bytes = ceiling.saturating_sub(staging);
+            ram = ram.min(max_bytes);
+            if automatic_ram {
+                ram = ram.min(automatic);
+            }
+            limit = (ram + pinned).min(max_bytes).min(ledger.limits().ram_bytes);
+            let charged = ledger.snapshot().ram_bytes;
+            let granted = ram.min(limit.saturating_sub(pinned));
+            // When the slots leave no RAM for the cache above the host
+            // reserve, refuse the load with the remedies (#1053). An explicit
+            // budget below the other charges is the operator's setting.
+            let host_bound = automatic_ram || ram < requested;
+            if max_bytes < charged || granted == 0 || (limit < charged && host_bound) {
+                return Err(Error::runtime(host_reserve_message(
+                    count,
+                    requested,
+                    max_bytes.saturating_sub(pinned),
+                )));
+            }
+            if limit < charged {
+                return Err(Error::runtime(format!(
+                    "--cache-ram-bytes {requested} is below the {charged} bytes the cache \
+                     already holds for its sessions and metadata"
+                )));
+            }
+        }
+        let mut disk_backing = 0;
+        if !ram_enabled {
+            // Only disk captures copy through backing, so without a disk
+            // cache no pool exists.
+            ram = if disk.is_some() {
+                DISK_ONLY_BACKING_BYTES
+            } else {
+                0
+            };
+            disk_backing = ram;
+            slot_pinned_bytes = resources.pinned_bytes.as_ref().map_or(0, |pinned| pinned());
+            if let Some(commit) = resources.commit_backing.clone() {
+                if ram != 0 {
+                    commit(ram)?;
+                } else {
+                    // No pool exists, so a payload allocation fails.
+                    resources.prepare_prefill = None;
+                    resources.can_capture = None;
+                    resources.allocate = Arc::new(|_| Err(gufo_cache::Error::Exhausted));
+                }
+            }
+        } else if let Some(commit) = resources.commit_backing.clone() {
+            let staging = ledger.limits().staging_bytes;
+            ledger.constrain_limits(ResourceLimits::new(limit + staging, limit, staging, limit))?;
+            ram = ram.min(limit.saturating_sub(pinned));
+            commit(ram)?;
+            slot_pinned_bytes = pinned;
+        } else {
+            // Slots allocated under the host ceiling; return to the budget.
+            let staging = ledger.limits().staging_bytes;
+            ledger.constrain_limits(ResourceLimits::new(ram + staging, ram, staging, ram))?;
+        }
+        let budget = if ram_enabled { ram } else { 0 };
+        let mut streaming = None;
+        let mut queue = None;
+        let mut disk_capacity = 0;
+        let mut disk_step = 0;
+        if let (Some(options), Some(store)) = (disk, &store) {
+            {
+                let mut guard = lock(&state);
+                let st = &mut *guard;
+                let catalog = DiskCatalog::new(&ledger, store.clone(), st.retention.index_mut())?;
+                for durable in store.entries() {
+                    let manifest = durable.manifest();
+                    ExecutionHistory::observe_durable_id(manifest.checkpoint)?;
+                    if manifest.compatibility == digest
+                        && let Some(description) = catalog.find(manifest.checkpoint)
+                    {
+                        let _ = st
+                            .retention
+                            .index_mut()
+                            .insert_durable(&identity, description, 0);
+                    }
+                }
+                st.catalog = Some(catalog);
+            }
+            let stream_store = Arc::new(StreamedStore::new(
+                &ledger,
+                store.clone(),
+                ledger.limits().staging_bytes,
+                resources.staging.clone(),
+                resources.stream.clone(),
+            )?);
+            disk_capacity = options.capacity_bytes;
+            disk_step = options.min_checkpoint_step_tokens;
+            store.reclaim_orphans()?;
+            if store.stats().managed_bytes > disk_capacity as u64 {
+                // A lowered --cache-disk-bytes keeps its meaning: reclaim
+                // orphans and temporaries first, then evict the oldest
+                // checkpoints by creation (startup has no use history).
+                store.wait_for_reclamation()?;
+                let mut evicted = 0;
+                while store.stats().managed_bytes > disk_capacity as u64 {
+                    let mut guard = lock(&state);
+                    let st = &mut *guard;
+                    let Some(catalog) = st.catalog.as_mut() else {
+                        break;
+                    };
+                    if !catalog.evict_one(st.retention.index_mut())? {
+                        break;
+                    }
+                    evicted += 1;
+                }
+                let managed = store.stats().managed_bytes;
+                let fields = format!(" managed_bytes={managed} capacity_bytes={disk_capacity}");
+                if evicted != 0 {
+                    logging::info(
+                        "cache",
+                        &format!(
+                            "{SCHEMA} event=disk_evicted reason=budget entries={evicted}{fields}"
+                        ),
+                    );
+                }
+                if managed > disk_capacity as u64 {
+                    logging::warn("cache", &format!("{SCHEMA} event=disk_over_budget{fields}"));
+                }
+            }
+            let idle_state = state.clone();
+            let completed_state = state.clone();
+            let completed_identity = identity.clone();
+            let reclaim_state = state.clone();
+            let reclaim_store = store.clone();
+            let mut config = PersistenceQueueConfig::new(
+                PERSISTENCE_DEPTH,
+                ram.max(1),
+                Arc::new(move || lock(&idle_state).idle()),
+            );
+            config.completed = Some(Arc::new(move |id, success| {
+                persistence_completed(&completed_state, &completed_identity, id, success);
+            }));
+            config.reclaim = Some(Arc::new(move |manifest: &DiskManifest| {
+                // A checkpoint larger than the entire disk budget cannot be
+                // admitted by deleting other conversations.
+                if payload_bytes(manifest) > disk_capacity {
+                    return false;
+                }
+                // Startup reclamation holds the store lock asynchronously and
+                // eviction only tries that lock; join it once a write needs
+                // room.
+                if let Err(error) = reclaim_store.wait_for_reclamation() {
+                    logging::warn(
+                        "cache",
+                        &format!("{SCHEMA} event=disk_reclamation_failed reason={error}"),
+                    );
+                }
+                let mut guard = lock(&reclaim_state);
+                let st = &mut *guard;
+                match st.catalog.as_mut() {
+                    Some(catalog) => catalog.evict_one(st.retention.index_mut()).unwrap_or(false),
+                    None => false,
+                }
+            }));
+            queue = Some(PersistenceQueue::new(
+                &ledger,
+                stream_store.clone(),
+                config,
+            )?);
+            streaming = Some(stream_store);
+        }
+        logging::info(
+            "cache",
+            &format!(
+                "{SCHEMA} event=configured sessions={count} snapshot_entries=128 \
+                 capacity_bytes={budget} staging_capacity_bytes={} automatic_bytes={automatic_bytes} \
+                 max_bytes={max_bytes} disk_capacity_bytes={disk_capacity} \
+                 slot_pinned_bytes={slot_pinned_bytes} ram_cache={} disk_backing_bytes={disk_backing}",
+                ledger.limits().staging_bytes,
+                if ram_enabled { "on" } else { "off" },
+            ),
+        );
+        Ok(Self {
+            shared: Arc::new(Shared {
+                queue,
+                streaming,
+                state,
+                slots,
+                _disk: store,
+                resources,
+                runner,
+                identity,
+                digest,
+                nonce,
+                disk_step,
+                budget,
+                ram_enabled,
+                ledger,
+                _metadata: metadata,
+            }),
+        })
+    }
+
+    /// A lease on one slot for `prompt`, restoring the deepest usable
+    /// checkpoint; `None` when cancelled before admission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire(
+        &self,
+        prompt: &[Token],
+        cancelled: Option<&CancellationCheck>,
+        context: Option<Arc<R::PromptContext>>,
+        reuse: bool,
+        stable: usize,
+        stop_at_eos: bool,
+        persist: bool,
+    ) -> Result<Option<ComponentLease<R>>> {
+        let is_cancelled = || cancelled.is_some_and(|check| check());
+        if is_cancelled() {
+            return Ok(None);
+        }
+        let shared = &self.shared;
+        let input = inputs(prompt.len(), context.as_deref())?;
+        let (found, index, mut live, reply_starts, reply_ends, common, history) =
+            self.select_entry(prompt, &input, reuse, stable)?;
+        let slot = match shared.slots[index].acquire(live, &StopToken::none()) {
+            Ok(slot) => slot,
+            Err(error) => {
+                let mut state = lock(&shared.state);
+                let entry = &mut state.entries[index];
+                entry.history = history;
+                entry.busy = false;
+                return Err(error.into());
+            }
+        };
+        let edit_metadata = match shared.ledger.reserve(
+            ResourceCategory::Metadata,
+            RetentionPolicy::RECORD_LIMIT * std::mem::size_of::<CheckpointId>(),
+        ) {
+            Ok(mut reservation) => reservation.convert(),
+            Err(error) => Err(error),
+        };
+        let mut lease = ComponentLease {
+            shared: shared.clone(),
+            index,
+            slot: Some(slot),
+            history,
+            input,
+            prompt: prompt.to_vec(),
+            cached: 0,
+            restored: 0,
+            stable,
+            capture_boundary: 0,
+            restore_time: 0.0,
+            disk_hit: false,
+            active: true,
+            preserve_source: false,
+            persist,
+            source: CheckpointId::default(),
+            edit_boundaries: Vec::with_capacity(RetentionPolicy::RECORD_LIMIT),
+            _edit_metadata: ResourceCharge::default(),
+            purpose: SnapshotPurpose::Continuation,
+            capture_tokens: Vec::new(),
+            reply_starts: Vec::new(),
+            reply_ends: Vec::new(),
+            lookup_result: ContinuationLookup::default(),
+            metrics: ComponentCacheMetrics::default(),
+        };
+        lease._edit_metadata = edit_metadata?;
+        // Any error from here invalidates the lease (its drop).
+        lease.prepare(
+            &found,
+            &mut live,
+            reply_starts,
+            reply_ends,
+            common,
+            context,
+            reuse,
+            cancelled,
+            stop_at_eos,
+        )?;
+        Ok(Some(lease))
+    }
+
+    /// Picks the slot of an exact live continuation, or a cold slot, and
+    /// marks it busy (the selection of `Acquire`).
+    #[allow(clippy::type_complexity)]
+    fn select_entry(
+        &self,
+        prompt: &[Token],
+        input: &CacheInput,
+        reuse: bool,
+        stable: usize,
+    ) -> Result<(
+        PrefixLookup,
+        usize,
+        Option<BorrowedLocation>,
+        Vec<usize>,
+        Vec<usize>,
+        usize,
+        Option<ExecutionHistory>,
+    )> {
+        let shared = &self.shared;
+        let mut guard = lock(&shared.state);
+        let st = &mut *guard;
+        if let Some(catalog) = st.catalog.as_mut() {
+            catalog.reconcile(st.retention.index_mut());
+        }
+        let found = st.index().lookup(&PrefixQuery {
+            compatibility: shared.identity.clone(),
+            tokens: prompt,
+            input: input.clone(),
+            stable_prefix_tokens: stable as Rows,
+            reuse,
+        })?;
+        // A miss reports how far a stored prompt agreed, so an empty cache
+        // can be told apart from one holding only incompatible boundaries.
+        let mut common = 0;
+        if reuse && found.selected.is_none() {
+            common = st.index().common_prefix_tokens(&PrefixQuery {
+                compatibility: shared.identity.clone(),
+                tokens: prompt,
+                input: input.clone(),
+                stable_prefix_tokens: 0,
+                reuse: true,
+            })? as usize;
+        }
+        let mut selected = None;
+        let mut live = None;
+        if let Some(location) = found.selected.as_ref().and_then(|s| s.live) {
+            let index = location.slot.0 as usize - 1;
+            if !st.entries[index].busy {
+                selected = Some(index);
+                live = Some(location);
+            }
+        }
+        if selected.is_none() {
+            // A frontier far beyond every checkpoint of its prompt is the
+            // only copy of that work: take it last. Then completed
+            // preservation first: it needs no foreground copy. Among those,
+            // a live frontier holds generated tokens no checkpoint covers,
+            // such as the tool call the next turn replays. Take a slot
+            // without one, then a shallow frontier before a deep one, then
+            // the least recently used.
+            let has_checkpoint = |entry: &Entry, minimum: usize| {
+                st.index()
+                    .has_checkpoint(
+                        &shared.query(&entry.live_tokens, entry.live_input.clone()),
+                        minimum as Rows,
+                    )
+                    .unwrap_or(false)
+            };
+            let uncovered = |entry: &Entry| {
+                entry.live.is_some()
+                    && entry.live_tokens.len() > UNCOVERED_TOKENS
+                    && !has_checkpoint(entry, entry.live_tokens.len() - UNCOVERED_TOKENS)
+            };
+            type Rank = (bool, bool, bool, bool, u64);
+            let rank = |i: usize| -> Rank {
+                let entry = &st.entries[i];
+                (
+                    uncovered(entry),
+                    !shared.slots[i].preservation_complete(),
+                    entry.live.is_some(),
+                    entry.live_tokens.len() >= UNCOVERED_TOKENS,
+                    entry.used,
+                )
+            };
+            let mut selected_rank: Option<Rank> = None;
+            for i in 0..st.entries.len() {
+                if st.entries[i].busy {
+                    continue;
+                }
+                let Some(current) = selected else {
+                    selected = Some(i);
+                    continue;
+                };
+                let current_rank = *selected_rank.get_or_insert_with(|| rank(current));
+                let candidate_rank = rank(i);
+                if candidate_rank < current_rank {
+                    selected = Some(i);
+                    selected_rank = Some(candidate_rank);
+                }
+            }
+            // Keep ordinary cold selection unchanged. Only a cancelled
+            // executor with outstanding work needs an alternative.
+            if let Some(current) = selected
+                && !shared.slots[current].execution_complete()
+            {
+                let current_rank = *selected_rank.get_or_insert_with(|| rank(current));
+                let mut ready: Option<(usize, Rank)> = None;
+                for i in 0..st.entries.len() {
+                    let candidate = &st.entries[i];
+                    if i == current || candidate.busy || !shared.slots[i].execution_complete() {
+                        continue;
+                    }
+                    let candidate_rank = rank(i);
+                    // A ready slot must not sacrifice uncovered work or
+                    // introduce foreground preservation. Keep a deep
+                    // generated tail unless an exact checkpoint or another
+                    // idle live copy still covers it.
+                    let live_copy = || {
+                        candidate.history.as_ref().is_some_and(|history| {
+                            st.entries.iter().enumerate().any(|(j, other)| {
+                                j != i
+                                    && !other.busy
+                                    && other.live.is_some()
+                                    && other
+                                        .history
+                                        .as_ref()
+                                        .is_some_and(|h| h.lineage() == history.lineage())
+                                    && other.live_input == candidate.live_input
+                                    && other.live_tokens == candidate.live_tokens
+                            })
+                        })
+                    };
+                    if (candidate_rank.0, candidate_rank.1) > (current_rank.0, current_rank.1)
+                        || (candidate.live.is_some()
+                            && candidate.live_tokens.len() >= UNCOVERED_TOKENS
+                            && !has_checkpoint(candidate, candidate.live_tokens.len())
+                            && !live_copy())
+                    {
+                        continue;
+                    }
+                    if ready.is_none_or(|(_, ready_rank)| candidate_rank < ready_rank) {
+                        ready = Some((i, candidate_rank));
+                    }
+                }
+                if let Some((i, _)) = ready {
+                    selected = Some(i);
+                }
+            }
+        }
+        let Some(index) = selected else {
+            return Err(Error::runtime("slot busy"));
+        };
+        st.clock += 1;
+        let clock = st.clock;
+        let live_index = st.entries[index].live.take();
+        if let Some(id) = live_index {
+            st.retention.index_mut().erase(id);
+        }
+        let entry = &mut st.entries[index];
+        entry.busy = true;
+        entry.used = clock;
+        if live.is_none() {
+            entry.branch = Some(Arc::new(0));
+            entry.durable = None;
+        }
+        entry.live_tokens.clear();
+        let (reply_starts, reply_ends) = if live.is_some() {
+            (
+                std::mem::take(&mut entry.reply_starts),
+                std::mem::take(&mut entry.reply_ends),
+            )
+        } else {
+            entry.reply_starts.clear();
+            entry.reply_ends.clear();
+            (Vec::new(), Vec::new())
+        };
+        let history = entry.history.take();
+        Ok((
+            found,
+            index,
+            live,
+            reply_starts,
+            reply_ends,
+            common,
+            history,
+        ))
+    }
+
+    /// A disk job writing a prefix of the prompt much deeper than any
+    /// restorable boundary; admission may wait for it. A nonzero checkpoint
+    /// ID follows that one job.
+    pub fn pending_publication(
+        &self,
+        prompt: &[Token],
+        context: Option<&R::PromptContext>,
+        checkpoint_id: u64,
+    ) -> Option<PendingPublication> {
+        let shared = &self.shared;
+        shared.queue.as_ref()?;
+        let input = inputs(prompt.len(), context).ok()?;
+        let alignment = shared.alignment();
+        let state = lock(&shared.state);
+        let found = state
+            .index()
+            .lookup(&PrefixQuery {
+                compatibility: shared.identity.clone(),
+                tokens: prompt,
+                input: input.clone(),
+                stable_prefix_tokens: 0,
+                reuse: true,
+            })
+            .ok()?;
+        let best = found.selected.as_ref().map_or(0, |s| s.boundary as usize);
+        let mut selected: Option<PendingPublication> = None;
+        for capture in state.pending_durable.iter().flatten() {
+            let id = capture.manifest.checkpoint.0;
+            if checkpoint_id != 0 && id != checkpoint_id {
+                continue;
+            }
+            let tokens = &capture.manifest.tokens;
+            // Acquire skips an unaligned checkpoint below the prompt end.
+            if tokens.len() > prompt.len()
+                || (!tokens.len().is_multiple_of(alignment) && tokens.len() < prompt.len())
+                || capture.manifest.input != at(&input, tokens.len())
+                || !prompt.starts_with(tokens)
+            {
+                continue;
+            }
+            let candidate = PendingPublication {
+                checkpoint_id: id,
+                available_tokens: best,
+                pending_tokens: tokens.len(),
+            };
+            if checkpoint_id == 0 && candidate.gain() <= PendingPublication::MINIMUM_GAIN_TOKENS {
+                continue;
+            }
+            if selected.is_none_or(|selected| {
+                candidate.pending_tokens > selected.pending_tokens
+                    || (candidate.pending_tokens == selected.pending_tokens
+                        && id < selected.checkpoint_id)
+            }) {
+                selected = Some(candidate);
+            }
+        }
+        selected
+    }
+
+    pub fn cached_prefix_tokens(
+        &self,
+        prompt: &[Token],
+        context: Option<&R::PromptContext>,
+        common: bool,
+    ) -> usize {
+        let Ok(input) = inputs(prompt.len(), context) else {
+            return 0;
+        };
+        let state = lock(&self.shared.state);
+        let query = PrefixQuery {
+            compatibility: self.shared.identity.clone(),
+            tokens: prompt,
+            input,
+            stable_prefix_tokens: 0,
+            reuse: true,
+        };
+        let tokens = if common {
+            state.index().common_prefix_tokens(&query)
+        } else {
+            state.index().cached_prefix_tokens(&query)
+        };
+        tokens.unwrap_or(0) as usize
+    }
+
+    /// Re-tokenizing a conversation can split a previous answer differently
+    /// from the tokens the model sampled, and a recurrent frontier cannot
+    /// rewind to the first difference (#1154/#1158). When the prompt repeats
+    /// the whole text of an idle live frontier, replace that part with the
+    /// frontier's own tokens. With `trimmed` (a chat template rendered the
+    /// prompt), whitespace it trimmed from the edges of a reply stays as the
+    /// model generated it; whitespace missing anywhere else is an edit. A
+    /// frontier ending inside a prompt token continues with the rest of that
+    /// token. `stable` follows the rewrite, and the prompt stays below
+    /// `max_tokens`. Returns whether the prompt changed.
+    pub fn align_to_live_frontier(
+        &self,
+        prompt: &mut Vec<Token>,
+        stable: &mut usize,
+        max_tokens: usize,
+        trimmed: bool,
+    ) -> bool {
+        let shared = &self.shared;
+        let state = lock(&shared.state);
+        let empty_input = at(&CacheInput::plain(0, Vec::new()), 0);
+        let mut selected: Option<&Vec<Token>> = None;
+        let mut seam = 0;
+        // Tokens for the rest of a prompt token the frontier ends inside.
+        let mut rest = Vec::new();
+        for entry in &state.entries {
+            let frontier = &entry.live_tokens;
+            // Positions of image inputs would move with the rewrite.
+            if entry.live.is_none()
+                || entry.busy
+                || frontier.is_empty()
+                || entry.live_input != empty_input
+            {
+                continue;
+            }
+            let common = frontier
+                .iter()
+                .zip(prompt.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if common == frontier.len() {
+                return false;
+            }
+            if common == 0 || selected.is_some_and(|s| frontier.len() <= s.len()) {
+                continue;
+            }
+            let edges = if trimmed {
+                TrimEdges {
+                    starts: &entry.reply_starts,
+                    ends: &entry.reply_ends,
+                }
+            } else {
+                TrimEdges {
+                    starts: &[],
+                    ends: &[],
+                }
+            };
+            let Some(end) = frontier_text_end(frontier, prompt, common, &*shared.runner, edges)
+            else {
+                continue;
+            };
+            if *stable != 0 && *stable < end.prompt {
+                continue;
+            }
+            let mut tail = Vec::new();
+            if !end.partial.is_empty() {
+                // A fragment that does not tokenize back to its own bytes (a
+                // split UTF-8 sequence, say) cannot follow the frontier.
+                let Ok(text) = std::str::from_utf8(&end.partial) else {
+                    continue;
+                };
+                let Ok(tokens) = shared.runner.tokenize(text) else {
+                    continue;
+                };
+                if tokens.is_empty()
+                    || shared.runner.decode(&tokens).ok().as_deref() != Some(&end.partial[..])
+                {
+                    continue;
+                }
+                tail = tokens;
+            }
+            if frontier.len() + tail.len() + (prompt.len() - end.prompt) >= max_tokens {
+                continue;
+            }
+            selected = Some(frontier);
+            seam = end.prompt;
+            rest = tail;
+        }
+        let Some(selected) = selected else {
+            return false;
+        };
+        if logging::enabled(LogLevel::Debug) {
+            logging::debug(
+                "cache",
+                &format!(
+                    "event=frontier_aligned frontier_tokens={} prompt_seam={seam} split_tokens={} \
+                     prompt_tokens={}",
+                    selected.len(),
+                    rest.len(),
+                    prompt.len()
+                ),
+            );
+        }
+        if *stable != 0 {
+            *stable = *stable - seam + selected.len() + rest.len();
+        }
+        let mut aligned = Vec::with_capacity(selected.len() + rest.len() + prompt.len() - seam);
+        aligned.extend_from_slice(selected);
+        aligned.extend_from_slice(&rest);
+        aligned.extend_from_slice(&prompt[seam..]);
+        *prompt = aligned;
+        true
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.shared.slots.len()
+    }
+
+    /// RAM the cache may retain after host limits; zero with the RAM cache
+    /// off.
+    pub fn ram_budget(&self) -> usize {
+        self.shared.budget
+    }
+
+    /// The cache's ledger, for gauges and tests.
+    pub fn ledger(&self) -> &ResourceLedger {
+        &self.shared.ledger
+    }
+
+    /// The runner's adapter.
+    pub fn adapter(&self) -> &Arc<DynAdapter<R>> {
+        self.shared.adapter()
+    }
+
+    /// Waits until every queued disk write finished.
+    pub fn flush_disk(&self) {
+        if let Some(queue) = &self.shared.queue {
+            queue.drain();
+        }
+    }
+}
+
+/// Unicode White_Space and the separators Python's `str.strip` also
+/// removes: what chat templates trim from the ends of message content.
+fn trimmed_whitespace(text: &[u8]) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < text.len() {
+        let lead = text[i];
+        let mut cp = u32::from(lead);
+        let mut length = 1;
+        if lead >= 0x80 {
+            // No whitespace needs four bytes.
+            if lead & 0xE0 == 0xC0 {
+                cp = u32::from(lead & 0x1F);
+                length = 2;
+            } else if lead & 0xF0 == 0xE0 {
+                cp = u32::from(lead & 0x0F);
+                length = 3;
+            } else {
+                return false;
+            }
+            if i + length > text.len() {
+                return false;
+            }
+            for &next in &text[i + 1..i + length] {
+                if next & 0xC0 != 0x80 {
+                    return false;
+                }
+                cp = (cp << 6) | u32::from(next & 0x3F);
+            }
+        }
+        let whitespace = (0x09..=0x0D).contains(&cp)
+            || cp == 0x20
+            || (0x1C..=0x1F).contains(&cp)
+            || cp == 0x85
+            || cp == 0xA0
+            || cp == 0x1680
+            || (0x2000..=0x200A).contains(&cp)
+            || cp == 0x2028
+            || cp == 0x2029
+            || cp == 0x202F
+            || cp == 0x205F
+            || cp == 0x3000;
+        if !whitespace {
+            return false;
+        }
+        i += length;
+    }
+    true
+}
+
+/// Where the text of all of a frontier ends in a prompt.
+struct FrontierEnd {
+    /// Prompt tokens the frontier's text covers.
+    prompt: usize,
+    /// Bytes of the last of them past the frontier's end, when it ends
+    /// inside one, as a reply cut off by the token limit can.
+    partial: Vec<u8>,
+}
+
+/// Where a chat template may have trimmed whitespace from a reply in the
+/// frontier: at the start of a reply, or at its end or before its final
+/// (end-of-turn) token. Without a template nothing was trimmed.
+#[derive(Clone, Copy)]
+struct TrimEdges<'a> {
+    starts: &'a [usize],
+    ends: &'a [usize],
+}
+
+/// Where the text of all of `frontier` ends in `prompt`, or `None` when the
+/// texts differ first. Only tokens past an ID mismatch are decoded; equal IDs
+/// at a shared boundary are skipped as they are. Frontier whitespace the
+/// prompt lacks matches only at the edges of a reply, where the frontier
+/// ends or both continue with the same token.
+fn frontier_text_end<R: TextModelRunner>(
+    frontier: &[Token],
+    prompt: &[Token],
+    common: usize,
+    runner: &R,
+    edges: TrimEdges<'_>,
+) -> Option<FrontierEnd> {
+    let piece = |token: Token| runner.decode(&[token]).unwrap_or_default();
+    let (mut f, mut p) = (common, common);
+    // Bytes one side has consumed past the other's last token boundary.
+    let mut ahead: Vec<u8> = Vec::new();
+    let mut frontier_ahead = false;
+    loop {
+        if ahead.is_empty() {
+            if f == frontier.len() {
+                return Some(FrontierEnd {
+                    prompt: p,
+                    partial: Vec::new(),
+                });
+            }
+            if p == prompt.len() {
+                return None;
+            }
+            if frontier[f] == prompt[p] {
+                f += 1;
+                p += 1;
+                continue;
+            }
+            ahead = piece(frontier[f]);
+            f += 1;
+            frontier_ahead = true;
+            if ahead.is_empty() {
+                return None;
+            }
+        }
+        let (lagging, at) = if frontier_ahead {
+            (prompt, &mut p)
+        } else {
+            (frontier, &mut f)
+        };
+        if *at == lagging.len() {
+            if frontier_ahead {
+                return None;
+            }
+            return Some(FrontierEnd {
+                prompt: p,
+                partial: ahead,
+            });
+        }
+        let next = piece(lagging[*at]);
+        *at += 1;
+        let n = ahead.len().min(next.len());
+        if next.is_empty() || ahead[..n] != next[..n] {
+            *at -= 1;
+            if !frontier_ahead || !trimmed_whitespace(&ahead) {
+                return None;
+            }
+            // `ahead` is the rest of frontier token f - 1; all of it when the
+            // whitespace starts at that token.
+            let first = f - 1;
+            let whole = ahead.len() == piece(frontier[first]).len();
+            while f < frontier.len()
+                && frontier[f] != prompt[p]
+                && trimmed_whitespace(&piece(frontier[f]))
+            {
+                f += 1;
+            }
+            if f < frontier.len() && frontier[f] != prompt[p] {
+                return None;
+            }
+            if !edges.ends.contains(&f) && (!whole || !edges.starts.contains(&first)) {
+                return None;
+            }
+            ahead.clear();
+            continue;
+        }
+        if next.len() <= ahead.len() {
+            ahead.drain(..n);
+        } else {
+            ahead = next[n..].to_vec();
+            frontier_ahead = !frontier_ahead;
+        }
+    }
+}
+
+/// One request's exclusive slot and its cache bookkeeping
+/// (`ComponentTextCache::Lease`). Dropping it without commit invalidates
+/// the slot.
+pub struct ComponentLease<R: TextModelRunner> {
+    shared: Arc<Shared<R>>,
+    index: usize,
+    slot: Option<SlotLease<DynAdapter<R>>>,
+    /// The entry's execution history while this lease holds the slot.
+    history: Option<ExecutionHistory>,
+    input: CacheInput,
+    prompt: Vec<Token>,
+    cached: usize,
+    restored: usize,
+    stable: usize,
+    capture_boundary: usize,
+    restore_time: f64,
+    disk_hit: bool,
+    active: bool,
+    preserve_source: bool,
+    /// False keeps every checkpoint this lease captures in RAM only.
+    persist: bool,
+    source: CheckpointId,
+    edit_boundaries: Vec<CheckpointId>,
+    _edit_metadata: ResourceCharge,
+    purpose: SnapshotPurpose,
+    capture_tokens: Vec<Token>,
+    /// Reply edges of the live frontier this lease continues.
+    reply_starts: Vec<usize>,
+    reply_ends: Vec<usize>,
+    lookup_result: ContinuationLookup,
+    metrics: ComponentCacheMetrics,
+}
+
+/// The retention request of a lease's capture, built from its fields
+/// (`Lease::Impl::Retain`).
+#[allow(clippy::too_many_arguments)]
+fn retention_request<'a>(
+    identity: &gufo_cache::Identity,
+    input: &CacheInput,
+    prompt_tokens: usize,
+    tokens: &'a [Token],
+    purpose: SnapshotPurpose,
+    stable: usize,
+    source: CheckpointId,
+    preserve_source: bool,
+    new_payload_bytes: usize,
+    protected: &'a [CheckpointId],
+    cached: usize,
+) -> RetentionRequest<'a> {
+    let mut request = RetentionRequest::new(
+        tokens,
+        identity.clone(),
+        at(input, tokens.len().min(prompt_tokens)),
+    );
+    request.purpose = retention_purpose(purpose);
+    request.stable = stable.min(tokens.len()) as Rows;
+    request.source = source;
+    request.preserve_source = preserve_source;
+    request.new_payload_bytes = new_payload_bytes;
+    request.protected_checkpoints = protected;
+    request.reused = cached != 0;
+    request.reused_tokens = cached as Rows;
+    request
+}
+
+/// A durable capture's copy of one payload into RAM staging.
+struct DurableCopy<A: Adapter + ?Sized> {
+    request: PayloadRequest,
+    buffer: Option<CaptureBuffer<A>>,
+    file: DiskFileId,
+    private_file: bool,
+}
+
+impl<R: TextModelRunner> ComponentLease<R> {
+    fn slot_lease(&self) -> CacheResult<&SlotLease<DynAdapter<R>>> {
+        self.slot
+            .as_ref()
+            .ok_or(gufo_cache::Error::Logic("inactive component lease"))
+    }
+
+    fn slot_ref(&self) -> CacheResult<&R::State> {
+        self.slot_lease()?.slot()
+    }
+
+    fn history(&self) -> CacheResult<&ExecutionHistory> {
+        self.history
+            .as_ref()
+            .ok_or(gufo_cache::Error::Logic("component lease has no history"))
+    }
+
+    pub fn state(&self) -> Result<&R::State> {
+        Ok(self.slot_ref()?)
+    }
+
+    pub fn state_mut(&mut self) -> Result<&mut R::State> {
+        Ok(self
+            .slot
+            .as_mut()
+            .ok_or(gufo_cache::Error::Logic("inactive component lease"))?
+            .execution()?)
+    }
+
+    pub fn cache_hit(&self) -> bool {
+        self.cached != 0
+    }
+
+    pub fn cached_tokens(&self) -> usize {
+        self.cached
+    }
+
+    pub fn restored_snapshot_bytes(&self) -> usize {
+        self.restored
+    }
+
+    pub fn restore_ms(&self) -> f64 {
+        self.restore_time
+    }
+
+    pub fn restored_from_disk(&self) -> bool {
+        self.disk_hit
+    }
+
+    pub fn lookup(&self) -> ContinuationLookup {
+        self.lookup_result
+    }
+
+    /// The prompt this lease was acquired for.
+    pub fn prompt(&self) -> &[Token] {
+        &self.prompt
+    }
+
+    /// Restores the deepest usable candidate into the leased slot, or
+    /// starts cold, then reconciles the runner's state (the rest of
+    /// `Acquire`).
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        &mut self,
+        found: &PrefixLookup,
+        live: &mut Option<BorrowedLocation>,
+        reply_starts: Vec<usize>,
+        reply_ends: Vec<usize>,
+        common: usize,
+        context: Option<Arc<R::PromptContext>>,
+        reuse: bool,
+        cancelled: Option<&CancellationCheck>,
+        stop_at_eos: bool,
+    ) -> Result<()> {
+        let shared = self.shared.clone();
+        let runner = shared.runner.clone();
+        {
+            let state = self.state_mut()?;
+            state.set_cancellation_check(cancelled.cloned());
+            state.set_stop_at_eos(stop_at_eos)?;
+            runner.set_prompt_context(state, context.as_ref())?;
+        }
+        let started = Instant::now();
+        // Cold acquisition has already reset the slot. Only an attempted
+        // restore (or an unusable live frontier) needs another reset.
+        let mut clean = live.is_none();
+        let prompt_tokens = self.prompt.len();
+        // A frontier captured between prefill passes cannot select the next
+        // token of a prompt that ends there, and a runner may refuse other
+        // prompts; serve those from a shallower boundary.
+        let decodable = |state: &R::State, boundary: usize| {
+            (boundary < prompt_tokens || runner.has_decode_frontier(state))
+                && runner.can_continue(state, prompt_tokens)
+        };
+        // Prefill must not resume inside an indivisible input of this
+        // prompt, which a checkpoint from another prompt with the same
+        // tokens can do (#1011).
+        let whole_inputs = |boundary: usize| {
+            context
+                .as_ref()
+                .is_none_or(|context| context.prefill_stop(boundary, false) == boundary)
+        };
+        if let Some(selected) = &found.selected
+            && live.is_some()
+        {
+            let boundary = selected.boundary as usize;
+            if !decodable(self.slot_ref()?, boundary) || !whole_inputs(boundary) {
+                *live = None;
+                let mut state = lock(&shared.state);
+                let entry = &mut state.entries[self.index];
+                entry.branch = Some(Arc::new(0));
+                entry.durable = None;
+            }
+        }
+        let mut restored = live.is_some();
+        if live.is_some() {
+            self.cached = found.selected.as_ref().map_or(0, |s| s.boundary as usize);
+            self.reply_starts = reply_starts;
+            self.reply_ends = reply_ends;
+        }
+        // Prefill continues a checkpoint exactly only from an aligned
+        // position. The complete prompt stays off the alignment for an
+        // unchanged retry; a longer prompt takes an aligned boundary.
+        let alignment = shared.alignment();
+        let is_cancelled = || cancelled.is_some_and(|check| check());
+        for candidate in &found.candidates {
+            if restored || is_cancelled() {
+                break;
+            }
+            let boundary = candidate.boundary as usize;
+            if candidate.live.is_some()
+                || !whole_inputs(boundary)
+                || (!boundary.is_multiple_of(alignment) && boundary < prompt_tokens)
+            {
+                continue;
+            }
+            let attempt = self.restore_candidate(candidate, &mut clean);
+            match attempt {
+                Ok(true) => {
+                    if !decodable(self.slot_ref()?, boundary) {
+                        let adapter = shared.adapter().clone();
+                        if !adapter.invalidate(self.state_mut()?) {
+                            return Err(Error::runtime("component restore reset failed"));
+                        }
+                        self.history = None;
+                        self.source = CheckpointId::default();
+                        self.restored = 0;
+                        self.disk_hit = false;
+                        continue;
+                    }
+                    restored = true;
+                    self.cached = boundary;
+                    lock(&shared.state).entries[self.index].durable = candidate.durable.clone();
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    let adapter = shared.adapter().clone();
+                    if !adapter.invalidate(self.state_mut()?) {
+                        return Err(error.into());
+                    }
+                    clean = true;
+                    self.restored = 0;
+                }
+            }
+        }
+        if !restored {
+            let adapter = shared.adapter().clone();
+            if !clean && !adapter.invalidate(self.state_mut()?) {
+                return Err(Error::runtime("component cold initialization failed"));
+            }
+            self.history = Some(ExecutionHistory::cold(
+                &shared.ledger,
+                adapter.components(),
+                shared.identity.clone(),
+            )?);
+        }
+        // Restore and reset may clear the attachment; install it again.
+        let cached = self.cached;
+        {
+            let state = self.state_mut()?;
+            runner.set_prompt_context(state, context.as_ref())?;
+            runner.reconcile_state(state, cached)?;
+        }
+        self.restore_time = if self.restored != 0 {
+            elapsed_ms(started)
+        } else {
+            0.0
+        };
+        let reuse_name = if live.is_some() {
+            "live"
+        } else if self.disk_hit {
+            "disk"
+        } else if self.cached != 0 {
+            "ram"
+        } else {
+            "none"
+        };
+        self.metrics.reuse = reuse_name;
+        self.metrics.selection_reason = found.reason as u32;
+        self.metrics.selected = self.cached;
+        self.metrics.restored_bytes = self.restored;
+        let mut nearest = 0;
+        for candidate in &found.candidates {
+            let boundary = candidate.boundary as usize;
+            let deepest = if candidate.live.is_some() {
+                &mut self.metrics.deepest_live
+            } else if candidate.checkpoint.is_some() {
+                &mut self.metrics.deepest_ram
+            } else {
+                &mut self.metrics.deepest_disk
+            };
+            *deepest = (*deepest).max(boundary);
+            nearest = nearest.max(boundary);
+        }
+        self.lookup_result = ContinuationLookup {
+            miss_reason: if self.cached != 0 {
+                ""
+            } else if !reuse {
+                "disabled"
+            } else if common != 0 || nearest != 0 {
+                "no_compatible_boundary"
+            } else {
+                "no_checkpoint"
+            },
+            common_prefix_tokens: if self.cached != 0 { 0 } else { common },
+            checkpoint_tokens: if self.cached != 0 {
+                self.cached
+            } else {
+                nearest
+            },
+        };
+        logging::info(
+            "cache",
+            &format!(
+                "{SCHEMA} event=acquire reuse={reuse_name} selected_tokens={} restored_bytes={} \
+                 restore_ms={:.3}",
+                self.cached, self.restored, self.restore_time
+            ),
+        );
+        Ok(())
+    }
+
+    /// Restores one RAM or disk candidate; false when the candidate has no
+    /// usable source.
+    fn restore_candidate(
+        &mut self,
+        candidate: &PrefixCandidate,
+        clean: &mut bool,
+    ) -> CacheResult<bool> {
+        let shared = self.shared.clone();
+        let adapter = shared.adapter().clone();
+        if let Some(checkpoint) = &candidate.checkpoint {
+            let positions: Vec<ComponentPosition> =
+                checkpoint.components().iter().map(|c| c.position).collect();
+            *clean = false;
+            let slot = self
+                .slot
+                .as_mut()
+                .ok_or(gufo_cache::Error::Logic("inactive component lease"))?;
+            adapter.begin_restore(slot.execution()?, &positions)?;
+            // Every pin outlives all submitted loads, including the failure
+            // drain. Borrowed views name immutable native rows; materialized
+            // views name assigned host backing.
+            let pin_count: usize = checkpoint
+                .components()
+                .iter()
+                .map(|c| {
+                    c.chunks.len()
+                        + usize::from(c.tail.is_some())
+                        + usize::from(c.private_state.is_some())
+                })
+                .sum();
+            let _pin_metadata = if pin_count != 0 {
+                Some(shared.ledger.reserve(
+                    ResourceCategory::Metadata,
+                    pin_count * std::mem::size_of::<gufo_cache::RowPin>(),
+                )?)
+            } else {
+                None
+            };
+            let none = StopToken::none();
+            let mut pins = Vec::with_capacity(pin_count);
+            for c in checkpoint.components() {
+                if let Some(private_state) = &c.private_state {
+                    pins.push(private_state.pin_rows(&none)?);
+                }
+                for chunk in &c.chunks {
+                    pins.push(chunk.storage().pin_rows(&none)?);
+                }
+                if let Some(tail) = &c.tail {
+                    pins.push(tail.pin_rows(&none)?);
+                }
+            }
+            let acquire = || (shared.resources.stream)();
+            let mut transfers = TransferBatch::new(shared.resources.transfer_batch_size)?;
+            let mut restored = 0;
+            let mut base = 0;
+            for c in checkpoint.components() {
+                let d = c.descriptor;
+                let mut load = |region: Region,
+                                first: Rows,
+                                end: Rows,
+                                transfers: &mut TransferBatch|
+                 -> CacheResult<()> {
+                    let state = slot.execution()?;
+                    transfers.add(&acquire, |stream| {
+                        if d.kind == ComponentKind::PrivateState {
+                            adapter.load_private(state, d.id, &region, stream)
+                        } else {
+                            adapter.copy_rows_in(state, d.id, first, end, &region, stream)
+                        }
+                    })?;
+                    restored += region.len();
+                    Ok(())
+                };
+                let view = |pin: &gufo_cache::RowPin, bytes: usize| -> CacheResult<Region> {
+                    pin.bytes()
+                        .ok_or(gufo_cache::Error::Logic("RAM source has no readable view"))?
+                        .prefix(bytes)
+                };
+                if c.private_state.is_some() {
+                    let region = view(&pins[base], d.state_bytes)?;
+                    load(region, 0, 0, &mut transfers)?;
+                    base += 1;
+                }
+                if !d.kind.has_rows() {
+                    continue;
+                }
+                let full_end = c.position.valid_rows / d.rows_per_chunk * d.rows_per_chunk;
+                let tail_bytes = (c.position.valid_rows - full_end) as usize * d.row_bytes;
+                let mut loaded_tail = false;
+                let mut i = 0;
+                while i < c.chunks.len() {
+                    let chunk = &c.chunks[i];
+                    let mut end = chunk.end();
+                    let mut joined = view(
+                        &pins[base + i],
+                        (chunk.end() - chunk.first()) as usize * d.row_bytes,
+                    )?;
+                    let mut next = i + 1;
+                    while next < c.chunks.len() && c.chunks[next].first() == end {
+                        let following = &c.chunks[next];
+                        let region = view(
+                            &pins[base + next],
+                            (following.end() - following.first()) as usize * d.row_bytes,
+                        )?;
+                        if !region.follows(&joined) {
+                            break;
+                        }
+                        joined = joined.join(&region)?;
+                        end = following.end();
+                        next += 1;
+                    }
+                    if next == c.chunks.len() && c.tail.is_some() && end == full_end {
+                        let region = view(&pins[base + c.chunks.len()], tail_bytes)?;
+                        if region.follows(&joined) {
+                            joined = joined.join(&region)?;
+                            end = c.position.valid_rows;
+                            loaded_tail = true;
+                        }
+                    }
+                    load(joined, chunk.first(), end, &mut transfers)?;
+                    i = next;
+                }
+                base += c.chunks.len();
+                if c.tail.is_some() {
+                    if !loaded_tail {
+                        let region = view(&pins[base], tail_bytes)?;
+                        load(region, full_end, c.position.valid_rows, &mut transfers)?;
+                    }
+                    base += 1;
+                }
+            }
+            transfers.finish()?;
+            self.restored = restored;
+            if !adapter.validate(slot.execution()?, &positions)? {
+                return Err(gufo_cache::Error::Runtime(
+                    "component RAM restore validation failed".into(),
+                ));
+            }
+            self.history = Some(ExecutionHistory::restored(&shared.ledger, checkpoint)?);
+            self.source = checkpoint.id();
+            let _ = lock(&shared.state).retention.touch(checkpoint.id());
+            return Ok(true);
+        }
+        let (Some(durable), Some(streaming)) = (&candidate.durable, &shared.streaming) else {
+            return Ok(false);
+        };
+        *clean = false;
+        let mut timing = TransferTiming::default();
+        let id = durable.manifest().checkpoint;
+        let failure_state = shared.state.clone();
+        let mut dependency_failed = |private_file: bool, file: DiskFileId| {
+            let mut guard = lock(&failure_state);
+            let state = &mut *guard;
+            if let Some(catalog) = state.catalog.as_mut() {
+                catalog.invalidate(private_file, file, state.retention.index_mut());
+            }
+        };
+        let slot = self
+            .slot
+            .as_mut()
+            .ok_or(gufo_cache::Error::Logic("inactive component lease"))?;
+        let restored = streaming.restore(
+            id,
+            shared.digest,
+            adapter.as_ref(),
+            slot.execution()?,
+            &mut timing,
+            &StopToken::none(),
+            None,
+            Some(&mut dependency_failed),
+        )?;
+        if !restored {
+            return Ok(false);
+        }
+        self.disk_hit = true;
+        self.restored = timing.bytes as usize;
+        logging::info(
+            "cache",
+            &format!(
+                "{SCHEMA} event=disk_restore tokens={} bytes={} pieces={} stream_acquire_ms={} \
+                 stream_wait_ms={} filesystem_ms={} checksum_ms={} staging_wait_ms={}",
+                candidate.boundary,
+                timing.bytes,
+                timing.pieces,
+                timing.stream_acquire_ns as f64 / 1e6,
+                timing.stream_wait_ns as f64 / 1e6,
+                timing.filesystem_ns as f64 / 1e6,
+                timing.checksum_ns as f64 / 1e6,
+                timing.staging_wait_ns as f64 / 1e6
+            ),
+        );
+        self.history = Some(ExecutionHistory::restored_unshared(
+            &shared.ledger,
+            adapter.components(),
+            shared.identity.clone(),
+        )?);
+        let mut guard = lock(&shared.state);
+        if let Some(catalog) = guard.catalog.as_mut() {
+            let _ = catalog.touch(id);
+        }
+        Ok(true)
+    }
+
+    pub fn has_snapshot_for(&self, tokens: &[Token]) -> bool {
+        let shared = &self.shared;
+        let state = lock(&shared.state);
+        state
+            .index()
+            .has_checkpoint(
+                &shared.query(tokens, at(&self.input, tokens.len())),
+                tokens.len() as Rows,
+            )
+            .unwrap_or(false)
+    }
+
+    pub fn try_reserve_snapshot(
+        &mut self,
+        bytes: usize,
+        boundary: usize,
+        fallback: bool,
+        purpose: SnapshotPurpose,
+        tokens: &[Token],
+    ) -> bool {
+        let shared = &self.shared;
+        let disk = shared.queue.is_some();
+        if !shared.ram_enabled && (!disk || purpose == SnapshotPurpose::History) {
+            return false;
+        }
+        if boundary == 0
+            || boundary > self.prompt.len()
+            || (bytes > shared.budget && (!disk || purpose == SnapshotPurpose::History))
+        {
+            return false;
+        }
+        let tokens = if tokens.is_empty() {
+            &self.prompt[..boundary]
+        } else {
+            tokens
+        };
+        // A capture within the disk step has nowhere to go when the RAM
+        // cache is off: refuse it here so callers do not log it as failed.
+        if !shared.ram_enabled
+            && purpose != SnapshotPurpose::BranchPoint
+            && shared.within_disk_step(tokens, &at(&self.input, tokens.len()))
+        {
+            return false;
+        }
+        self.capture_boundary = boundary;
+        self.capture_tokens = tokens.to_vec();
+        self.preserve_source = fallback;
+        self.purpose = purpose;
+        true
+    }
+
+    pub fn skip_snapshot(&mut self, reason: SnapshotEventReason, bytes: usize, boundary: usize) {
+        logging::info(
+            "cache",
+            &format!(
+                "{SCHEMA} event=snapshot_skipped reason={} tokens={boundary} bytes={bytes}",
+                reason_number(reason)
+            ),
+        );
+    }
+
+    /// New payload capacity a capture of the current frontier adds.
+    pub fn capture_bytes(&self) -> Result<usize> {
+        let positions = self.shared.adapter().positions(self.slot_ref()?);
+        Ok(self.history()?.new_payload_bytes(&positions)?)
+    }
+
+    /// New payload capacity an in-pass capture at `boundary` adds.
+    pub fn capture_bytes_at(&self, boundary: usize) -> Result<usize> {
+        let positions = self
+            .shared
+            .adapter()
+            .prefill_checkpoint_positions(self.slot_ref()?, boundary as Rows);
+        Ok(self.history()?.new_payload_bytes(&positions)?)
+    }
+
+    /// Captures the slot's current frontier for the reserved boundary.
+    /// Fails when nothing was captured: refused for capacity, failed, or a
+    /// disk-only capture within the disk step of an earlier one.
+    pub fn capture(&mut self) -> Result<ComponentSnapshot> {
+        let started = Instant::now();
+        let captured = self.capture_checkpoint();
+        if let Ok(snapshot) = &captured {
+            logging::info(
+                "cache",
+                &format!(
+                    "{SCHEMA} event=captured tokens={} bytes={} capture_ms={:.3}",
+                    self.capture_tokens.len(),
+                    snapshot.bytes,
+                    elapsed_ms(started)
+                ),
+            );
+        }
+        match captured {
+            Ok(snapshot) => Ok(snapshot),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn refused(&self) {
+        logging::info(
+            "cache",
+            &format!(
+                "{SCHEMA} event=capture_refused reason=byte_capacity tokens={}",
+                self.capture_tokens.len()
+            ),
+        );
+    }
+
+    fn failed(error: &gufo_cache::Error) {
+        logging::info(
+            "cache",
+            &format!("{SCHEMA} event=capture_failed reason={error}"),
+        );
+    }
+
+    fn capture_checkpoint(&mut self) -> CacheResult<ComponentSnapshot> {
+        let shared = self.shared.clone();
+        let adapter = shared.adapter().clone();
+        let positions = adapter.positions(self.slot_ref()?);
+        let bytes = self.history()?.new_payload_bytes(&positions)?;
+        if !shared.ram_enabled || bytes > shared.budget {
+            return match self.capture_durable() {
+                Ok(Some(snapshot)) => Ok(snapshot),
+                Ok(None) => Err(gufo_cache::Error::Runtime(
+                    "checkpoint within the disk step".into(),
+                )),
+                Err(error) if error.is_exhausted() => {
+                    self.refused();
+                    Err(error)
+                }
+                Err(error) => {
+                    Self::failed(&error);
+                    Err(error)
+                }
+            };
+        }
+        let capture_tokens = self.capture_tokens.clone();
+        let retain = retention_request(
+            &shared.identity,
+            &self.input,
+            self.prompt.len(),
+            &capture_tokens,
+            self.purpose,
+            self.stable,
+            self.source,
+            self.preserve_source,
+            bytes,
+            &self.edit_boundaries,
+            self.cached,
+        );
+        let reclaim = || lock(&shared.state).retention.reclaim(&retain);
+        let purpose = match self.purpose {
+            SnapshotPurpose::History => CheckpointPurpose::Grid,
+            SnapshotPurpose::BranchPoint => CheckpointPurpose::Learned,
+            _ => CheckpointPurpose::Prompt,
+        };
+        let request = CheckpointRequest {
+            tokens: &capture_tokens,
+            input: self.input.through(capture_tokens.len() as Rows),
+            positions: positions.clone(),
+            purpose,
+            rank: 0,
+        };
+        let history = self
+            .history
+            .as_mut()
+            .ok_or(gufo_cache::Error::Logic("component lease has no history"))?;
+        let slot = RefCell::new(
+            self.slot
+                .as_mut()
+                .ok_or(gufo_cache::Error::Logic("inactive component lease"))?,
+        );
+        let mut outcome = None;
+        loop {
+            let captured_capacity = Cell::new(0usize);
+            let borrowed_capacity = Cell::new(0usize);
+            let copied_payload = Cell::new(0usize);
+            let buffers: RefCell<Vec<Option<CaptureBuffer<DynAdapter<R>>>>> =
+                RefCell::new(Vec::new());
+            let borrowed: RefCell<Vec<Option<Region>>> = RefCell::new(Vec::new());
+            let next_buffer = Cell::new(0usize);
+            let mut buffer_metadata = None;
+            let result = history.capture(
+                &request,
+                &mut |_request: &PayloadRequest| {
+                    let i = next_buffer.get();
+                    next_buffer.set(i + 1);
+                    let buffer = buffers
+                        .borrow_mut()
+                        .get_mut(i)
+                        .and_then(Option::take)
+                        .ok_or(gufo_cache::Error::Logic("missing capture buffer"))?;
+                    let view = borrowed.borrow().get(i).cloned().flatten();
+                    let storage = match view {
+                        None => buffer.finish()?,
+                        Some(view) => {
+                            let mut lease = slot.borrow_mut();
+                            buffer.borrow(&mut **lease, Some(view))?
+                        }
+                    };
+                    captured_capacity.set(captured_capacity.get() + storage.bytes());
+                    if borrowed.borrow()[i].is_some() {
+                        borrowed_capacity.set(borrowed_capacity.get() + storage.bytes());
+                    }
+                    Ok(storage)
+                },
+                Some(&mut |payloads: &[PayloadRequest]| {
+                    buffer_metadata = Some(shared.ledger.reserve(
+                        ResourceCategory::Metadata,
+                        payloads.len().max(1)
+                            * (std::mem::size_of::<CaptureBuffer<DynAdapter<R>>>()
+                                + std::mem::size_of::<Option<Region>>()
+                                + std::mem::size_of::<usize>()),
+                    )?);
+                    // Small row and tail allocations must not split the
+                    // remaining runs that larger private states require.
+                    let mut order: Vec<usize> = (0..payloads.len()).collect();
+                    order.sort_by(|&a, &b| {
+                        payloads[b].bytes.cmp(&payloads[a].bytes).then(a.cmp(&b))
+                    });
+                    loop {
+                        let allocated = (|| -> CacheResult<()> {
+                            if let Some(can_capture) = &shared.resources.can_capture
+                                && !can_capture(payloads)
+                            {
+                                return Err(gufo_cache::Error::Exhausted);
+                            }
+                            let mut buffers = buffers.borrow_mut();
+                            let mut borrowed = borrowed.borrow_mut();
+                            buffers.clear();
+                            borrowed.clear();
+                            buffers.resize_with(payloads.len(), || None);
+                            borrowed.resize(payloads.len(), None);
+                            let lease = slot.borrow();
+                            let state = lease.slot()?;
+                            for &i in &order {
+                                let payload = &payloads[i];
+                                let buffer = (shared.resources.allocate)(payload)?;
+                                let can_borrow = buffer.can_borrow();
+                                buffers[i] = Some(buffer);
+                                borrowed[i] = if can_borrow
+                                    && payload.category == ResourceCategory::BackingAssigned
+                                {
+                                    adapter.borrow_rows_view(
+                                        state,
+                                        payload.component,
+                                        payload.first,
+                                        payload.end,
+                                    )
+                                } else {
+                                    None
+                                };
+                            }
+                            Ok(())
+                        })();
+                        match allocated {
+                            Ok(()) => break,
+                            Err(error) if error.is_exhausted() => {
+                                // No transfer has started. Release partial
+                                // allocations before eviction, keeping the
+                                // plan's shared chunks alive.
+                                borrowed.borrow_mut().clear();
+                                buffers.borrow_mut().clear();
+                                if !reclaim() {
+                                    return Err(error);
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    let lease = slot.borrow();
+                    let state = lease.slot()?;
+                    let buffers = buffers.borrow();
+                    let borrowed = borrowed.borrow();
+                    let acquire = || (shared.resources.stream)();
+                    let mut transfers = TransferBatch::new(shared.resources.transfer_batch_size)?;
+                    let mut i = 0;
+                    while i < payloads.len() {
+                        if borrowed[i].is_some() {
+                            i += 1;
+                            continue;
+                        }
+                        let payload = &payloads[i];
+                        let first = buffers[i]
+                            .as_ref()
+                            .ok_or(gufo_cache::Error::Logic("missing capture buffer"))?;
+                        let mut region = first.region().prefix(payload.bytes)?;
+                        let mut end = payload.end;
+                        let mut next = i + 1;
+                        if payload.category != ResourceCategory::PrivateState {
+                            while next < payloads.len()
+                                && borrowed[next].is_none()
+                                && payloads[next].component == payload.component
+                                && payloads[next].category != ResourceCategory::PrivateState
+                                && payloads[next].first == end
+                            {
+                                let Some(following) = buffers[next].as_ref() else {
+                                    break;
+                                };
+                                let following = following.region().prefix(payloads[next].bytes)?;
+                                if !following.follows(&region) {
+                                    break;
+                                }
+                                region = region.join(&following)?;
+                                end = payloads[next].end;
+                                next += 1;
+                            }
+                        }
+                        transfers.add(&acquire, |stream| {
+                            if payload.category == ResourceCategory::PrivateState {
+                                adapter.capture_private(state, payload.component, &region, stream)
+                            } else {
+                                adapter.copy_rows_out(
+                                    state,
+                                    payload.component,
+                                    payload.first,
+                                    end,
+                                    &region,
+                                    stream,
+                                )
+                            }
+                        })?;
+                        copied_payload.set(copied_payload.get() + region.len());
+                        i = next;
+                    }
+                    transfers.finish()
+                }),
+            );
+            drop(buffer_metadata);
+            match result {
+                Ok(checkpoint) => {
+                    outcome = Some((
+                        checkpoint,
+                        captured_capacity.get(),
+                        borrowed_capacity.get(),
+                        copied_payload.get(),
+                    ));
+                    break;
+                }
+                Err(error) if error.is_exhausted() => {
+                    if !reclaim() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    Self::failed(&error);
+                    return Err(error);
+                }
+            }
+        }
+        let Some((checkpoint, captured, borrowed, copied)) = outcome else {
+            // RAM refused the copy; the disk fallback, when there is one,
+            // may still hold a checkpoint of this boundary.
+            if shared.queue.is_some() && self.purpose != SnapshotPurpose::History {
+                match self.capture_durable() {
+                    Ok(Some(snapshot)) => return Ok(snapshot),
+                    Ok(None) => {}
+                    Err(error) if error.is_exhausted() => {}
+                    Err(error) => {
+                        Self::failed(&error);
+                        return Err(error);
+                    }
+                }
+            }
+            self.refused();
+            return Err(gufo_cache::Error::Exhausted);
+        };
+        self.metrics.captures += 1;
+        self.metrics.captured_checkpoint_ids.push(checkpoint.id().0);
+        self.metrics.captured_bytes += captured;
+        self.metrics.borrowed_capacity_bytes += borrowed;
+        self.metrics.copied_payload_bytes += copied;
+        Ok(ComponentSnapshot {
+            checkpoint: Some(checkpoint),
+            durable: None,
+            bytes,
+        })
+    }
+
+    /// A disk-only capture (`CaptureDurable`): rows the slot lends are read
+    /// from it by the persistence job, private state and tails staged in
+    /// RAM backing. `None` when an earlier disk checkpoint lies within the
+    /// disk step.
+    fn capture_durable(&mut self) -> CacheResult<Option<ComponentSnapshot>> {
+        let shared = self.shared.clone();
+        let copy_observed = match &shared.resources.copy_observed_rows {
+            Some(copy)
+                if self.persist
+                    && shared.queue.is_some()
+                    && self.purpose != SnapshotPurpose::History =>
+            {
+                copy.clone()
+            }
+            _ => return Err(gufo_cache::Error::Exhausted),
+        };
+        let adapter = shared.adapter().clone();
+        let capture_tokens = self.capture_tokens.clone();
+        let capture_input = at(&self.input, capture_tokens.len());
+        if self.purpose != SnapshotPurpose::BranchPoint
+            && shared.within_disk_step(&capture_tokens, &capture_input)
+        {
+            return Ok(None);
+        }
+        let positions = adapter.positions(self.slot_ref()?);
+        let descriptors = adapter.components().to_vec();
+        let mut pieces = 0usize;
+        for d in &descriptors {
+            let p = positions
+                .iter()
+                .find(|p| p.id == d.id)
+                .ok_or(gufo_cache::Error::Logic(
+                    "incomplete durable capture positions",
+                ))?;
+            pieces += if d.kind == ComponentKind::PrivateState {
+                1
+            } else {
+                ((p.valid_rows - first_chunk_row(d, p.valid_rows)) / d.rows_per_chunk) as usize
+                    + usize::from(!p.valid_rows.is_multiple_of(d.rows_per_chunk))
+            };
+        }
+        // Admit metadata before vectors and owners. No append payload
+        // allocation is admitted for native rows: observations may be
+        // retired at any guard.
+        let mut admission = shared.ledger.reserve(
+            ResourceCategory::Metadata,
+            std::mem::size_of::<DurableCapture>()
+                + std::mem::size_of::<ComponentSnapshot>()
+                + capture_tokens.len() * std::mem::size_of::<Token>()
+                + capture_input.len()
+                + descriptors.len() * std::mem::size_of::<DiskComponent>()
+                + pieces
+                    * (std::mem::size_of::<DiskPayload>()
+                        + std::mem::size_of::<PersistenceSource>()
+                        + std::mem::size_of::<DurableCopy<DynAdapter<R>>>()
+                        + 256),
+        )?;
+        let metadata = admission.convert()?;
+        let (branch, mut ancestor) = {
+            let state = lock(&shared.state);
+            let entry = &state.entries[self.index];
+            (entry.branch.clone(), entry.durable.clone())
+        };
+        let mut ancestor_pin = DiskReadPin::default();
+        if let Some(previous) = &ancestor {
+            let manifest = previous.manifest();
+            if manifest.tokens.len() > capture_tokens.len()
+                || !capture_tokens.starts_with(&manifest.tokens)
+                || manifest.input != at(&self.input, manifest.tokens.len())
+            {
+                ancestor = None;
+            } else {
+                ancestor_pin = previous.pin()?;
+                if !ancestor_pin.is_active() {
+                    ancestor = None;
+                }
+            }
+        }
+        let mut manifest = DiskManifest {
+            checkpoint: ExecutionHistory::allocate_checkpoint_id()?,
+            lineage: match &ancestor {
+                Some(ancestor) => ancestor.manifest().lineage,
+                None => self.history()?.lineage(),
+            },
+            compatibility: shared.digest,
+            input: capture_input.clone(),
+            tokens: capture_tokens.clone(),
+            components: Vec::with_capacity(descriptors.len()),
+            purpose: if self.purpose == SnapshotPurpose::BranchPoint {
+                CheckpointPurpose::Learned
+            } else {
+                CheckpointPurpose::Prompt
+            },
+            rank: 0,
+        };
+        let mut sources = Vec::with_capacity(pieces);
+        let mut copies: Vec<DurableCopy<DynAdapter<R>>> = Vec::with_capacity(pieces);
+        for d in &descriptors {
+            let Some(p) = positions.iter().find(|p| p.id == d.id).copied() else {
+                return Err(gufo_cache::Error::Logic(
+                    "incomplete durable capture positions",
+                ));
+            };
+            let mut component = DiskComponent {
+                descriptor: *d,
+                position: p,
+                ..DiskComponent::default()
+            };
+            let completed = if d.kind.has_rows() {
+                p.valid_rows / d.rows_per_chunk * d.rows_per_chunk
+            } else {
+                0
+            };
+            // Window components start at their first retained chunk.
+            let start = first_chunk_row(d, p.valid_rows);
+            let mut inherited = start;
+            if completed > start
+                && let Some(ancestor) = &ancestor
+                && let Some(previous) = ancestor
+                    .manifest()
+                    .components
+                    .iter()
+                    .find(|c| c.descriptor.id == d.id)
+            {
+                // The ancestor's chunk j covers row previous_first + j
+                // rows_per_chunk; its window never starts past this one's.
+                let previous_first = first_chunk_row(d, previous.position.valid_rows);
+                let skip = previous
+                    .chunks
+                    .len()
+                    .min(((start - previous_first) / d.rows_per_chunk) as usize);
+                let chunks = (previous.chunks.len() - skip)
+                    .min(((completed - start) / d.rows_per_chunk) as usize);
+                component.chunks = previous.chunks[skip..skip + chunks].to_vec();
+                inherited = start + chunks as Rows * d.rows_per_chunk;
+            }
+            let mut rows = None;
+            if completed > start && inherited != completed {
+                let lease = self
+                    .slot
+                    .as_mut()
+                    .ok_or(gufo_cache::Error::Logic("inactive component lease"))?;
+                if let Some(view) =
+                    adapter.borrow_rows_view(lease.slot()?, d.id, inherited, completed)
+                {
+                    rows = Some(lease.observe(d.id, inherited, completed, view)?);
+                }
+            }
+            let mut capture =
+                |first: Rows, end: Rows, private_file: bool| -> CacheResult<DiskPayload> {
+                    let bytes = if d.kind == ComponentKind::PrivateState {
+                        d.state_bytes
+                    } else {
+                        (end - first) as usize * d.row_bytes
+                    };
+                    let file = shared.file(0, ExecutionHistory::allocate_checkpoint_id()?.0);
+                    match &rows {
+                        Some(rows) if !private_file => sources.push(PersistenceSource::observed(
+                            false,
+                            file,
+                            bytes as u64,
+                            d.row_bytes,
+                            rows.clone(),
+                            (first - inherited) as usize * d.row_bytes,
+                            copy_observed.clone(),
+                        )?),
+                        _ => copies.push(DurableCopy {
+                            request: PayloadRequest {
+                                component: d.id,
+                                category: if d.kind == ComponentKind::PrivateState {
+                                    ResourceCategory::PrivateState
+                                } else if private_file {
+                                    ResourceCategory::PrivateTail
+                                } else {
+                                    ResourceCategory::BackingAssigned
+                                },
+                                first,
+                                end,
+                                bytes,
+                            },
+                            buffer: None,
+                            file,
+                            private_file,
+                        }),
+                    }
+                    Ok(DiskPayload {
+                        file,
+                        bytes: bytes as u64,
+                        checksum: 0,
+                    })
+                };
+            if d.kind == ComponentKind::PrivateState {
+                component.private_state = Some(capture(0, 0, true)?);
+            } else {
+                let mut first = inherited;
+                while first < completed {
+                    component
+                        .chunks
+                        .push(capture(first, first + d.rows_per_chunk, false)?);
+                    first += d.rows_per_chunk;
+                }
+                if completed != p.valid_rows {
+                    component.tail = Some(capture(completed, p.valid_rows, true)?);
+                }
+            }
+            manifest.components.push(component);
+        }
+        // Private states, tails, and rows the slot cannot lend are staged in
+        // RAM backing, largest first. Reclaim for the staged bytes only. The
+        // disk checkpoint replaces no retained one, so keep the source, and
+        // protect it explicitly with this turn's edit boundaries.
+        let requests: Vec<PayloadRequest> = copies.iter().map(|copy| copy.request).collect();
+        let staged: usize = requests.iter().map(|r| r.bytes).sum();
+        let mut order: Vec<usize> = (0..copies.len()).collect();
+        order.sort_by(|&a, &b| requests[b].bytes.cmp(&requests[a].bytes).then(a.cmp(&b)));
+        let mut protected = self.edit_boundaries.clone();
+        if self.source.0 != 0 {
+            protected.push(self.source);
+        }
+        let retain = retention_request(
+            &shared.identity,
+            &self.input,
+            self.prompt.len(),
+            &capture_tokens,
+            self.purpose,
+            self.stable,
+            self.source,
+            true,
+            staged,
+            &protected,
+            self.cached,
+        );
+        while !copies.is_empty() {
+            let allocated = (|| -> CacheResult<()> {
+                if let Some(can_capture) = &shared.resources.can_capture
+                    && !can_capture(&requests)
+                {
+                    return Err(gufo_cache::Error::Exhausted);
+                }
+                for &i in &order {
+                    copies[i].buffer = Some((shared.resources.allocate)(&requests[i])?);
+                }
+                Ok(())
+            })();
+            match allocated {
+                Ok(()) => break,
+                Err(error) if error.is_exhausted() => {
+                    for copy in &mut copies {
+                        copy.buffer = None;
+                    }
+                    if !lock(&shared.state).retention.reclaim(&retain) {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        {
+            let lease = self.slot_lease()?;
+            let state = lease.slot()?;
+            let acquire = || (shared.resources.stream)();
+            let mut transfers = TransferBatch::new(shared.resources.transfer_batch_size)?;
+            for copy in &copies {
+                let r = &copy.request;
+                let region = copy
+                    .buffer
+                    .as_ref()
+                    .ok_or(gufo_cache::Error::Logic("missing capture buffer"))?
+                    .region()
+                    .prefix(r.bytes)?;
+                transfers.add(&acquire, |stream| {
+                    if r.category == ResourceCategory::PrivateState {
+                        adapter.capture_private(state, r.component, &region, stream)
+                    } else {
+                        adapter.copy_rows_out(state, r.component, r.first, r.end, &region, stream)
+                    }
+                })?;
+            }
+            transfers.finish()?;
+        }
+        for copy in copies {
+            let Some(buffer) = copy.buffer else {
+                return Err(gufo_cache::Error::Logic("missing capture buffer"));
+            };
+            let payload = buffer.finish()?;
+            let owner = payload.owner()?.ok_or(gufo_cache::Error::Logic(
+                "persistence source is not immutable",
+            ))?;
+            self.metrics.captured_bytes += payload.bytes();
+            self.metrics.copied_payload_bytes += copy.request.bytes;
+            let alignment = if copy.request.category == ResourceCategory::PrivateState {
+                1
+            } else {
+                descriptors
+                    .iter()
+                    .find(|d| d.id == copy.request.component)
+                    .map_or(1, |d| d.row_bytes)
+            };
+            sources.push(PersistenceSource::committed(
+                copy.private_file,
+                copy.file,
+                copy.request.bytes as u64,
+                alignment,
+                payload.committed_charge()?,
+                owner.clone(),
+                PersistenceSource::host_copy(owner),
+            )?);
+        }
+        self.metrics.captures += 1;
+        self.metrics
+            .captured_checkpoint_ids
+            .push(manifest.checkpoint.0);
+        let bytes = self.history()?.new_payload_bytes(&positions)?;
+        Ok(Some(ComponentSnapshot {
+            checkpoint: None,
+            durable: Some(Arc::new(DurableCapture {
+                _metadata: metadata,
+                branch,
+                _ancestor_pin: ancestor_pin,
+                manifest,
+                sources: Mutex::new(sources),
+            })),
+            bytes,
+        }))
+    }
+
+    /// Retains `snapshot` for `tokens` and queues it for disk; the bytes
+    /// retained.
+    pub fn publish_snapshot(
+        &mut self,
+        tokens: Vec<Token>,
+        snapshot: Arc<ComponentSnapshot>,
+        fallback: bool,
+    ) -> usize {
+        let shared = self.shared.clone();
+        if let Some(durable) = &snapshot.durable {
+            let started = Instant::now();
+            self.metrics.disk_queued_bytes += shared.persist_durable(durable).unwrap_or(0);
+            self.metrics.disk_enqueue_ms += elapsed_ms(started);
+            return 0;
+        }
+        let Some(checkpoint) = &snapshot.checkpoint else {
+            return 0;
+        };
+        let new_payload_bytes = match self.capture_bytes() {
+            Ok(bytes) => bytes,
+            Err(_) => snapshot.bytes,
+        };
+        let retain = retention_request(
+            &shared.identity,
+            &self.input,
+            self.prompt.len(),
+            &tokens,
+            self.purpose,
+            self.stable,
+            self.source,
+            fallback,
+            new_payload_bytes,
+            &self.edit_boundaries,
+            self.cached,
+        );
+        let admitted = lock(&shared.state)
+            .retention
+            .admit(&retain, &mut || Ok(checkpoint.clone()));
+        if !admitted {
+            return 0;
+        }
+        if self.purpose == SnapshotPurpose::History {
+            if self.edit_boundaries.len() == RetentionPolicy::RECORD_LIMIT {
+                logging::warn("cache", "too many edit boundaries in one turn");
+                return snapshot.bytes;
+            }
+            self.edit_boundaries.push(checkpoint.id());
+        }
+        if !self.persist {
+            return snapshot.bytes;
+        }
+        let started = Instant::now();
+        match shared.persist_checkpoint(checkpoint) {
+            Ok(bytes) => self.metrics.disk_queued_bytes += bytes,
+            Err(error) => logging::info(
+                "cache",
+                &format!("event=persistence_refused reason={error}"),
+            ),
+        }
+        self.metrics.disk_enqueue_ms += elapsed_ms(started);
+        snapshot.bytes
+    }
+
+    /// Publishes `snapshot` (if any) for `tokens` and keeps the live
+    /// frontier at `live_tokens`; empty `live_tokens` keep no frontier.
+    pub fn commit(
+        &mut self,
+        tokens: Vec<Token>,
+        snapshot: Option<Arc<ComponentSnapshot>>,
+        live_tokens: Vec<Token>,
+    ) -> Result<usize> {
+        let bytes = match snapshot {
+            Some(snapshot) => self.publish_snapshot(tokens, snapshot, true),
+            None => 0,
+        };
+        if live_tokens.is_empty() {
+            self.invalidate();
+            return Ok(bytes);
+        }
+        let shared = self.shared.clone();
+        let mut slot = self
+            .slot
+            .take()
+            .ok_or(Error::logic("inactive component lease"))?;
+        let positions = shared.adapter().positions(slot.slot()?);
+        let location = slot.location()?;
+        if let Err(error) = slot.commit() {
+            self.slot = None;
+            self.invalidate();
+            return Err(error.into());
+        }
+        let live_input = at(&self.input, self.prompt.len());
+        let mut guard = lock(&shared.state);
+        let state = &mut *guard;
+        let entry = &mut state.entries[self.index];
+        entry.reply_starts = std::mem::take(&mut self.reply_starts);
+        entry.reply_ends = std::mem::take(&mut self.reply_ends);
+        if live_tokens.len() > self.prompt.len() {
+            entry.reply_starts.push(self.prompt.len());
+            entry.reply_ends.push(live_tokens.len() - 1);
+            entry.reply_ends.push(live_tokens.len());
+        }
+        entry.live_tokens = live_tokens.clone();
+        entry.live_input = live_input.clone();
+        entry.history = self.history.take();
+        let inserted = state.retention.index_mut().insert_live(LiveFrontier {
+            location,
+            tokens: live_tokens,
+            compatibility: shared.identity.clone(),
+            input: live_input,
+            positions,
+            available: true,
+        });
+        let entry = &mut state.entries[self.index];
+        entry.busy = false;
+        self.active = false;
+        match inserted {
+            Ok(id) => {
+                entry.live = Some(id);
+                Ok(bytes)
+            }
+            Err(error) => {
+                entry.live_tokens.clear();
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Ends the lease without a live frontier: the slot is invalidated and
+    /// its execution branch forgotten.
+    pub fn invalidate(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(slot) = self.slot.as_mut()
+            && let Ok(state) = slot.execution()
+        {
+            state.set_cancellation_check(None);
+        }
+        self.slot = None;
+        self.history = None;
+        let mut state = lock(&self.shared.state);
+        let entry = &mut state.entries[self.index];
+        entry.history = None;
+        entry.branch = None;
+        entry.durable = None;
+        entry.busy = false;
+        self.active = false;
+    }
+
+    pub fn prepare_prefill(&mut self, tokens: usize) {
+        if let Some(prepare) = &self.shared.resources.prepare_prefill {
+            prepare(tokens);
+        }
+    }
+
+    pub fn metrics(&self) -> ComponentCacheMetrics {
+        let shared = &self.shared;
+        let mut report = self.metrics.clone();
+        report.ledger = shared.ledger.snapshot();
+        report.persistence = shared.queue.as_ref().map(PersistenceQueue::stats);
+        for slot in &shared.slots {
+            let spill = slot.metrics();
+            report.spill.idle_bytes += spill.idle_bytes;
+            report.spill.foreground_bytes += spill.foreground_bytes;
+            report.spill.idle_copy_ns += spill.idle_copy_ns;
+            report.spill.foreground_copy_ns += spill.foreground_copy_ns;
+            report.spill.stream_wait_ns += spill.stream_wait_ns;
+            report.spill.residual_wait_ns += spill.residual_wait_ns;
+            report.spill.reassignments += spill.reassignments;
+            report.spill.idle_failures += spill.idle_failures;
+        }
+        report
+    }
+
+    /// Optional checkpoints planned for this prompt's prefill.
+    pub fn planned_captures(&self, stable: usize) -> Vec<usize> {
+        let shared = &self.shared;
+        // Off with no disk cache keeps no checkpoint.
+        if !shared.ram_enabled && shared.queue.is_none() {
+            return Vec::new();
+        }
+        let adapter = shared.adapter();
+        // Each grid checkpoint keeps its private state and at most a window
+        // plus a partial leading chunk.
+        let mut private_bytes = 0;
+        for d in adapter.components() {
+            match d.kind {
+                ComponentKind::PrivateState => private_bytes += d.state_bytes,
+                ComponentKind::WindowRows => {
+                    private_bytes += (d.window_rows + d.rows_per_chunk - 1) as usize * d.row_bytes;
+                }
+                ComponentKind::AppendRows => {}
+            }
+        }
+        let Ok(state) = self.slot_ref() else {
+            return Vec::new();
+        };
+        let plan = plan_captures(
+            adapter.as_ref(),
+            state,
+            &CapturePlanRequest {
+                prompt: self.prompt.len() as Rows,
+                reused: self.cached as Rows,
+                stable: stable as Rows,
+                common: 0,
+                grid: true,
+                learn: false,
+                already_retained: &[],
+                grid_limit: grid_limit(shared.budget, private_bytes),
+            },
+        );
+        plan.unwrap_or_default()
+            .into_iter()
+            .filter(|capture| {
+                !capture.required
+                    && !self.has_snapshot_for(&self.prompt[..capture.boundary as usize])
+            })
+            .map(|capture| capture.boundary as usize)
+            .collect()
+    }
+}
+
+impl<R: TextModelRunner> Drop for ComponentLease<R> {
+    fn drop(&mut self) {
+        self.invalidate();
+    }
+}

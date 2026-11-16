@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 use gufo_core::sampling::{SamplingConfig, TokenLogprob, TokenLogprobs};
 use gufo_core::text::{
     ChatRequest, DeviceStatus, Error, GenerationErrorCode, NoPromptContext, Result, Sampler,
-    TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner, TextPrefillStep,
-    TextRunnerAdvance, TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor,
-    TextRunnerResourceClaim, TextRunnerSnapshot, TextRunnerState, Token, default_advance_batch,
-    default_decode_batch, default_decode_step,
+    TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner, TextPrefillPass,
+    TextPrefillProgress, TextPrefillStep, TextRunnerAdvance, TextRunnerCapabilities,
+    TextRunnerDecode, TextRunnerDescriptor, TextRunnerResourceClaim, TextRunnerSnapshot,
+    TextRunnerState, TextSchedulingProfile, Token, default_advance_batch, default_decode_batch,
+    default_decode_step,
 };
 use gufo_serve::backend::GenerationResult;
 use gufo_serve::pool::TextRunnerPool;
@@ -28,6 +29,10 @@ pub const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum EventKind {
     Prefill,
     Advance,
+    /// A layered pass stops before its group `count`.
+    Yield,
+    /// It resumes there.
+    Resume,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -52,6 +57,11 @@ pub struct Gate {
     pub prefill_gate_entered: bool,
     pub release_advance: bool,
     pub release_prefill: bool,
+    /// The first yield of this request's layered passes waits for
+    /// `release_yield`, on the scheduler thread before the decode round.
+    pub block_yield_label: Option<Token>,
+    pub yield_gate_entered: bool,
+    pub release_yield: bool,
 }
 
 /// Behaviour fixed before the scheduler starts.
@@ -76,6 +86,9 @@ pub struct Config {
     /// Selects EOS after this many decoded tokens, unless `ignore_eos`.
     pub eos_after: Option<usize>,
     pub snapshot_callback: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub scheduling: Option<TextSchedulingProfile>,
+    /// Each decode advance inside a yield takes this long.
+    pub yield_advance_delay: Duration,
 }
 
 impl Default for Config {
@@ -96,6 +109,8 @@ impl Default for Config {
             stop_after: None,
             eos_after: None,
             snapshot_callback: None,
+            scheduling: None,
+            yield_advance_delay: Duration::ZERO,
         }
     }
 }
@@ -114,6 +129,8 @@ pub struct FakeControl {
     pub device_pending: AtomicBool,
     pub device_probes: AtomicUsize,
     pub first_request_advance_ns: AtomicI64,
+    /// Between the layer groups of a pass.
+    pub yielding: AtomicBool,
 }
 
 impl FakeControl {
@@ -172,6 +189,23 @@ impl FakeControl {
         self.condition.notify_all();
     }
 
+    pub fn wait_for_yield(&self) {
+        let gate = self.gate();
+        let (_gate, timeout) = self
+            .condition
+            .wait_timeout_while(gate, TEST_TIMEOUT, |g| !g.yield_gate_entered)
+            .expect("gate");
+        assert!(
+            !timeout.timed_out(),
+            "timed out waiting for a blocked yield"
+        );
+    }
+
+    pub fn release_yield(&self) {
+        self.gate().release_yield = true;
+        self.condition.notify_all();
+    }
+
     pub fn record_invalidation(&self) {
         let _gate = self.gate();
         self.invalidations.fetch_add(1, Ordering::Relaxed);
@@ -208,6 +242,17 @@ pub struct FakeState {
     pub decode_count: usize,
     pub frontier: Option<Token>,
     pub stop_at_eos: bool,
+    /// A layered pass between its groups.
+    pub pass: Option<FakePass>,
+}
+
+/// A layered pass of the fake: its rows apply once every group has run.
+pub struct FakePass {
+    pub prompt_len: usize,
+    pub consumed: usize,
+    pub groups: usize,
+    /// The group it stopped before.
+    pub group: usize,
 }
 
 impl TextRunnerState for FakeState {
@@ -217,6 +262,7 @@ impl TextRunnerState for FakeState {
         self.position = 0;
         self.decode_count = 0;
         self.frontier = None;
+        self.pass = None;
     }
 
     fn set_stop_at_eos(&mut self, stop_at_eos: bool) -> Result<()> {
@@ -252,6 +298,87 @@ pub struct FakeRunner {
     pub control: Arc<FakeControl>,
 }
 
+impl FakeRunner {
+    /// Logs a prefill pass and holds it at the prefill gate; the tokens it
+    /// consumes.
+    fn start_prefill(
+        &self,
+        state: &mut FakeState,
+        prompt: &[Token],
+        offset: usize,
+        max_input_tokens: usize,
+    ) -> Result<usize> {
+        if offset != state.position || prompt.is_empty() || state.pass.is_some() {
+            return Err(Error::logic("invalid scheduler fake prefill"));
+        }
+        state.label = prompt[0];
+        let consumed = max_input_tokens
+            .min(prompt.len() - offset)
+            .min(self.control.config.prefill_capacity);
+        let mut gate = self.control.gate();
+        gate.events.push(Event {
+            kind: EventKind::Prefill,
+            label: state.label,
+            count: consumed,
+        });
+        if gate.block_prefill_label == Some(state.label) && !gate.prefill_gate_entered {
+            gate.prefill_gate_entered = true;
+            gate.prefill_gate_label = state.label;
+            self.control.condition.notify_all();
+            let (_gate, timeout) = self
+                .control
+                .condition
+                .wait_timeout_while(gate, TEST_TIMEOUT, |g| !g.release_prefill)
+                .expect("gate");
+            if timeout.timed_out() {
+                return Err(Error::runtime("prefill gate timed out"));
+            }
+        }
+        Ok(consumed)
+    }
+
+    /// Stops a layered pass before its next group, or ends it.
+    fn next_group(&self, state: &mut FakeState) -> TextPrefillProgress<SnapshotState> {
+        let Some(pass) = state.pass.as_ref() else {
+            return TextPrefillProgress::Done(TextPrefillStep::default());
+        };
+        if pass.group >= pass.groups {
+            let (prompt_len, consumed) = (pass.prompt_len, pass.consumed);
+            state.pass = None;
+            return TextPrefillProgress::Done(apply_prefill(state, prompt_len, consumed));
+        }
+        let mut gate = self.control.gate();
+        gate.events.push(Event {
+            kind: EventKind::Yield,
+            label: state.label,
+            count: pass.group,
+        });
+        if gate.block_yield_label == Some(state.label) && !gate.yield_gate_entered {
+            gate.yield_gate_entered = true;
+            self.control.condition.notify_all();
+            let _ = self
+                .control
+                .condition
+                .wait_timeout_while(gate, TEST_TIMEOUT, |g| !g.release_yield);
+        }
+        self.control.yielding.store(true, Ordering::Relaxed);
+        TextPrefillProgress::Paused
+    }
+}
+
+/// The rows of a prefill pass enter the state.
+fn apply_prefill(state: &mut FakeState, prompt_len: usize, consumed: usize) -> TextPrefillStep {
+    state.position += consumed;
+    let ready = state.position == prompt_len;
+    if ready {
+        state.frontier = Some(state.label * 100);
+    }
+    TextPrefillStep {
+        consumed_tokens: consumed,
+        decode_ready: ready,
+    }
+}
+
 impl TextModelRunner for FakeRunner {
     type State = FakeState;
     type Snapshot = SnapshotState;
@@ -276,6 +403,7 @@ impl TextModelRunner for FakeRunner {
                 batched_multi_token_decode_max_width: 4,
                 prefix_reuse: c.prefix_reuse,
                 in_pass_checkpoint: false,
+                ..TextRunnerCapabilities::default()
             },
             persistence: None,
         }
@@ -335,6 +463,7 @@ impl TextModelRunner for FakeRunner {
             decode_count: 0,
             frontier: None,
             stop_at_eos: true,
+            pass: None,
         })
     }
 
@@ -351,6 +480,46 @@ impl TextModelRunner for FakeRunner {
         Ok(())
     }
 
+    fn scheduling_profile(&self) -> Option<TextSchedulingProfile> {
+        self.control.config.scheduling
+    }
+
+    fn begin_prefill(
+        &self,
+        state: &mut FakeState,
+        pass: TextPrefillPass<'_>,
+    ) -> Result<TextPrefillProgress<SnapshotState>> {
+        if self.control.config.scheduling.is_none() || pass.layer_groups <= 1 {
+            return self
+                .prefill(state, pass.prompt, pass.offset, pass.max_input_tokens)
+                .map(TextPrefillProgress::Done);
+        }
+        let consumed =
+            self.start_prefill(state, pass.prompt, pass.offset, pass.max_input_tokens)?;
+        state.pass = Some(FakePass {
+            prompt_len: pass.prompt.len(),
+            consumed,
+            groups: pass.layer_groups,
+            group: 1,
+        });
+        Ok(self.next_group(state))
+    }
+
+    fn resume_prefill(&self, state: &mut FakeState) -> Result<TextPrefillProgress<SnapshotState>> {
+        self.control.yielding.store(false, Ordering::Relaxed);
+        let pass = state
+            .pass
+            .as_mut()
+            .ok_or_else(|| Error::logic("scheduler fake has no paused pass"))?;
+        self.control.gate().events.push(Event {
+            kind: EventKind::Resume,
+            label: state.label,
+            count: pass.group,
+        });
+        pass.group += 1;
+        Ok(self.next_group(state))
+    }
+
     fn prefill(
         &self,
         state: &mut FakeState,
@@ -358,43 +527,8 @@ impl TextModelRunner for FakeRunner {
         offset: usize,
         max_input_tokens: usize,
     ) -> Result<TextPrefillStep> {
-        if offset != state.position || prompt.is_empty() {
-            return Err(Error::logic("invalid scheduler fake prefill"));
-        }
-        state.label = prompt[0];
-        let consumed = max_input_tokens
-            .min(prompt.len() - offset)
-            .min(self.control.config.prefill_capacity);
-        {
-            let mut gate = self.control.gate();
-            gate.events.push(Event {
-                kind: EventKind::Prefill,
-                label: state.label,
-                count: consumed,
-            });
-            if gate.block_prefill_label == Some(state.label) && !gate.prefill_gate_entered {
-                gate.prefill_gate_entered = true;
-                gate.prefill_gate_label = state.label;
-                self.control.condition.notify_all();
-                let (_gate, timeout) = self
-                    .control
-                    .condition
-                    .wait_timeout_while(gate, TEST_TIMEOUT, |g| !g.release_prefill)
-                    .expect("gate");
-                if timeout.timed_out() {
-                    return Err(Error::runtime("prefill gate timed out"));
-                }
-            }
-        }
-        state.position += consumed;
-        let ready = state.position == prompt.len();
-        if ready {
-            state.frontier = Some(state.label * 100);
-        }
-        Ok(TextPrefillStep {
-            consumed_tokens: consumed,
-            decode_ready: ready,
-        })
+        let consumed = self.start_prefill(state, prompt, offset, max_input_tokens)?;
+        Ok(apply_prefill(state, prompt.len(), consumed))
     }
 
     fn select_next(
@@ -509,6 +643,9 @@ impl TextModelRunner for FakeRunner {
         let started = Instant::now();
         if state.frontier != Some(token) {
             return Err(Error::logic("scheduler fake frontier mismatch"));
+        }
+        if self.control.yielding.load(Ordering::Relaxed) {
+            std::thread::sleep(self.control.config.yield_advance_delay);
         }
         {
             let mut gate = self.control.gate();

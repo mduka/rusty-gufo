@@ -671,6 +671,7 @@ impl TextModelRunner for NemotronRunner {
                 batched_multi_token_decode_max_width: if drafting { MAX_BATCH } else { 0 },
                 prefix_reuse: true,
                 in_pass_checkpoint: false,
+                ..TextRunnerCapabilities::default()
             },
             persistence: None,
         }

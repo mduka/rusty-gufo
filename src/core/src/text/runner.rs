@@ -17,6 +17,11 @@ use crate::sampling::{SamplingConfig, TokenLogprobs};
 use super::chat::ChatRequest;
 use super::error::{Error, Result};
 
+/// The component cache's resources for a runner whose state is the
+/// adapter's slot.
+pub type ComponentCacheResources<S> =
+    gufo_cache::resources::ComponentCacheResources<dyn gufo_cache::Adapter<Slot = S>>;
+
 pub type Token = u32;
 
 /// A request-scoped cancellation check. It may run on the scheduler thread
@@ -137,9 +142,24 @@ pub struct TextRunnerCapabilities {
     /// Zero means no physical width limit.
     pub batched_multi_token_decode_max_width: usize,
     pub prefix_reuse: bool,
-    /// A prefill pass can capture a stable boundary near its end and keep
-    /// going ([`TextModelRunner::prefill_through`]).
+    /// A prefill pass can capture boundaries on its way and keep going:
+    /// snapshots through [`TextModelRunner::prefill_through`], component
+    /// states through [`TextPrefillPass::boundaries`].
     pub in_pass_checkpoint: bool,
+    /// A prefill frontier between planned boundaries is a valid
+    /// continuation: cancellation keeps it live, and a step that cancellation
+    /// would cut short runs to its end first.
+    pub partial_prefill_retention: bool,
+    /// The runner may stop a cancelled prefill step and roll the state back
+    /// to the step's start ([`TextPrefillProgress::Interrupted`]).
+    pub prefill_rollback: bool,
+    /// Prefill continues a prompt exactly only from positions divisible by
+    /// this. Intermediate pass ends and published prompt checkpoints are
+    /// rounded down to it, except the complete prompt, which only an
+    /// unchanged retry restores; one keeps every position (Gufo #877).
+    pub prefill_alignment: usize,
+    /// Boundaries one in-pass prefill step may capture (Gufo #963).
+    pub max_in_pass_checkpoints: usize,
 }
 
 impl Default for TextRunnerCapabilities {
@@ -155,6 +175,10 @@ impl Default for TextRunnerCapabilities {
             batched_multi_token_decode_max_width: 0,
             prefix_reuse: true,
             in_pass_checkpoint: false,
+            partial_prefill_retention: false,
+            prefill_rollback: false,
+            prefill_alignment: 1,
+            max_in_pass_checkpoints: 1,
         }
     }
 }
@@ -207,6 +231,30 @@ pub struct TextPrefillStep {
     pub decode_ready: bool,
 }
 
+/// Hashed n-gram embedding rows a state gathered since it was created, split
+/// by how each was served ([`TextModelRunner::ngram_rows`]). Every row is a
+/// deduplicated copy of another row in the same gather, a row-cache hit or a
+/// disk read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextRunnerNgramRows {
+    pub rows: u64,
+    pub dedup_rows: u64,
+    pub cache_hits: u64,
+    pub disk_reads: u64,
+}
+
+impl TextRunnerNgramRows {
+    /// The rows gathered since `baseline` was read from the same state.
+    pub fn since(&self, baseline: &Self) -> Self {
+        Self {
+            rows: self.rows.wrapping_sub(baseline.rows),
+            dedup_rows: self.dedup_rows.wrapping_sub(baseline.dedup_rows),
+            cache_hits: self.cache_hits.wrapping_sub(baseline.cache_hits),
+            disk_reads: self.disk_reads.wrapping_sub(baseline.disk_reads),
+        }
+    }
+}
+
 /// A [`TextModelRunner::prefill_through`] step and the checkpoint it
 /// captured on its way.
 pub struct TextPrefillThrough<S> {
@@ -214,6 +262,82 @@ pub struct TextPrefillThrough<S> {
     pub checkpoint: S,
     /// The capture's share of the step.
     pub checkpoint_ms: f64,
+}
+
+/// How a runner wants its prompts scheduled while other states decode
+/// (`TextSchedulingProfile`, `src/sched/profile.hpp`). A runner without one
+/// gets passes bounded by the host's decode-active budget instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSchedulingProfile {
+    /// Prompt tokens one pass covers beside decoders: the model's efficient
+    /// width, normally its full prefill pass.
+    pub pass_tokens: usize,
+    /// Layer groups one such pass may be split into, with a decode round for
+    /// the other states between groups. One runs the pass unsplit.
+    pub max_layer_groups: usize,
+    /// States one decode step between layer groups may batch. Each round
+    /// steps every decoder once, in as many steps as this width needs.
+    pub max_yield_decode_width: usize,
+}
+
+/// One prefill step as [`TextModelRunner::begin_prefill`] takes it: the
+/// arguments of [`prefill`](TextModelRunner::prefill) or, with a checkpoint,
+/// of [`prefill_through`](TextModelRunner::prefill_through), and what the
+/// host knows beyond the step's own prompt.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TextPrefillPass<'a> {
+    /// The prompt up to the step's frontier, which may be a cache boundary
+    /// short of the whole prompt.
+    pub prompt: &'a [Token],
+    pub offset: usize,
+    pub max_input_tokens: usize,
+    /// Captures the continuation at this position on the way, as a snapshot
+    /// ([`TextPrefillProgress::Through`]).
+    pub checkpoint: Option<usize>,
+    /// Ascending positions the step captures in place as component states
+    /// of a runner on the component cache (`PrefillThrough` with an
+    /// `InPassConsumer`): at most `max_in_pass_checkpoints`, each with a
+    /// [`prefill_checkpoint_bytes`](TextModelRunner::prefill_checkpoint_bytes)
+    /// claim. Each capture must equal the state a pass ending at its
+    /// boundary leaves. The step stops at each with
+    /// [`TextPrefillProgress::Boundary`].
+    pub boundaries: &'a [usize],
+    /// Layer groups the host asks the pass to be split into
+    /// (`SetPrefillYield`); one runs it unsplit.
+    pub layer_groups: usize,
+    /// The prompt tokens after `prompt` up to the next frontier
+    /// (`prefill_lookahead`): when the step ends at `prompt`'s end, the
+    /// following step most likely takes them, so the runner may read their
+    /// inputs, such as n-gram rows, during this one. Empty when the step
+    /// ends the prompt.
+    pub lookahead: &'a [Token],
+    /// The whole prompt's token count (`prefill_prompt_end`, #1069); zero
+    /// when a caller drives the runner without the cache, meaning the
+    /// step's own prompt end.
+    pub prompt_end: usize,
+}
+
+/// Where a prefill step stands after [`TextModelRunner::begin_prefill`] or
+/// [`TextModelRunner::resume_prefill`].
+pub enum TextPrefillProgress<S> {
+    /// The pass stopped between two layer groups. The state holds the rest
+    /// of it and takes no call but `resume_prefill` and `invalidate` until
+    /// the step ends; other states may decode meanwhile.
+    Paused,
+    /// The step reached [`TextPrefillPass::boundaries`]`[index]`. Until
+    /// `resume_prefill`, the state reads as the component state at that
+    /// boundary: the host captures it through its cache lease and drains
+    /// every transfer that reads it before resuming. The state takes no
+    /// other call but `invalidate`.
+    Boundary(usize),
+    /// The step ended, as [`prefill`](TextModelRunner::prefill) ends it.
+    Done(TextPrefillStep),
+    /// The step ended with its checkpoint, as
+    /// [`prefill_through`](TextModelRunner::prefill_through) ends it.
+    Through(TextPrefillThrough<S>),
+    /// Cancellation stopped the step, and the runner rolled the state back
+    /// to the step's start (`interrupted`; requires `prefill_rollback`).
+    Interrupted,
 }
 
 /// A [`TextModelRunner::poll_device`] result.
@@ -298,6 +422,19 @@ pub trait TextRunnerState: Send + 'static {
     /// ([`TextRunnerSnapshot::source`]); `None` while it lends none.
     fn snapshot_owner(&self) -> Option<u64> {
         None
+    }
+}
+
+/// gufo-cache's fake slot serves as the state of fake runners in serving
+/// tests of the component cache.
+#[cfg(feature = "cache-testing")]
+impl TextRunnerState for gufo_cache::testing::FakeSlot {
+    fn invalidate(&mut self) {
+        let _ = gufo_cache::testing::FakeSlot::invalidate(self);
+    }
+
+    fn set_stop_at_eos(&mut self, _stop_at_eos: bool) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -519,6 +656,14 @@ pub trait TextModelRunner: Send + Sync + 'static {
         Ok(())
     }
 
+    /// The n-gram embedding rows `state` gathered since it was created
+    /// (`NgramRows`); the pool reports a request's difference. Zero for
+    /// models without hashed n-gram inputs.
+    fn ngram_rows(&self, state: &Self::State) -> TextRunnerNgramRows {
+        let _ = state;
+        TextRunnerNgramRows::default()
+    }
+
     /// Tells a state that its next execution will be part of a multi-request
     /// batch; request-local speculative work the batch cannot use may go.
     fn prepare_batch_execution(&self, state: &mut Self::State) -> Result<()> {
@@ -539,7 +684,9 @@ pub trait TextModelRunner: Send + Sync + 'static {
     /// The payload bytes of the checkpoint at `boundary` that
     /// [`prefill_through`](Self::prefill_through) with the same arguments
     /// would capture, or `None` when that step cannot both capture it and
-    /// continue past it. Admission reserves the bytes before the step.
+    /// continue past it. Admission reserves the bytes before the step. A
+    /// component-cache runner claims every in-pass boundary here
+    /// ([`TextPrefillPass::boundaries`]), anywhere inside the step.
     fn prefill_checkpoint_bytes(
         &self,
         state: &Self::State,
@@ -568,6 +715,63 @@ pub trait TextModelRunner: Send + Sync + 'static {
         Err(Error::logic(
             "text runner does not support in-pass checkpoints",
         ))
+    }
+
+    /// How this runner's prompts are scheduled beside other states'
+    /// decoding (`TextRunnerDescriptor::scheduling`); `None` keeps passes
+    /// bounded by the host's decode-active budget. A profile requires
+    /// `incremental_prefill`, and every field must be at least one; the host
+    /// refuses the runner otherwise.
+    fn scheduling_profile(&self) -> Option<TextSchedulingProfile> {
+        None
+    }
+
+    /// Starts one prefill step. A runner with a scheduling profile splits
+    /// the pass into about `pass.layer_groups` layer groups of similar
+    /// duration and returns [`TextPrefillProgress::Paused`] between them;
+    /// the host then decodes other states and calls
+    /// [`resume_prefill`](Self::resume_prefill). Every layer keeps the
+    /// arithmetic of an unsplit pass, so the step's outputs are bit-identical
+    /// to it. The paused pass lives in `state` and owns every row it carries
+    /// from one layer to the next that another state's decode could reach;
+    /// the runner holds no lock while paused, because it has returned. A
+    /// runner may ignore the request and run the step unsplit, as this
+    /// default does. The default refuses in-pass component boundaries.
+    fn begin_prefill(
+        &self,
+        state: &mut Self::State,
+        pass: TextPrefillPass<'_>,
+    ) -> Result<TextPrefillProgress<Self::Snapshot>> {
+        if !pass.boundaries.is_empty() {
+            return Err(Error::logic(
+                "text runner does not support in-pass checkpoints",
+            ));
+        }
+        match pass.checkpoint {
+            None => self
+                .prefill(state, pass.prompt, pass.offset, pass.max_input_tokens)
+                .map(TextPrefillProgress::Done),
+            Some(boundary) => self
+                .prefill_through(
+                    state,
+                    pass.prompt,
+                    pass.offset,
+                    pass.max_input_tokens,
+                    boundary,
+                )
+                .map(TextPrefillProgress::Through),
+        }
+    }
+
+    /// Runs the next layer groups of the pass `state` holds paused, up to
+    /// the next stop or the end of the step; after a
+    /// [`Boundary`](TextPrefillProgress::Boundary), continues past it.
+    fn resume_prefill(
+        &self,
+        state: &mut Self::State,
+    ) -> Result<TextPrefillProgress<Self::Snapshot>> {
+        let _ = state;
+        Err(Error::logic("text runner has no paused prefill pass"))
     }
 
     fn select_next(
@@ -606,6 +810,52 @@ pub trait TextModelRunner: Send + Sync + 'static {
     }
 
     fn checkpoint_position(&self, state: &Self::State) -> Result<usize>;
+
+    /// The runner continues through the component cache (gufo-cache) instead
+    /// of opaque snapshots: the pool then creates its states as the
+    /// adapter's slots ([`create_cache_resources`](Self::create_cache_resources)).
+    /// Runners move to it one by one, as Gufo did between #1003 and #1014.
+    fn uses_component_cache(&self) -> bool {
+        false
+    }
+
+    /// The component cache's adapter and backing (Gufo
+    /// `CreateComponentCacheResources`), created once per pool on `ledger`.
+    /// The adapter's slot is this runner's state: it creates the states,
+    /// moves their components and guards their rows. `ram_bytes` is the RAM
+    /// budget the pool may select.
+    fn create_cache_resources(
+        &self,
+        ledger: &gufo_cache::ResourceLedger,
+        ram_bytes: usize,
+    ) -> Result<ComponentCacheResources<Self::State>> {
+        let _ = (ledger, ram_bytes);
+        Err(Error::logic("text runner does not use the component cache"))
+    }
+
+    /// Brings a state whose components were restored at `position` prompt
+    /// tokens into a consistent logical state (Gufo
+    /// `ReconcileComponentState`): its position and decode frontier.
+    fn reconcile_state(&self, state: &mut Self::State, position: usize) -> Result<()> {
+        let _ = (state, position);
+        Ok(())
+    }
+
+    /// The state can select a next token without more prefill (Gufo
+    /// `HasDecodeFrontier`).
+    fn has_decode_frontier(&self, state: &Self::State) -> bool {
+        let _ = state;
+        true
+    }
+
+    /// The state, live or restored, continues a prompt of `prompt_tokens`
+    /// (Gufo `CanContinue`, #1069). A model that skips work on rows far from
+    /// the prompt's end may keep only what longer prompts need; the cache
+    /// then serves a refused prompt from a shallower boundary.
+    fn can_continue(&self, state: &Self::State, prompt_tokens: usize) -> bool {
+        let _ = (state, prompt_tokens);
+        true
+    }
 
     /// Retains a safe executed frontier when cancellation interrupts a
     /// completed speculative block; runs with cancellation checks cleared.

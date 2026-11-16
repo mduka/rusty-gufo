@@ -92,6 +92,8 @@ Against Gufo v0.28.1, for users and contributors alike. Everything not listed be
 | Structured-output vocabulary at startup | A build failure does not stop the server; the first constrained request builds it again and reports the error. Gufo fails startup. |
 | DeepSeek V4 Flash startup lines | Written to stderr directly, so `--log-level` does not filter them. |
 | Load and image-cache diagnostics | No `phase=artifact_identity` load line and no `event=image_cache` debug line. |
+| Prompt passes beside decoders (Gufo #1039) | The same scheduling decisions as Gufo 0.34.0: a runner with a scheduling profile keeps its full pass width and splits each pass into layer groups, with a decode round between them. The pass returns to the scheduler between groups instead of calling it back, and Qwen3.8 27B and dense Qwen3.5, which share one activation scratch per model where Gufo has one per session, park the first 64 residual rows meanwhile (the most any decode step writes there), and Flash-Next parks the first 64 rows of the buffers its pass carries into the next layer, as Gufo does; the outputs are the same bits. Models without a profile here keep v0.28.1's bounded chunks: DeepSeek V4 Flash until its port, Nemotron 3.5 Bolt (its extension splits by layers), and Gemma 4 and Qwen3.6 35B-A3B (their extensions do not). |
+| `--prefill-chunk` | Still bounds passes beside decoders for models without a scheduling profile, so 0 is still refused; for a model with one it is ignored with Gufo's `event=deprecated_option` warning, and the budget is Gufo 0.34.0's fixed 512 tokens. Gufo 0.34.0 ignores it for every model (Gufo #1095). |
 | Dense Qwen3.5 prefill attention (16/4 and 8/2 heads) | The WMMA attention of the Qwen3.8 27B, instantiated for these head counts, at any prompt length; Gufo runs `LaunchBatchedAttention`, which holds a row's scores in LDS up to 16,128 positions. The logits differ in the last bits (FP16 queries and probabilities); the checked prompts give Gufo's tokens but for one near tie of the two best logits ([Qwen3.5 checks](models/qwen3.5/CHECKS.md)). Long prompts prefill many times faster. |
 
 ### Only in rusty-gufo
@@ -101,7 +103,7 @@ Against Gufo v0.28.1, for users and contributors alike. Everything not listed be
 | `--api-compat gufo\|llama.cpp` | Request semantics where Gufo and llama.cpp differ; `gufo` (the default) is Gufo's ([server](../SERVER.md)). |
 | `--responses-reasoning-target summary\|reasoning-text\|reasoning` | Where `/v1/responses` puts the raw reasoning; `summary` (the default) is Gufo's. |
 | `--sse-ping-interval N` | llama-server's SSE keep-alive interval; Gufo keeps streams alive at a fixed interval. |
-| `gufo arbiter`, `--arbiter HOST:PORT` | GPU sharing between servers: text generation yields while a streamed TTS falls behind real time ([sharing the GPU](../ARBITER.md)). |
+| `gufo arbiter`, `--arbiter HOST:PORT` | GPU sharing between servers: text generation yields while a streamed TTS falls behind real time ([sharing the GPU](../ARBITER.md)). Under a grant, a model with a scheduling profile pauses between the layer groups of its full-width passes, so its outputs stay those of an unthrottled server; others take bounded chunks. |
 | `POST /detokenize`, `/tokenize` with `with_pieces` | llama-server's token text routes ([tokenizing](../SERVER.md#tokenizing)); Gufo serves `/tokenize` only, without pieces. |
 
 

@@ -611,6 +611,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
                 stop_sequences: stop_sequences.to_vec(),
                 stop_at_eos: true,
                 return_progress: false,
+                chat_template: false,
             },
         )?;
         request.wait(on_token)
@@ -788,6 +789,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
                 stop_sequences: request.stop_sequences.clone(),
                 stop_at_eos: true,
                 return_progress: request.return_progress,
+                chat_template: true,
             },
         )?;
         Ok(Some(Box::new(ScheduledGenerationRequest {
@@ -837,6 +839,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
                 stop_sequences: stop_sequences.to_vec(),
                 stop_at_eos: !ignore_eos,
                 return_progress,
+                chat_template: false,
             },
         )?;
         Ok(Some(Box::new(ScheduledGenerationRequest {

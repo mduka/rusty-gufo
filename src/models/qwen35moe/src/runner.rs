@@ -1461,6 +1461,7 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
                 batched_multi_token_decode_max_width: if speculative { width } else { 0 },
                 prefix_reuse: true,
                 in_pass_checkpoint: false,
+                ..TextRunnerCapabilities::default()
             },
             persistence: self.persistence.clone(),
         }

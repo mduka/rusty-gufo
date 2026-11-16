@@ -159,3 +159,15 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// A component-cache failure: exhaustion and allocation refusals are runtime
+/// failures of the request, broken contracts logic errors.
+impl From<gufo_cache::Error> for Error {
+    fn from(error: gufo_cache::Error) -> Self {
+        match error {
+            gufo_cache::Error::InvalidArgument(message) => Self::invalid(message),
+            gufo_cache::Error::Logic(message) => Self::logic(message),
+            other => Self::runtime(other.to_string()),
+        }
+    }
+}

@@ -7,7 +7,8 @@ use super::*;
 pub(super) struct Worker<R: TextModelRunner> {
     pub(super) shared: Arc<SchedulerShared<R>>,
     pub(super) pool: Arc<TextRunnerPool<R>>,
-    pub(super) prefill_policy: TextPrefillPolicy,
+    /// Picks every work unit (`sched::Policy`).
+    pub(super) policy: Policy,
     pub(super) incremental_prefill_supported: bool,
     pub(super) final_token_advance_required: bool,
     pub(super) incremental_text_is_exact: bool,
@@ -21,6 +22,17 @@ pub(super) struct Worker<R: TextModelRunner> {
     pub(super) last_prefill_request_id: u64,
     /// The cost of recent prefill steps that ran alone.
     pub(super) publication_estimate: PublicationWaitEstimate,
+    /// The queues as the policy sees them, reused by every decision.
+    pub(super) prefilling_view: Vec<PrefillingRequest>,
+    pub(super) decoding_view: Vec<DecodingRequest>,
+    /// Decode rounds run between layer groups since startup.
+    pub(super) yield_rounds: usize,
+    /// Time spent between layer groups (rounds and GPU-share pauses), which
+    /// the prompt's pass excludes.
+    pub(super) yield_ms: f64,
+    /// Since when the current prefill step has used the GPU without a
+    /// pause: its start, or the end of its last decode round.
+    pub(super) prefill_segment: Instant,
     /// The arbiter's GPU grant; `None` without `--arbiter`.
     pub(super) gpu_share: Option<Arc<GpuShare>>,
     /// The requests resident when the device was lost, kept with their
@@ -55,6 +67,14 @@ pub(super) fn check_preview_result<R: TextModelRunner>(
         ));
     }
     Ok(())
+}
+
+/// A decoder as the policy sees it.
+pub(super) fn decoding_request<R: TextModelRunner>(work: &Work<R>) -> DecodingRequest {
+    DecodingRequest {
+        due: work.decode_due,
+        started: !work.result.tokens.is_empty(),
+    }
 }
 
 /// The next due decoder (rotating the others to the back), or the front.
@@ -222,6 +242,7 @@ impl<R: TextModelRunner> Worker<R> {
     pub(super) fn complete_cancelled(&self, work: &mut Work<R>) {
         if let Some(request) = work.runner_request.as_mut().filter(|r| r.is_active()) {
             let retained = request.cancel();
+            work.result.component_cache = retained.component_cache;
             work.result.cache_snapshot_bytes = retained.snapshot_bytes;
             work.result.cache_snapshot_ms = retained.snapshot_ms;
             work.result.cache_disk_queued_bytes = retained.disk_queued_bytes;
@@ -358,13 +379,18 @@ impl<R: TextModelRunner> Worker<R> {
             work.runner()?.commit()?
         };
         let result = &mut work.result;
+        // The pool read the n-gram rows before the commit returned the
+        // leased state.
+        let ngram = commit.ngram_rows;
+        result.ngram_rows = usize::try_from(ngram.rows).unwrap_or(usize::MAX);
+        result.ngram_dedup_rows = usize::try_from(ngram.dedup_rows).unwrap_or(usize::MAX);
+        result.ngram_cache_hits = usize::try_from(ngram.cache_hits).unwrap_or(usize::MAX);
+        result.ngram_disk_reads = usize::try_from(ngram.disk_reads).unwrap_or(usize::MAX);
         result.cache_snapshot_bytes = commit.snapshot_bytes;
         result.cache_snapshot_ms = commit.snapshot_ms;
         result.cache_disk_queued_bytes = commit.disk_queued_bytes;
         result.cache_disk_enqueue_ms = commit.disk_enqueue_ms;
-        result.cache_shared_prefix_snapshots = commit.shared_prefix_snapshots;
-        result.cache_shared_prefix_bytes = commit.shared_prefix_bytes;
-        result.cache_shared_prefix_ms = commit.shared_prefix_ms;
+        result.component_cache = commit.component_cache;
         self.finalize_result(work, finish_reason)?;
         self.log_decode_progress(work, true);
         // Recorded here rather than by the HTTP adapter, so a client that
@@ -437,7 +463,6 @@ impl<R: TextModelRunner> Worker<R> {
         prefilling: &mut VecDeque<Box<Work<R>>>,
         decoding: &mut VecDeque<Box<Work<R>>>,
         capturing: &mut VecDeque<Box<Work<R>>>,
-        mark_due: bool,
     ) {
         if work.is_terminal() {
             return;
@@ -446,13 +471,130 @@ impl<R: TextModelRunner> Worker<R> {
             capturing.push_back(work);
         } else if work.prefill_complete() {
             let mut work = work;
-            if mark_due {
-                work.decode_due = true;
-            }
+            work.decode_due = true;
             decoding.push_back(work);
         } else {
             prefilling.push_back(work);
         }
+    }
+
+    /// Moves requests whose capture has finished back to their queue
+    /// (`ResumeCaptured`). Without `prefilling` (between the layer groups of
+    /// a pass), a prompt's capture stays in `capturing`.
+    pub(super) fn resume_captured(
+        &self,
+        capturing: &mut VecDeque<Box<Work<R>>>,
+        decoding: &mut VecDeque<Box<Work<R>>>,
+        mut prefilling: Option<&mut VecDeque<Box<Work<R>>>>,
+    ) {
+        for _ in 0..capturing.len() {
+            let Some(mut work) = capturing.pop_front() else {
+                break;
+            };
+            if work.snapshot_pending() || (prefilling.is_none() && !work.prefill_complete()) {
+                capturing.push_back(work);
+                continue;
+            }
+            self.advance_progress();
+            if self.complete_if_stopped(&mut work) {
+                continue;
+            }
+            if work.prefill_complete() {
+                // Its capture already waited through peer prefill. Resume it
+                // before another bounded chunk, as for any due decoder.
+                work.decode_due = true;
+                decoding.push_back(work);
+            } else if let Some(prefilling) = prefilling.as_deref_mut() {
+                prefilling.push_back(work);
+            }
+        }
+    }
+
+    /// One decode work unit: a batch from the front of `decoding`, in turn
+    /// (`RunDecodeUnit`). Returns how many requests it stepped.
+    pub(super) fn run_decode_unit(
+        &mut self,
+        decode: DecodeWork,
+        decoding: &mut VecDeque<Box<Work<R>>>,
+        capturing: &mut VecDeque<Box<Work<R>>>,
+    ) -> usize {
+        let batch_size = match self.pool.select_decode_plan(decode.candidates) {
+            Ok(plan) if plan.kind == TextExecutionPlanKind::Batched => {
+                decode.candidates.min(plan.physical_width)
+            }
+            _ => 1,
+        };
+        let mut batch: Batch<R> = Vec::with_capacity(batch_size);
+        for _ in 0..batch_size {
+            if let Some(mut work) = pop_decoder(decoding, decode.due_only) {
+                work.decode_due = false;
+                batch.push(work);
+            }
+        }
+        let started = Instant::now();
+        self.step_decode_batch(&mut batch);
+        self.yield_gpu(started);
+        for work in batch {
+            if work.is_terminal() {
+                continue;
+            }
+            if work.snapshot_pending() {
+                capturing.push_back(work);
+            } else {
+                decoding.push_back(work);
+            }
+        }
+        batch_size
+    }
+
+    /// Between two layer groups of a prompt pass (`RunYieldRound`): the
+    /// prompt's request is in no queue, and this round only decodes. Every
+    /// decoder steps once, in batches of at most the profile's width, as
+    /// every due decoder does between ordinary prefill chunks. Nothing is
+    /// admitted or prefilled. A decoder whose capture has finished rejoins
+    /// the round; a prompt's capture waits until the pass ends. Decode
+    /// failures complete their own requests; nothing reaches the pass.
+    pub(super) fn run_yield_round(
+        &mut self,
+        decoding: &mut VecDeque<Box<Work<R>>>,
+        capturing: &mut VecDeque<Box<Work<R>>>,
+    ) {
+        let start = Instant::now();
+        // The GPU share's pause for the layer group that just ran.
+        self.yield_gpu(self.prefill_segment);
+        self.resume_captured(capturing, decoding, None);
+        if !decoding.is_empty() {
+            self.advance_progress();
+            self.yield_rounds += 1;
+            // Stepped requests move to the back, so the front `remaining`
+            // have not stepped in this round yet.
+            let mut remaining = decoding.len();
+            while remaining != 0 && !decoding.is_empty() {
+                remaining = remaining.min(decoding.len());
+                self.decoding_view.clear();
+                self.decoding_view.extend(
+                    decoding
+                        .iter()
+                        .take(remaining)
+                        .map(|work| decoding_request(work)),
+                );
+                let Some(unit) = self.policy.between_groups(&self.decoding_view) else {
+                    break;
+                };
+                remaining -= remaining.min(self.run_decode_unit(unit, decoding, capturing));
+            }
+        }
+        self.yield_ms += elapsed_ms(start);
+        self.prefill_segment = Instant::now();
+    }
+
+    /// Between two layer groups of a pass split only for the GPU share: its
+    /// pause, without a decode round.
+    pub(super) fn pause_between_groups(&mut self) {
+        let start = Instant::now();
+        self.yield_gpu(self.prefill_segment);
+        self.yield_ms += elapsed_ms(start);
+        self.prefill_segment = Instant::now();
     }
 
     /// Pauses for the arbiter's GPU grant after a step that began at
@@ -484,27 +626,7 @@ impl<R: TextModelRunner> Worker<R> {
             self.shared.loop_working.store(true, Ordering::Relaxed);
             self.process_queued_cancellations();
 
-            for _ in 0..capturing.len() {
-                let Some(mut work) = capturing.pop_front() else {
-                    break;
-                };
-                if work.snapshot_pending() {
-                    capturing.push_back(work);
-                    continue;
-                }
-                self.advance_progress();
-                if !self.complete_if_stopped(&mut work) {
-                    if work.prefill_complete() {
-                        // Its capture already waited through peer prefill.
-                        // Resume it before another bounded chunk, as for any
-                        // due decoder.
-                        work.decode_due = true;
-                        decoding.push_back(work);
-                    } else {
-                        prefilling.push_back(work);
-                    }
-                }
-            }
+            self.resume_captured(&mut capturing, &mut decoding, Some(&mut prefilling));
             self.admit(&mut prefilling, &mut decoding, &mut capturing, &mut waiting);
             if self.device_lost() {
                 break;
@@ -552,7 +674,6 @@ impl<R: TextModelRunner> Worker<R> {
             }
 
             self.advance_progress();
-            let due_decoder = decoding.iter().any(|w| w.decode_due);
             let resident = prefilling.len() + decoding.len();
             let preparing_multi_token_batch = self.multi_token_decode
                 && resident > 1
@@ -569,92 +690,44 @@ impl<R: TextModelRunner> Worker<R> {
                     }
                 }
             }
-            // Give a simultaneous new request whose rest fits one bounded
-            // chunk that chunk to form the first batch; a longer one does
-            // not hold ready decoders back. Once decoding starts, every due
-            // decoder runs before more prefill.
-            let short_prefill_first = prefilling
-                .front()
-                .is_some_and(|w| w.prefill_remaining() <= self.prefill_policy.decode_active_tokens);
-            let assemble_initial_batch = preparing_multi_token_batch
-                && self.consecutive_active_prefill_chunks == 0
-                && short_prefill_first
-                && decoding.iter().all(|w| w.result.tokens.is_empty());
-            if !prefilling.is_empty()
-                && !decoding.is_empty()
-                && (!due_decoder || assemble_initial_batch)
-            {
-                if let Some(mut work) = prefilling.pop_front() {
-                    let started = Instant::now();
-                    self.step_prefill(&mut work, true, false);
-                    self.yield_gpu(started);
+            self.prefilling_view.clear();
+            self.prefilling_view
+                .extend(prefilling.iter().map(|work| PrefillingRequest {
+                    remaining_tokens: work.prefill_remaining(),
+                }));
+            self.decoding_view.clear();
+            self.decoding_view
+                .extend(decoding.iter().map(|work| decoding_request(work)));
+            let queues = WorkQueues {
+                prefilling: &self.prefilling_view,
+                decoding: &self.decoding_view,
+                capturing: !capturing.is_empty(),
+                forming_batch: preparing_multi_token_batch,
+                after_decode: self.consecutive_active_prefill_chunks == 0,
+            };
+            match self.policy.next(&queues, self.publication_estimate.rate()) {
+                Some(sched::Work::Decode(decode)) => {
+                    self.run_decode_unit(decode, &mut decoding, &mut capturing);
+                }
+                Some(sched::Work::Prefill(prefill)) => {
+                    let Some(mut work) = prefilling.remove(prefill.request) else {
+                        continue;
+                    };
+                    self.step_prefill(&mut work, prefill, &mut decoding, &mut capturing);
+                    self.yield_gpu(self.prefill_segment);
                     Self::requeue_after_prefill(
                         work,
                         &mut prefilling,
                         &mut decoding,
                         &mut capturing,
-                        false,
                     );
-                }
-                for work in decoding.iter_mut() {
-                    work.decode_due = true;
-                }
-                continue;
-            }
-
-            if !decoding.is_empty() {
-                let candidates = if due_decoder {
-                    decoding.iter().filter(|w| w.decode_due).count()
-                } else {
-                    decoding.len()
-                };
-                let batch_size = match self.pool.select_decode_plan(candidates) {
-                    Ok(plan) if plan.kind == TextExecutionPlanKind::Batched => {
-                        candidates.min(plan.physical_width)
-                    }
-                    _ => 1,
-                };
-                let mut batch: Batch<R> = Vec::with_capacity(batch_size);
-                for _ in 0..batch_size {
-                    if let Some(mut work) = pop_decoder(&mut decoding, due_decoder) {
-                        work.decode_due = false;
-                        batch.push(work);
+                    if prefill.beside_decoders {
+                        for work in decoding.iter_mut() {
+                            work.decode_due = true;
+                        }
                     }
                 }
-                let started = Instant::now();
-                self.step_decode_batch(&mut batch);
-                self.yield_gpu(started);
-                for work in batch {
-                    if work.is_terminal() {
-                        continue;
-                    }
-                    if work.snapshot_pending() {
-                        capturing.push_back(work);
-                    } else {
-                        decoding.push_back(work);
-                    }
-                }
-                continue;
-            }
-
-            if let Some(mut work) = prefilling.pop_front() {
-                let short_peer_waiting = prefilling.iter().any(|peer| {
-                    peer.prefill_remaining() <= self.prefill_policy.decode_active_tokens
-                });
-                let started = Instant::now();
-                self.step_prefill(
-                    &mut work,
-                    false,
-                    !capturing.is_empty() || short_peer_waiting,
-                );
-                self.yield_gpu(started);
-                Self::requeue_after_prefill(
-                    work,
-                    &mut prefilling,
-                    &mut decoding,
-                    &mut capturing,
-                    true,
-                );
+                None => {}
             }
         }
         decoding.extend(capturing.drain(..));

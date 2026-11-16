@@ -160,8 +160,17 @@ the
 and [Qwen3.8 Flash-Next](models/qwen3.8-flash-next/README.md) for the memory
 cost.
 
-Each model chooses its prefill chunk. `--prefill-chunk` limits prompt work
-between active decode rounds without changing a lone request's kernel policy.
+Each model chooses its prefill chunk. Beside decoding requests, a model that
+splits prompt passes by layers (Qwen3.8 27B, Qwen3.8 Flash-Next and dense
+Qwen3.5) keeps that
+width and runs a decode round of the other requests between layer groups, so
+they keep decoding while a long prompt prefills; the groups take about 250 ms
+each, from the measured prefill rate. Other models bound prompt work between
+decode rounds to `--prefill-chunk` tokens (512), which the splitting models
+ignore with a warning. A lone request keeps the model's own pass width.
+`usage.gufo` reports `max_prefill_layer_groups` and `prefill_yield_rounds`
+(the decode rounds other requests ran inside this prompt's passes, whose time
+`prefill_ms` excludes).
 
 Qwen image requests reuse decoded and resized RGB pixels using a fast lookup
 hash and exact encoded-byte comparison under the preprocessing version and

@@ -13,6 +13,9 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         prompt: &[Token],
         context: Option<&R::PromptContext>,
     ) -> usize {
+        if let Some(component) = &self.component {
+            return component.cached_prefix_tokens(prompt, context, false);
+        }
         let input = context.map_or_else(InputIdentity::default, |context| InputIdentity {
             complete: context.cache_identity(),
             prefixes: context.cache_prefixes(),
@@ -20,7 +23,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         let disk = self.disk_store.as_ref().map_or(0, |store| {
             store.longest_prefix_tokens(&*self.validated.runner, prompt, input, 0)
         });
-        self.cache.cached_prefix_tokens(prompt, input).max(disk)
+        self.legacy().cached_prefix_tokens(prompt, input).max(disk)
     }
 
     /// The deepest checkpoint still being written to disk that `prompt`
@@ -33,6 +36,9 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         context: Option<&R::PromptContext>,
         checkpoint: Option<u64>,
     ) -> Option<PendingPublication> {
+        if let Some(component) = &self.component {
+            return component.pending_publication(prompt, context, checkpoint.unwrap_or(0));
+        }
         let store = self.disk_store.as_ref()?;
         let input = context.map_or_else(InputIdentity::default, |context| InputIdentity {
             complete: context.cache_identity(),
@@ -55,6 +61,9 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         prompt: Vec<Token>,
         options: AcquireOptions<R::PromptContext>,
     ) -> Result<PoolRequest<R>> {
+        if let Some(component) = &self.component {
+            return self.acquire_component(component, prompt, options);
+        }
         let AcquireOptions {
             sampling,
             is_cancelled,
@@ -105,7 +114,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         // Full checkpoints are reused as well as branching fallbacks; both
         // tiers make unmarked older entries leave room for the stable
         // boundary.
-        let Some(mut lease) = self.cache.acquire_tiered(
+        let Some(mut lease) = self.legacy().acquire_tiered(
             &prompt,
             Some(cancel_check),
             input,
@@ -122,7 +131,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         // snapshot. Freeze it before the first branch mutates it, so peers
         // restore the same decode history instead of prefilling generated
         // output. C1 captures any required fallback just before prefill.
-        if self.cache.capacity() > 1
+        if self.legacy().capacity() > 1
             && lease.cache_hit()
             && capabilities.snapshot
             && capabilities.fork
@@ -277,7 +286,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             checkpoints,
             boundary: None,
             shared_checkpoints: Vec::new(),
-            overlap_snapshots: self.cache.capacity() > 1,
+            overlap_snapshots: self.legacy().capacity() > 1,
             generated: Vec::new(),
             prefill_offset,
             state_reusable: true,
@@ -300,7 +309,10 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             let RequestInner { lease, prompt, .. } = &mut inner;
             runner.prepare_prefix_reuse(lease.state_mut()?, &prompt[..prefill_offset])?;
         }
-        let mut request = PoolRequest { inner: Some(inner) };
+        let mut request = PoolRequest {
+            inner: Some(inner),
+            component: None,
+        };
         // A prompt diverging from a retained one after a long common prefix,
         // such as a new conversation under one system prompt, publishes a
         // checkpoint at the divergence, which later prompts sharing it
@@ -309,7 +321,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         // request's own stable checkpoint already.
         if reuse_prompt {
             let prompt = request.prompt();
-            let shared = self.cache.common_prefix_tokens(prompt, input);
+            let shared = self.legacy().common_prefix_tokens(prompt, input);
             if shared >= request.prefill_position() + SHARED_PREFIX_MIN_TOKENS
                 && shared + SHARED_CHECKPOINT_SLACK < prompt.len()
             {

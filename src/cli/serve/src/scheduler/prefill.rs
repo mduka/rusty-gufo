@@ -3,16 +3,21 @@
 use super::*;
 
 impl<R: TextModelRunner> Worker<R> {
+    /// One prefill work unit for `work`, which is in no queue meanwhile:
+    /// between the layer groups of a split pass, the round decodes
+    /// `decoding` and lets finished captures rejoin from `capturing`.
     pub(super) fn step_prefill(
         &mut self,
         work: &mut Work<R>,
-        decoder_runnable: bool,
-        peer_waiting: bool,
+        prefill: PrefillWork,
+        decoding: &mut VecDeque<Box<Work<R>>>,
+        capturing: &mut VecDeque<Box<Work<R>>>,
     ) {
+        self.prefill_segment = Instant::now();
         if self.complete_if_stopped(work) {
             return;
         }
-        if let Err(failure) = self.try_step_prefill(work, decoder_runnable, peer_waiting) {
+        if let Err(failure) = self.try_step_prefill(work, prefill, decoding, capturing) {
             self.fail_unless_stopped(work, failure);
         }
     }
@@ -20,29 +25,64 @@ impl<R: TextModelRunner> Worker<R> {
     pub(super) fn try_step_prefill(
         &mut self,
         work: &mut Work<R>,
-        decoder_runnable: bool,
-        peer_waiting: bool,
+        prefill: PrefillWork,
+        decoding: &mut VecDeque<Box<Work<R>>>,
+        capturing: &mut VecDeque<Box<Work<R>>>,
     ) -> Result<()> {
+        let decoder_runnable = prefill.beside_decoders;
+        let peer_waiting = prefill.peer_waiting;
         work.shared.set_phase(TextRequestPhase::Prefilling);
         self.last_prefill_request_id = work.shared.id;
-        // Bound the work for short waiting prefills and captures as well as
-        // for decoders. Long prefills alone keep the model's efficient chunk
-        // size.
-        // Bounded chunks also while a GPU grant limits the share, so realtime
-        // servers get the device between them.
-        let bounded = self.incremental_prefill_supported
-            && (decoder_runnable || peer_waiting || self.gpu_limited());
-        let budget = if bounded {
-            self.prefill_policy.decode_active_tokens
-        } else {
-            work.runner()?.prompt_tokens()
+        let mut max_tokens = prefill.max_tokens;
+        let mut layer_groups = prefill.layer_groups;
+        // While a GPU grant limits the share, realtime servers get the
+        // device between steps. A runner with a scheduling profile keeps the
+        // pass the policy chose and pauses between its layer groups, which
+        // changes no output; others get bounded chunks.
+        if max_tokens.is_none() && self.incremental_prefill_supported && self.gpu_limited() {
+            if self.policy.options().profile.is_some() {
+                layer_groups = self
+                    .policy
+                    .layer_groups(self.publication_estimate.rate(), work.prefill_remaining());
+            } else {
+                max_tokens = Some(self.policy.options().decode_active_tokens);
+            }
+        }
+        let budget = match max_tokens {
+            Some(tokens) => tokens,
+            None => work.runner()?.prompt_tokens(),
         };
         if (decoder_runnable || self.pool.capacity() > 1) && !self.incremental_prefill_supported {
             work.result.prefill_fallback_reason = "incremental_prefill_unavailable".into();
         }
         let start = Instant::now();
-        let step = work.runner()?.prefill(budget)?;
-        let step_ms = elapsed_ms(start);
+        let rounds_before = self.yield_rounds;
+        let yield_ms_before = self.yield_ms;
+        let step = if layer_groups > 1 {
+            // Split by the policy: decode rounds between the groups; split
+            // only for the GPU share: just its pauses.
+            let decode_rounds = prefill.layer_groups > 1;
+            let mut between_groups = || {
+                if decode_rounds {
+                    self.run_yield_round(decoding, capturing);
+                } else {
+                    self.pause_between_groups();
+                }
+            };
+            work.runner()?
+                .prefill_layered(budget, layer_groups, &mut between_groups)?
+        } else {
+            work.runner()?.prefill(budget)?
+        };
+        let rounds = self.yield_rounds - rounds_before;
+        work.result.prefill_yield_rounds += rounds;
+        if rounds != 0 {
+            work.result.max_prefill_layer_groups =
+                work.result.max_prefill_layer_groups.max(layer_groups);
+        }
+        // Decode rounds between layer groups count as the decoders' time,
+        // and pauses for the GPU share as nobody's.
+        let step_ms = elapsed_ms(start) - (self.yield_ms - yield_ms_before);
         // Only a step that ran alone measures the cost a wait saves.
         if !decoder_runnable && !peer_waiting {
             self.publication_estimate

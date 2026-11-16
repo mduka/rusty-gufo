@@ -67,6 +67,55 @@ scheduler owns request state and serializes model execution. Model runners own
 weights, tokenization, prefill/decode, speculative verification and complete
 cache snapshots. HTTP handlers do not implement model kernels.
 
+## Scheduling
+
+One thread runs every work unit; `sched::Policy`
+([`src/cli/serve/src/sched`](../../src/cli/serve/src/sched/policy.rs), Gufo's
+`src/sched`) decides which. Due decoders go before more prefill; a prompt
+beside decoders, or with a short prompt or a capture waiting, runs in passes
+of the decode-active budget (512 tokens). A runner with a
+`TextSchedulingProfile` (`TextModelRunner::scheduling_profile`; Qwen3.8 27B,
+Qwen3.8 Flash-Next and dense Qwen3.5 so far) instead keeps its pass width beside decoders and
+splits each pass into layer groups, as many as the measured prefill rate
+needs for groups of about 250 ms, at most the profile's maximum and one per
+512 tokens. A prompt that one pass finishes goes first.
+
+Between two groups the pass returns: `TextModelRunner::begin_prefill` and
+`resume_prefill` give `TextPrefillProgress::Paused`, the runner holds the rest
+of the pass in the request's state, and the pool
+(`PoolRequest::prefill_layered`) calls the scheduler's decode round, which
+steps every decoder once, in batches of at most the profile's width, and
+admits or prefills nothing. Because the runner has returned, it holds no lock
+or scratch borrow while others decode; whatever a stopped pass carries from
+one layer to the next that a decode step could overwrite, it owns (the 27B:
+the first 64 residual rows of its shared scratch). Every layer keeps the
+arithmetic of an unsplit pass: `gufo_serve::layered_prefill` checks a
+runner on real weights against lone runs, token and log probability.
+
+On the component cache (`src/cli/serve/src/pool/component.rs`, Gufo
+v0.34.0's request logic) a runner with `in_pass_checkpoint` captures the
+planned intermediate checkpoints and prompt targets a step covers inside its
+passes instead of ending a pass at each (Gufo #963), up to
+`max_in_pass_checkpoints` per step. The pool names them in
+`TextPrefillPass::boundaries`; the runner returns
+`TextPrefillProgress::Boundary(index)` while its state reads as that
+boundary, the lease captures it and drains its transfers, and
+`resume_prefill` goes on. Layer-group pauses and boundaries may follow each
+other within one step. Every step also carries the prompt tokens up to the
+next frontier (`lookahead`, so Flash-Next reads their n-gram rows during the
+step that ends at a cache boundary) and the whole prompt's end
+(`prompt_end`, #1069). A runner with `partial_prefill_retention` keeps a
+cancelled prefill's frontier live, and a step it would otherwise cut short
+runs to its end without the cancellation check; one with `prefill_rollback`
+may instead return `TextPrefillProgress::Interrupted` after rolling a
+cancelled step back to its start. The request log line reports the n-gram
+rows a request gathered (`ngram_rows`, `TextModelRunner::ngram_rows`).
+
+Under a GPU-share grant ([arbiter](../ARBITER.md)) the scheduler pauses after
+every work unit; a prompt alone then still takes its full pass, split into
+layer groups with a pause between them, so no output changes. Runners
+without a profile get bounded chunks instead.
+
 ## Internal request model
 
 Text endpoints use `ChatRequest` and `SamplingConfig` at the
@@ -89,6 +138,9 @@ request limits, cancellation, cache accounting and completion state.
   and `-v` change the emitted log rather than only parsing.
 - `cargo test -p gufo-serve --test openai_chat`: chat parsing, streaming,
   images, tools and sampling controls.
+- `cargo test -p gufo-serve --lib sched` and `--test scheduler`: the
+  work-unit policy (Gufo's `policy_test.cpp`) and the scheduler with a fake
+  runner, layer-split passes included.
 - Per-model serving tests: greedy/sampled decoding, batching, cache reuse and
   cancellation. Use the affected model's benchmark README for commands and limits.
 
