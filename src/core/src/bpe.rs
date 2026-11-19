@@ -8,12 +8,14 @@
 //! it to NFC and splits it like the tokenizer's Unicode regex first (`qwen2`
 //! likewise, with the older regex).
 
-use unicode_normalization::UnicodeNormalization;
+use memchr::memmem::Finder;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 use crate::unicode::{folds_to, is_letter, is_letter_or_mark, is_newline, is_number, is_space};
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::ops::{Range, RangeInclusive};
 
 pub type TokenId = u32;
 
@@ -154,7 +156,9 @@ pub struct BpeTokenizer {
     /// The rank of each mergeable pair and the token it merges into (`None`
     /// when the vocabulary lacks the merged text, which stops merging).
     merge_ranks: HashMap<(TokenId, TokenId), (u32, Option<TokenId>), FxBuild>,
-    special_to_id: Vec<(Vec<u8>, TokenId)>,
+    /// Each added token's substring searcher (its text is the needle) and
+    /// ID.
+    added_tokens: Vec<(Finder<'static>, TokenId)>,
     special_ids: HashSet<TokenId, FxBuild>,
     byte_tokens: [Option<TokenId>; 256],
     pre_tokenizer: PreTokenizer,
@@ -236,7 +240,10 @@ impl BpeTokenizer {
         Ok(Self {
             id_to_token: id_to_token.into_iter().map(<[u8]>::to_vec).collect(),
             merge_ranks,
-            special_to_id: added.to_vec(),
+            added_tokens: added
+                .iter()
+                .map(|(name, id)| (Finder::new(name).into_owned(), *id))
+                .collect(),
             special_ids,
             byte_tokens,
             pre_tokenizer: PreTokenizer::None,
@@ -313,24 +320,58 @@ impl BpeTokenizer {
         }
     }
 
+    /// Normalises a span between added tokens and encodes its pieces. A
+    /// piece's tokens depend on its bytes alone, so in a long span a
+    /// repeated piece copies the tokens of its first occurrence from `out`:
+    /// the request-local memo of `BpeEncodeText`, with its limits.
     fn encode_text(&self, text: &str, out: &mut Vec<TokenId>) {
+        // Spans of at least 1,024 bytes after NFC keep the tokens of their
+        // first 128 distinct pieces of 2 to 64 bytes.
+        const MEMO_MIN_SPAN: usize = 1024;
+        const MEMO_PIECE_LEN: RangeInclusive<usize> = 2..=64;
+        const MEMO_CAPACITY: usize = 128;
         if self.pre_tokenizer == PreTokenizer::None {
             self.merge_chunk(text.as_bytes(), out);
             return;
         }
+        // Text the quick check finds in NFC is its own normalisation; `No`
+        // and `Maybe` take the full normalisation (as ICU's normalizer does).
         let normalized: String;
-        let text = if text.is_ascii() {
+        let text = if text.is_ascii() || is_nfc_quick(text.chars()) == IsNormalized::Yes {
             text
         } else {
             normalized = text.nfc().collect();
             &normalized
         };
         let marks = self.pre_tokenizer == PreTokenizer::Qwen35;
+        let bytes = text.as_bytes();
+        let mut memo = (text.len() >= MEMO_MIN_SPAN).then(|| {
+            HashMap::<&[u8], Range<usize>, FxBuild>::with_capacity_and_hasher(
+                MEMO_CAPACITY,
+                FxBuild::default(),
+            )
+        });
         let mut offset = 0;
         while offset < text.len() {
             let end = qwen_piece_end(text, offset, marks);
-            self.merge_chunk(&text.as_bytes()[offset..end], out);
+            let piece = &bytes[offset..end];
             offset = end;
+            let Some(memo) = memo
+                .as_mut()
+                .filter(|_| MEMO_PIECE_LEN.contains(&piece.len()))
+            else {
+                self.merge_chunk(piece, out);
+                continue;
+            };
+            if let Some(tokens) = memo.get(piece) {
+                out.extend_from_within(tokens.clone());
+                continue;
+            }
+            let start = out.len();
+            self.merge_chunk(piece, out);
+            if memo.len() < MEMO_CAPACITY {
+                memo.insert(piece, start..out.len());
+            }
         }
     }
 
@@ -342,21 +383,24 @@ impl BpeTokenizer {
         let mut tokens = Vec::new();
         let bytes = text.as_bytes();
         let mut occurrence: Vec<Option<usize>> = self
-            .special_to_id
+            .added_tokens
             .iter()
-            .map(|(name, _)| find(bytes, name))
+            .map(|(finder, _)| finder.find(bytes))
             .collect();
         let mut pos = 0;
         while pos < bytes.len() {
             // The earliest added token, the longest one on a tie.
             let mut next: Option<(usize, usize, TokenId)> = None;
-            for ((name, id), found) in self.special_to_id.iter().zip(occurrence.iter_mut()) {
+            for ((finder, id), found) in self.added_tokens.iter().zip(occurrence.iter_mut()) {
                 if found.is_some_and(|at| at < pos) {
-                    *found = find(&bytes[pos..], name).map(|at| pos + at);
+                    *found = finder.find(&bytes[pos..]).map(|at| pos + at);
                 }
                 let Some(at) = *found else { continue };
-                if next.is_none_or(|(best, len, _)| at < best || (at == best && name.len() > len)) {
-                    next = Some((at, name.len(), *id));
+                let len = finder.needle().len();
+                if next
+                    .is_none_or(|(best, best_len, _)| at < best || (at == best && len > best_len))
+                {
+                    next = Some((at, len, *id));
                 }
             }
             match next {
@@ -526,15 +570,8 @@ fn qwen_piece_end(text: &str, offset: usize, marks: bool) -> usize {
     after_first
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -582,9 +619,9 @@ mod tests {
             .enumerate()
             .map(|(id, token)| (token.as_slice(), id as TokenId))
             .chain(
-                bpe.special_to_id
+                bpe.added_tokens
                     .iter()
-                    .map(|(name, id)| (name.as_slice(), *id)),
+                    .map(|(finder, id)| (finder.needle(), *id)),
             )
             .collect();
         let mut word: Vec<TokenId> = chunk
@@ -750,5 +787,365 @@ mod tests {
             .iter()
             .flat_map(|&b| byte_to_gpt2(b).into_bytes())
             .collect()
+    }
+
+    /// The added-token search before memchr.
+    fn windows_find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() {
+            return Some(0);
+        }
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    /// `encode_text` before the piece memo and the NFC quick check: every
+    /// non-ASCII span normalised, every piece merged.
+    fn reference_encode_text(bpe: &BpeTokenizer, text: &str, out: &mut Vec<TokenId>) {
+        if bpe.pre_tokenizer == PreTokenizer::None {
+            bpe.merge_chunk(text.as_bytes(), out);
+            return;
+        }
+        let normalized: String;
+        let text = if text.is_ascii() {
+            text
+        } else {
+            normalized = text.nfc().collect();
+            &normalized
+        };
+        let marks = bpe.pre_tokenizer == PreTokenizer::Qwen35;
+        let mut offset = 0;
+        while offset < text.len() {
+            let end = qwen_piece_end(text, offset, marks);
+            bpe.merge_chunk(&text.as_bytes()[offset..end], out);
+            offset = end;
+        }
+    }
+
+    /// `encode` before memchr, over [`reference_encode_text`].
+    fn reference_encode(bpe: &BpeTokenizer, text: &str) -> Vec<TokenId> {
+        let added: Vec<(&[u8], TokenId)> = bpe
+            .added_tokens
+            .iter()
+            .map(|(finder, id)| (finder.needle(), *id))
+            .collect();
+        let mut tokens = Vec::new();
+        let bytes = text.as_bytes();
+        let mut occurrence: Vec<Option<usize>> = added
+            .iter()
+            .map(|(name, _)| windows_find(bytes, name))
+            .collect();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let mut next: Option<(usize, usize, TokenId)> = None;
+            for ((name, id), found) in added.iter().zip(occurrence.iter_mut()) {
+                if found.is_some_and(|at| at < pos) {
+                    *found = windows_find(&bytes[pos..], name).map(|at| pos + at);
+                }
+                let Some(at) = *found else { continue };
+                if next.is_none_or(|(best, len, _)| at < best || (at == best && name.len() > len)) {
+                    next = Some((at, name.len(), *id));
+                }
+            }
+            match next {
+                None => {
+                    reference_encode_text(bpe, &text[pos..], &mut tokens);
+                    break;
+                }
+                Some((at, len, id)) => {
+                    if at > pos {
+                        reference_encode_text(bpe, &text[pos..at], &mut tokens);
+                    }
+                    tokens.push(id);
+                    pos = at + len;
+                }
+            }
+        }
+        tokens
+    }
+
+    /// The sample vocabulary's added tokens; `<tag>x` starts where `<tag>`
+    /// does and wins there as the longer one.
+    pub(crate) const SAMPLE_ADDED: [&str; 6] = [
+        "<|open|>",
+        "<|close|>",
+        "<|eot|>",
+        "<tag>",
+        "<tag>x",
+        "</tag>",
+    ];
+
+    /// Words whose left-to-right merges the sample vocabulary holds.
+    const SAMPLE_WORDS: [&str; 30] = [
+        " the",
+        "the",
+        " notes",
+        "Background",
+        " instructions",
+        " are",
+        " not",
+        "don",
+        "'t",
+        "'s",
+        " world",
+        "Hello",
+        "ing",
+        " and",
+        "12",
+        "  ",
+        "    ",
+        "\n\n",
+        "----",
+        "____",
+        "\u{e9}",
+        "Gr\u{fc}\u{df}e",
+        "\u{c5}",
+        "\u{4e2d}\u{6587}",
+        "\u{65e5}\u{672c}\u{8a9e}",
+        " \u{6771}\u{4eac}",
+        "\u{d55c}\u{ad6d}\u{c5b4}",
+        "\u{ac00}",
+        "\u{915}\u{94d}\u{937}",
+        "\u{1f44d}",
+    ];
+
+    /// Byte tokens, the merges of [`SAMPLE_WORDS`], a ranked pair without a
+    /// merged token (which stops merging its piece) and [`SAMPLE_ADDED`].
+    fn sample_tokenizer(pre_tokenizer: PreTokenizer) -> BpeTokenizer {
+        let mut tokens: Vec<Vec<u8>> = (0..=255u8).map(|b| byte_level(&[b])).collect();
+        let mut known: HashSet<Vec<u8>> = tokens.iter().cloned().collect();
+        let mut merges = Vec::new();
+        for word in SAMPLE_WORDS.iter().map(|word| word.as_bytes()) {
+            for end in 2..=word.len() {
+                let merged = byte_level(&word[..end]);
+                if known.insert(merged.clone()) {
+                    let (left, right) = (
+                        byte_level(&word[..end - 1]),
+                        byte_level(&word[end - 1..end]),
+                    );
+                    merges.push([left, b" ".to_vec(), right].concat());
+                    tokens.push(merged);
+                }
+            }
+        }
+        merges.push([byte_level(b"q"), b" ".to_vec(), byte_level(b"u")].concat());
+        let added: Vec<(Vec<u8>, TokenId)> = SAMPLE_ADDED
+            .iter()
+            .map(|name| {
+                tokens.push(name.as_bytes().to_vec());
+                (name.as_bytes().to_vec(), (tokens.len() - 1) as TokenId)
+            })
+            .collect();
+        BpeTokenizer::new(&tokens, &merges, &added)
+            .unwrap()
+            .with_pre_tokenizer(pre_tokenizer)
+    }
+
+    /// Fragments of the sample texts: words in and outside the sample
+    /// vocabulary, combining marks in and out of NFC (`No`: U+212B, U+2126,
+    /// marks out of canonical order; `Maybe`: combining marks, Hangul
+    /// vowels), CJK, Hangul, scripts with marks, digits, contractions, emoji,
+    /// whitespace, code, and spelled and broken added tokens.
+    const SAMPLE_FRAGMENTS: [&str; 70] = [
+        "the",
+        " the",
+        " notes",
+        "Background",
+        " instructions",
+        " are not",
+        ".\n",
+        "\n\n",
+        "   ",
+        "\t",
+        " \n ",
+        "\r\n",
+        "  word",
+        "'s",
+        "'LL",
+        "don't",
+        "'\u{17f}",
+        "\u{17f}",
+        "\u{301}",
+        "e\u{301}",
+        "\u{e9}",
+        "\u{c5}",
+        "A\u{30a}",
+        "\u{212b}",
+        "\u{2126}",
+        "a\u{301}\u{316}",
+        "\u{1100}\u{1161}",
+        "\u{ac00}",
+        "\u{915}\u{94d}\u{937}",
+        "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}",
+        "\u{4e2d}\u{6587}\u{5b57}\u{7b26}",
+        "\u{65e5}\u{672c}\u{8a9e}",
+        "\u{d55c}\u{ad6d}\u{c5b4}",
+        " \u{6771}\u{4eac}\u{30bf}\u{30ef}\u{30fc}",
+        "\u{661}\u{662}\u{663}",
+        "123",
+        "4",
+        "\u{bd}",
+        "\u{216b}",
+        "\u{1f600}",
+        "\u{1f44d}\u{1f3fd}",
+        "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+        "a\u{200b}b",
+        "\u{feff}",
+        "\u{1c4}",
+        "\u{fb01}",
+        "Gr\u{fc}\u{df}e",
+        "\u{645}\u{631}\u{62d}\u{628}\u{627}",
+        "\u{5e9}\u{5dc}\u{5d5}\u{5dd}",
+        "\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}",
+        "fn main() {",
+        "    let x = 1;",
+        "}",
+        "____",
+        "----",
+        "quote",
+        "<",
+        ">",
+        "<|",
+        "|>",
+        " <",
+        "<|op",
+        "en|>",
+        "<ta",
+        "g>",
+        "<|open|>",
+        "<tag>x",
+        "<tag>",
+        "</tag>",
+        "x<|eot|>y",
+    ];
+
+    /// Deterministic texts of 200 bytes to 6 KiB built from
+    /// [`SAMPLE_FRAGMENTS`]: a small working set per text, so pieces repeat
+    /// and the memo answers; random words, so long spans fill the memo's 128
+    /// entries; and runs longer than its 64-byte pieces. Every fourth text
+    /// spells no added token, so that it is one long span.
+    pub(crate) fn sample_texts(count: usize) -> Vec<String> {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let plain: Vec<&str> = SAMPLE_FRAGMENTS
+            .iter()
+            .copied()
+            .filter(|fragment| !fragment.contains('<'))
+            .collect();
+        (0..count)
+            .map(|index| {
+                let fragments: &[&str] = if index % 4 == 1 {
+                    &plain
+                } else {
+                    &SAMPLE_FRAGMENTS
+                };
+                let target = match index % 3 {
+                    0 => 200 + next() % 900,
+                    1 => 1024 + next() % 1024,
+                    _ => 2048 + next() % 4096,
+                };
+                let set: Vec<&str> = (0..4 + next() % 24)
+                    .map(|_| fragments[next() % fragments.len()])
+                    .collect();
+                let word_share = [32, 8, 2][next() % 3];
+                let mut text = String::new();
+                while text.len() < target {
+                    if next() % word_share == 0 {
+                        text.push(' ');
+                        for _ in 0..2 + next() % 8 {
+                            text.push(char::from(b'a' + (next() % 26) as u8));
+                        }
+                    } else if next() % 64 == 0 {
+                        let c = [' ', 'a', '\n', '-', '\u{4e2d}'][next() % 5];
+                        text.extend(std::iter::repeat_n(c, 65 + next() % 40));
+                    } else {
+                        text.push_str(set[next() % set.len()]);
+                    }
+                    if next() % 4 == 0 {
+                        text.push(' ');
+                    }
+                }
+                text
+            })
+            .collect()
+    }
+
+    /// Texts at the edges: empty, single added tokens, the memo threshold
+    /// before and after NFC (1,029 bytes that normalise to 686).
+    fn edge_texts() -> Vec<String> {
+        let mut texts: Vec<String> = ["", "<tag>", "<tag>x", "<tag>xx<tag>", "a<|open|>", "<|op"]
+            .iter()
+            .map(|text| text.to_string())
+            .collect();
+        texts.push("ab ".repeat(341));
+        texts.push("ab ".repeat(342));
+        texts.push(format!("{}{}", "ab ".repeat(341), "<|eot|>"));
+        texts.push("e\u{301}".repeat(343));
+        texts.push("\u{e9}".repeat(512));
+        texts
+    }
+
+    /// The memo, memchr and the NFC quick check leave every token as the
+    /// paths before them give it. The character classes need no texts:
+    /// `unicode::tests::table_equals_the_category_lookup` pins them for
+    /// every code point.
+    #[test]
+    fn encoding_equals_the_paths_before_the_speed_fixes() {
+        let texts: Vec<String> = sample_texts(120).into_iter().chain(edge_texts()).collect();
+        for pre_tokenizer in [
+            PreTokenizer::Qwen35,
+            PreTokenizer::Qwen2,
+            PreTokenizer::None,
+        ] {
+            let bpe = sample_tokenizer(pre_tokenizer);
+            for (index, text) in texts.iter().enumerate() {
+                assert_eq!(
+                    bpe.encode(text),
+                    reference_encode(&bpe, text),
+                    "{pre_tokenizer:?} text {index}: {text:?}"
+                );
+                let mut plain = Vec::new();
+                reference_encode_text(&bpe, text, &mut plain);
+                assert_eq!(
+                    bpe.encode_plain(text),
+                    plain,
+                    "{pre_tokenizer:?} plain text {index}: {text:?}"
+                );
+            }
+        }
+        // The texts reach every path: long spans past the memo's capacity,
+        // long spans that need NFC, and pieces too long for the memo.
+        let long_spans: Vec<String> = texts
+            .iter()
+            .filter(|text| !text.contains('<'))
+            .map(|text| text.nfc().collect::<String>())
+            .filter(|text| text.len() >= 1024)
+            .collect();
+        let pieces = |text: &str| {
+            split(text, true)
+                .into_iter()
+                .map(str::len)
+                .collect::<Vec<_>>()
+        };
+        assert!(long_spans.iter().any(|text| {
+            let distinct: HashSet<&str> = split(text, true)
+                .into_iter()
+                .filter(|piece| (2..=64).contains(&piece.len()))
+                .collect();
+            distinct.len() > 128
+        }));
+        assert!(texts.iter().any(|text| {
+            !text.contains('<')
+                && text.len() >= 1024
+                && is_nfc_quick(text.chars()) != IsNormalized::Yes
+        }));
+        assert!(
+            long_spans
+                .iter()
+                .any(|text| pieces(text).iter().any(|&len| len > 64))
+        );
     }
 }

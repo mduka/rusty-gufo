@@ -19,6 +19,8 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/launch.rs"));
 }
 
+/// Loads the kernels' code objects ahead of their first launch.
+pub use generated::load_code_objects;
 /// The extent probes of the generated launchers (`tests/extents.rs`).
 pub use generated::probes;
 

@@ -690,6 +690,9 @@ struct MoeScratch {
     act: DeviceBuffer<u8>,
     out: DeviceBuffer<f32>,
     cursors: DeviceBuffer<i32>,
+    /// The counter of the one-launch decode routing (`moe_route_grouped`):
+    /// zeroed here, left zero by every launch.
+    sync: DeviceBuffer<u32>,
     /// Group tables by slot count.
     groups: HashMap<u32, DeviceIndices>,
     /// Prefill routes by row count.
@@ -924,9 +927,13 @@ impl Executor {
                 act: alloc(&stream, (slots * width * 2).max(grouped * width * 4))?,
                 out: alloc(&stream, slots * d)?,
                 cursors: alloc(&stream, experts)?,
+                sync: alloc(&stream, 1)?,
                 groups: HashMap::new(),
                 routing: HashMap::new(),
             });
+            if let Some(m) = &mut moe {
+                stream.fill_bytes(m.sync.as_mut_slice(), 0).map_err(hip)?;
+            }
             // Prefill router logits as one GEMM, on hipBLAS's default
             // atomics mode like the C++ handle.
             blas = Some(Blas::with_default_atomics(&stream).map_err(hip)?);
@@ -960,7 +967,8 @@ impl Executor {
                 + bytes_of(&m.gu)
                 + bytes_of(&m.act)
                 + bytes_of(&m.out)
-                + bytes_of(&m.cursors);
+                + bytes_of(&m.cursors)
+                + bytes_of(&m.sync);
         }
         let mut draft = None;
         if let Some(dm) = &model.draft {
@@ -1786,6 +1794,7 @@ impl Executor {
                     m.weights.allocation(),
                     m.act.allocation(),
                     m.out.allocation(),
+                    m.sync.allocation(),
                 ] {
                     f.hand_over(a).map_err(hip)?;
                 }
@@ -3252,8 +3261,12 @@ fn experts(
     let slots = n * used;
     let su = slots as usize;
     if grouped {
+        // Routing and the group table in one launch, as the extension's
+        // decode.
+        ensure_groups(s, m, slots, experts)?;
+        let groups = m.groups.get_mut(&slots).ok_or("gemma4 expert groups")?;
         launched(
-            k::moe_route(
+            k::moe_route_grouped(
                 s,
                 x,
                 l.router.f32()?,
@@ -3261,6 +3274,8 @@ fn experts(
                 m.logits.slice_mut(0..nu * experts as usize),
                 m.ids.slice_mut(0..su),
                 m.weights.slice_mut(0..su),
+                groups.view_mut(),
+                m.sync.as_mut_slice(),
                 n,
                 d,
                 experts,
@@ -3341,21 +3356,25 @@ fn experts(
                 "expert routing",
             )?;
         }
-        ensure_groups(s, m, piece_slots, experts)?;
+        if !grouped {
+            ensure_groups(s, m, piece_slots, experts)?;
+        }
         let groups = m
             .groups
             .get_mut(&piece_slots)
             .ok_or("gemma4 expert groups")?;
-        launched(
-            k::expert_groups(
-                s,
-                m.ids.slice(piece.clone()),
-                groups.view_mut(),
-                piece_slots,
-                experts,
-            ),
-            "expert groups",
-        )?;
+        if !grouped {
+            launched(
+                k::expert_groups(
+                    s,
+                    m.ids.slice(piece.clone()),
+                    groups.view_mut(),
+                    piece_slots,
+                    experts,
+                ),
+                "expert groups",
+            )?;
+        }
         let max_groups = experts.min(rows * used);
         let single = rows == 1;
         let act = m

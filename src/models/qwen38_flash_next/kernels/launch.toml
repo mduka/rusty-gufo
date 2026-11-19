@@ -1021,6 +1021,8 @@ params = [
   { name = "src_rows", kind = "scalar", type = "usize", contract_only = true },
   { name = "out_rows", kind = "scalar", type = "usize", contract_only = true },
 ]
+# The kernels index weight rows and blocks with `int`.
+requires = ["m <= 2147483647", "k <= 2147483647"]
 probes = [
   { w = "Q4_K", n_experts = 4, m = 200, k = 512, n_tiles = 3, tile_rows = 16, rows = 100, src_rows = 20, out_rows = 60 },
   { w = "Q5_K", n_experts = 4, m = 128, k = 256, n_tiles = 2, tile_rows = 48, rows = 100, src_rows = 20, out_rows = 60 },
@@ -1052,6 +1054,8 @@ params = [
   { name = "src_rows", kind = "scalar", type = "usize", contract_only = true },
   { name = "out_rows", kind = "scalar", type = "usize", contract_only = true },
 ]
+# The kernels index weight rows and blocks with `int`.
+requires = ["m <= 2147483647", "k <= 2147483647"]
 probes = [
   { w = "Q4_K", n_experts = 4, m = 200, k = 512, n_tiles = 3, tile_rows = 48, rows = 100, src_rows = 20, out_rows = 60, with = ["swiglu_gate"] },
   { w = "Q5_1", n_experts = 3, m = 256, k = 640, n_tiles = 2, tile_rows = 128, rows = 90, src_rows = 60, out_rows = 60 },
@@ -1081,6 +1085,8 @@ params = [
   { name = "src_rows", kind = "scalar", type = "usize", contract_only = true },
   { name = "out_rows", kind = "scalar", type = "usize", contract_only = true },
 ]
+# The kernels index weight rows and blocks with `int`.
+requires = ["m <= 2147483647", "k <= 2147483647"]
 probes = [
   { gate = "Q4_K", up = "Q4_K", n_experts = 4, m = 200, k = 512, n_tiles = 3, rows = 100, src_rows = 20, out_rows = 60 },
   { gate = "Q5_K", up = "Q5_K", n_experts = 3, m = 640, k = 256, n_tiles = 2, rows = 90, src_rows = 60, out_rows = 60 },
@@ -1840,7 +1846,10 @@ params = [
   { name = "to_inv_factor", kind = "scalar", type = "f32" },
   { name = "to_mscale", kind = "scalar", type = "f32" },
 ]
-requires = ["heads >= 1", "rotary >= 2", "rotary % 2 == 0", "rotary <= head_dim"]
+# With neither scaling the kernel launches nothing and `destination` would
+# keep its old contents; Gufo copies such rows plainly (`CopyNativeKeys`
+# runs only for rotated keys).
+requires = ["heads >= 1", "rotary >= 2", "rotary % 2 == 0", "rotary <= head_dim", "from_enabled + to_enabled >= 1"]
 probes = [
   { first_row = 0, n_rows = 5, heads = 2, head_dim = 256, rotary = 64, pos_stride = 1, theta = 1e7, from_enabled = 0, from_low = 0.0, from_high = 0.0, from_inv_factor = 1.0, from_mscale = 1.0, to_enabled = 1, to_low = 9.0, to_high = 15.0, to_inv_factor = 0.5, to_mscale = 1.0693147 },
   { first_row = 300, n_rows = 3, heads = 1, head_dim = 128, rotary = 64, pos_stride = 4, theta = 1e7, from_enabled = 1, from_low = 9.0, from_high = 15.0, from_inv_factor = 0.25, from_mscale = 1.0693147, to_enabled = 0, to_low = 0.0, to_high = 0.0, to_inv_factor = 1.0, to_mscale = 1.0 },

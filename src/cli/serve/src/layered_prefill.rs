@@ -1,16 +1,19 @@
 //! The conformance check of runners that split prompt passes by layers
 //! (`tests/support/layered_prefill_conformance.{hpp,cpp}`). Every runner
 //! with a [scheduling profile](gufo_core::text::TextSchedulingProfile) must
-//! pass it on real weights, for each loaded mode the profile covers.
+//! pass it on real weights, for each loaded mode the profile covers. Runners
+//! that keep a cancelled prompt's completed steps
+//! (`partial_prefill_retention`) also pass [`check_prefill_cancellation`].
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gufo_core::sampling::{SamplingConfig, TokenLogprobs};
 use gufo_core::text::{
     Error, Result, TextDecodeSelection, TextExecutionPlanKind, TextModelRunner, Token,
 };
 
-use crate::pool::{AcquireOptions, PoolRequest, TextRunnerPool};
+use crate::pool::{AcquireOptions, PoolRequest, TextRunnerPool, TextRunnerRamCacheOptions};
 
 /// One check of [`check_layered_prefill`].
 #[derive(Debug, Clone)]
@@ -341,6 +344,212 @@ fn run<R: TextModelRunner>(
     compare("prompt", &prompt_alone, &prompt_split, &mut failures);
     for (index, (alone, split)) in decoders_alone.iter().zip(&decoders_split).enumerate() {
         compare(&format!("decoder {index}"), alone, split, &mut failures);
+    }
+    Ok(failures)
+}
+
+/// One check of [`check_prefill_cancellation`].
+#[derive(Debug, Clone)]
+pub struct PrefillCancellationCase {
+    /// Longer than two passes of the profile's width.
+    pub prompt: Vec<Token>,
+    pub output_tokens: usize,
+    /// Top log probabilities compared at every output position.
+    pub top_logprobs: u32,
+    /// Layer groups of the cancelled pass; zero takes the profile's maximum.
+    pub layer_groups: usize,
+}
+
+impl Default for PrefillCancellationCase {
+    fn default() -> Self {
+        Self {
+            prompt: Vec::new(),
+            output_tokens: 8,
+            top_logprobs: 8,
+            layer_groups: 0,
+        }
+    }
+}
+
+/// A request that a client cancels by setting its flag.
+fn acquire_cancellable<R: TextModelRunner>(
+    pool: &TextRunnerPool<R>,
+    prompt: &[Token],
+    sampling: &SamplingConfig,
+    cancelled: Option<&Arc<AtomicBool>>,
+) -> Result<PoolRequest<R>> {
+    let is_cancelled = cancelled.map(|flag| {
+        let flag = flag.clone();
+        Arc::new(move || flag.load(Ordering::SeqCst)) as gufo_core::text::CancellationCheck
+    });
+    pool.acquire_with(
+        prompt.to_vec(),
+        AcquireOptions {
+            sampling: sampling.clone(),
+            is_cancelled,
+            reuse_prompt: true,
+            stop_at_eos: false,
+            persist: false,
+            ..AcquireOptions::default()
+        },
+    )
+}
+
+/// Runs `runner` greedily through fresh pools of one state without the RAM
+/// cache, so no planned checkpoint splits a pass and only the live frontier
+/// a cancellation keeps can serve a later request: the prompt alone; then a
+/// request whose first pass completes and whose client cancels inside the
+/// second pass, between two of its layer groups, followed by the same
+/// prompt again; then the cancelled request followed by exactly the prompt
+/// it kept. A runner that rolls back (`prefill_rollback`) keeps
+/// the first pass and the cancelled step ends at once; one that finishes
+/// its steps keeps both passes and the request ends before the third. The
+/// resent prompt continues the kept frontier, and its tokens and log
+/// probabilities are those of the uncancelled run bit for bit; the kept
+/// prompt answers as it does alone, whether the runner decodes from the
+/// kept frontier or, without a next token there, recomputes its tail.
+/// Returns every difference; empty means the runner passed.
+pub fn check_prefill_cancellation<R: TextModelRunner>(
+    runner: &Arc<R>,
+    test: &PrefillCancellationCase,
+) -> Vec<String> {
+    let Some(profile) = runner
+        .scheduling_profile()
+        .filter(|profile| profile.max_layer_groups >= 2)
+    else {
+        return vec!["the runner's scheduling profile does not split passes".into()];
+    };
+    if test.prompt.len() <= 2 * profile.pass_tokens {
+        return vec!["the prompt must span more than two passes".into()];
+    }
+    let capabilities = runner.descriptor().capabilities;
+    if !capabilities.partial_prefill_retention {
+        return vec!["the runner does not retain partial prefills".into()];
+    }
+    let groups = if test.layer_groups == 0 {
+        profile.max_layer_groups
+    } else {
+        test.layer_groups
+    };
+    let width = profile.pass_tokens;
+    let kept = if capabilities.prefill_rollback {
+        width
+    } else {
+        2 * width
+    };
+    match run_cancellation(runner, test, width, groups, kept) {
+        Ok(failures) => failures,
+        Err(error) => vec![format!("run failed: {}", error.message())],
+    }
+}
+
+fn run_cancellation<R: TextModelRunner>(
+    runner: &Arc<R>,
+    test: &PrefillCancellationCase,
+    width: usize,
+    groups: usize,
+    kept: usize,
+) -> Result<Vec<String>> {
+    let sampling = SamplingConfig {
+        temperature: 0.0,
+        logprobs: Some(test.top_logprobs),
+        ..SamplingConfig::default()
+    };
+    let limit = test.output_tokens;
+    let complete = |request: &mut PoolRequest<R>| -> Result<Output> {
+        while !request.prefill_complete() {
+            request.prefill(width)?;
+        }
+        let mut output = Output::default();
+        while output.unfinished(limit) {
+            step(request, &mut output, limit)?;
+        }
+        Ok(output)
+    };
+    let pool = || {
+        TextRunnerPool::with_ram_cache(
+            runner.clone(),
+            1,
+            None,
+            TextRunnerRamCacheOptions {
+                enabled: false,
+                ..TextRunnerRamCacheOptions::default()
+            },
+        )
+    };
+    let alone = |prompt: &[Token]| -> Result<Output> {
+        let pool = pool()?;
+        let mut request = acquire_cancellable(&pool, prompt, &sampling, None)?;
+        let output = complete(&mut request)?;
+        request.invalidate();
+        Ok(output)
+    };
+    let mut failures = Vec::new();
+    // The cancelled request: one complete pass, then the client cancels in
+    // the next pass's first yield.
+    let cancel = |pool: &TextRunnerPool<R>, failures: &mut Vec<String>| -> Result<()> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut request = acquire_cancellable(pool, &test.prompt, &sampling, Some(&flag))?;
+        let first = request.prefill(width)?;
+        if first.consumed_tokens != width || first.decode_ready {
+            failures.push(format!(
+                "the first pass consumed {} tokens, expected {width}",
+                first.consumed_tokens
+            ));
+        }
+        let mut yields = 0;
+        let mut outcome = Ok(());
+        while outcome.is_ok() && !request.prefill_complete() {
+            outcome = request
+                .prefill_layered(width, groups, &mut || {
+                    yields += 1;
+                    flag.store(true, Ordering::SeqCst);
+                })
+                .map(|_| ());
+        }
+        match outcome {
+            Err(error) if error.message() == "generation cancelled" => {}
+            Err(error) => {
+                failures.push(format!("the cancelled prefill failed: {}", error.message()))
+            }
+            Ok(()) => failures.push("the cancelled prefill ran to the prompt's end".into()),
+        }
+        if yields == 0 {
+            failures.push("the cancelled pass never yielded between layer groups".into());
+        }
+        if request.prefill_position() != kept {
+            failures.push(format!(
+                "the cancelled request stands at {}, expected {kept}",
+                request.prefill_position()
+            ));
+        }
+        request.cancel();
+        Ok(())
+    };
+    let expected = alone(&test.prompt)?;
+    {
+        let pool = pool()?;
+        cancel(&pool, &mut failures)?;
+        let mut resent = acquire_cancellable(&pool, &test.prompt, &sampling, None)?;
+        if resent.cached_prompt_tokens() != kept {
+            failures.push(format!(
+                "the resent prompt reused {} tokens, expected {kept}",
+                resent.cached_prompt_tokens()
+            ));
+        }
+        let output = complete(&mut resent)?;
+        resent.invalidate();
+        compare("resent prompt", &expected, &output, &mut failures);
+    }
+    let prefix = &test.prompt[..kept];
+    let expected = alone(prefix)?;
+    {
+        let pool = pool()?;
+        cancel(&pool, &mut failures)?;
+        let mut resent = acquire_cancellable(&pool, prefix, &sampling, None)?;
+        let output = complete(&mut resent)?;
+        resent.invalidate();
+        compare("kept prompt", &expected, &output, &mut failures);
     }
     Ok(failures)
 }

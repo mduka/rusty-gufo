@@ -9,6 +9,7 @@ pub type HipGraph = *mut c_void;
 pub type HipGraphExec = *mut c_void;
 pub type HipGraphNode = *mut c_void;
 pub type HipMemPool = *mut c_void;
+pub type HipFunction = *mut c_void;
 
 pub const HIP_SUCCESS: HipError = 0;
 pub const HIP_ERROR_NOT_READY: HipError = 600;
@@ -39,6 +40,7 @@ unsafe extern "C" {
     pub fn hipGetDeviceCount(count: *mut i32) -> HipError;
     pub fn hipRuntimeGetVersion(version: *mut i32) -> HipError;
     pub fn hipMemGetInfo(free: *mut usize, total: *mut usize) -> HipError;
+    pub fn hipGetFuncBySymbol(function: *mut HipFunction, symbol: *const c_void) -> HipError;
 
     pub fn hipStreamCreateWithFlags(stream: *mut HipStream, flags: u32) -> HipError;
     pub fn hipStreamDestroy(stream: HipStream) -> HipError;

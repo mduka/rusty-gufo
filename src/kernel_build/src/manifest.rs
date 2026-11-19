@@ -212,7 +212,8 @@ pub enum Kind {
     /// Device copies the C++ launcher reads through a host header of
     /// `cpp_type` (`{ const CopyRun* runs; u32 count; u32 reserved; u64
     /// longest }`), passed as `gufo_hip::cache_backing::PreparedRuns`:
-    /// gufo-hip checked every run (`CopyRuns`) and owns the device array.
+    /// gufo-hip checked every run (`CopyRuns`) and owns the descriptor
+    /// array, pinned host memory the kernel reads through its device alias.
     /// Never while the launch stream records a graph. Always optional
     /// (absent: a null pointer).
     #[serde(rename = "copy_runs")]
@@ -334,6 +335,14 @@ impl Manifest {
             }
             if !launchers.insert(&launcher.name) {
                 return Err(format!("launcher `{}` declared twice", launcher.name));
+            }
+            // The generated code-object loader and the sources' anchor
+            // kernels (`gufo_<library>_anchor_<index>`).
+            if launcher.name == "load_code_objects" || launcher.name.starts_with("anchor_") {
+                return Err(format!(
+                    "launcher `{}`: the name is reserved for the code-object anchors",
+                    launcher.name
+                ));
             }
             if self.library.format_type.is_none()
                 && launcher.params.iter().any(|p| p.kind == Kind::Format)
@@ -751,15 +760,31 @@ impl Launcher {
                     if p.mask == Some(0) {
                         return Err(format!("{at}: a mask needs at least one bit"));
                     }
-                    if let Some(source) = &p.derived_from
-                        && !self
-                            .params
-                            .iter()
-                            .any(|q| q.name == *source && q.kind == Kind::Indices)
-                    {
-                        return Err(format!(
-                            "{at}: `derived_from` must name an `indices` parameter"
-                        ));
+                    // The source: indices the launch reads, or for written
+                    // indices also an output of the same launch that is not
+                    // itself derived from an output (its commit goes first).
+                    if let Some(source) = &p.derived_from {
+                        let from = self.params.iter().find(|q| q.name == *source);
+                        let valid = match from {
+                            Some(q) if q.kind == Kind::Indices => true,
+                            Some(q) if q.kind == Kind::IndicesOut => {
+                                p.kind == Kind::IndicesOut
+                                    && q.name != p.name
+                                    && !q.derived_from.as_ref().is_some_and(|inner| {
+                                        self.params
+                                            .iter()
+                                            .any(|r| r.name == *inner && r.kind == Kind::IndicesOut)
+                                    })
+                            }
+                            _ => false,
+                        };
+                        if !valid {
+                            return Err(format!(
+                                "{at}: `derived_from` must name an `indices` parameter, or \
+                                 for `indices_out` another `indices_out` of the launch that \
+                                 is not derived from an output itself"
+                            ));
+                        }
                     }
                     match (&p.derived_from, &p.tag) {
                         (Some(_), Some(tag)) => {
@@ -986,6 +1011,71 @@ mod tests {
                { name = "n", kind = "scalar", type = "usize" }"#,
         );
         assert!(duplicate.err().unwrap().contains("duplicate name"));
+    }
+
+    #[test]
+    fn rejects_launcher_names_of_the_code_object_anchors() {
+        for name in ["load_code_objects", "anchor_0"] {
+            let error = Manifest::parse(&format!(
+                r#"
+                [library]
+                name = "demo"
+                root = "."
+                namespace = "demo"
+                headers = []
+                [[launcher]]
+                name = "{name}"
+                cpp = "LaunchOp"
+                returns = "void"
+                params = []
+                probes = [{{}}]
+                "#
+            ))
+            .err()
+            .unwrap();
+            assert!(
+                error.contains("reserved for the code-object anchors"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn written_indices_derive_from_another_output_of_the_launch() {
+        let parse = |groups: &str, ids_from: &str| {
+            Manifest::parse(&format!(
+                r#"
+                [library]
+                name = "demo"
+                root = "."
+                namespace = "demo"
+                headers = []
+                [[launcher]]
+                name = "route"
+                cpp = "LaunchRoute"
+                returns = "void"
+                params = [
+                  {{ name = "x", kind = "indices", len = "n", below = "experts" }},
+                  {{ name = "ids", kind = "indices_out", len = "n", below = "experts"{ids_from} }},
+                  {{ name = "groups", kind = "{groups}", len = "experts", below = "n + 1", derived_from = "ids", tag = "n" }},
+                  {{ name = "n", kind = "scalar", type = "u32" }},
+                  {{ name = "experts", kind = "scalar", type = "u32" }},
+                ]
+                probes = [{{ n = 4, experts = 8 }}]
+                "#
+            ))
+        };
+        parse("indices_out", "").unwrap();
+        parse("indices_out", r#", derived_from = "x", tag = "n""#).unwrap();
+        // Indices the launch reads cannot come from its own output, and an
+        // output derived from an output is no source of a third.
+        for (groups, ids_from) in [
+            ("indices", ""),
+            ("indices_out", r#", derived_from = "groups", tag = "n""#),
+        ] {
+            let error = parse(groups, ids_from).err().unwrap();
+            assert!(error.contains("`derived_from` must name"), "{error}");
+        }
     }
 
     const PROBED: &str = r#"{ name = "x", kind = "out", elem = "f32", len = "n" },

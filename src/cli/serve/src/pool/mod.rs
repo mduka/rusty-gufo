@@ -86,6 +86,11 @@ pub struct TextRunnerRamCacheOptions {
     /// `capacity_bytes` is ignored. Sessions still reuse their own live
     /// state.
     pub enabled: bool,
+    /// Free backing committed before readiness and kept through idle
+    /// periods, within the budget (`--cache-ram-reserve-bytes`; C++ commits
+    /// a fixed 2 GiB and keeps everything). Zero commits nothing before the
+    /// first prefill and returns all free backing when idle.
+    pub reserve_bytes: usize,
 }
 
 impl Default for TextRunnerRamCacheOptions {
@@ -93,12 +98,14 @@ impl Default for TextRunnerRamCacheOptions {
         Self {
             capacity_bytes: 0,
             enabled: true,
+            reserve_bytes: Self::DEFAULT_RESERVE_BYTES,
         }
     }
 }
 
 impl TextRunnerRamCacheOptions {
     pub const AUTOMATIC_MAX_BYTES: usize = 32 << 30;
+    pub const DEFAULT_RESERVE_BYTES: usize = 512 << 20;
 }
 
 /// A `--cache-ram-bytes` value (`ParseRamCacheOption`): `off`, or a byte

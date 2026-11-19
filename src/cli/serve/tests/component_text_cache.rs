@@ -1624,7 +1624,7 @@ impl Hooks for BudgetHooks {
 fn ram_cache(bytes: usize) -> TextRunnerRamCacheOptions {
     TextRunnerRamCacheOptions {
         capacity_bytes: bytes,
-        enabled: true,
+        ..TextRunnerRamCacheOptions::default()
     }
 }
 
@@ -2851,6 +2851,7 @@ fn host_below_reserve_refuses_unless_ram_cache_off() {
         let ram = TextRunnerRamCacheOptions {
             capacity_bytes: 1 << 30,
             enabled,
+            ..TextRunnerRamCacheOptions::default()
         };
         let (_, runner) = short_host();
         let pool = TextRunnerPool::with_ram_cache(runner, 1, Some(pool_disk), ram);

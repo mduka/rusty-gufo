@@ -80,8 +80,9 @@ dense Qwen3.5 family), `qwen38_flash_next`, `deepseek_v4_flash`,
 `nemotron_asr` (Nemotron 3.5 ASR), `omnivoice` and `voxcpm` (VoxCPM2).
 `qwen`
 holds what the Qwen language models share: the chat template, the vision
-encoder and the kernel crate over Gufo's `src/models/qwen` HIP sources,
-which stay at Gufo's paths.
+encoder and the kernel crate over Gufo's Qwen family HIP sources, which stay
+at Gufo v0.28.1's `src/models/qwen` paths (Gufo 0.34.0 moved them to
+`src/families/qwen`).
 Model code, kernels, tests and numerical contracts stay together, and no
 model calls another model's kernels (the Qwen language models share
 `gufo-qwen-kernels`), so a kernel change cannot alter another model's output
@@ -154,7 +155,10 @@ remain a review item.
   to eager execution. Per-step values therefore live in device buffers. A
   `Stream::fork` inside the body joins its side stream to the capture until
   the fork ends: the side's launches are retained and compared like the
-  parent's, each with the stream it went to.
+  parent's, each with the stream it went to. They take only memory of the
+  capturing stream (handed over or lent) and immutable memory, since
+  replays run in that stream's order; and as HIP keeps capturing the side
+  until the capture ends, the side refuses work outside a fork until then.
 - Weights: `MappedFile` (read-only mmap) and `WeightLoader` with the
   placements `DirectCopy` (O_DIRECT reads through pinned staging),
   `CachedCopy` (device copies from the registered mapping into exactly sized
@@ -166,6 +170,14 @@ remain a review item.
   every call and struct against the installed ROCm headers. Operands are
   checked like launch arguments; the model's `AlgoPolicy` chooses the
   algorithm, since that decides the accumulation order.
+- Cache transfers (feature `cache`): `cache_backing.rs` with pinned pages,
+  transfer streams and Gufo's snapshot copy, whose kernel is copied verbatim
+  into `src/hip/shim/snapshot_copy.hip` behind a C launcher; the transfer
+  stream calls it only for ranges inside one registration and one device
+  allocation, 16-byte aligned and at least 4 KiB long. Rows a slot lends to
+  the cache (`DeviceRows`) need a `Settled` proof, a host synchronization of
+  their stream after their writers; lent ranges of one allocation join, a
+  joined range covering only lent bytes.
 
 ### `launch.toml`
 
@@ -198,7 +210,9 @@ probes = [{ count = 257 }]
   launcher writes from the host, which must be memory the host addresses at
   its device address. `copy_runs` passes a gather batch that gufo-hip
   checked run by run (`cache_backing::CopyRuns`, device or registered host
-  memory, 16-byte aligned) through a host header, outside graph captures.
+  memory, 16-byte aligned) through a host header, outside graph captures;
+  the kernel reads the batch's descriptors in place from pinned host
+  memory that gufo-hip writes only while no gather reads it.
 - The shim `static_assert`s the launcher's exact function-pointer type (any
   drift in constness, width or order fails the build), converts exceptions
   to a status so nothing unwinds into Rust, and reads `hipGetLastError()`.
@@ -208,6 +222,17 @@ probes = [{ count = 257 }]
   `<<<>>>` launch (about 1.9 µs).
 - Template dispatch stays inside C++; adapters (`adapters.hip` in a kernel
   crate) flatten what the contract cannot describe directly.
+- Code objects: every source is its own translation unit with its own code
+  object, which HIP loads onto the device at the first launch of any of its
+  kernels. The build compiles each source inside a generated unit that
+  includes it unchanged and appends an empty anchor kernel,
+  `gufo_<library>_anchor_<index>`, with an accessor for its host handle;
+  the source's kernels keep their instructions. The generated
+  `load_code_objects()` looks every anchor up (`hipGetFuncBySymbol`), which
+  loads all of the crate's code objects; model loaders run it on a helper
+  thread at the start of the load, while the model file is parsed
+  (`gufo_hip::CodeObjectLoad`), so the first request launches only loaded
+  kernels.
 
 ## Build
 
@@ -216,6 +241,12 @@ Linux x86-64 on Strix Halo (`gfx1151`) only; see the
 
 - `cargo build --release -p gufo` builds `target/release/gufo`; each kernel
   crate's `build.rs` is `gufo_kernel_build::compile_kernels("launch.toml")`.
+- Rust code compiles for x86-64-v3 plus PCLMULQDQ (`.cargo/config.toml`);
+  cargo's rustc wrapper, `tools/cargo/rustc-wrapper.sh`, compiles
+  symphonia-bundle-flac without SLP vectorization of horizontal reductions
+  ([optimizations](OPTIMIZATIONS.md), B3). The C++ host code of the kernel
+  crates and gufo-ffmpeg's shim keep baseline x86-64: Rust flags do not
+  reach them.
 - One ROCm prefix supplies compiler, headers and runtime: `$ROCM_PATH`, else
   `/opt/rocm/core`, else `/usr`. The binary's RUNPATH points to its `lib`, and
   `gufo-hip` refuses to run when another HIP runtime was loaded (the
@@ -225,7 +256,9 @@ Linux x86-64 on Strix Halo (`gfx1151`) only; see the
   -Wextra` (Gufo's release flags) plus each source's `std`, `flags` and
   `defines`; `hipcc` gets the prefix's `--rocm-path` and include directory and
   `--gcc-install-dir` of the linker driver, so ROCm's clang uses the GCC whose
-  `libstdc++` the link takes.
+  `libstdc++` the link takes. Each source compiles inside its generated unit
+  (`OUT_DIR/units/<index>-<file>.hip`: the source, then its anchor kernel;
+  [`launch.toml`](#launchtoml)).
 - Kernel objects are keyed by compiler identity and command line and rebuilt
   when a file of their depfile changes; `hipcc` runs in parallel within
   Cargo's jobserver.

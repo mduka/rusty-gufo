@@ -82,6 +82,8 @@ publishers' licenses. Current speed: [performance](docs/PERFORMANCE.md).
 - An AMD Strix Halo system (`gfx1151`) running Linux x86-64 with the `amdgpu`
   kernel driver. The GPU uses system memory; the largest models (DeepSeek V4
   Flash, Qwen3.8 Flash-Next) need a 128 GiB system.
+- A CPU with x86-64-v3 and PCLMULQDQ, as every Strix Halo has: the build
+  targets them (`.cargo/config.toml`).
 - ROCm 10.1 for building and running; the [container](#container) brings its
   own.
 - Read and write access to `/dev/kfd` and `/dev/dri/renderD*`, usually through
@@ -221,7 +223,7 @@ it. Gufo in turn draws on these open source projects:
 - [ds4](https://github.com/antirez/ds4) for DeepSeek V4 Flash, MoE scheduling, and DSpark.
 - [audio.cpp](https://github.com/0xShug0/audio.cpp) for audio models for tts and asr tasks.
 
-The models beyond Gufo v0.28.1 come from C++ extensions for Gufo (MIT):
+The models beyond Gufo v0.34.0 come from C++ extensions for Gufo (MIT):
 
 - [Gemma 4](https://github.com/franzmoca/gemma4-gufo-extension) by Francesco
   Moca, for Google's Gemma 4.

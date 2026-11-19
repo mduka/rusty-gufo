@@ -5,7 +5,7 @@ Qwen3.5 checkpoints from 0.8B to 9B, which the same engine `src/models/qwen35`
 runs), so that later optimization rounds do not try it again. Above all it
 keeps what did not help or made things worse, with the measurement and the
 reason; what the code already does gets a line. Gufo's
-[experiments](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-27b/EXPERIMENTS.md)
+[experiments](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-27b/EXPERIMENTS.md)
 keep the same for its C++ engine, whose kernels this engine runs: read both
 before an optimization round. Ideas not tried yet come last. The core and what
 spans models are in [optimizations](../../OPTIMIZATIONS.md).
@@ -21,6 +21,12 @@ the 27B with DFlash2 ([optimizations](../../OPTIMIZATIONS.md#tried-without-gain)
   to the first token is unchanged (B/A 1.0009 [0.9991, 1.0034] at 2.5K
   tokens, Q4 target, C1), and a short request after a client abandons a
   7.7K-token prefill finishes in 1.5–1.7 s instead of 13.7–14.4 s.
+- **Kernel code objects at load**: the load loads the code objects of the Qwen
+  kernel sources (39, 133 ms) on a helper thread before the upload instead of
+  at their first launches in the first request. 27B Q4, two clean rounds,
+  first request: 275 tokens 915 ms (before 1060, Gufo 908), 3.5K tokens
+  6353 ms (before 6591, Gufo 6219; later requests 6650 against Gufo's 6591);
+  load 2.05 s against 2.04 s before.
 
 ## Not tried yet
 

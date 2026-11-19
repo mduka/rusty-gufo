@@ -95,7 +95,7 @@ impl Graph {
         };
         check(status, "hipStreamBeginCapture")?;
         stream.set_capturing(true);
-        stream.begin_recording(Recorder::capture());
+        stream.begin_recording(Recorder::capture(stream.id()));
         let mut guard = RecordingGuard {
             stream,
             capturing: true,

@@ -72,7 +72,9 @@ PROJECTOR=models/nemotron-3.5-bolt/mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.
   conversation share, and copies of the Mamba states, the frontier's logits
   and the drafter's rings. With `--cache-disk` checkpoints also go
   to disk and survive a restart; their components and compatibility identity
-  are byte for byte the extension's.
+  are byte for byte the extension's. A request cancelled during its prompt
+  keeps its prefill passes, the one in progress finished first, so the
+  prompt sent again continues after them (as in the extension).
 - Beside decoding sessions a prompt keeps its 2,048-token pass and splits it
   into up to eight layer groups of similar cost, and the image encoder pauses
   about every 250 ms and after its last block; the other sessions decode in

@@ -63,10 +63,12 @@ fn f32_of(w: &DeviceWeight) -> Result<DeviceSlice<'_, f32>, String> {
         .ok_or_else(|| "drafter tensor is not F32".to_string())
 }
 
-/// Reallocates on `stream` when `count` exceeds the capacity.
+/// `count` elements (at least one) on `stream` for a session's lifetime:
+/// exactly sized `hipMalloc` memory outside the stream-ordered pool, as the
+/// trunk's session state and the extension's `Buffer::Allocate`.
 fn alloc<T: DeviceCopy>(stream: &Stream, count: usize) -> Result<DeviceBuffer<T>, String> {
     stream
-        .alloc::<T>(count.max(1))
+        .alloc_persistent::<T>(count.max(1))
         .map_err(|_| "could not allocate drafter memory".to_string())
 }
 
@@ -482,7 +484,7 @@ impl DraftContext {
             let mut spec = gufo_hip::IndexSpec::below(bound);
             spec.signed = true;
             stream
-                .alloc_indices_with(len, spec)
+                .zeroed_indices_with(alloc::<u32>(stream, len)?, spec)
                 .map_err(|_| "could not allocate drafter memory".to_string())
         };
         let pinned = |len: usize| -> Result<PinnedBuffer<u32>, String> {

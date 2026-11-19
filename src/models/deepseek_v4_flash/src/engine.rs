@@ -13,6 +13,7 @@ use std::time::Instant;
 use gufo_deepseek_v4_flash_kernels::{
     Backend, F16Rows, F16WeightCopy, HashTable, Model as Mapping, Result as GpuResult,
 };
+use gufo_hip::CodeObjectLoad;
 use rustix::fs::{FlockOperation, flock};
 
 use crate::config;
@@ -282,6 +283,10 @@ impl Engine {
         let vocab = std::sync::Arc::new(Vocab::load(&model)?);
         config::validate(&model)?;
         let weights = Weights::bind(&model)?;
+        // The kernels' code objects load during the upload, not at their
+        // first launches in the first request. They start once the artifact
+        // passed its checks: a rejected one leaves the device untouched.
+        let code_objects = CodeObjectLoad::start(gufo_deepseek_v4_flash_kernels::load_code_objects);
         let mut backend = Backend::init().map_err(|error| {
             eprintln!("ds4: ROCm backend unavailable; aborting startup");
             error.to_string()
@@ -350,6 +355,9 @@ impl Engine {
             })?),
             None => None,
         };
+        code_objects
+            .wait()
+            .map_err(|e| format!("DeepSeek V4 Flash kernel code objects: {e}"))?;
         Ok(Self {
             backend,
             model,

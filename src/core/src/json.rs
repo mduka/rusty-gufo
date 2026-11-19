@@ -375,20 +375,32 @@ impl Value {
     }
 }
 
+/// Copies runs of plain bytes whole: every escaped character is ASCII, and
+/// UTF-8 lead and continuation bytes are never below 0x80, so each escape
+/// sits on a character boundary.
 fn escape_into(s: &str, out: &mut String) {
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+    let mut plain = 0;
+    for (i, &byte) in s.as_bytes().iter().enumerate() {
+        let escape = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0..0x20 => "",
+            _ => continue,
+        };
+        out.push_str(&s[plain..i]);
+        if escape.is_empty() {
+            out.push_str(&format!("\\u{byte:04x}"));
+        } else {
+            out.push_str(escape);
         }
+        plain = i + 1;
     }
+    out.push_str(&s[plain..]);
 }
 
 /// `std::to_chars(double)` without a format: the shortest round-trip digits
@@ -1030,5 +1042,32 @@ mod tests {
             value.dump().expect("dump"),
             "{\"t\":\"é\\u0001/\\\"\",\"n\":3}"
         );
+    }
+
+    /// The run-copying escape equals escaping character by character.
+    #[test]
+    fn escaping_every_ascii_byte_between_non_ascii() {
+        let mut text = String::new();
+        for byte in 0u8..0x80 {
+            text.push(char::from(byte));
+            text.push_str("é中😀");
+        }
+        let mut escaped = String::new();
+        escape_into(&text, &mut escaped);
+        let mut expected = String::new();
+        for c in text.chars() {
+            match c {
+                '"' => expected.push_str("\\\""),
+                '\\' => expected.push_str("\\\\"),
+                '\u{8}' => expected.push_str("\\b"),
+                '\u{c}' => expected.push_str("\\f"),
+                '\n' => expected.push_str("\\n"),
+                '\r' => expected.push_str("\\r"),
+                '\t' => expected.push_str("\\t"),
+                c if (c as u32) < 0x20 => expected.push_str(&format!("\\u{:04x}", c as u32)),
+                c => expected.push(c),
+            }
+        }
+        assert_eq!(escaped, expected);
     }
 }

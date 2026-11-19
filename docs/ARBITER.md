@@ -56,7 +56,8 @@ gufo serve asr --arbiter A ──status (presence)─────────▶
   slices of at most 5 ms. It continues as soon as the share rises or the
   server stops. While a share applies, a long prompt does not hold the
   device for seconds: a model that splits prompt passes by layers (Qwen3.8
-  27B, Qwen3.8 Flash-Next, dense Qwen3.5) keeps its pass and pauses between layer groups, so
+  27B, dense Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash, Nemotron 3.5
+  Bolt) keeps its pass and pauses between layer groups, so
   its output stays that of an unthrottled server; other models prefill in
   bounded chunks.
 - **Failures lift the grant.** A lease lapses unless the arbiter renews it.

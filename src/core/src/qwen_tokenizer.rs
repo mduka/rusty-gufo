@@ -129,12 +129,10 @@ impl QwenTokenizer {
     pub fn spells_special_token(&self, text: &str) -> bool {
         // Every added token starts with '<': only those positions are checked.
         let bytes = text.as_bytes();
-        bytes.iter().enumerate().any(|(at, &byte)| {
-            byte == b'<'
-                && self
-                    .special
-                    .iter()
-                    .any(|(token, _)| bytes[at..].starts_with(token))
+        memchr::memchr_iter(b'<', bytes).any(|at| {
+            self.special
+                .iter()
+                .any(|(token, _)| bytes[at..].starts_with(token))
         })
     }
 
@@ -218,5 +216,52 @@ mod tests {
         assert_eq!(t.special("<||>"), Some(7));
         assert_eq!(t.encode("ab<|im_end|>"), [2, 4]);
         assert_eq!(t.decode(&[2, 5]), b"ab<think>");
+    }
+
+    /// `spells_special_token` before memchr.
+    fn reference_spells(special: &[(Vec<u8>, TokenId)], text: &str) -> bool {
+        let bytes = text.as_bytes();
+        bytes.iter().enumerate().any(|(at, &byte)| {
+            byte == b'<'
+                && special
+                    .iter()
+                    .any(|(token, _)| bytes[at..].starts_with(token))
+        })
+    }
+
+    #[test]
+    fn spelled_added_tokens_are_found_as_before() {
+        use crate::bpe::tests::{SAMPLE_ADDED, sample_texts};
+        // `<|...|>` and `</think>` are added tokens here, `<tag>` is not.
+        let tokens: Vec<&str> = ["a", "</think>"].into_iter().chain(SAMPLE_ADDED).collect();
+        let bytes = image(
+            &[("tokenizer.ggml.tokens", 9, string_array(&tokens))],
+            &[],
+            0,
+        );
+        let gguf = Gguf::parse(&bytes).unwrap();
+        let t = QwenTokenizer::from_gguf(&gguf).unwrap();
+        let edges = [
+            "",
+            "<",
+            "<<",
+            "<</think>",
+            "x</think",
+            "</think>",
+            "<|eot|",
+            "a<|eot|>",
+            "<tag>",
+        ];
+        let texts: Vec<String> = sample_texts(120)
+            .into_iter()
+            .chain(edges.map(String::from))
+            .collect();
+        let mut spelled = 0;
+        for text in &texts {
+            let spells = t.spells_special_token(text);
+            assert_eq!(spells, reference_spells(&t.special, text), "{text:?}");
+            spelled += usize::from(spells);
+        }
+        assert!(0 < spelled && spelled < texts.len(), "{spelled}");
     }
 }

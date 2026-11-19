@@ -46,7 +46,8 @@ of text, images, video and audio.
 - `--prefill-chunk` — prompt tokens processed between active decode steps in
   HTTP serving, for models that do not split prompt passes by layers. Model
   runtimes choose their own internal prefill batch sizes. Models that split
-  their passes (Qwen3.8 27B, dense Qwen3.5) ignore it with a warning: beside
+  their passes (Qwen3.8 27B, dense Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4
+  Flash, Nemotron 3.5 Bolt) ignore it with a warning: beside
   decoding requests they keep their full pass and run a decode round between
   layer groups ([server](SERVER.md)). Gufo 0.34.0 ignores it for every model.
 - `--max-tokens` — maximum number of tokens a request may generate. In practice:
@@ -103,6 +104,10 @@ of text, images, video and audio.
   0 (the default) sizes it automatically, `off` keeps none. In practice: more
   RAM keeps more conversations ready to continue without prefilling them
   again ([limits](KV-CACHE.md#limits)).
+- `--cache-ram-reserve-bytes` — cache memory committed before the server is
+  ready and kept when idle (512 MiB by default). In practice: the first
+  requests, and requests after a pause, do not wait for the cache to grow; 0
+  returns that memory to the system while the server is idle.
 - `--cache-disk` — enable an on-disk cache of computed prompt state, reused
   across requests and restarts. In practice: repeated or shared prompts get
   much faster; costs disk space. One server owns a directory at a time.

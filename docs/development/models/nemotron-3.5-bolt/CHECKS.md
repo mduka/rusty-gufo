@@ -14,7 +14,8 @@ The CPU tests compare the tokenizer and the chat template with Hugging Face's
 (golden fixtures from `tools/`), and the vision preprocessing with NVIDIA's
 processor. The kernel tests check every kernel against a CPU evaluation of its
 formula, the batched-row kernels bit for bit against the one-row kernels and
-the expert products on BF16 activations bit for bit against the staged ones.
+the expert products on BF16 activations bit for bit against the staged ones;
+`routing_nan_rows` checks the router's NaN hardening below.
 The model tests check one-token decoding against prefill, snapshots, device
 logit heads, batched decoding of two to eight sessions (bit-identical to
 decoding them one by one), draft-and-verify rounds against greedy decoding,
@@ -40,7 +41,19 @@ each with and without the drafter:
   (`check_layered_prefill`); an image prompt whose encoder pauses between
   its blocks gives the outputs of its unsplit prefill. `runtime` checks the
   extension's `CheckLayerGroups` at the session level (four groups yield
-  three times, bit-identical).
+  three times, bit-identical). A request cancelled inside its second pass
+  keeps both passes (the step runs to its end, as the extension's
+  `partial_prefill_retention`), and the prompt sent again continues there
+  with the tokens and log probabilities of an uncancelled run, as does the
+  kept prompt alone (`check_prefill_cancellation`).
+- `allocations`: on sessions that ran every operation once, a second round
+  of prefills (one chunk and two), one-token and summarized decoding, a
+  verified block committed in part, a batched decode, a pass in layer
+  groups, a restored snapshot's continuation and, with the drafter, a draft
+  allocates and frees no device memory (`gufo_hip::thread_allocation_events`):
+  as in the extension, a session's state, scratch and routing buffers are
+  exactly sized `hipMalloc` memory allocated with it, and no pass returns
+  memory to the stream-ordered pool while its kernels are queued.
 - `disk_cache`: with the drafter, a pool's checkpoints go to disk; a pool
   started anew on the directory restores the whole prompt from disk and
   continues with the first run's tokens and log probabilities.
@@ -67,6 +80,21 @@ the drafter, the same rounds:
 
 Every kernel the two builds share uses the same scratch memory
 (`tools/ci/check-kernel-resources.py --compare`).
+
+One deliberate deviation from the extension's kernels, a hardening:
+`RouterTopKKernel` (`kernels/rocm/kernels.hip`) selects a NaN score as
+-inf. For a token whose router scores are all NaN (any NaN in its residual
+stream makes them all NaN), the extension's kernel finds no score above
+-inf and writes an expert ID out of range in every round: the expert count,
+where the first padding lane wins the tie, or 0x7FFFFFFF with 512 experts.
+The routed products then read, and the prefill route kernels write, outside
+the expert weights and route buffers. A row with some finite scores stays in
+range (once they are chosen, the tie picks a chosen expert again). With the
+hardening a row without finite scores picks the lowest experts, so every ID
+stays below the expert count and the output stays visibly NaN. Rows with
+at least as many finite scores as experts used, in particular all rows
+without NaN, route exactly as before: the outputs above do not change. The
+routed products' launch contract therefore holds for any logits.
 
 Speed, both builds' `gpu-test` probes in the order C++, Rust, Rust, C++
 on an otherwise idle machine on the code prompt (`--generate 256

@@ -602,23 +602,24 @@ impl ResourceCharge {
         }) else {
             return Ok(0);
         };
-        let original = |charge: &ResourceCharge| {
+        // Tokens are read in place (C++ scans const references): no
+        // reference count changes per scanned block.
+        fn original(charge: &ResourceCharge) -> Result<&ChargeToken> {
             charge
                 .token
-                .as_ref()
+                .as_deref()
                 .filter(|t| !t.pooled && t.allocation.backing)
-                .cloned()
                 .ok_or(Error::Logic(
                     "search requires original pool backing handles",
                 ))
-        };
-        let ledger = original(edge)?.allocation.ledger.clone();
+        }
+        let ledger = &original(edge)?.allocation.ledger;
         let _lock = ledger.plain();
         let mut run = 0;
         for i in 0..blocks.len() {
             let index = if from_end { blocks.len() - 1 - i } else { i };
             let block = original(&blocks[index])?;
-            if !Arc::ptr_eq(&block.allocation.ledger, &ledger) {
+            if !Arc::ptr_eq(&block.allocation.ledger, ledger) {
                 return Err(Error::InvalidArgument("backing search spans ledgers"));
             }
             run = if block.allocation.category() == FREE {

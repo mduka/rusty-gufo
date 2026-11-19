@@ -3242,7 +3242,7 @@ probes = [
 name = "dflash_selector_vocab"
 cpp = "LaunchDFlashSelectorVocabFlat"
 returns = "void"
-doc = "dflash_selector (`temperature` 0) or dflash_selector_sampled over the draft vocabulary: the logits rows hold the head's first `prefix` IDs, `table_logits` the scores of the request's table (`table_ids`, -1 empty); proposals and candidates are full vocabulary IDs. Candidates are optional (both or neither). Empty slots must score -inf, as dflash_draft_table_logits writes them: a finite score would make -1 a candidate and the selector read its codebook row out of bounds (a read, no write leaves the buffers)."
+doc = "dflash_selector (`temperature` 0) or dflash_selector_sampled over the draft vocabulary: the logits rows hold the head's first `prefix` IDs, `table_logits` the scores of the request's table (`table_ids`, -1 empty); proposals and candidates are full vocabulary IDs. Candidates are optional (both or neither). The launcher first scores every empty slot -inf in `table_logits` (dflash_draft_table_logits without a source), whatever the buffer held: a finite score there would make -1 a candidate and the selector read its codebook row out of bounds."
 requires = [
   "count > 0",
   "selector_rank > 0",
@@ -3267,7 +3267,7 @@ params = [
   { name = "uniforms", kind = "in", elem = "f32", len = "count" },
   { name = "candidate_ids", kind = "out", elem = "u32", optional = true, len = "count * selector_top_k" },
   { name = "candidate_probabilities", kind = "out", elem = "f32", optional = true, len = "count * selector_top_k" },
-  { name = "table_logits", kind = "in", elem = "f32", len = "count * table_rows" },
+  { name = "table_logits", kind = "inout", elem = "f32", len = "count * table_rows" },
   { name = "table_ids", kind = "indices", signed = true, padded = true, len = "table_rows", below = "vocab_size" },
   { name = "table_rows", kind = "scalar", type = "u32" },
   { name = "prefix", kind = "scalar", type = "u32" },
@@ -3294,7 +3294,7 @@ probes = [
 name = "dflash_selector_vocab_strided"
 cpp = "LaunchDFlashSelectorVocabStridedFlat"
 returns = "void"
-doc = "dflash_selector_vocab over logits rows `logits_stride` apart, of which each row's first `prefix` columns are read: full-vocabulary rows (stride `vocab_size`) of a batch whose other requests draft over the full head, or prefix rows (stride `prefix`). Empty table slots must score -inf (see dflash_selector_vocab)."
+doc = "dflash_selector_vocab over logits rows `logits_stride` apart, of which each row's first `prefix` columns are read: full-vocabulary rows (stride `vocab_size`) of a batch whose other requests draft over the full head, or prefix rows (stride `prefix`). The table's scores are gathered from `table_source`, the same full-vocabulary rows, when it is given (dflash_draft_table_logits), and otherwise are the table's own projection already in `table_logits`; either way every empty slot scores -inf before the selection (see dflash_selector_vocab)."
 requires = [
   "count > 0",
   "selector_rank > 0",
@@ -3309,6 +3309,7 @@ requires = [
 params = [
   { name = "logits", kind = "in", elem = "f32", len = "(count - 1) * logits_stride + prefix" },
   { name = "logits_stride", kind = "scalar", type = "u32" },
+  { name = "table_source", kind = "in", elem = "f32", optional = true, len = "(count - 1) * logits_stride + vocab_size" },
   { name = "projected_hidden", kind = "in", elem = "f32", len = "count * selector_rank" },
   { name = "predecessor_codebook", kind = "in", elem = "bf16", len = "vocab_size * selector_rank" },
   { name = "successor_codebook", kind = "in", elem = "bf16", len = "vocab_size * selector_rank" },
@@ -3321,7 +3322,7 @@ params = [
   { name = "uniforms", kind = "in", elem = "f32", len = "count" },
   { name = "candidate_ids", kind = "out", elem = "u32", optional = true, len = "count * selector_top_k" },
   { name = "candidate_probabilities", kind = "out", elem = "f32", optional = true, len = "count * selector_top_k" },
-  { name = "table_logits", kind = "in", elem = "f32", len = "count * table_rows" },
+  { name = "table_logits", kind = "inout", elem = "f32", len = "count * table_rows" },
   { name = "table_ids", kind = "indices", signed = true, padded = true, len = "table_rows", below = "vocab_size" },
   { name = "table_rows", kind = "scalar", type = "u32" },
   { name = "prefix", kind = "scalar", type = "u32" },
@@ -3340,7 +3341,7 @@ params = [
   { name = "history_count", kind = "scalar", type = "u32" },
 ]
 probes = [
-  { logits_stride = 248320, table_rows = 1024, prefix = 98304, count = 7, temperature = 0.0, vocab_size = 248320, selector_rank = 256, selector_top_k = 16, repeat_penalty = 1.0, frequency_penalty = 0.0, presence_penalty = 0.0, repeat_last_n = 0, penalty_count = 0, history_count = 0, table_ids = 7 },
+  { logits_stride = 248320, table_rows = 1024, prefix = 98304, count = 7, temperature = 0.0, vocab_size = 248320, selector_rank = 256, selector_top_k = 16, repeat_penalty = 1.0, frequency_penalty = 0.0, presence_penalty = 0.0, repeat_last_n = 0, penalty_count = 0, history_count = 0, table_ids = 7, with = ["table_source"] },
   { logits_stride = 98304, table_rows = 1024, prefix = 98304, count = 7, temperature = 0.8, vocab_size = 248320, selector_rank = 256, selector_top_k = 16, repeat_penalty = 1.0, frequency_penalty = 0.0, presence_penalty = 0.0, repeat_last_n = 0, penalty_count = 0, history_count = 0, table_ids = 7, with = ["candidate_ids", "candidate_probabilities"] },
-  { logits_stride = 100, table_rows = 10, prefix = 50, count = 3, temperature = 0.8, vocab_size = 100, selector_rank = 8, selector_top_k = 4, repeat_penalty = 1.1, frequency_penalty = 0.1, presence_penalty = 0.0, repeat_last_n = 4, penalty_count = 2, history_count = 4, table_ids = 7, with = ["candidate_ids", "candidate_probabilities", "penalties", "history"] },
+  { logits_stride = 100, table_rows = 10, prefix = 50, count = 3, temperature = 0.8, vocab_size = 100, selector_rank = 8, selector_top_k = 4, repeat_penalty = 1.1, frequency_penalty = 0.1, presence_penalty = 0.0, repeat_last_n = 4, penalty_count = 2, history_count = 4, table_ids = 7, with = ["candidate_ids", "candidate_probabilities", "penalties", "history", "table_source"] },
 ]

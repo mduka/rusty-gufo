@@ -1,5 +1,5 @@
 //! Qwen3-TTS 12Hz 1.7B (CustomVoice, VoiceDesign and Base) on gfx1151: the
-//! host code of Gufo v0.28.1's `src/models/qwen3_tts` in Rust, calling the
+//! host code of Gufo v0.34.0's `src/models/qwen3_tts` in Rust, calling the
 //! same kernels in the same order with the same rounding boundaries
 //! (docs/development/PARITY.md).
 

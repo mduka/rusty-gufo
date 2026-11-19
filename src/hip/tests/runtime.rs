@@ -376,6 +376,86 @@ fn forks_join_graph_captures_and_validations() {
     assert_eq!(nested.launch_count(), 3, "a copy, the fork and the join");
 }
 
+/// A fork inside a capture joins its side stream to HIP's capture, and HIP
+/// keeps the side in it after the join until the capture ends: work queued
+/// on the side meanwhile would enter the graph without being recorded or
+/// retained (a copy queued there replayed with the graph), so it is refused,
+/// while a second fork of the same body joins the side again. Memory of the
+/// side stream cannot enter the graph either: replays run in the parent's
+/// order, while the side frees its memory in its own.
+#[test]
+fn joined_side_streams_refuse_unrecorded_work_until_the_capture_ends() {
+    let (parent, side) = (Stream::new().unwrap(), Stream::new().unwrap());
+    let (start, done) = (Event::new().unwrap(), Event::new().unwrap());
+    let n = 1024;
+    let values: Vec<u32> = (1..=n as u32).collect();
+    let mut source = side.alloc::<u32>(n).unwrap();
+    side.upload(&values, source.as_mut_slice()).unwrap();
+    let mut copied = side.alloc::<u32>(n).unwrap();
+    side.fill_bytes(copied.as_mut_slice(), 0).unwrap();
+    let mut lent = parent.alloc::<u32>(n).unwrap();
+    parent.upload(&values, lent.as_mut_slice()).unwrap();
+    let mut handed = parent.alloc::<u32>(n).unwrap();
+    parent.fill_bytes(handed.as_mut_slice(), 0).unwrap();
+    side.synchronize().unwrap();
+    let mut states = Vec::new();
+    let mut refused = Vec::new();
+    let graph = Graph::capture(&parent, |s| {
+        states.push(side.hip_capturing()?);
+        {
+            let fork = s.fork(&side, &start, &done)?;
+            refused.push(
+                fork.side()
+                    .graph_copy(source.as_slice(), copied.as_mut_slice())
+                    .err(),
+            );
+            fork.join()?;
+        }
+        states.push(side.hip_capturing()?);
+        refused.push(
+            side.copy(source.as_slice(), copied.as_mut_slice())
+                .err()
+                .map(LaunchError::Hip),
+        );
+        refused.push(
+            side.graph_copy(source.as_slice(), copied.as_mut_slice())
+                .err(),
+        );
+        let fork = s.fork(&side, &start, &done)?;
+        fork.lend(lent.allocation())?;
+        fork.hand_over(handed.allocation())?;
+        fork.side()
+            .graph_copy(lent.as_slice(), handed.as_mut_slice())?;
+        fork.join()?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(states, [false, true], "the side captures from its fork on");
+    for error in &refused {
+        assert!(
+            matches!(
+                error,
+                Some(LaunchError::Hip(HipError {
+                    kind: ErrorKind::CaptureViolation,
+                    ..
+                }))
+            ),
+            "{error:?}"
+        );
+    }
+    assert!(!side.hip_capturing().unwrap() && !side.is_recording());
+    graph.launch(&parent).unwrap();
+    parent.synchronize().unwrap();
+    let mut back = vec![0u32; n];
+    side.download(copied.as_slice(), &mut back).unwrap();
+    assert!(
+        back.iter().all(|&v| v == 0),
+        "refused work entered the graph"
+    );
+    parent.download(handed.as_slice(), &mut back).unwrap();
+    assert_eq!(back, values, "the second fork replays");
+}
+
 #[test]
 fn two_dimensional_copies_move_strided_rows_within_bounds() {
     let stream = Stream::new().unwrap();
@@ -1469,4 +1549,36 @@ fn row_tables_point_their_header_at_the_current_rows() {
     table.set(&stream, &[], 0).unwrap();
     assert_eq!(header(&table)[1], 0);
     assert_eq!((table.count(), table.tag()), (0, 0));
+}
+
+/// The allocation test hook counts the allocations this thread creates and
+/// the last holders it drops, of every backing; views are no allocations,
+/// and another thread's buffers stay out of the count.
+#[test]
+fn allocation_events_count_this_threads_buffers() {
+    let stream = Stream::new().unwrap();
+    let before = gufo_hip::thread_allocation_events();
+    let pool = stream.alloc::<u32>(16).unwrap();
+    let exact = stream.alloc_persistent::<u32>(16).unwrap();
+    let indices = stream.alloc_indices(4, 8).unwrap();
+    let host = HostMemory::pinned(4096, true)
+        .unwrap()
+        .into_device(&stream)
+        .map_err(|(_, error)| error)
+        .unwrap();
+    let _ = (pool.as_slice(), indices.view(), host.as_slice());
+    let mid = gufo_hip::thread_allocation_events();
+    assert_eq!(mid.allocated - before.allocated, 4);
+    assert_eq!(mid.released, before.released);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let other = Stream::new().unwrap();
+            drop(other.alloc::<u8>(1).unwrap());
+        });
+    });
+    assert_eq!(gufo_hip::thread_allocation_events(), mid);
+    drop((pool, exact, indices, host));
+    let after = gufo_hip::thread_allocation_events();
+    assert_eq!(after.allocated, mid.allocated);
+    assert_eq!(after.released - mid.released, 4);
 }

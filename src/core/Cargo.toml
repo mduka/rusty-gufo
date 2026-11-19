@@ -19,6 +19,7 @@ cache-testing = ["gufo-cache/testing"]
 [dependencies]
 gufo-cache.workspace = true
 gufo-formats.workspace = true
+memchr.workspace = true
 unicode-normalization.workspace = true
 unicode-properties.workspace = true
 rustix.workspace = true

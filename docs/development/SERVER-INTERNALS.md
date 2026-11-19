@@ -77,7 +77,8 @@ One thread runs every work unit; `sched::Policy`
 beside decoders, or with a short prompt or a capture waiting, runs in passes
 of the decode-active budget (512 tokens). A runner with a
 `TextSchedulingProfile` (`TextModelRunner::scheduling_profile`; Qwen3.8 27B,
-Qwen3.8 Flash-Next and dense Qwen3.5 so far) instead keeps its pass width beside decoders and
+dense Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash and Nemotron 3.5 Bolt;
+not Gemma 4 and Qwen3.6 35B-A3B) instead keeps its pass width beside decoders and
 splits each pass into layer groups, as many as the measured prefill rate
 needs for groups of about 250 ms, at most the profile's maximum and one per
 512 tokens. A prompt that one pass finishes goes first.

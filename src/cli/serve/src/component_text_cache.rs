@@ -915,6 +915,11 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         } else {
             ResourceLimits::new(usize::MAX, usize::MAX, staging, DISK_ONLY_BACKING_BYTES)
         });
+        // The backing's events (`backing_prepared`, ...) reach this log.
+        gufo_core::text::set_cache_log(
+            Arc::new(|line: &str| logging::info("cache", line)),
+            Arc::new(|line: &str| logging::warn("cache", line)),
+        );
         let mut resources = runner.create_cache_resources(&ledger, ram)?;
         let identity = resources.adapter.compatibility_identity();
         let index = PrefixIndex::new(&ledger)?;
@@ -1679,6 +1684,18 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         self.shared.budget
     }
 
+    /// Commits `bytes` of free RAM-cache backing before readiness, within
+    /// the budget, and keeps them free through idle periods
+    /// (`--cache-ram-reserve-bytes`). Nothing with the RAM cache off.
+    pub fn reserve_backing(&self, bytes: usize) {
+        if let Some(reserve) = &self.shared.resources.reserve_backing
+            && self.shared.budget != 0
+            && bytes != 0
+        {
+            reserve(bytes.min(self.shared.budget));
+        }
+    }
+
     /// The cache's ledger, for gauges and tests.
     pub fn ledger(&self) -> &ResourceLedger {
         &self.shared.ledger
@@ -2118,6 +2135,12 @@ impl<R: TextModelRunner> ComponentLease<R> {
         } else {
             0.0
         };
+        // A restore keeps the backing's free segments from the idle release.
+        if self.restored != 0
+            && let Some(activity) = &shared.resources.backing_activity
+        {
+            activity();
+        }
         let reuse_name = if live.is_some() {
             "live"
         } else if self.disk_hit {
@@ -2456,7 +2479,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
     /// disk-only capture within the disk step of an earlier one.
     pub fn capture(&mut self) -> Result<ComponentSnapshot> {
         let started = Instant::now();
-        let captured = self.capture_checkpoint();
+        let captured = self.capture_scoped();
         if let Ok(snapshot) = &captured {
             logging::info(
                 "cache",
@@ -2489,6 +2512,25 @@ impl<R: TextModelRunner> ComponentLease<R> {
             "cache",
             &format!("{SCHEMA} event=capture_failed reason={error}"),
         );
+    }
+
+    /// The capture inside the adapter's capture scope
+    /// ([`Adapter::begin_capture`]): this lease holds the slot and runs
+    /// nothing on it until the scope ends, after every copy of the capture
+    /// completed. Rows it lends were settled when lent; the slot's guard
+    /// keeps them until their readers drained.
+    fn capture_scoped(&mut self) -> CacheResult<ComponentSnapshot> {
+        let adapter = self.shared.adapter().clone();
+        let scope = match adapter.begin_capture(self.slot_ref()?) {
+            Ok(scope) => scope,
+            Err(error) => {
+                Self::failed(&error);
+                return Err(error);
+            }
+        };
+        let captured = self.capture_checkpoint();
+        drop(scope);
+        captured
     }
 
     fn capture_checkpoint(&mut self) -> CacheResult<ComponentSnapshot> {

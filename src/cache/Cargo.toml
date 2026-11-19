@@ -14,6 +14,11 @@ testing = []
 [dependencies]
 rustix.workspace = true
 
+# The disk CRC-64 folds with PCLMUL where the build enables it (x86-64-v3
+# plus `+pclmulqdq`); other builds use the tables.
+[target.'cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq", target_feature = "sse4.1"))'.dependencies]
+safe_arch.workspace = true
+
 [dev-dependencies]
 gufo-cache = { path = ".", features = ["testing"] }
 tempfile.workspace = true

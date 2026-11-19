@@ -6,7 +6,11 @@
 //! end, with rows copied or borrowed from the live slot, restore into a
 //! fresh slot and into a slot holding another frontier; the restored state
 //! continues with the tokens and log probabilities of the uninterrupted run.
-//! Borrowed rows survive the source slot's reset through its guard. Covers
+//! Borrowed rows survive the source slot's reset through its guard. A
+//! prefill step the request's cancellation cuts short rolls back to the
+//! state before it, byte for byte, and continues like a slot that never saw
+//! the cancellation (the extension's `PrefillScope`, Gufo's
+//! `CheckPrefillCancellation`). Covers
 //! the target alone, with DFlash2 and with the embedded MTP head (whose
 //! rows are copied, never borrowed). Needs `GUFO_QWEN35MOE_MODEL`
 //! (UD-Q4_K_M) and `GUFO_QWEN35MOE_DFLASH_MODEL`.
@@ -17,6 +21,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
 
 use gufo_cache::{
@@ -25,7 +30,10 @@ use gufo_cache::{
     Rows, SlotId, SlotLease, StopToken,
 };
 use gufo_core::sampling::{SamplerState, SamplingConfig, TokenLogprobs};
-use gufo_core::text::{ComponentCacheResources, TextModelRunner, Token};
+use gufo_core::text::{
+    ComponentCacheResources, TextModelRunner, TextPrefillPass, TextPrefillProgress,
+    TextRunnerState, Token,
+};
 use gufo_qwen35moe::dflash::draft::Draft;
 use gufo_qwen35moe::dflash::policy::DraftPolicy;
 use gufo_qwen35moe::mtp::MtpBackend;
@@ -156,7 +164,8 @@ impl<D: ServeDraft> Cache<D> {
     }
 
     /// A checkpoint of the lease's frontier: private state copied, rows
-    /// borrowed from the live slot or copied.
+    /// borrowed from the live slot or copied. A borrowing capture runs in
+    /// the adapter's capture scope, as the serving cache's.
     fn capture(
         &self,
         lease: &mut SlotLease<QwenAdapter<D>>,
@@ -165,6 +174,7 @@ impl<D: ServeDraft> Cache<D> {
         borrow: bool,
     ) -> Arc<Checkpoint> {
         let adapter = self.adapter();
+        let _scope = borrow.then(|| adapter.begin_capture(lease.slot().unwrap()).unwrap());
         let positions = adapter.positions(lease.slot().unwrap());
         let request = CheckpointRequest {
             tokens,
@@ -238,10 +248,39 @@ impl<D: ServeDraft> Cache<D> {
                     .unwrap();
                 assert!(done.succeeded_after_wait());
             }
-            let mut rows = |first: Rows, end: Rows, payload: &gufo_cache::Payload| {
-                let pin = payload.pin_rows(&StopToken::none()).unwrap();
-                let bytes = (end - first) as usize * d.row_bytes;
-                let source = pin.bytes().unwrap().prefix(bytes).unwrap();
+            // Pins of the component's chunks and tail, held through the
+            // copies; adjacent sources join into one transfer as the serving
+            // cache joins them (rows a live slot lends, backing blocks).
+            let mut pieces = Vec::new();
+            for chunk in &c.chunks {
+                pieces.push((chunk.first(), chunk.end(), chunk.storage()));
+            }
+            if let Some(tail) = &c.tail {
+                let first = c.position.valid_rows / d.rows_per_chunk * d.rows_per_chunk;
+                pieces.push((first, c.position.valid_rows, tail));
+            }
+            let pins: Vec<_> = pieces
+                .iter()
+                .map(|(_, _, payload)| payload.pin_rows(&StopToken::none()).unwrap())
+                .collect();
+            let view = |j: usize| {
+                let (first, end, _) = pieces[j];
+                pins[j]
+                    .bytes()
+                    .unwrap()
+                    .prefix((end - first) as usize * d.row_bytes)
+                    .unwrap()
+            };
+            let mut i = 0;
+            while i < pieces.len() {
+                let (first, mut end, _) = pieces[i];
+                let mut source = view(i);
+                let mut next = i + 1;
+                while next < pieces.len() && pieces[next].0 == end && view(next).follows(&source) {
+                    source = source.join(&view(next)).unwrap();
+                    end = pieces[next].1;
+                    next += 1;
+                }
                 let mut stream = self.stream();
                 let mut done = adapter
                     .copy_rows_in(
@@ -254,13 +293,7 @@ impl<D: ServeDraft> Cache<D> {
                     )
                     .unwrap();
                 assert!(done.succeeded_after_wait());
-            };
-            for chunk in &c.chunks {
-                rows(chunk.first(), chunk.end(), chunk.storage());
-            }
-            if let Some(tail) = &c.tail {
-                let first = c.position.valid_rows / d.rows_per_chunk * d.rows_per_chunk;
-                rows(first, c.position.valid_rows, tail);
+                i = next;
             }
         }
         assert!(
@@ -529,6 +562,227 @@ fn conformance<D: ServeDraft>(
     println!(
         "{name},PASS,inner widths {:?},end widths {:?}",
         inner_expected.widths, end_expected.widths
+    );
+}
+
+/// Every payload's bytes, component by component: private state, chunks,
+/// tail. Only for checkpoints whose payloads are host backing (copied).
+fn payload_bytes(checkpoint: &Checkpoint) -> Vec<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for c in checkpoint.components() {
+        let d = c.descriptor;
+        if let Some(private) = &c.private_state {
+            let pin = private.pin_rows(&StopToken::none()).unwrap();
+            bytes.push(
+                pin.bytes()
+                    .unwrap()
+                    .prefix(d.state_bytes)
+                    .unwrap()
+                    .to_vec()
+                    .unwrap(),
+            );
+        }
+        let mut rows = |first: Rows, end: Rows, payload: &gufo_cache::Payload| {
+            let pin = payload.pin_rows(&StopToken::none()).unwrap();
+            let len = (end - first) as usize * d.row_bytes;
+            bytes.push(pin.bytes().unwrap().prefix(len).unwrap().to_vec().unwrap());
+        };
+        for chunk in &c.chunks {
+            rows(chunk.first(), chunk.end(), chunk.storage());
+        }
+        if let Some(tail) = &c.tail {
+            let first = c.position.valid_rows / d.rows_per_chunk * d.rows_per_chunk;
+            rows(first, c.position.valid_rows, tail);
+        }
+    }
+    bytes
+}
+
+/// Runs the step `prompt[offset..]` with a check that reports cancellation
+/// from its `stop`th poll on (the first is the step's entry, later ones lie
+/// in its layer stack); the runner reports it interrupted.
+fn interrupt<D: ServeDraft>(
+    runner: &QwenRunner<D>,
+    state: &mut QwenState<D>,
+    prompt: &[Token],
+    offset: usize,
+    stop: usize,
+) {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counter = polls.clone();
+    state.set_cancellation_check(Some(Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst) + 1 >= stop
+    })));
+    let pass = TextPrefillPass {
+        prompt,
+        offset,
+        max_input_tokens: prompt.len() - offset,
+        boundaries: &[],
+        layer_groups: 1,
+        lookahead: &[],
+        prompt_end: prompt.len(),
+    };
+    let progress = runner.begin_prefill(state, pass).unwrap();
+    state.set_cancellation_check(None);
+    assert!(
+        matches!(progress, TextPrefillProgress::Interrupted),
+        "stop {stop}: the step ignored its cancellation"
+    );
+    assert!(polls.load(Ordering::SeqCst) >= stop);
+}
+
+/// Gufo's `CheckPrefillCancellation` through the runner and the adapter,
+/// on two slots: from position 0 and behind 37 tokens, a 129-token step
+/// cancelled at its entry or inside its layer stack rolls back to the state
+/// before it (every component copied out equals its copy from before the
+/// step, byte for byte, and the checkpoint position is the step's start).
+/// The step run again then leaves the bytes of the control slot, which
+/// never saw a cancellation, and both continue alike. Then a token the
+/// previous request selected stays pending although the cancelled step's
+/// first token did not match it.
+fn prefill_cancellation<D: ServeDraft>(name: &str, runner: &Arc<QwenRunner<D>>) {
+    let cache = cache(runner);
+    let adapter = cache.adapter();
+    let source = cache.slot(1);
+    let control = cache.slot(2);
+    let stop = StopToken::none();
+    let fixture = runner
+        .tokenize("Prompt cancellation must preserve the completed recurrent state. ")
+        .unwrap();
+    let tokens: Vec<Token> = (0..256).map(|i| fixture[i % fixture.len()]).collect();
+    let bytes = |lease: &mut SlotLease<QwenAdapter<D>>, tokens: &[Token]| {
+        let mut history = ExecutionHistory::cold(
+            &cache.ledger,
+            adapter.components(),
+            adapter.compatibility_identity(),
+        )
+        .unwrap();
+        payload_bytes(&cache.capture(lease, &mut history, tokens, false))
+    };
+    let speculative = runner.descriptor().capabilities.multi_token_decode;
+    for prefix in [0usize, 37] {
+        for polls in [1, 4, 12] {
+            let case = format!("{name} prefix {prefix}, stop {polls}");
+            let mut a = source.acquire(None, &stop).unwrap();
+            let mut b = control.acquire(None, &stop).unwrap();
+            for lease in [&mut a, &mut b] {
+                lease.reset().unwrap();
+                if prefix > 0 {
+                    runner
+                        .prefill(lease.execution().unwrap(), &tokens[..prefix], 0, prefix)
+                        .unwrap();
+                }
+            }
+            let prompt = &tokens[..prefix + 129];
+            let before = bytes(&mut a, &tokens[..prefix]);
+            interrupt(runner, a.execution().unwrap(), prompt, prefix, polls);
+            assert_eq!(
+                runner.checkpoint_position(a.slot().unwrap()).unwrap(),
+                prefix
+            );
+            assert!(
+                bytes(&mut a, &tokens[..prefix]) == before,
+                "{case}: the cancelled step changed its frontier"
+            );
+            for lease in [&mut a, &mut b] {
+                let step = runner
+                    .prefill(lease.execution().unwrap(), prompt, prefix, 129)
+                    .unwrap();
+                assert!(step.consumed_tokens == 129 && step.decode_ready);
+            }
+            assert!(
+                bytes(&mut a, prompt) == bytes(&mut b, prompt),
+                "{case}: the rollback changed the resumed state"
+            );
+            compare(
+                &case,
+                &decode(runner, b.execution().unwrap(), prompt),
+                &decode(runner, a.execution().unwrap(), prompt),
+            );
+            a.commit().unwrap();
+            b.commit().unwrap();
+        }
+    }
+
+    // A pending token: the previous request selected it without feeding it.
+    let prefix = 64;
+    let mut a = source.acquire(None, &stop).unwrap();
+    let mut b = control.acquire(None, &stop).unwrap();
+    let mut pending = Vec::new();
+    for lease in [&mut a, &mut b] {
+        lease.reset().unwrap();
+        let state = lease.execution().unwrap();
+        runner.prefill(state, &tokens[..prefix], 0, prefix).unwrap();
+        let mut sampler = SamplerState::new(greedy(), &tokens[..prefix]).unwrap();
+        let token = if speculative {
+            let step = runner.decode_step(state, 1, &mut sampler).unwrap();
+            step.selections[0].token
+        } else {
+            runner.select_next(state, &mut sampler).unwrap().token
+        };
+        pending.push(token);
+        runner
+            .prepare_prefix_reuse(state, &tokens[..prefix])
+            .unwrap();
+    }
+    assert_eq!(pending[0], pending[1]);
+    let mut prompt = tokens[..prefix + 129].to_vec();
+    prompt[prefix] = if fixture[0] == pending[0] {
+        fixture[1]
+    } else {
+        fixture[0]
+    };
+    let before = bytes(&mut a, &tokens[..prefix]);
+    interrupt(runner, a.execution().unwrap(), &prompt, prefix, 12);
+    assert!(
+        bytes(&mut a, &tokens[..prefix]) == before,
+        "{name}: the cancelled step lost the pending token"
+    );
+    for lease in [&mut a, &mut b] {
+        runner
+            .prefill(lease.execution().unwrap(), &prompt, prefix, 129)
+            .unwrap();
+    }
+    assert!(
+        bytes(&mut a, &prompt) == bytes(&mut b, &prompt),
+        "{name}: the rollback over a pending token changed the resumed state"
+    );
+    compare(
+        &format!("{name} after a pending token"),
+        &decode(runner, b.execution().unwrap(), &prompt),
+        &decode(runner, a.execution().unwrap(), &prompt),
+    );
+    println!("{name},prefill_cancellation,PASS");
+}
+
+#[test]
+fn target_prefill_cancellation_rolls_back() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let model = UD_Q4_K_M.model();
+    prefill_cancellation(
+        "qwen3.6-35b-a3b",
+        &runner::<Draft>(&model, Speculation::None),
+    );
+}
+
+#[test]
+fn dflash_prefill_cancellation_rolls_back() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let model = UD_Q4_K_M.model();
+    let draft = draft();
+    prefill_cancellation(
+        "qwen3.6-35b-a3b-dflash2",
+        &runner::<Draft>(&model, Speculation::DFlash(&draft)),
+    );
+}
+
+#[test]
+fn mtp_prefill_cancellation_rolls_back() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let model = UD_Q4_K_M.model();
+    prefill_cancellation(
+        "qwen3.6-35b-a3b-mtp",
+        &runner::<MtpBackend>(&model, Speculation::Mtp),
     );
 }
 

@@ -36,6 +36,10 @@ With the DFlash2 draft, over HTTP, UD-Q4_K_XL:
 | --- | --- | --- | --- | --- |
 | DFlash2 | 36.4 | 26.4 | 30.3 | 1,319 ms |
 
+The UD-Q4_K_XL rows were measured on the file's revision `4ca72078`, which
+Unsloth has since replaced by the re-quantized `ce331efc` that the model page
+pins.
+
 ## Qwen3.5 (dense)
 
 | Model | pp2048 | pp32768 | tg128 @ 2K | tg128 @ 32K |

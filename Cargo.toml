@@ -78,10 +78,16 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 image-webp = "0.2"
 jobserver = "0.1"
 libc = "0.2"
+# Substring search for the tokenizer's added tokens (`std::string_view::find`
+# in C++); already in the build through serde_json.
+memchr = "2.8.3"
 # PNG decoding of chat images (libpng in C++).
 png = "0.18"
 # Safe POSIX calls: effective UID, file modes, MSG_PEEK, uname, page size.
 rustix = { version = "1", features = ["event", "fs", "net", "param", "process", "system"] }
+# Safe wrappers of the x86 intrinsics a build enables by target feature:
+# PCLMUL folding of the disk cache's CRC-64 (x86-64-v3 plus `+pclmulqdq`).
+safe_arch = "1.2"
 # Request heads per RFC 9112 in the server (Gufo 0.34.0 parses with it too).
 httparse = "1.10.1"
 serde = { version = "1", features = ["derive"] }

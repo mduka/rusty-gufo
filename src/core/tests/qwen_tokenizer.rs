@@ -1,5 +1,6 @@
 //! The Qwen3.8 tokenizer against the C++ `QwenTokenizer` on a multilingual
-//! corpus: cargo test -p gufo-core --features models --test qwen_tokenizer
+//! corpus and on texts of over 1 KiB:
+//! cargo test -p gufo-core --features models --test qwen_tokenizer
 //!
 //! Needs the Qwen3.8 27B GGUF (`GUFO_QWEN27B_MODEL`, else the pinned file in
 //! the Hugging Face cache) and fails without it.
@@ -23,15 +24,19 @@ fn model() -> PathBuf {
         })
 }
 
+fn tokenizer() -> QwenTokenizer {
+    let (header, len) = read_header(&model()).unwrap();
+    let gguf = Gguf::parse_prefix(&header, len).unwrap();
+    QwenTokenizer::from_gguf(&gguf).unwrap()
+}
+
 #[test]
 fn corpus_encodes_like_the_cpp_tokenizer() {
     let texts: Vec<String> =
         serde_json::from_str(include_str!("fixtures/tokenizer_corpus.json")).unwrap();
     let expected: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/qwen3.8-tokenizer.json")).unwrap();
-    let (header, len) = read_header(&model()).unwrap();
-    let gguf = Gguf::parse_prefix(&header, len).unwrap();
-    let tokenizer = QwenTokenizer::from_gguf(&gguf).unwrap();
+    let tokenizer = tokenizer();
     assert_eq!(tokenizer.vocab_size(), 248_320);
     assert_eq!(tokenizer.eos, Some(248_046));
     // `<|endoftext|>` and `<|im_end|>`; 151643 is an ordinary token here.
@@ -53,6 +58,30 @@ fn corpus_encodes_like_the_cpp_tokenizer() {
             unicode_nfc(text),
             "text {index} round trip"
         );
+    }
+}
+
+/// Texts of at least 1 KiB, where the piece memo runs: chat prompts of the
+/// functional suites, multilingual Markdown, and a span outside NFC with
+/// spelled and broken added tokens.
+#[test]
+fn long_texts_encode_like_the_cpp_tokenizer() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/qwen3.8-tokenizer-long.json")).unwrap();
+    let tokenizer = tokenizer();
+    let texts = fixture["texts"].as_array().unwrap();
+    assert_eq!(texts.len(), 4);
+    for entry in texts {
+        let name = entry["name"].as_str().unwrap();
+        let text = entry["text"].as_str().unwrap();
+        assert!(text.len() >= 1024, "{name}");
+        let want: Vec<u32> = entry["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(tokenizer.encode(text), want, "{name}");
     }
 }
 

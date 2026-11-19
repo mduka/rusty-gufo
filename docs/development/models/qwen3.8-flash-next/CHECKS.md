@@ -61,7 +61,7 @@ The independent MTP audit against the CPU formulas
 (`qwen38_flash_next_gpu_probe --mtp-audit`), the deep AR/MTP execution check
 (`--execution-only 133120`), the scalar reference probe and the C++ operator
 checks of the kernels went with the C++ engine; Gufo's
-[quality report](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-flash-next/QUALITY.md#reproduce) builds them with its
+[quality report](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-flash-next/QUALITY.md#reproduce) builds them with its
 CMake presets, and scores its F32 reference fixtures with them.
 
 The [vLLM](https://github.com/vllm-project/vllm/blob/751f6807d9cb3de50c27a5f27188c4fb04fe0e2b/vllm/models/qwen4_exp/amd/mtp.py)
@@ -72,7 +72,7 @@ weights. [Vision checks](../qwen3.8-27b/CHECKS.md).
 ## Tools and artifacts
 
 Model tests are in `src/models/qwen38_flash_next/tests`, focused microbenchmarks in
-`tools/qwen-flash`. [Quality](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-flash-next/QUALITY.md) summarizes qualification and focused checks.
+`tools/qwen-flash`. [Quality](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-flash-next/QUALITY.md) summarizes qualification and focused checks.
 Build a microbenchmark with
 `tools/bench/build.sh tools/qwen-flash/projection_plans.hip`;
 `dense_blaslt_sweep.hip` times hipBLASLt on the dense prefill shapes.

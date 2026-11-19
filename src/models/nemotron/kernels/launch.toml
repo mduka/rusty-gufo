@@ -547,7 +547,7 @@ probes = [
 name = "router_top_k"
 cpp = "RouterTopK"
 returns = "supported"
-doc = "Sigmoid scores, selection by score + bias, top-k ids and weights of the raw scores, optionally normalized, times `scale`; ties choose the lower expert. Trusted: the ids are below `n_experts` for logits without NaN."
+doc = "Sigmoid scores, selection by score + bias, top-k ids and weights of the raw scores, optionally normalized, times `scale`; ties choose the lower expert. A NaN score selects as -inf (hardening, not in the extension): ids and weights are unchanged for rows with at least `k` finite scores, and a round that finds no finite score left picks the lowest expert (again) instead of writing 0x7FFFFFFF. Trusted: the ids are below `n_experts` for any logits."
 params = [
   { name = "logits", kind = "in", elem = "f32", len = "n_tokens * n_experts" },
   { name = "bias", kind = "in", elem = "f32", len = "n_experts" },
@@ -649,56 +649,66 @@ probes = [
 name = "iq2xxs_routed_gemm"
 cpp = "Iq2xxsRoutedGemm"
 returns = "supported"
-doc = "Routed `out[slot] = W[expert] x` for IQ2_XXS experts on BF16 WMMA over the route of `ids`, one `x` row per token (slot / used); stores `max(out, 0)^2` with `relu2`."
+doc = "Routed `out[slot] = W[expert] x` for IQ2_XXS experts on BF16 WMMA over the route of `ids`, one `x` row per token (slot / used); stores `max(out, 0)^2` with `relu2`. The route may sit in buffers sized and bounded for a larger geometry (one route per session, as the extension's): their bound is `route_bound`. Trusted: the derivation from exactly these `ids`, `slots` and `experts` (`iq2xxs_route_slots`) carries that route's guarantees: `order` holds slots below `slots`, the tiles name experts below `experts` and slot ranges within `order`, and `num_tiles` is at most `slots / 32 + experts`."
 params = [
   { name = "ids", kind = "indices", signed = true, len = "slots", below = "experts" },
   { name = "weights", kind = "in", elem = "bytes", len = "experts * rows * (cols / 256) * 66" },
   { name = "grid", kind = "in", elem = "u32", len = "1024" },
   { name = "x", kind = "in", elem = "f32", len = "slots / used * cols" },
   { name = "out", kind = "out", elem = "f32", len = "slots * rows" },
-  { name = "order", kind = "indices", signed = true, len = "slots", below = "slots", derived_from = "ids", tag = "slots * 2048 + experts" },
-  { name = "tiles", kind = "indices", signed = true, len = "(slots / 32 + experts) * 4", below = "slots + experts + 33", derived_from = "ids", tag = "slots * 2048 + experts" },
-  { name = "num_tiles", kind = "indices", signed = true, len = "1", below = "slots / 32 + experts + 1", derived_from = "ids", tag = "slots * 2048 + experts" },
+  { name = "order", kind = "indices", signed = true, len = "slots", below = "route_bound", derived_from = "ids", tag = "slots * 2048 + experts" },
+  { name = "tiles", kind = "indices", signed = true, len = "(slots / 32 + experts) * 4", below = "route_bound", derived_from = "ids", tag = "slots * 2048 + experts" },
+  { name = "num_tiles", kind = "indices", signed = true, len = "1", below = "route_bound", derived_from = "ids", tag = "slots * 2048 + experts" },
   { name = "rows", kind = "scalar", type = "usize" },
   { name = "cols", kind = "scalar", type = "usize" },
   { name = "relu2", kind = "scalar", type = "bool" },
   { name = "slots", kind = "scalar", type = "usize" },
   { name = "experts", kind = "scalar", type = "usize" },
   { name = "used", kind = "scalar", type = "usize" },
+  { name = "route_bound", kind = "scalar", type = "usize", contract_only = true },
   { name = "slot_rows", kind = "const", cpp_type = "bool", value = "false" },
 ]
-requires = ["slots >= 1", "experts >= 1", "experts <= 1024", "used >= 1", "slots % used == 0", "rows >= 256", "rows % 256 == 0", "cols >= 256", "cols % 256 == 0"]
+requires = ["slots >= 1", "experts >= 1", "experts <= 1024", "used >= 1", "slots % used == 0", "rows >= 256", "rows % 256 == 0", "cols >= 256", "cols % 256 == 0", "slots + experts + 33 <= route_bound"]
+# A probe's route fills every tile with {v, v, v}: the first two keep the
+# values the exact bounds gave, the third is a route buffer bounded far beyond
+# its geometry whose tiles stay inside every extent.
 probes = [
-  { rows = 512, cols = 512, relu2 = true, slots = 130, experts = 4, used = 2 },
-  { rows = 256, cols = 256, relu2 = false, slots = 1, experts = 1, used = 1 },
+  { rows = 512, cols = 512, relu2 = true, slots = 130, experts = 4, used = 2, route_bound = 167, order = 129, num_tiles = 8 },
+  { rows = 256, cols = 256, relu2 = false, slots = 1, experts = 1, used = 1, route_bound = 35, order = 0, num_tiles = 1 },
+  { rows = 256, cols = 256, relu2 = false, slots = 64, experts = 8, used = 2, route_bound = 4096, order = 63, tiles = 7, num_tiles = 2 },
 ]
 
 [[launcher]]
 name = "iq2xxs_routed_gemm_per_slot"
 cpp = "Iq2xxsRoutedGemm"
 returns = "supported"
-doc = "Routed `out[slot] = W[expert] x` for IQ2_XXS experts on BF16 WMMA over the route of `ids`, one `x` row per slot; stores `max(out, 0)^2` with `relu2`."
+doc = "Routed `out[slot] = W[expert] x` for IQ2_XXS experts on BF16 WMMA over the route of `ids`, one `x` row per slot; stores `max(out, 0)^2` with `relu2`. The route may sit in buffers sized and bounded for a larger geometry (one route per session, as the extension's): their bound is `route_bound`. Trusted: the derivation from exactly these `ids`, `slots` and `experts` (`iq2xxs_route_slots`) carries that route's guarantees: `order` holds slots below `slots`, the tiles name experts below `experts` and slot ranges within `order`, and `num_tiles` is at most `slots / 32 + experts`."
 params = [
   { name = "ids", kind = "indices", signed = true, len = "slots", below = "experts" },
   { name = "weights", kind = "in", elem = "bytes", len = "experts * rows * (cols / 256) * 66" },
   { name = "grid", kind = "in", elem = "u32", len = "1024" },
   { name = "x", kind = "in", elem = "f32", len = "slots * cols" },
   { name = "out", kind = "out", elem = "f32", len = "slots * rows" },
-  { name = "order", kind = "indices", signed = true, len = "slots", below = "slots", derived_from = "ids", tag = "slots * 2048 + experts" },
-  { name = "tiles", kind = "indices", signed = true, len = "(slots / 32 + experts) * 4", below = "slots + experts + 33", derived_from = "ids", tag = "slots * 2048 + experts" },
-  { name = "num_tiles", kind = "indices", signed = true, len = "1", below = "slots / 32 + experts + 1", derived_from = "ids", tag = "slots * 2048 + experts" },
+  { name = "order", kind = "indices", signed = true, len = "slots", below = "route_bound", derived_from = "ids", tag = "slots * 2048 + experts" },
+  { name = "tiles", kind = "indices", signed = true, len = "(slots / 32 + experts) * 4", below = "route_bound", derived_from = "ids", tag = "slots * 2048 + experts" },
+  { name = "num_tiles", kind = "indices", signed = true, len = "1", below = "route_bound", derived_from = "ids", tag = "slots * 2048 + experts" },
   { name = "rows", kind = "scalar", type = "usize" },
   { name = "cols", kind = "scalar", type = "usize" },
   { name = "relu2", kind = "scalar", type = "bool" },
   { name = "slots", kind = "scalar", type = "usize" },
   { name = "experts", kind = "scalar", type = "usize" },
   { name = "used", kind = "scalar", type = "usize" },
+  { name = "route_bound", kind = "scalar", type = "usize", contract_only = true },
   { name = "slot_rows", kind = "const", cpp_type = "bool", value = "true" },
 ]
-requires = ["slots >= 1", "experts >= 1", "experts <= 1024", "used >= 1", "slots % used == 0", "rows >= 256", "rows % 256 == 0", "cols >= 256", "cols % 256 == 0"]
+requires = ["slots >= 1", "experts >= 1", "experts <= 1024", "used >= 1", "slots % used == 0", "rows >= 256", "rows % 256 == 0", "cols >= 256", "cols % 256 == 0", "slots + experts + 33 <= route_bound"]
+# A probe's route fills every tile with {v, v, v}: the first two keep the
+# values the exact bounds gave, the third is a route buffer bounded far beyond
+# its geometry whose tiles stay inside every extent.
 probes = [
-  { rows = 512, cols = 512, relu2 = true, slots = 130, experts = 4, used = 2 },
-  { rows = 256, cols = 256, relu2 = false, slots = 1, experts = 1, used = 1 },
+  { rows = 512, cols = 512, relu2 = true, slots = 130, experts = 4, used = 2, route_bound = 167, order = 129, num_tiles = 8 },
+  { rows = 256, cols = 256, relu2 = false, slots = 1, experts = 1, used = 1, route_bound = 35, order = 0, num_tiles = 1 },
+  { rows = 256, cols = 256, relu2 = false, slots = 64, experts = 8, used = 2, route_bound = 4096, order = 63, tiles = 7, num_tiles = 2 },
 ]
 
 [[launcher]]

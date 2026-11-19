@@ -1,5 +1,5 @@
 //! Qwen3.8-Flash-Next (`qwen4exp`) on gfx1151, a port of the C++ package in
-//! Gufo v0.28.1's `src/models/qwen38_flash_next`: four hyper-connection
+//! Gufo v0.34.0's `src/models/qwen38_flash_next`: four hyper-connection
 //! residual streams, Gated DeltaNet layers with a sparse-attention layer
 //! every fourth, 512 routed experts plus a shared one, the PLE n-gram
 //! embedding read from disk, and the MTP draft block of a sidecar GGUF.

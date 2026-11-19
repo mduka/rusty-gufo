@@ -4,19 +4,60 @@
 
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
+/// General category groups as class bits.
+const LETTER: u8 = 1;
+const MARK: u8 = 2;
+const NUMBER: u8 = 4;
+
+/// The class of every ASCII character: its letters and digits are ASCII's
+/// only `L` and `N` code points, and it has no marks
+/// (`tests::table_equals_the_category_lookup`).
+const ASCII_CLASSES: [u8; 128] = {
+    let mut classes = [0; 128];
+    let mut byte = 0;
+    while byte < classes.len() {
+        let b = byte as u8;
+        classes[byte] = if b.is_ascii_alphabetic() {
+            LETTER
+        } else if b.is_ascii_digit() {
+            NUMBER
+        } else {
+            0
+        };
+        byte += 1;
+    }
+    classes
+};
+
+/// The class bits of `c`: ASCII from the table, everything else from
+/// `unicode-properties`, whose lookup is a binary search over its ranges.
+#[inline]
+fn class(c: char) -> u8 {
+    match ASCII_CLASSES.get(c as usize) {
+        Some(&class) => class,
+        None => category_class(c),
+    }
+}
+
+fn category_class(c: char) -> u8 {
+    match c.general_category_group() {
+        GeneralCategoryGroup::Letter => LETTER,
+        GeneralCategoryGroup::Mark => MARK,
+        GeneralCategoryGroup::Number => NUMBER,
+        _ => 0,
+    }
+}
+
 pub fn is_letter(c: char) -> bool {
-    c.general_category_group() == GeneralCategoryGroup::Letter
+    class(c) == LETTER
 }
 
 pub fn is_letter_or_mark(c: char) -> bool {
-    matches!(
-        c.general_category_group(),
-        GeneralCategoryGroup::Letter | GeneralCategoryGroup::Mark
-    )
+    class(c) & (LETTER | MARK) != 0
 }
 
 pub fn is_number(c: char) -> bool {
-    c.general_category_group() == GeneralCategoryGroup::Number
+    class(c) == NUMBER
 }
 
 /// Unicode `White_Space`, like ICU's `u_isUWhiteSpace`.
@@ -114,5 +155,38 @@ mod tests {
             (13_253, 0x1654_bb0b_23bd_8d5b),
             "NFC of decompositions"
         );
+    }
+
+    /// The table and the category lookup it short-cuts classify every code
+    /// point alike, so the pre-tokenizer splits every text as with the
+    /// lookup alone.
+    #[test]
+    fn table_equals_the_category_lookup() {
+        for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
+            let group = c.general_category_group();
+            assert_eq!(class(c), category_class(c), "{c:?}");
+            assert_eq!(is_letter(c), group == GeneralCategoryGroup::Letter, "{c:?}");
+            assert_eq!(
+                is_letter_or_mark(c),
+                matches!(
+                    group,
+                    GeneralCategoryGroup::Letter | GeneralCategoryGroup::Mark
+                ),
+                "{c:?}"
+            );
+            assert_eq!(is_number(c), group == GeneralCategoryGroup::Number, "{c:?}");
+        }
+    }
+
+    /// The tokenizer skips NFC when the quick check answers `Yes`: every
+    /// code point it passes is its own normalisation.
+    #[test]
+    fn nfc_quick_check_yes_leaves_code_points_unchanged() {
+        use unicode_normalization::{IsNormalized, is_nfc_quick};
+        for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
+            if is_nfc_quick(std::iter::once(c)) == IsNormalized::Yes {
+                assert!(std::iter::once(c).nfc().eq(std::iter::once(c)), "{c:?}");
+            }
+        }
     }
 }

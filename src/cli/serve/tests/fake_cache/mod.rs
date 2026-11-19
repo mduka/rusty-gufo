@@ -193,6 +193,8 @@ pub fn make_fake_cache_resources<A: Adapter>(
         }),
         staging: Arc::new(|size| Ok(HostMemory::region(size))),
         prepare_prefill: None,
+        reserve_backing: None,
+        backing_activity: None,
         can_capture: None,
         commit_backing: None,
         pinned_bytes: None,

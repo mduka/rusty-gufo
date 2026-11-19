@@ -30,11 +30,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gufo_cache::{
-    Adapter, BackingClass, Capabilities, Completion, CompletionSignal, ComponentDescriptor,
-    ComponentId, ComponentKind, ComponentPosition, Error as CacheError, Identity, Region,
-    Result as CacheResult, Rows, SlotGuard, Stream as CacheStream, TransferResult,
+    Adapter, BackingClass, Capabilities, CaptureScope, Completion, CompletionSignal,
+    ComponentDescriptor, ComponentId, ComponentKind, ComponentPosition, Error as CacheError,
+    Identity, Region, Result as CacheResult, Rows, SlotGuard, Stream as CacheStream,
+    TransferResult,
 };
-use gufo_hip::cache_backing::{DeviceRows, TransferStream};
+use gufo_hip::cache_backing::{DeviceRows, Settled, TransferStream};
 use gufo_hip::{DeviceSlice, DeviceSliceMut, F16};
 
 use crate::checkpoint::PrefillCheckpoint;
@@ -629,6 +630,19 @@ pub(crate) struct ComponentSlot {
     /// The boundary of the paused prefill step the cache captures (an index
     /// among the step's reached boundaries; `at_boundary`).
     boundary: Option<usize>,
+    /// While a capture holds the slot ([`Adapter::begin_capture`]): the
+    /// proof that the model stream finished the slot's work, which the rows
+    /// it lends need.
+    capture: Arc<Mutex<Option<Settled>>>,
+}
+
+/// Ends a capture's lending when the cache drops its scope.
+struct CaptureEnd(Arc<Mutex<Option<Settled>>>);
+
+impl Drop for CaptureEnd {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 impl std::fmt::Debug for ComponentSlot {
@@ -1600,6 +1614,22 @@ impl Adapter for FlashNextAdapter {
         Ok(())
     }
 
+    /// One synchronization of the model stream, under the model lock once,
+    /// proves the capture's lent rows settled; the copies are settled
+    /// already (the runner's calls end synchronized). The cache holds the
+    /// slot until it drops the scope, so no work for it is queued meanwhile.
+    fn begin_capture(&self, state: &FlashNextState) -> CacheResult<CaptureScope> {
+        let settled = Settled::new(lock(&self.model).stream()).map_err(hip)?;
+        *state
+            .component
+            .capture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(settled);
+        Ok(CaptureScope::new(CaptureEnd(
+            state.component.capture.clone(),
+        )))
+    }
+
     fn capture_private(
         &self,
         state: &FlashNextState,
@@ -1771,7 +1801,13 @@ impl Adapter for FlashNextAdapter {
                     "Flash-Next keys are not byte addressable",
                 ))?;
                 tracking.pending.fetch_add(1, Ordering::AcqRel);
-                transfer.download(bytes, model.stream(), destination)
+                // Gufo synchronizes the model stream and converts on the
+                // transfer stream; here the conversion ran on the model
+                // stream, which is settled before the copy.
+                model
+                    .stream()
+                    .synchronize()
+                    .and_then(|()| transfer.download_settled(&[(bytes, destination.clone())]))
             };
             return self.track(state, false, submitted);
         }
@@ -1810,9 +1846,20 @@ impl Adapter for FlashNextAdapter {
             return None;
         }
         let rows = self.rows(view.native, component, first, end).ok()?;
+        // Lent rows are settled: inside a capture by its proof, otherwise
+        // by a synchronization of the model stream for this borrow.
+        let capture = state
+            .component
+            .capture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(settled) = capture.as_ref() {
+            return DeviceRows::lend(rows, settled).ok();
+        }
+        drop(capture);
         let model = lock(&self.model);
-        let view = DeviceRows::new(rows, model.stream()).ok()?;
-        Some(view.region())
+        let settled = Settled::new(model.stream()).ok()?;
+        DeviceRows::lend(rows, &settled).ok()
     }
 
     fn copy_rows_in(
@@ -1869,8 +1916,8 @@ impl Adapter for FlashNextAdapter {
             let submitted = if source.is_host() {
                 transfer.upload_settled(vec![(source.clone(), destination)])
             } else {
-                // Rows another slot lends are read after the work queued on
-                // their stream when they were lent.
+                // Rows another slot lends were settled when lent; the copy
+                // follows the destination's work on the model stream.
                 let model = lock(&self.model);
                 transfer.upload(source, destination, model.stream())
             };

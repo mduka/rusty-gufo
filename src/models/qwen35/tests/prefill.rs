@@ -28,7 +28,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gufo_qwen35::{Engine, Model};
+use gufo_hip::F16;
+use gufo_qwen35::engine::PromptError;
+use gufo_qwen35::{Engine, Model, Session};
 use serde_json::Value;
 
 /// One model on the device at a time.
@@ -343,6 +345,143 @@ fn prefill_cancellation_stops_between_layers() {
         expected
     );
     assert_eq!(fnv1a64(&model.logits(&checked).unwrap()), expected_logits);
+}
+
+/// Every byte of a session's first `valid` positions: K and V rows, conv
+/// windows and DeltaNet states.
+fn state_bytes(model: &Model, st: &Session, valid: u32) -> (Vec<u16>, Vec<u32>, Vec<u32>) {
+    let snapshot = model.save_snapshot(st, valid).unwrap();
+    let s = model.stream();
+    let mut kv = vec![F16(0); snapshot.kv().len()];
+    s.download(snapshot.kv().view(), &mut kv).unwrap();
+    let mut conv = vec![0f32; snapshot.conv().len()];
+    s.download(snapshot.conv().view(), &mut conv).unwrap();
+    let mut deltanet = vec![0f32; snapshot.deltanet().len()];
+    s.download(snapshot.deltanet().view(), &mut deltanet)
+        .unwrap();
+    (
+        kv.iter().map(|v| v.0).collect(),
+        conv.iter().map(|v| v.to_bits()).collect(),
+        deltanet.iter().map(|v| v.to_bits()).collect(),
+    )
+}
+
+fn logit_bits(model: &Model, st: &Session) -> Vec<u32> {
+    model
+        .logits(st)
+        .unwrap()
+        .iter()
+        .map(|v| v.to_bits())
+        .collect()
+}
+
+/// A prefill step pinned at its start (`ContinuationAdapter::BeginPrefill`)
+/// reads the pinned recurrent buffer and writes the other one. Against the
+/// same step in place it gives the same token, logits and state bytes,
+/// from position 0 and behind 37 rows, for 129 rows (the C++ adapter test's
+/// step) and for 2,000 (on the 27B the FP16 half prefill, which every
+/// serving step's first chunk runs and the C++ test does not reach); a
+/// decode step after it matches too. A cancellation at the step's entry or
+/// inside its layer stack ends it with [`PromptError::Cancelled`], and the
+/// rollback returns the state before it byte for byte
+/// (`CheckPrefillCancellation`).
+fn pinned_prefill_matches_in_place(path: &std::path::Path) {
+    let mut model = Model::load(path, 4096).unwrap();
+    let tokens: Vec<u32> = (0..2048u32)
+        .map(|i| 1000 + (i * 7919 + 13) % 50_000)
+        .collect();
+    let mut pinned = model.new_session().unwrap();
+    let mut plain = model.new_session().unwrap();
+    for prefix in [0usize, 37] {
+        for rows in [129usize, 2000] {
+            let case = format!("prefix {prefix}, {rows} rows");
+            for st in [&mut pinned, &mut plain] {
+                model.reset(st).unwrap();
+                if prefix > 0 {
+                    model
+                        .forward_prompt(st, &tokens[..prefix], 0, true)
+                        .unwrap();
+                }
+            }
+            let start = prefix as u32;
+            let chunk = &tokens[prefix..prefix + rows];
+            let before = state_bytes(&model, &pinned, start);
+            for stop in [1usize, 4, 12] {
+                let polls = Arc::new(AtomicUsize::new(0));
+                let counter = polls.clone();
+                pinned.set_cancellation_check(Some(Arc::new(move || {
+                    counter.fetch_add(1, Ordering::SeqCst) + 1 >= stop
+                })));
+                model.pin_prefill(&mut pinned, start).unwrap();
+                let outcome = model
+                    .begin_prompt(&mut pinned, chunk, start, true, 1)
+                    .and_then(|mut pass| model.run_prompt(&mut pinned, &mut pass));
+                assert_eq!(
+                    outcome.err(),
+                    Some(PromptError::Cancelled),
+                    "{case}: stop {stop}"
+                );
+                assert!(polls.load(Ordering::SeqCst) >= stop);
+                assert_eq!(model.rollback_prefill(&mut pinned).unwrap(), start);
+                pinned.set_cancellation_check(None);
+                assert!(
+                    state_bytes(&model, &pinned, start) == before,
+                    "{case}: the rollback after {stop} polls changed the state"
+                );
+            }
+            model.pin_prefill(&mut pinned, start).unwrap();
+            let token = model
+                .forward_prompt(&mut pinned, chunk, start, true)
+                .unwrap();
+            model.unpin_prefill(&mut pinned);
+            let expected = model
+                .forward_prompt(&mut plain, chunk, start, true)
+                .unwrap();
+            assert_eq!(token, expected, "{case}: token");
+            assert!(
+                logit_bits(&model, &pinned) == logit_bits(&model, &plain),
+                "{case}: the pinned step changed the logits"
+            );
+            let end = (prefix + rows) as u32;
+            assert!(
+                state_bytes(&model, &pinned, end) == state_bytes(&model, &plain, end),
+                "{case}: the pinned step changed the state"
+            );
+            let next = tokens[prefix + rows];
+            let decoded = model.forward_token(&mut pinned, next, end, true).unwrap();
+            let expected = model.forward_token(&mut plain, next, end, true).unwrap();
+            assert_eq!(decoded, expected, "{case}: decoded token");
+            assert!(
+                logit_bits(&model, &pinned) == logit_bits(&model, &plain),
+                "{case}: the decode after the pinned step changed the logits"
+            );
+            println!("{case},PASS");
+        }
+    }
+    assert_eq!(
+        model.rollback_prefill(&mut pinned).err().as_deref(),
+        Some("Qwen prefill has no rollback frontier")
+    );
+    assert_eq!(pinned.graph_mismatches() + plain.graph_mismatches(), 0);
+}
+
+#[test]
+fn pinned_prefill_matches_in_place_and_rolls_back() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pinned_prefill_matches_in_place(&model(&QWEN38_27B_Q4_K_XL));
+}
+
+#[test]
+fn dense_pinned_prefill_matches_in_place_and_rolls_back() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pinned_prefill_matches_in_place(&PathBuf::from(std::env::var_os("HOME").unwrap()).join(
+        ".cache/huggingface/hub/models--unsloth--Qwen3.5-0.8B-GGUF/snapshots/\
+             6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q8_0.gguf",
+    ));
 }
 
 /// The final prefill layer computes its attention outputs and FFN only for

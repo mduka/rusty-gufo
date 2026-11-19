@@ -13,8 +13,8 @@ its status. "Bit-exact" entries keep the current engine's outputs, checked
 against the kernel or path they replace. "Changes bits" entries need a
 quality check of their own (perplexity, token agreement, image metrics) and
 must keep what [relation to Gufo](PARITY.md) fixes: the same
-output tokens, audio codes, image latents and embedding vectors as Gufo
-v0.28.1. Add every finding when it is noticed, with its measurement: to the
+output tokens, audio codes, image latents and embedding vectors as each
+model's C++ reference. Add every finding when it is noticed, with its measurement: to the
 model's experiments when it concerns one model, here when it concerns the
 core or several.
 
@@ -27,6 +27,16 @@ sampled verification could skip their stream synchronisations. Clean direct
 A/B: prefill +0.08% [−0.06, +0.20], decode −0.06% [−0.26, +0.11]. A
 synchronisation on an idle stream costs nothing measurable here.
 
+**Other host CPU targets** (November 2026, the host benchmark of
+[the x86-64-v3 target](#in-the-code)). `-C llvm-args=-slp-vectorize-hor=false`
+for every crate fixes FLAC decoding too, but makes Qwen3-ASR's log-mel 1.21
+times slower: its real and imaginary DFT sums lose their packing.
+`-slp-max-reg-size=128` and `-slp-max-vf=2` leave the FLAC predictor
+vectorized (the reduction sizes its vectors by the 32-bit inputs);
+`opt-level = "s"` for symphonia-bundle-flac alone leaves FLAC at 1.36.
+x86-64-v3 without AVX2 (geometric mean 0.87), x86-64-v2 (0.93) and baseline
+plus SSE4.1, SSSE3 and PCLMULQDQ only (0.93) gain less.
+
 ## In the code
 
 - **Long-lived memory outside the stream pool:** on gfx1151 the pool behind
@@ -37,6 +47,26 @@ synchronisation on an idle stream costs nothing measurable here.
   a server slot comes from `alloc_persistent`, and `retain_pool_memory` keeps
   up to 2 GiB of freed pool memory mapped, set after the pool's first
   allocation (HIP 7.15 ignores it before).
+- **Host CPU target x86-64-v3 plus PCLMULQDQ** (`.cargo/config.toml`,
+  November 2026; outputs unchanged). With PCLMULQDQ, gufo-cache folds the
+  disk checksum as C++ does (`disk/format.rs`, through `safe_arch`): 64 MiB in
+  3.4 ms instead of 10.4 ms with the tables, about 18 ms less per 177 MB
+  restore. A host benchmark outside the repository ran 63 CPU workloads,
+  built from the same sources with and without the flags: every output hash
+  equal, and in three alternating rounds a geometric mean of 0.84 of the
+  baseline time. Audio decoding (WAV, MP3, MP2, Vorbis) took 0.70 to 0.99,
+  soxr resampling 0.88 to 0.90, the mel front ends 0.86 to 0.98, the host
+  sampler's top-p path 0.80, PNG decoding 0.91, Qwen's image resize 0.65,
+  Nemotron's vision preprocessing 0.36 to 0.49, JSON grammar masks and
+  tokenizer encoding 0.92; SHA-256 and JPEG decoding did not change. FLAC
+  decoding took 1.64: LLVM vectorizes its LPC predictor's dot product into a
+  horizontal sum on the recurrence's loop-carried chain, so
+  `tools/cargo/rustc-wrapper.sh` compiles symphonia-bundle-flac without SLP
+  horizontal reductions (0.94). Four loops of ours that got slower were
+  rewritten with the same output bytes: the bicubic resizes of Gemma 4 and
+  EmbeddingGemma 2 (1.17; now reading memory in order, 0.58 and 0.63 of the
+  old baseline time), JSON escaping (copies runs of plain bytes) and the
+  PCM16 and base64 encoding of TTS output (0.88).
 
 ## Transferable techniques
 
@@ -75,7 +105,7 @@ Bit-exact pitfalls, all met here (details in
 ## Not tried yet
 
 Most were measured in October 2026 on an earlier build of this code (at Gufo v0.23.0); the engine
-now runs Gufo v0.28.1's kernels unchanged. Trace an entry again on the
+now runs Gufo v0.34.0's kernels unchanged. Trace an entry again on the
 current tree before working on it.
 
 | ID | Optimization | Component | Bits | Status | Expected gain |
@@ -84,7 +114,7 @@ current tree before working on it.
 | G5 | Replay through PM4 packets instead of HIP graphs | gufo-hip | bit-exact | open | short decode steps |
 | B1 | hipBLASLt plan policies with workspace and retuning | ASR, Flash-Next, vision, Qwen-Image | changes bits | open | unmeasured |
 | B2 | `Placement::Map` as the default weight placement | all models | bit-exact | open | load time, one copy of the weights less |
-| B3 | Kernels at `-O3`; host with `x86-64-v3`, FMA contraction, LTO | build | changes bits (LTO and the Rust CPU target: tokens to check) | open | unmeasured; bounded by the host's share of the time |
+| B3 | Kernels at `-O3`; host FMA contraction, LTO | build | changes bits (LTO: tokens to check) | open | unmeasured; bounded by the host's share of the time |
 | B4 | Kernels without clang 23 register spills | DeepSeek MMQ, dense Qwen, Flash-Next | bit-exact | open | 230 kernels use scratch; the Q2_K MMQ tiles spill up to 683 VGPRs |
 | S1 | Grammar masks on the device | serving | changes bits unless exact | open | 27B DFlash2: 26.7 against 28.8 tok/s with a JSON schema |
 | S2 | Asynchronous warm-continuation snapshot | serving | bit-exact | open | scheduler stall with several requests |
@@ -126,22 +156,18 @@ weights at the same 77 GB/s; it avoids a second copy of the weights in RAM
 (4.38 GiB for ASR). Whether weight-reusing GEMMs keep their speed on mapped
 memory was never measured; every model follows the C++ placement.
 
-**B3. Build flags** (changes bits, except LTO and the Rust CPU target).
-Kernels compile with `-O2 -g` as the CMake preset did, the host for baseline
-x86-64 (no `target-cpu` for Rust, no `-march` for the C++ host code of the
-kernel crates, which Rust flags do not reach) without FMA contraction, so that
-host arithmetic matches C++; Gufo's C++ build has no `-march` either. `-O3`
-for kernels and FMA contraction in the C++ host code change results. For the
-Rust code, `-C target-cpu=x86-64-v3` only widens vectorisation: Rust neither
-contracts nor reorders floating-point operations, but a crate may choose
-another path through `cfg(target_feature)`, so the token comparison decides.
-Every Strix and Gorgon Halo has x86-64-v3, as do the hosted CI runners;
-x86-64-v4 or `znver5` would fail on runners without AVX-512. The CPU target,
-LTO and `codegen-units = 1` in the release profile were never measured; the
-host's share of the time (grammar masks, the host sampler of sampled MTP, the
-tokenizer, image and audio preprocessing) bounds the gain. Measure them by
-A/B with a token comparison before setting them
-(`[target.x86_64-unknown-linux-gnu] rustflags` in `.cargo/config.toml`).
+**B3. Build flags** (changes bits, except LTO).
+Kernels compile with `-O2 -g` as the CMake preset did, and the C++ host code
+of the kernel crates for baseline x86-64 (no `-march`; Rust flags do not
+reach it) without FMA contraction, so that host arithmetic matches C++;
+Gufo's C++ build has no `-march` either. `-O3` for kernels and FMA
+contraction in the C++ host code change results. Rust code builds for
+x86-64-v3 plus PCLMULQDQ ([in the code](#in-the-code)); x86-64-v4 or `znver5`
+would fail on runners without AVX-512. LTO and `codegen-units = 1` in the
+release profile were never measured; the host's share of the time (grammar
+masks, the host sampler of sampled MTP, the tokenizer, image and audio
+preprocessing) bounds the gain. Measure them by A/B with a token comparison
+before setting them.
 
 **B4. Clang 23 register spills** (`tools/ci/kernel-resources.json`;
 bit-exact where only scheduling changes). ROCm 10's AMD clang 23 kept 252

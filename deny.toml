@@ -4,7 +4,9 @@
 # THIRD_PARTY_NOTICES.md.
 
 [graph]
-targets = ["x86_64-unknown-linux-gnu"]
+# The features .cargo/config.toml enables, so that target-specific
+# dependencies on them (safe_arch) are checked.
+targets = [{ triple = "x86_64-unknown-linux-gnu", features = ["pclmulqdq", "sse4.1"] }]
 all-features = true
 
 [advisories]

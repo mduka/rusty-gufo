@@ -189,15 +189,18 @@ void LaunchDFlashSelectorSampledFlat(
 /// LaunchDFlashSelectorSampledFlat over the request's draft vocabulary
 /// (kernels::DFlashSelectorVocab): the logits rows hold the head's first
 /// `prefix` IDs, `table_logits` [count][table_rows] the scores of the
-/// request's table, whose IDs are `table_ids` (-1 for an empty slot, scored
-/// -inf). The proposals and candidates are full vocabulary IDs.
+/// request's table, whose IDs are `table_ids` (-1 for an empty slot). Empty
+/// slots are scored -inf here first (LaunchDFlashDraftTableLogits), whatever
+/// `table_logits` held: the selector reads the codebook row of every
+/// candidate, and -1 has none. The proposals and candidates are full
+/// vocabulary IDs.
 void LaunchDFlashSelectorVocabFlat(
     const float* logits, const float* projected_hidden,
     const void* predecessor_codebook_bf16, const void* successor_codebook_bf16,
     const std::uint32_t* anchor, std::uint32_t* tokens, float* confidences,
     float* partial_scores, std::uint32_t* partial_ids, const float* uniforms,
     std::uint32_t* candidate_ids, float* candidate_probabilities,
-    const float* table_logits, const std::int32_t* table_ids,
+    float* table_logits, const std::int32_t* table_ids,
     std::uint32_t table_rows, std::uint32_t prefix, std::uint32_t count,
     float temperature, std::uint32_t vocab_size, std::uint32_t selector_rank,
     std::uint32_t selector_top_k, float repeat_penalty, float frequency_penalty,
@@ -211,15 +214,19 @@ void LaunchDFlashSelectorVocabFlat(
 /// requests draft over the full head projects every row over the whole
 /// vocabulary (stride `vocab_size`), a batch that drafts only through draft
 /// vocabularies over the prefix (stride `prefix`), as
-/// QwenDFlashGpuExecutor::ForwardBlockBatch passes its stride.
+/// QwenDFlashGpuExecutor::ForwardBlockBatch passes its stride. With
+/// `table_source` (the same full-vocabulary rows) the table's scores are
+/// gathered from it into `table_logits`, otherwise `table_logits` holds the
+/// table's own projection; either way empty slots score -inf before the
+/// selection.
 void LaunchDFlashSelectorVocabStridedFlat(
-    const float* logits, std::uint32_t logits_stride,
+    const float* logits, std::uint32_t logits_stride, const float* table_source,
     const float* projected_hidden, const void* predecessor_codebook_bf16,
     const void* successor_codebook_bf16, const std::uint32_t* anchor,
     std::uint32_t* tokens, float* confidences, float* partial_scores,
     std::uint32_t* partial_ids, const float* uniforms,
     std::uint32_t* candidate_ids, float* candidate_probabilities,
-    const float* table_logits, const std::int32_t* table_ids,
+    float* table_logits, const std::int32_t* table_ids,
     std::uint32_t table_rows, std::uint32_t prefix, std::uint32_t count,
     float temperature, std::uint32_t vocab_size, std::uint32_t selector_rank,
     std::uint32_t selector_top_k, float repeat_penalty, float frequency_penalty,

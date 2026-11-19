@@ -19,12 +19,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gufo_cache::{
-    Adapter, BackingClass, Capabilities, Completion, CompletionSignal, ComponentDescriptor,
-    ComponentId, ComponentKind, ComponentPosition, Error as CacheError, Identity, Region,
-    Result as CacheResult, Rows, SlotGuard, Stream as CacheStream, TransferResult,
+    Adapter, BackingClass, Capabilities, CaptureScope, Completion, CompletionSignal,
+    ComponentDescriptor, ComponentId, ComponentKind, ComponentPosition, Error as CacheError,
+    Identity, Region, Result as CacheResult, Rows, SlotGuard, Stream as CacheStream,
+    TransferResult,
 };
 use gufo_core::prompt_lookup::LookupState;
-use gufo_hip::cache_backing::{DeviceRows, TransferStream};
+use gufo_hip::cache_backing::{DeviceRows, Settled, TransferStream};
 
 use crate::config::ModelConfig;
 use crate::dflash::draft::DraftComponentState;
@@ -291,30 +292,69 @@ pub(crate) struct Frontier {
     pub(crate) logits: Vec<f32>,
 }
 
-/// `FrontierMetadata` (version, has token, token, published, logits count,
-/// pending count, two reserved words, nine pending tokens) padded to 96
-/// bytes, then the logits.
-pub(crate) fn encode_frontier(frontier: &Frontier, total: usize) -> Result<Vec<u8>, String> {
+/// A state's frontier, borrowed for a capture.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrontierRef<'a> {
+    pub(crate) token: Option<u32>,
+    pub(crate) published: bool,
+    pub(crate) pending: &'a [u32],
+    pub(crate) logits: &'a [f32],
+}
+
+/// Writes bytes `[offset, offset + out.len())` of the frontier component of
+/// `total` bytes straight into `out`: `FrontierMetadata` (version, has
+/// token, token, published, logits count, pending count, two reserved
+/// words, nine pending tokens) padded to 96 bytes, then the logits, then
+/// zeros (C++ fills and writes the destination in place).
+pub(crate) fn write_frontier(
+    frontier: FrontierRef<'_>,
+    total: usize,
+    offset: usize,
+    out: &mut [u8],
+) -> Result<(), String> {
+    let logits_end = FRONTIER_METADATA_BYTES + frontier.logits.len() * 4;
     if frontier.pending.len() > PENDING_TOKENS
-        || FRONTIER_METADATA_BYTES + frontier.logits.len() * 4 > total
+        || logits_end > total
+        || offset.checked_add(out.len()).is_none_or(|end| end > total)
     {
         return Err("Qwen frontier exceeds component capacity".into());
     }
-    let mut bytes = vec![0; total];
-    put_u32(&mut bytes, 0, 1);
-    put_u32(&mut bytes, 4, u32::from(frontier.token.is_some()));
-    put_u32(&mut bytes, 8, frontier.token.unwrap_or(0));
-    put_u32(&mut bytes, 12, u32::from(frontier.published));
-    put_u32(&mut bytes, 16, frontier.logits.len() as u32);
-    put_u32(&mut bytes, 20, frontier.pending.len() as u32);
+    let end = offset + out.len();
+    let mut header = [0; FRONTIER_METADATA_BYTES];
+    put_u32(&mut header, 0, 1);
+    put_u32(&mut header, 4, u32::from(frontier.token.is_some()));
+    put_u32(&mut header, 8, frontier.token.unwrap_or(0));
+    put_u32(&mut header, 12, u32::from(frontier.published));
+    put_u32(&mut header, 16, frontier.logits.len() as u32);
+    put_u32(&mut header, 20, frontier.pending.len() as u32);
     for (i, &token) in frontier.pending.iter().enumerate() {
-        put_u32(&mut bytes, 32 + 4 * i, token);
+        put_u32(&mut header, 32 + 4 * i, token);
     }
-    for (i, &value) in frontier.logits.iter().enumerate() {
-        let at = FRONTIER_METADATA_BYTES + 4 * i;
-        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    // The header's part of the piece.
+    if offset < FRONTIER_METADATA_BYTES {
+        let last = end.min(FRONTIER_METADATA_BYTES);
+        out[..last - offset].copy_from_slice(&header[offset..last]);
     }
-    Ok(bytes)
+    // The logits' part: whole values, then the partial ones at the edges.
+    let (first, last) = (offset.max(FRONTIER_METADATA_BYTES), end.min(logits_end));
+    if first < last {
+        let (lo, hi) = (
+            (first - FRONTIER_METADATA_BYTES) / 4,
+            (last - FRONTIER_METADATA_BYTES).div_ceil(4),
+        );
+        for (i, value) in frontier.logits[lo..hi].iter().enumerate() {
+            let at = FRONTIER_METADATA_BYTES + 4 * (lo + i);
+            let bytes = value.to_le_bytes();
+            let (from, to) = (at.max(first), (at + 4).min(last));
+            out[from - offset..to - offset].copy_from_slice(&bytes[from - at..to - at]);
+        }
+    }
+    // Zeros after the logits.
+    let zeros = offset.max(logits_end);
+    if zeros < end {
+        out[zeros - offset..].fill(0);
+    }
+    Ok(())
 }
 
 /// Decodes and checks a frontier component against the vocabulary.
@@ -427,6 +467,22 @@ pub(crate) struct ComponentSlot {
     pub(crate) restore: Option<Restore>,
     /// A restore or execution failed; cleared by invalidation.
     pub(crate) failed: bool,
+    /// While a capture holds the state ([`Adapter::begin_capture`]): the
+    /// proof that the model stream (and the draft's) finished the state's
+    /// work, taken once for the whole capture.
+    pub(crate) capture: CaptureCell,
+}
+
+/// The settled streams of the capture in progress, if any.
+pub(crate) type CaptureCell = Arc<Mutex<Option<Settled>>>;
+
+/// Ends a capture's settled reads when the cache drops its scope.
+struct CaptureEnd(CaptureCell);
+
+impl Drop for CaptureEnd {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 /// The slot's guard, with the KV component IDs it covers.
@@ -452,6 +508,14 @@ impl ComponentSlot {
 
     pub(crate) fn pending(&self) -> bool {
         self.tracking.pending.load(Ordering::Acquire) != 0
+    }
+
+    /// A capture holds the state and settled its streams.
+    fn capture_settled(&self) -> bool {
+        self.capture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 }
 
@@ -523,6 +587,31 @@ fn transfer(stream: &mut dyn CacheStream) -> CacheResult<&mut TransferStream> {
         .ok_or(CacheError::InvalidArgument(
             "Qwen components need a HIP transfer stream",
         ))
+}
+
+/// A capture's copy in Gufo's order: the slot's stream is synchronized on
+/// the host first (`hipStreamSynchronize(arena.stream)` in Gufo's
+/// `CopyRowsOut`/`CapturePrivatePiece`), then the copy runs on the transfer
+/// stream with nothing ordered behind it. The slot's guard keeps later
+/// writes behind the completion (`guard_writes` refuses while it is
+/// pending). Joining `home` after each copy instead would chain a
+/// capture's copies one after another through `home`.
+fn settled_download(
+    transfer: &mut TransferStream,
+    source: gufo_hip::DeviceSlice<'_, u8>,
+    home: &gufo_hip::Stream,
+    destination: &Region,
+) -> Result<Completion, gufo_hip::HipError> {
+    home.synchronize()?;
+    transfer.download_settled(&[(source, destination.clone())])
+}
+
+/// A restore's transfer: Gufo's `Transfer(load)` binds it to the
+/// destination's execution stream (`BindTo`).
+fn load_transfer(stream: &mut dyn CacheStream) -> CacheResult<&mut TransferStream> {
+    let transfer = transfer(stream)?;
+    transfer.bind().map_err(hip)?;
+    Ok(transfer)
 }
 
 /// Covered when the sorted ranges reach `end` without a gap (`Covered`).
@@ -747,17 +836,6 @@ impl QwenAdapter {
                 }
                 Some(metadata.encode().to_vec())
             }
-            Part::Frontier => {
-                let frontier = state.frontier_view();
-                if !frontier.logits.is_empty()
-                    && frontier.logits.len() != self.config.vocab_size as usize
-                {
-                    return Err(CacheError::Logic(
-                        "Qwen frontier exceeds component capacity",
-                    ));
-                }
-                Some(encode_frontier(&frontier, total).map_err(runtime)?)
-            }
             Part::DraftMetadata => {
                 let verifier = state
                     .verifier_ref()
@@ -782,6 +860,53 @@ impl QwenAdapter {
             }
             _ => None,
         })
+    }
+}
+
+/// The stream whose work writes a captured buffer.
+#[derive(Debug, Clone, Copy)]
+enum Home {
+    Model,
+    Draft,
+}
+
+impl QwenAdapter {
+    /// A capture's copy of `source` into `destination`: settled already
+    /// inside a capture ([`Adapter::begin_capture`]); otherwise in Gufo's
+    /// order under the model lock ([`settled_download`]).
+    fn download(
+        &self,
+        state: &QwenState,
+        transfer: &mut TransferStream,
+        source: gufo_hip::DeviceSlice<'_, u8>,
+        home: Home,
+        destination: &Region,
+    ) -> CacheResult<Completion> {
+        self.begin_transfer(state);
+        let submitted = if state.component.capture_settled() {
+            transfer
+                .download_settled(&[(source, destination.clone())])
+                .map_err(hip)
+        } else {
+            let exec = lock(&self.exec);
+            match home {
+                Home::Model => settled_download(transfer, source, exec.model.stream(), destination)
+                    .map_err(hip),
+                Home::Draft => match &exec.draft {
+                    Some(draft) => {
+                        settled_download(transfer, source, &draft.stream, destination).map_err(hip)
+                    }
+                    None => Err(CacheError::Logic("Qwen runner has no draft stream")),
+                },
+            }
+        };
+        match submitted {
+            Ok(completion) => Ok(self.track(state, false, completion)),
+            Err(error) => {
+                self.abort_transfer(state, false);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -902,6 +1027,29 @@ impl Adapter for QwenAdapter {
         Ok(())
     }
 
+    /// Settles the model stream (and the draft's) once for the whole
+    /// capture, under the model lock once: the capture's copies and borrowed
+    /// rows then read the state without the lock and without waiting behind
+    /// another session's work on the shared stream. The cache holds the
+    /// state until it drops the scope, so no work for it is queued meanwhile.
+    fn begin_capture(&self, state: &QwenState) -> CacheResult<CaptureScope> {
+        let settled = {
+            let exec = lock(&self.exec);
+            if let Some(draft) = &exec.draft {
+                draft.stream.synchronize().map_err(hip)?;
+            }
+            Settled::new(exec.model.stream()).map_err(hip)?
+        };
+        *state
+            .component
+            .capture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(settled);
+        Ok(CaptureScope::new(CaptureEnd(
+            state.component.capture.clone(),
+        )))
+    }
+
     fn capture_private(
         &self,
         state: &QwenState,
@@ -935,16 +1083,31 @@ impl Adapter for QwenAdapter {
         if destination.is_empty() {
             return Ok(Completion::succeeded());
         }
+        if component.part == Part::Frontier {
+            // Encoded straight into the destination, as C++ writes it.
+            let frontier = state.frontier_ref();
+            if !frontier.logits.is_empty()
+                && frontier.logits.len() != self.config.vocab_size as usize
+            {
+                return Err(CacheError::Logic(
+                    "Qwen frontier exceeds component capacity",
+                ));
+            }
+            let mut written = Ok(());
+            destination.write(&mut |bytes| {
+                written = write_frontier(frontier, total, offset, bytes);
+            })?;
+            written.map_err(runtime)?;
+            return Ok(Completion::succeeded());
+        }
         if let Some(bytes) = self.host_component(state, component.part, total)? {
             return Self::host_piece(&bytes, offset, destination);
         }
         let len = destination.len();
         let transfer = transfer(stream)?;
-        let exec = lock(&self.exec);
         let (source, home) = match component.part {
             Part::Logits => {
                 if !state.logits_valid() {
-                    drop(exec);
                     destination.write(&mut |bytes| bytes.fill(0))?;
                     return Ok(Completion::succeeded());
                 }
@@ -953,7 +1116,7 @@ impl Adapter for QwenAdapter {
                         .session_ref()
                         .logits_bytes(self.config.vocab_size as usize)
                         .map_err(runtime)?,
-                    exec.model.stream(),
+                    Home::Model,
                 )
             }
             Part::Convolution | Part::Recurrent => (
@@ -964,7 +1127,7 @@ impl Adapter for QwenAdapter {
                         self.config.ssm_layer_index(component.layer) as usize,
                     )
                     .map_err(runtime)?,
-                exec.model.stream(),
+                Home::Model,
             ),
             Part::DraftKey | Part::DraftValue => {
                 let draft = state
@@ -995,41 +1158,29 @@ impl Adapter for QwenAdapter {
                 if copied == 0 {
                     return Ok(Completion::succeeded());
                 }
-                let home = exec
-                    .draft
-                    .as_ref()
-                    .map(|draft| &draft.stream)
-                    .ok_or(CacheError::Logic("Qwen runner has no draft stream"))?;
-                self.begin_transfer(state);
-                let submitted = transfer.download(
+                if offset + copied > ring.len() {
+                    return Err(CacheError::InvalidArgument("invalid Qwen private piece"));
+                }
+                return self.download(
+                    state,
+                    transfer,
                     ring.range(offset..offset + copied),
-                    home,
+                    Home::Draft,
                     &destination.sub(0, copied)?,
                 );
-                drop(exec);
-                return match submitted {
-                    Ok(completion) => Ok(self.track(state, false, completion)),
-                    Err(error) => {
-                        self.abort_transfer(state, false);
-                        Err(hip(error))
-                    }
-                };
             }
             _ => return Err(CacheError::InvalidArgument("invalid Qwen private piece")),
         };
         if offset + len > source.len() {
             return Err(CacheError::InvalidArgument("invalid Qwen private piece"));
         }
-        self.begin_transfer(state);
-        let submitted = transfer.download(source.range(offset..offset + len), home, destination);
-        drop(exec);
-        match submitted {
-            Ok(completion) => Ok(self.track(state, false, completion)),
-            Err(error) => {
-                self.abort_transfer(state, false);
-                Err(hip(error))
-            }
-        }
+        self.download(
+            state,
+            transfer,
+            source.range(offset..offset + len),
+            home,
+            destination,
+        )
     }
 
     fn copy_rows_out(
@@ -1066,19 +1217,13 @@ impl Adapter for QwenAdapter {
             )
             .map_err(runtime)?;
         let transfer = transfer(stream)?;
-        let exec = lock(&self.exec);
-        self.begin_transfer(state);
-        let submitted = transfer.download(source, exec.model.stream(), destination);
-        drop(exec);
-        match submitted {
-            Ok(completion) => Ok(self.track(state, false, completion)),
-            Err(error) => {
-                self.abort_transfer(state, false);
-                Err(hip(error))
-            }
-        }
+        self.download(state, transfer, source, Home::Model, destination)
     }
 
+    /// Gufo's `BorrowRowsView`: the rows of the KV cache, settled. Inside a
+    /// capture the capture's proof covers them; otherwise the model stream
+    /// is synchronized for this borrow, as C++ synchronizes the slot's
+    /// stream.
     fn borrow_rows_view(
         &self,
         state: &QwenState,
@@ -1103,9 +1248,18 @@ impl Adapter for QwenAdapter {
                 end as usize,
             )
             .ok()?;
+        let capture = state
+            .component
+            .capture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(settled) = capture.as_ref() {
+            return DeviceRows::lend(rows, settled).ok();
+        }
+        drop(capture);
         let exec = lock(&self.exec);
-        let view = DeviceRows::new(rows, exec.model.stream()).ok()?;
-        Some(view.region())
+        let settled = Settled::new(exec.model.stream()).ok()?;
+        DeviceRows::lend(rows, &settled).ok()
     }
 
     fn copy_rows_in(
@@ -1150,7 +1304,7 @@ impl Adapter for QwenAdapter {
         if first == end {
             return Ok(Completion::succeeded());
         }
-        let transfer = match transfer(stream) {
+        let transfer = match load_transfer(stream) {
             Ok(transfer) => transfer,
             Err(error) => {
                 state.component.failed = true;
@@ -1428,7 +1582,7 @@ impl QwenAdapter {
         if len == 0 {
             return Ok(Completion::succeeded());
         }
-        let transfer = transfer(stream)?;
+        let transfer = load_transfer(stream)?;
         let tracking = state.component.tracking.clone();
         let exec = lock(&self.exec);
         let vocab = self.config.vocab_size as usize;
@@ -1451,6 +1605,14 @@ impl QwenAdapter {
                     .session_mut()
                     .recurrent_layer_mut(component.part == Part::Recurrent, index)
                     .map_err(runtime)?;
+                // The component is the layer's whole slice: a covered
+                // restore writes every byte the zero fill would have
+                // (`Model::begin_component_restore`).
+                if target.len() != total {
+                    return Err(CacheError::Logic(
+                        "Qwen recurrent layer differs from its component",
+                    ));
+                }
                 if offset + len > target.len() {
                     return Err(CacheError::InvalidArgument("invalid Qwen private piece"));
                 }
@@ -1492,5 +1654,86 @@ impl QwenAdapter {
                 Err(hip(error))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frontier written in any pieces equals the whole component, which
+    /// decodes to the state's frontier.
+    #[test]
+    fn frontier_pieces_write_the_component() {
+        let vocab = 1000u32;
+        let logits: Vec<f32> = (0..vocab).map(|i| i as f32 * 0.37 - 91.5).collect();
+        let pending = [7, 3, 999];
+        let frontier = FrontierRef {
+            token: Some(42),
+            published: true,
+            pending: &pending,
+            logits: &logits,
+        };
+        let total = FRONTIER_METADATA_BYTES + vocab as usize * 4 + 13;
+        let mut whole = vec![0xee; total];
+        write_frontier(frontier, total, 0, &mut whole).unwrap();
+        let decoded = decode_frontier(&whole, vocab).unwrap();
+        assert_eq!(decoded.token, Some(42));
+        assert!(decoded.published);
+        assert_eq!(decoded.pending, pending);
+        assert_eq!(decoded.logits, logits);
+        assert!(whole[total - 13..].iter().all(|&b| b == 0));
+        for cut in [
+            1,
+            5,
+            95,
+            96,
+            97,
+            98,
+            99,
+            100,
+            101,
+            2049,
+            total - 14,
+            total - 1,
+        ] {
+            let mut pieces = vec![0xee; total];
+            let (head, tail) = pieces.split_at_mut(cut);
+            write_frontier(frontier, total, 0, head).unwrap();
+            write_frontier(frontier, total, cut, tail).unwrap();
+            assert_eq!(pieces, whole, "cut at {cut}");
+        }
+        // Inner pieces of odd length.
+        let mut pieces = vec![0xee; total];
+        let mut offset = 0;
+        for len in [3usize, 94, 6, 1, 4097].into_iter().cycle() {
+            let end = (offset + len).min(total);
+            write_frontier(frontier, total, offset, &mut pieces[offset..end]).unwrap();
+            offset = end;
+            if offset == total {
+                break;
+            }
+        }
+        assert_eq!(pieces, whole);
+        // No logits, and the capacity checks.
+        let empty = FrontierRef {
+            token: None,
+            published: false,
+            pending: &[],
+            logits: &[],
+        };
+        let mut bytes = vec![0xee; total];
+        write_frontier(empty, total, 0, &mut bytes).unwrap();
+        let decoded = decode_frontier(&bytes, vocab).unwrap();
+        assert!(decoded.logits.is_empty() && decoded.token.is_none());
+        assert!(bytes[24..].iter().all(|&b| b == 0));
+        assert!(write_frontier(frontier, total, total - 3, &mut [0; 4]).is_err());
+        assert!(write_frontier(frontier, total - 14, 0, &mut vec![0; total - 14]).is_err());
+        let ten = [0; 10];
+        let long = FrontierRef {
+            pending: &ten,
+            ..empty
+        };
+        assert!(write_frontier(long, total, 0, &mut bytes).is_err());
     }
 }

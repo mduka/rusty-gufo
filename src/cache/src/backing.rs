@@ -1,18 +1,30 @@
 //! Committed host backing for captured payloads
-//! (`src/core/hip/committed_backing.{hpp,cpp}`), committed only on demand.
+//! (`src/core/hip/committed_backing.{hpp,cpp}`).
 //!
 //! The pool divides its capacity into blocks and blocks into segments. A
 //! segment is committed (pinned host pages from a [`PageProvider`], or
-//! pageable ones when pinning is refused) only when a capture finds no free
-//! run of blocks: nothing is committed at load and nothing ahead of prefill.
-//! The pool holds segments weakly and every block region holds its segment,
-//! so a segment's pages and its free-block charges are released as soon as
-//! the last payload in it drops. A payload never spans two segments, and
-//! adjacent block regions join only within one segment, so a joined transfer
-//! never crosses a registration (Gufo #1117).
+//! pageable ones when pinning is refused) ahead of a prefill, on a helper
+//! thread, until free committed backing reaches the grow-ahead target
+//! ([`grow_ahead_target`], as C++ `PreparePrefill` with a smaller target for
+//! short prefills), or by a capture that finds no free run. Before readiness
+//! the server commits a free reserve
+//! ([`CommittedBackingPool::reserve`], `--cache-ram-reserve-bytes`; C++
+//! commits a fixed 2 GiB). A segment whose payloads all dropped stays
+//! committed while the server works, as C++ keeps it; after
+//! [`IDLE_RELEASE`] without prefill, capture or restore every fully free
+//! segment beyond the reserve is released (the user's choice for Rust: grow
+//! ahead like C++, give free backing beyond the reserve back when idle; C++
+//! keeps it all). Releasing while serving would
+//! unregister pages beside running captures and commit them again before
+//! the next prefill. A
+//! payload never spans two segments, and adjacent block regions join only
+//! within one segment, so a joined transfer never crosses a registration
+//! (Gufo #1117).
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::adapter::Adapter;
 use crate::checkpoint::{Payload, PayloadRequest};
@@ -26,6 +38,27 @@ use crate::slot::{AssignedBacking, BorrowedRows, SlotLease};
 use crate::types::{ComponentId, Rows};
 
 const PAGE: usize = 4096;
+
+/// Free committed backing a prefill of at least [`LONG_PREFILL_TOKENS`]
+/// tokens prepares ahead (C++ `prepare_prefill`); shorter turns need less for
+/// private states and row tails. C++ grows 1 GiB ahead of them; 512 MiB, which
+/// the default reserve holds, spares the first short request a growth beside
+/// its prefill (Gemma 4: 10 ms) and costs later ones nothing measurable.
+pub const GROW_AHEAD_LONG_BYTES: usize = 2 << 30;
+pub const GROW_AHEAD_SHORT_BYTES: usize = 512 << 20;
+pub const LONG_PREFILL_TOKENS: usize = 512;
+/// Fully free segments are released after this long without prefill,
+/// capture or restore.
+pub const IDLE_RELEASE: Duration = Duration::from_secs(30);
+
+/// The free committed backing to prepare before a prefill of `tokens`.
+pub fn grow_ahead_target(tokens: usize) -> usize {
+    if tokens >= LONG_PREFILL_TOKENS {
+        GROW_AHEAD_LONG_BYTES
+    } else {
+        GROW_AHEAD_SHORT_BYTES
+    }
+}
 
 /// Device heap kept free for driver command submission (`kDispatchReserve`
 /// of `src/core/hip/heap_placement.hpp`, `gufo_hip::DISPATCH_RESERVE`).
@@ -213,6 +246,9 @@ impl BackingBlock {
 /// current size, for example to leave host memory to the system.
 pub type AdmitSegment = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
+/// Receives the pool's info log lines.
+pub type BackingEvent = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Asked after a segment of `bytes` committed, with the device heap's free
 /// bytes before and after; false releases the segment again.
 pub type KeepSegment = Arc<dyn Fn(usize, usize, usize) -> bool + Send + Sync>;
@@ -231,6 +267,11 @@ pub struct BackingPoolConfig {
     /// Requires a provider that reports the device heap; a failed heap query
     /// refuses the segment.
     pub keep_segment: Option<KeepSegment>,
+    /// Idle time before every fully free segment is released; `None` is
+    /// [`IDLE_RELEASE`] (tests shorten it).
+    pub idle_release: Option<Duration>,
+    /// Info log lines: growth ahead of a prefill and idle releases.
+    pub on_event: Option<BackingEvent>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -240,27 +281,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 enum Growth {
     /// Another thread committed meanwhile: search again.
     Retry,
-    Committed(Arc<SegmentMemory>),
+    Committed,
     Refused,
 }
 
-/// A window of candidate run starts in one segment: `[lo, hi)` of its
-/// blocks holds every candidate run.
-struct Window {
-    segment: usize,
-    lo: usize,
-    hi: usize,
-}
-
-/// The pool of committed backing. Thread safe; a capture that finds no free
-/// run commits one segment on its own thread.
-pub struct CommittedBackingPool {
+/// The pool's shared state, used by capture threads, the grow-ahead helper
+/// and the idle releaser.
+struct Shared {
     ledger: ResourceLedger,
     provider: Arc<dyn PageProvider>,
     block_bytes: usize,
     capacity: usize,
     segment_blocks: usize,
-    segments: Mutex<Vec<Weak<SegmentMemory>>>,
+    /// Committed segments. A segment held only here has no block in use.
+    segments: Mutex<Vec<Option<Arc<SegmentMemory>>>>,
     /// Increments with every committed segment.
     generation: AtomicU64,
     commits: AtomicUsize,
@@ -270,10 +304,34 @@ pub struct CommittedBackingPool {
     /// longer-lived rows. Both may use the whole pool.
     next: AtomicUsize,
     next_private: AtomicUsize,
+    /// Serializes commits and releases.
     growth: Mutex<()>,
     admit_segment: Option<AdmitSegment>,
     keep_segment: Option<KeepSegment>,
+    growing_ahead: AtomicBool,
+    /// Free committed bytes the idle release keeps ([`CommittedBackingPool::reserve`]).
+    keep_free: AtomicUsize,
+    idle: Mutex<Idle>,
+    idle_changed: Condvar,
+    idle_release: Duration,
+    on_event: Option<BackingEvent>,
     _metadata: ResourceCharge,
+}
+
+struct Idle {
+    last: Instant,
+    /// Activity since the last idle release.
+    armed: bool,
+    stop: bool,
+}
+
+/// The pool of committed backing. Thread safe: growth ahead of a prefill
+/// runs on one helper thread at a time, and a capture that finds no free run
+/// commits one segment on its own thread.
+pub struct CommittedBackingPool {
+    shared: Arc<Shared>,
+    ahead: Mutex<Option<JoinHandle<()>>>,
+    idle: Option<JoinHandle<()>>,
 }
 
 impl CommittedBackingPool {
@@ -297,7 +355,7 @@ impl CommittedBackingPool {
         // Headroom also covers the ledger's per-block bookkeeping, borrower
         // tokens, pins and allocator overhead.
         const METADATA_PER_BLOCK: usize = 1024;
-        let state_bytes = std::mem::size_of::<Self>();
+        let state_bytes = std::mem::size_of::<Shared>();
         if config.metadata_headroom_bytes < state_bytes
             || capacity > (config.metadata_headroom_bytes - state_bytes) / METADATA_PER_BLOCK
         {
@@ -316,13 +374,13 @@ impl CommittedBackingPool {
             capacity.max(1)
         };
         let segment_count = capacity.div_ceil(segment_blocks);
-        Ok(Self {
+        let shared = Arc::new(Shared {
             ledger: ledger.clone(),
             provider,
             block_bytes: config.block_bytes,
             capacity,
             segment_blocks,
-            segments: Mutex::new((0..segment_count).map(|_| Weak::new()).collect()),
+            segments: Mutex::new((0..segment_count).map(|_| None).collect()),
             generation: AtomicU64::new(0),
             commits: AtomicUsize::new(0),
             next: AtomicUsize::new(0),
@@ -330,8 +388,269 @@ impl CommittedBackingPool {
             growth: Mutex::new(()),
             admit_segment: config.admit_segment,
             keep_segment: config.keep_segment,
+            growing_ahead: AtomicBool::new(false),
+            keep_free: AtomicUsize::new(0),
+            idle: Mutex::new(Idle {
+                last: Instant::now(),
+                armed: false,
+                stop: false,
+            }),
+            idle_changed: Condvar::new(),
+            idle_release: config.idle_release.unwrap_or(IDLE_RELEASE),
+            on_event: config.on_event,
             _metadata: metadata,
+        });
+        let idle = {
+            let shared = shared.clone();
+            std::thread::Builder::new()
+                .name("cache-backing-idle".into())
+                .spawn(move || shared.run_idle())
+                .map_err(Error::Io)?
+        };
+        Ok(Self {
+            shared,
+            ahead: Mutex::new(None),
+            idle: Some(idle),
         })
+    }
+
+    /// A run of blocks for `payload_bytes` (one block for zero). `None`
+    /// declines the capture: no run fits and the pool may not grow, or a
+    /// segment could not be committed.
+    pub fn try_acquire(
+        &self,
+        category: ResourceCategory,
+        payload_bytes: usize,
+    ) -> Result<Option<BackingBlock>> {
+        let shared = &self.shared;
+        if !matches!(
+            category,
+            ResourceCategory::BackingAssigned
+                | ResourceCategory::PrivateState
+                | ResourceCategory::PrivateTail
+        ) {
+            return Err(Error::InvalidArgument(
+                "invalid backing assignment category",
+            ));
+        }
+        shared.note_activity();
+        let blocks = shared.blocks_for(payload_bytes);
+        if blocks > shared.segment_blocks.min(shared.capacity) {
+            return Ok(None);
+        }
+        let from_end = category == ResourceCategory::PrivateState;
+        loop {
+            let generation = shared.generation.load(Ordering::Acquire);
+            // The search reads the segment table in place under its lock, as
+            // C++ searches one ledger snapshot: no copy of the table per
+            // payload. Growth and releases wait for it.
+            let segments = lock(&shared.segments);
+            // A full pool is the usual reason for a miss. The ledger's free
+            // backing bounds this pool's, so skip a scan that cannot succeed.
+            if shared.free_backing() >= blocks * shared.block_bytes
+                && let Some(block) = shared.search(&segments, blocks, category, from_end)?
+            {
+                drop(segments);
+                return Ok(Some(block));
+            }
+            drop(segments);
+            match shared.grow(generation)? {
+                Growth::Retry | Growth::Committed => {}
+                Growth::Refused => return Ok(None),
+            }
+        }
+    }
+
+    /// Prepares `reserve_bytes` of free committed backing on a helper thread
+    /// so a later capture finds it ready (C++ `GrowAhead`), bounded by the
+    /// capacity. At most one grower runs; a request while it runs, or with
+    /// enough free backing, does nothing. Free segments beyond the target
+    /// stay until the idle release.
+    pub fn grow_ahead(&self, reserve_bytes: usize) {
+        let shared = &self.shared;
+        shared.note_activity();
+        let target = reserve_bytes.min(shared.capacity * shared.block_bytes);
+        if shared.growing_ahead.load(Ordering::Acquire) {
+            return;
+        }
+        if target == 0
+            || shared.block_count() == shared.capacity
+            || shared.growing_ahead.load(Ordering::Acquire)
+            || shared.free_backing() >= target
+        {
+            return;
+        }
+        let mut ahead = lock(&self.ahead);
+        if shared.growing_ahead.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(previous) = ahead.take() {
+            let _ = previous.join();
+        }
+        let worker = shared.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cache-backing-ahead".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let commits = worker.commits.load(Ordering::Relaxed);
+                while worker.free_backing() < target {
+                    let seen = worker.generation.load(Ordering::Acquire);
+                    match worker.grow(seen) {
+                        Ok(Growth::Committed | Growth::Retry) => {}
+                        Ok(Growth::Refused) | Err(_) => break,
+                    }
+                }
+                let grown = worker.commits.load(Ordering::Relaxed) - commits;
+                if grown != 0 {
+                    worker.event(&format!(
+                        "schema=component-cache-v1 event=backing_prepared committed_bytes={} segments={} long_term_pinned_bytes=0 grown_segments={grown} target_bytes={target} grow_ms={:.3}",
+                        worker.block_count() * worker.block_bytes,
+                        worker.segment_count(),
+                        started.elapsed().as_secs_f64() * 1e3
+                    ));
+                }
+                worker.growing_ahead.store(false, Ordering::Release);
+            });
+        match spawned {
+            Ok(handle) => *ahead = Some(handle),
+            Err(_) => shared.growing_ahead.store(false, Ordering::Release),
+        }
+    }
+
+    /// Commits `bytes` of free backing now (bounded by the capacity) and
+    /// keeps that much free through idle releases: a reserve that the first
+    /// captures, and those after an idle period, find committed. Where
+    /// segment admission refuses (host or device heap reserve), less is
+    /// committed; the idle release still keeps up to `bytes` free.
+    pub fn reserve(&self, bytes: usize) {
+        let shared = &self.shared;
+        let bytes = bytes.min(shared.capacity * shared.block_bytes);
+        shared.keep_free.store(bytes, Ordering::Release);
+        self.grow_ahead(bytes);
+        self.wait_for_growth();
+    }
+
+    /// Waits for the grow-ahead helper.
+    pub fn wait_for_growth(&self) {
+        if let Some(handle) = lock(&self.ahead).take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Records a restore (or other cache use) for the idle release.
+    pub fn note_activity(&self) {
+        self.shared.note_activity();
+    }
+
+    /// Releases fully free segments that free committed backing of at least
+    /// `keep_bytes` can spare; returns the released bytes.
+    pub fn trim(&self, keep_bytes: usize) -> usize {
+        let _growth = lock(&self.shared.growth);
+        self.shared.trim_locked(keep_bytes)
+    }
+
+    /// Releases every fully free segment beyond the reserve now, as the idle
+    /// release does.
+    pub fn release_free(&self) -> usize {
+        self.shared.release_idle()
+    }
+
+    /// Rejects a whole capture only when its rounded payloads exceed free
+    /// plus uncommitted capacity. Allocates nothing; fragmentation, growth
+    /// limits and races still need [`CommittedBackingPool::try_acquire`].
+    pub fn can_fit(&self, payloads: &[PayloadRequest]) -> bool {
+        let shared = &self.shared;
+        let mut needed = 0usize;
+        for payload in payloads {
+            let blocks = shared.blocks_for(payload.bytes);
+            if blocks > shared.segment_blocks.min(shared.capacity)
+                || blocks > shared.capacity - needed
+            {
+                return false;
+            }
+            needed += blocks;
+        }
+        // Read the committed size first: concurrent growth can then only
+        // overestimate the space, leaving admission to `try_acquire`.
+        let uncommitted = shared.capacity - shared.block_count();
+        if needed <= uncommitted {
+            return true;
+        }
+        // Other pools on this ledger can make this bound optimistic; it never
+        // rejects a capture whose allocations could fit.
+        needed - uncommitted <= shared.free_backing() / shared.block_bytes
+    }
+
+    /// Committed blocks.
+    pub fn block_count(&self) -> usize {
+        self.shared.block_count()
+    }
+
+    pub fn committed_bytes(&self) -> usize {
+        self.block_count() * self.shared.block_bytes
+    }
+
+    /// Committed segments (C++ `PageCommitAllocations`).
+    pub fn page_commit_allocations(&self) -> usize {
+        self.shared.segment_count()
+    }
+
+    /// Segments committed since the pool was created, including released
+    /// ones.
+    pub fn segment_commits(&self) -> usize {
+        self.shared.commits.load(Ordering::Relaxed)
+    }
+
+    /// Committed bytes the provider pinned.
+    pub fn pinned_bytes(&self) -> usize {
+        lock(&self.shared.segments)
+            .iter()
+            .flatten()
+            .filter(|segment| segment.pages.is_pinned())
+            .map(|segment| segment.bytes)
+            .sum()
+    }
+
+    /// Linux long-term page pins (io_uring) are not used; registered pages
+    /// remain the pinning path.
+    pub fn long_term_pinned_bytes(&self) -> usize {
+        0
+    }
+
+    /// Free committed backing (the ledger's free pool bytes).
+    pub fn free_bytes(&self) -> usize {
+        self.shared.free_backing()
+    }
+
+    pub fn capacity_blocks(&self) -> usize {
+        self.shared.capacity
+    }
+
+    pub fn block_bytes(&self) -> usize {
+        self.shared.block_bytes
+    }
+
+    pub fn segment_bytes(&self) -> usize {
+        self.shared.segment_blocks * self.shared.block_bytes
+    }
+}
+
+impl Drop for CommittedBackingPool {
+    fn drop(&mut self) {
+        self.wait_for_growth();
+        lock(&self.shared.idle).stop = true;
+        self.shared.idle_changed.notify_all();
+        if let Some(handle) = self.idle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Shared {
+    fn event(&self, line: &str) {
+        if let Some(on_event) = &self.on_event {
+            on_event(line);
+        }
     }
 
     fn segment_len(&self, segment: usize) -> usize {
@@ -339,8 +658,17 @@ impl CommittedBackingPool {
             .min(self.capacity - segment * self.segment_blocks)
     }
 
-    fn live(&self) -> Vec<Option<Arc<SegmentMemory>>> {
-        lock(&self.segments).iter().map(Weak::upgrade).collect()
+    fn block_count(&self) -> usize {
+        lock(&self.segments)
+            .iter()
+            .enumerate()
+            .filter(|(_, segment)| segment.is_some())
+            .map(|(index, _)| self.segment_len(index))
+            .sum()
+    }
+
+    fn segment_count(&self) -> usize {
+        lock(&self.segments).iter().flatten().count()
     }
 
     fn blocks_for(&self, payload_bytes: usize) -> usize {
@@ -357,58 +685,114 @@ impl CommittedBackingPool {
             .category(ResourceCategory::BackingFree)
     }
 
-    /// A run of blocks for `payload_bytes` (one block for zero). `None`
-    /// declines the capture: no run fits and the pool may not grow, or a
-    /// segment could not be committed.
-    pub fn try_acquire(
-        &self,
-        category: ResourceCategory,
-        payload_bytes: usize,
-    ) -> Result<Option<BackingBlock>> {
-        if !matches!(
-            category,
-            ResourceCategory::BackingAssigned
-                | ResourceCategory::PrivateState
-                | ResourceCategory::PrivateTail
-        ) {
-            return Err(Error::InvalidArgument(
-                "invalid backing assignment category",
-            ));
-        }
-        let blocks = self.blocks_for(payload_bytes);
-        if blocks > self.segment_blocks.min(self.capacity) {
-            return Ok(None);
-        }
-        let from_end = category == ResourceCategory::PrivateState;
-        // Segments this call committed stay alive until it has searched them.
-        let mut committed = Vec::new();
-        loop {
-            let generation = self.generation.load(Ordering::Acquire);
-            let segments = self.live();
-            // A full pool is the usual reason for a miss. The ledger's free
-            // backing bounds this pool's, so skip a scan that cannot succeed.
-            if self.free_backing() >= blocks * self.block_bytes
-                && let Some(block) = self.search(&segments, blocks, category, from_end)?
-            {
-                return Ok(Some(block));
-            }
-            match self.grow(generation)? {
-                Growth::Retry => {}
-                Growth::Committed(segment) => committed.push(segment),
-                Growth::Refused => return Ok(None),
-            }
+    fn note_activity(&self) {
+        let mut idle = lock(&self.idle);
+        idle.last = Instant::now();
+        if !idle.armed {
+            idle.armed = true;
+            drop(idle);
+            self.idle_changed.notify_all();
         }
     }
 
-    fn windows(
+    /// Releases fully free segments, highest first, that free committed
+    /// backing of at least `keep_bytes` can spare; the growth lock is held.
+    /// A segment held
+    /// only by the pool has no block in use: every payload, borrower and
+    /// capture holds a region of it. Pages drop before their block charges.
+    fn trim_locked(&self, keep_bytes: usize) -> usize {
+        let mut free = self.free_backing();
+        if free <= keep_bytes {
+            return 0;
+        }
+        let mut released = Vec::new();
+        {
+            let mut segments = lock(&self.segments);
+            for slot in segments.iter_mut().rev() {
+                if free <= keep_bytes {
+                    break;
+                }
+                if slot.as_ref().is_some_and(|segment| {
+                    Arc::strong_count(segment) == 1
+                        && free.saturating_sub(segment.bytes) >= keep_bytes
+                }) && let Some(segment) = slot.take()
+                {
+                    free = free.saturating_sub(segment.bytes);
+                    released.push(segment);
+                }
+            }
+        }
+        let bytes = released.iter().map(|segment| segment.bytes).sum();
+        drop(released);
+        bytes
+    }
+
+    /// Releases every fully free segment beyond the reserve.
+    fn release_idle(&self) -> usize {
+        let before = self.segment_count();
+        let released = {
+            let _growth = lock(&self.growth);
+            self.trim_locked(self.keep_free.load(Ordering::Acquire))
+        };
+        if released != 0 {
+            self.event(&format!(
+                "schema=component-cache-v1 event=backing_released reason=idle segments={} released_bytes={released} committed_bytes={}",
+                before - self.segment_count(),
+                self.block_count() * self.block_bytes
+            ));
+        }
+        released
+    }
+
+    /// The idle releaser: after `idle_release` without activity, releases
+    /// every fully free segment beyond the reserve, then sleeps until the
+    /// next activity.
+    fn run_idle(&self) {
+        let mut idle = lock(&self.idle);
+        loop {
+            if idle.stop {
+                return;
+            }
+            if !idle.armed {
+                idle = self
+                    .idle_changed
+                    .wait(idle)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            let deadline = idle.last + self.idle_release;
+            let now = Instant::now();
+            if now < deadline {
+                idle = self
+                    .idle_changed
+                    .wait_timeout(idle, deadline - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+                continue;
+            }
+            idle.armed = false;
+            drop(idle);
+            self.release_idle();
+            idle = lock(&self.idle);
+        }
+    }
+
+    /// Searches the windows of candidate run starts in order and reserves the
+    /// first free run: from the next-fit cursor's segment on, then the other
+    /// live segments, then the cursor segment's runs before (rows) or above
+    /// (private states) the cursor. The cursors are read once per search.
+    fn search(
         &self,
         segments: &[Option<Arc<SegmentMemory>>],
         blocks: usize,
+        category: ResourceCategory,
         from_end: bool,
-    ) -> Vec<Window> {
+    ) -> Result<Option<BackingBlock>> {
         let count = segments.len();
         let live = |s: usize| segments[s].is_some();
-        let mut windows = Vec::with_capacity(count + 1);
+        let window = |segment: usize, lo: usize, hi: usize| {
+            self.search_window(segments, segment, lo, hi, blocks, category, from_end)
+        };
         if from_end {
             let cursor = self
                 .next_private
@@ -417,29 +801,21 @@ impl CommittedBackingPool {
             let s0 = cursor / self.segment_blocks;
             let offset = cursor % self.segment_blocks;
             let len0 = self.segment_len(s0);
-            if live(s0) {
-                windows.push(Window {
-                    segment: s0,
-                    lo: 0,
-                    hi: offset + 1,
-                });
+            if live(s0)
+                && let Some(block) = window(s0, 0, offset + 1)?
+            {
+                return Ok(Some(block));
             }
             for s in (0..s0).rev().chain((s0 + 1..count).rev()) {
-                if live(s) {
-                    windows.push(Window {
-                        segment: s,
-                        lo: 0,
-                        hi: self.segment_len(s),
-                    });
+                if live(s)
+                    && let Some(block) = window(s, 0, self.segment_len(s))?
+                {
+                    return Ok(Some(block));
                 }
             }
             // Runs that end above the cursor, inspected last.
             if live(s0) && offset + 1 < len0 {
-                windows.push(Window {
-                    segment: s0,
-                    lo: (offset + 2).saturating_sub(blocks),
-                    hi: len0,
-                });
+                return window(s0, (offset + 2).saturating_sub(blocks), len0);
             }
         } else {
             let mut cursor = self.next.load(Ordering::Relaxed);
@@ -449,94 +825,86 @@ impl CommittedBackingPool {
             let s0 = cursor / self.segment_blocks;
             let offset = cursor % self.segment_blocks;
             let len0 = self.segment_len(s0);
-            if live(s0) {
-                windows.push(Window {
-                    segment: s0,
-                    lo: offset,
-                    hi: len0,
-                });
+            if live(s0)
+                && let Some(block) = window(s0, offset, len0)?
+            {
+                return Ok(Some(block));
             }
             for s in (s0 + 1..count).chain(0..s0) {
-                if live(s) {
-                    windows.push(Window {
-                        segment: s,
-                        lo: 0,
-                        hi: self.segment_len(s),
-                    });
+                if live(s)
+                    && let Some(block) = window(s, 0, self.segment_len(s))?
+                {
+                    return Ok(Some(block));
                 }
             }
             // Runs that start below the cursor, inspected last.
             if live(s0) && offset > 0 {
-                windows.push(Window {
-                    segment: s0,
-                    lo: 0,
-                    hi: len0.min(offset + blocks - 1),
-                });
+                return window(s0, 0, len0.min(offset + blocks - 1));
             }
         }
-        windows
+        Ok(None)
     }
 
-    fn search(
+    /// The first free run of `blocks` starting in `[lo, hi)` of `segment`,
+    /// reserved; moves the next-fit cursor past it.
+    #[allow(clippy::too_many_arguments)]
+    fn search_window(
         &self,
         segments: &[Option<Arc<SegmentMemory>>],
+        index: usize,
+        mut lo: usize,
+        mut hi: usize,
         blocks: usize,
         category: ResourceCategory,
         from_end: bool,
     ) -> Result<Option<BackingBlock>> {
-        for window in self.windows(segments, blocks, from_end) {
-            let Some(segment) = &segments[window.segment] else {
-                continue;
-            };
-            let (mut lo, mut hi) = (window.lo, window.hi);
-            while hi > lo && hi - lo >= blocks {
-                let range = &segment.blocks[lo..hi];
-                let offset = ResourceCharge::find_free_backing(range, blocks, from_end)?;
-                if offset == range.len() {
-                    break;
-                }
-                let first = lo + offset;
-                match ResourceCharge::reserve_backing_group(
-                    &segment.blocks[first..first + blocks],
-                    category,
-                ) {
-                    Ok(reservation) => {
-                        let global = window.segment * self.segment_blocks + first;
-                        if from_end {
-                            self.next_private.store(
-                                if global == 0 { usize::MAX } else { global - 1 },
-                                Ordering::Relaxed,
-                            );
-                        } else {
-                            let next = global + blocks;
-                            self.next.store(
-                                if next >= self.capacity { 0 } else { next },
-                                Ordering::Relaxed,
-                            );
-                        }
-                        let memory: Arc<dyn Memory> = segment.clone();
-                        let region = Region::of(
-                            memory,
-                            first * self.block_bytes,
-                            blocks * self.block_bytes,
-                        )?;
-                        return Ok(Some(BackingBlock {
-                            region,
-                            reservation,
-                            charge: ResourceCharge::default(),
-                        }));
+        let Some(segment) = &segments[index] else {
+            return Ok(None);
+        };
+        while hi > lo && hi - lo >= blocks {
+            let range = &segment.blocks[lo..hi];
+            let offset = ResourceCharge::find_free_backing(range, blocks, from_end)?;
+            if offset == range.len() {
+                break;
+            }
+            let first = lo + offset;
+            match ResourceCharge::reserve_backing_group(
+                &segment.blocks[first..first + blocks],
+                category,
+            ) {
+                Ok(reservation) => {
+                    let global = index * self.segment_blocks + first;
+                    if from_end {
+                        self.next_private.store(
+                            if global == 0 { usize::MAX } else { global - 1 },
+                            Ordering::Relaxed,
+                        );
+                    } else {
+                        let next = global + blocks;
+                        self.next.store(
+                            if next >= self.capacity { 0 } else { next },
+                            Ordering::Relaxed,
+                        );
                     }
-                    // A racing assignment or an injected bookkeeping failure:
-                    // inspect each candidate only once per scan.
-                    Err(error) if error.is_alloc() => {
-                        if from_end {
-                            hi = first + blocks - 1;
-                        } else {
-                            lo = first + 1;
-                        }
-                    }
-                    Err(error) => return Err(error),
+                    let memory: Arc<dyn Memory> = segment.clone();
+                    let region =
+                        Region::of(memory, first * self.block_bytes, blocks * self.block_bytes)?;
+                    return Ok(Some(BackingBlock {
+                        region,
+                        reservation,
+                        charge: ResourceCharge::default(),
+                    }));
                 }
+                // A racing assignment or an injected bookkeeping failure:
+                // inspect each candidate only once per scan.
+                Err(error) if error.is_alloc() => {
+                    if from_end {
+                        hi = first + blocks - 1;
+                    } else {
+                        lo = first + 1;
+                    }
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(None)
@@ -549,10 +917,7 @@ impl CommittedBackingPool {
         if self.generation.load(Ordering::Acquire) != seen {
             return Ok(Growth::Retry);
         }
-        let Some(index) = lock(&self.segments)
-            .iter()
-            .position(|segment| segment.strong_count() == 0)
-        else {
+        let Some(index) = lock(&self.segments).iter().position(Option::is_none) else {
             return Ok(Growth::Refused);
         };
         let count = self.segment_len(index);
@@ -616,98 +981,19 @@ impl CommittedBackingPool {
             blocks: charges,
             bytes,
         });
-        lock(&self.segments)[index] = Arc::downgrade(&segment);
+        lock(&self.segments)[index] = Some(segment);
         self.commits.fetch_add(1, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::Release);
-        Ok(Growth::Committed(segment))
-    }
-
-    /// Rejects a whole capture only when its rounded payloads exceed free
-    /// plus uncommitted capacity. Allocates nothing; fragmentation, growth
-    /// limits and races still need [`CommittedBackingPool::try_acquire`].
-    pub fn can_fit(&self, payloads: &[PayloadRequest]) -> bool {
-        let mut needed = 0usize;
-        for payload in payloads {
-            let blocks = self.blocks_for(payload.bytes);
-            if blocks > self.segment_blocks.min(self.capacity) || blocks > self.capacity - needed {
-                return false;
-            }
-            needed += blocks;
-        }
-        // Read the committed size first: concurrent growth can then only
-        // overestimate the space, leaving admission to `try_acquire`.
-        let uncommitted = self.capacity - self.block_count();
-        if needed <= uncommitted {
-            return true;
-        }
-        // Other pools on this ledger can make this bound optimistic; it never
-        // rejects a capture whose allocations could fit.
-        needed - uncommitted <= self.free_backing() / self.block_bytes
-    }
-
-    /// Committed blocks (of live segments).
-    pub fn block_count(&self) -> usize {
-        lock(&self.segments)
-            .iter()
-            .enumerate()
-            .filter(|(_, segment)| segment.strong_count() != 0)
-            .map(|(index, _)| self.segment_len(index))
-            .sum()
-    }
-
-    pub fn committed_bytes(&self) -> usize {
-        self.block_count() * self.block_bytes
-    }
-
-    /// Live segments (C++ `PageCommitAllocations`).
-    pub fn page_commit_allocations(&self) -> usize {
-        lock(&self.segments)
-            .iter()
-            .filter(|segment| segment.strong_count() != 0)
-            .count()
-    }
-
-    /// Segments committed since the pool was created, including released
-    /// ones.
-    pub fn segment_commits(&self) -> usize {
-        self.commits.load(Ordering::Relaxed)
-    }
-
-    /// Committed bytes the provider pinned.
-    pub fn pinned_bytes(&self) -> usize {
-        self.live()
-            .iter()
-            .flatten()
-            .filter(|segment| segment.pages.is_pinned())
-            .map(|segment| segment.bytes)
-            .sum()
-    }
-
-    /// Linux long-term page pins (io_uring) are not used; registered pages
-    /// remain the pinning path.
-    pub fn long_term_pinned_bytes(&self) -> usize {
-        0
-    }
-
-    pub fn capacity_blocks(&self) -> usize {
-        self.capacity
-    }
-
-    pub fn block_bytes(&self) -> usize {
-        self.block_bytes
-    }
-
-    pub fn segment_bytes(&self) -> usize {
-        self.segment_blocks * self.block_bytes
+        Ok(Growth::Committed)
     }
 }
 
 impl std::fmt::Debug for CommittedBackingPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CommittedBackingPool")
-            .field("block_bytes", &self.block_bytes)
-            .field("capacity", &self.capacity)
-            .field("segment_blocks", &self.segment_blocks)
+            .field("block_bytes", &self.shared.block_bytes)
+            .field("capacity", &self.shared.capacity)
+            .field("segment_blocks", &self.shared.segment_blocks)
             .finish_non_exhaustive()
     }
 }

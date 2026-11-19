@@ -720,6 +720,15 @@ __global__ void RouterTopKKernel(const float* logits, const float* bias,
     const int e = static_cast<int>(threadIdx.x) + r * kBlock;
     prob[r] = e < n_experts ? Sigmoid(row[e]) : 0.0F;
     sel[r] = e < n_experts ? prob[r] + bias[e] : -INFINITY;
+    // Hardening, not in the extension: a NaN score (NaN router logits)
+    // selects as -INF. A row whose scores are all NaN then picks the
+    // lowest experts (ties) instead of an id out of range: the expert
+    // count (the first padding lane wins the tie) or, with 512 experts,
+    // 0x7FFFFFFF, ids that the routed products would read and the route
+    // kernels write out of bounds. Rows with at least k finite scores
+    // select as before.
+    if (isnan(sel[r]))
+      sel[r] = -INFINITY;
   }
   const int lane = static_cast<int>(threadIdx.x) % kLanes;
   const int group = static_cast<int>(threadIdx.x) / kLanes;

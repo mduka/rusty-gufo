@@ -1,5 +1,5 @@
 //! The serving runner of Nemotron 3.5 Bolt: the extension's runner
-//! (`runner.cpp`) on the text runner API this server keeps, Gufo v0.28.1's
+//! (`runner.cpp`) on the text runner API this server keeps, Gufo v0.34.0's
 //! `TextModelRunner`, with images through NVIDIA's vision projector, the
 //! device logit heads of top-k sampling, the separator after a reasoning
 //! block the prompt closed, and NVIDIA's recommended sampling.
@@ -1051,6 +1051,11 @@ impl TextModelRunner for NemotronRunner {
                 batched_multi_token_decode_max_width: if drafting { MAX_BATCH } else { 0 },
                 prefix_reuse: true,
                 in_pass_checkpoint: false,
+                // Every step ends at a decodable frontier and runs to its
+                // end, as the state takes no cancellation check: a cancelled
+                // request keeps its completed steps. Mamba states cannot
+                // rewind, so no rollback (as the extension's runner).
+                partial_prefill_retention: true,
                 ..TextRunnerCapabilities::default()
             },
         }
@@ -1516,11 +1521,7 @@ impl TextModelRunner for NemotronRunner {
         )
         .map_err(Error::invalid)?;
         let adapter: Arc<dyn gufo_cache::Adapter<Slot = NemotronState>> = Arc::new(adapter);
-        let hooks = gufo_cache::resources::ComponentCacheHooks::new(
-            Arc::new(text::host_snapshot_ceiling_bytes),
-            Arc::new(|_: &str| {}),
-            Arc::new(|_: &str| {}),
-        );
+        let hooks = text::component_cache_hooks();
         Ok(gufo_hip::cache_backing::component_cache_resources(
             adapter, ledger, hooks,
         )?)

@@ -111,33 +111,42 @@ fn resize(image: &Image, width: i32, height: i32) -> Vec<u8> {
     }
     let horizontal = filters(source_width, width);
     let vertical = filters(source_height, height);
-    let (width, height) = (width as usize, height as usize);
-    let source_width = source_width as usize;
-    let mut intermediate = vec![0u8; image.height as usize * width * 3];
-    let mut output = vec![0u8; height * width * 3];
-    for y in 0..image.height as usize {
-        for (x, filter) in horizontal.iter().enumerate() {
-            for c in 0..3 {
-                let mut sum: i64 = 1 << (filter.precision - 1);
-                for (k, &weight) in filter.weights.iter().enumerate() {
-                    sum += i64::from(weight)
-                        * i64::from(image.pixels[(y * source_width + filter.begin + k) * 3 + c]);
+    // Both passes read memory in order: the horizontal one a filter's RGB
+    // triples, the vertical one whole intermediate rows into per-row sums.
+    // Integer sums are exact, so the pixels do not depend on the loop order.
+    let (in_row, out_row) = (source_width as usize * 3, width as usize * 3);
+    let mut intermediate = vec![0u8; image.height as usize * out_row];
+    let mut output = vec![0u8; height as usize * out_row];
+    for (source, target) in image
+        .pixels
+        .chunks_exact(in_row)
+        .zip(intermediate.chunks_exact_mut(out_row))
+    {
+        for (filter, out) in horizontal.iter().zip(target.as_chunks_mut::<3>().0) {
+            let taps = &source[filter.begin * 3..(filter.begin + filter.weights.len()) * 3];
+            let mut sum: [i64; 3] = [1 << (filter.precision - 1); 3];
+            for (&weight, rgb) in filter.weights.iter().zip(taps.as_chunks::<3>().0) {
+                for (s, &channel) in sum.iter_mut().zip(rgb) {
+                    *s += i64::from(weight) * i64::from(channel);
                 }
-                intermediate[(y * width + x) * 3 + c] =
-                    (sum >> filter.precision).clamp(0, 255) as u8;
+            }
+            for (o, s) in out.iter_mut().zip(sum) {
+                *o = (s >> filter.precision).clamp(0, 255) as u8;
             }
         }
     }
-    for (y, filter) in vertical.iter().enumerate() {
-        for x in 0..width {
-            for c in 0..3 {
-                let mut sum: i64 = 1 << (filter.precision - 1);
-                for (k, &weight) in filter.weights.iter().enumerate() {
-                    sum += i64::from(weight)
-                        * i64::from(intermediate[((filter.begin + k) * width + x) * 3 + c]);
-                }
-                output[(y * width + x) * 3 + c] = (sum >> filter.precision).clamp(0, 255) as u8;
+    let mut sums = vec![0i64; out_row];
+    for (filter, target) in vertical.iter().zip(output.chunks_exact_mut(out_row)) {
+        sums.fill(1 << (filter.precision - 1));
+        let rows =
+            &intermediate[filter.begin * out_row..(filter.begin + filter.weights.len()) * out_row];
+        for (&weight, row) in filter.weights.iter().zip(rows.chunks_exact(out_row)) {
+            for (sum, &value) in sums.iter_mut().zip(row) {
+                *sum += i64::from(weight) * i64::from(value);
             }
+        }
+        for (o, &sum) in target.iter_mut().zip(&sums) {
+            *o = (sum >> filter.precision).clamp(0, 255) as u8;
         }
     }
     output

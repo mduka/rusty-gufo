@@ -20,7 +20,8 @@ request sessions, sampling, DSpark, snapshots and the serving runner, ported
 from DS4's C++ runtime bit for bit ([relation to Gufo](../../../docs/development/PARITY.md)). The C++ runtime and its
 `engine.hpp` API are gone; the parity fixtures were recorded against them
 (`tests/reference/ds4_ref_dump.cpp`, built against a Gufo v0.23.0
-checkout).
+checkout; `tests/fixtures/forward.json` and `chat_template.json` again
+against v0.34.0).
 
 - `kernels/rocm` owns every DeepSeek numerical kernel and ROCm dispatch rule,
   behind the C ABI of `resident_api.h`, which the kernel crate

@@ -11,9 +11,9 @@ for inference; everything around inference is free to change.
 
 | Models | Reference |
 | --- | --- |
-| Qwen3.8 27B, dense Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash, Qwen3-ASR, Qwen3-TTS, EmbeddingGemma 2 | Gufo [v0.28.1](https://github.com/gufo-org/gufo/releases/tag/v0.28.1) |
-| Qwen-Image-2.1 with LoRA adapters, Qwen-Image-2.1-Turbo | Gufo 0.34.0 (`2845939b`), whose base-model images equal v0.28.1's |
-| Gemma 4 | [gemma4-gufo-extension](https://github.com/franzmoca/gemma4-gufo-extension) `a31ce42`, built on Gufo `0e2de43e` |
+| Qwen3.8 27B, Qwen3.8 Flash-Next, DeepSeek V4 Flash, Qwen3-ASR, Qwen3-TTS, EmbeddingGemma 2, Qwen-Image-2.1 with LoRA adapters, Qwen-Image-2.1-Turbo | Gufo [v0.34.0](https://github.com/gufo-org/gufo/releases/tag/v0.34.0) (`2845939b`) |
+| Dense Qwen3.5 | Gufo [v0.28.1](https://github.com/gufo-org/gufo/releases/tag/v0.28.1) for its token fixtures; it runs the Qwen3.8 27B's kernels of v0.34.0, with which those tokens still hold |
+| Gemma 4 | [gemma4-gufo-extension](https://github.com/franzmoca/gemma4-gufo-extension) `4de6bc4`, built on Gufo 0.34.0 (`2845939b`); its engine and kernels equal `a31ce42`'s, whose build on Gufo `0e2de43e` the logit checks ran against |
 | Nemotron 3.5 Bolt | [gufo-extensions/nemotron](https://github.com/gufo-extensions/nemotron) `62f85dc`, built on Gufo `0e2de43e` |
 | OmniVoice | [gufo-extensions/omnivoice](https://github.com/gufo-extensions/omnivoice) `4bf376c`, built on Gufo `0e2de43e` |
 | VoxCPM2 | [gufo-extensions/voxcpm](https://github.com/gufo-extensions/voxcpm) `0941cd1`, built on Gufo 0.34.0 (`2845939b`) |
@@ -38,16 +38,22 @@ for inference; everything around inference is free to change.
    by the gates of [Performance against Gufo](#performance-against-gufo).
 4. **Gufo's later changes** are taken one by one where they help. A kernel
    change from a later release moves the reference: its fixtures are recorded
-   again from a C++ build of that release. HIP and C++ sources keep Gufo's
-   paths. Comments that cite a C++ file (`src/cli/serve/openai_chat.cpp`,
-   `tests/cli/http_server_test.cpp`) mean the reference's tree: Gufo v0.28.1,
-   where `git show v0.28.1:<path>` in a Gufo clone finds them, or for the
+   again from a C++ build of that release. A release that leaves a model's
+   kernels and arithmetic unchanged moves its reference with the fixtures it
+   has (Qwen3-ASR, Qwen3-TTS and EmbeddingGemma 2 at v0.34.0; EmbeddingGemma
+   2's new audio decoder was checked against v0.34.0). HIP and C++ sources
+   keep Gufo's paths, except the Qwen family's shared sources, which keep
+   v0.28.1's `src/models/qwen` paths where Gufo 0.34.0 moved them to
+   `src/families/qwen`, as do the comments that cite them. Comments that
+   cite a C++ file (`src/cli/serve/openai_chat.cpp`,
+   `tests/cli/http_server_test.cpp`) mean the reference's tree: Gufo v0.34.0,
+   where `git show v0.34.0:<path>` in a Gufo clone finds them, or for the
    Qwen3.6 35B-A3B, Gemma 4, Nemotron, Nemotron 3.5 ASR, OmniVoice and
    VoxCPM2 packages the extension at the commit above.
 
 ## Differences from Gufo
 
-Against Gufo v0.28.1, for users and contributors alike. Everything not listed behaves as Gufo does.
+Against Gufo v0.34.0, for users and contributors alike. Everything not listed behaves as Gufo does.
 
 ### Not carried over
 
@@ -61,6 +67,7 @@ Against Gufo v0.28.1, for users and contributors alike. Everything not listed be
 | The DeepSeek V4 Flash profiling and trace hooks (`GUFO_DEEPSEEK_ROCM_*_PROFILE`, `GUFO_DEEPSEEK_DSPARK_TRACE`, `_WIDTH_TRACE`, `_TIMING`) | Not ported: diagnostics only; `tools/prof/prof.py` profiles the Rust binary. |
 | `tune_hipblaslt` and its plan database (`GUFO_HIPBLASLT_PLAN_CACHE`), `gufo-kernel-bench` | Not ported: tools outside `gufo`. Plans are chosen per shape at run time, as Gufo does without a database. |
 | Windows support (Gufo's `src/core/platform` layer, Windows builds and their workflows, Gufo #775, Gufo #805, Gufo #872) | Not ported: Rust uses the standard library and `gufo-hip`, not Gufo's platform layer. |
+| Gufo 0.34.0's extension system: models as extensions in and out of tree, loadable extension modules and `gufo extension` (Gufo #911, Gufo #1077), `diagnose --section extensions` | Not ported: every model is a crate of this workspace, built into `gufo`. |
 | The Nix flake (package, development shell and reference packages), its ROCr queue-memory patch and the Devlab CI workflows | Not ported: Cargo builds the binary against the installed ROCm, the Python tools install from `tools/requirements.txt`, the benchmark references build with `tools/bench/build-reference.sh`, and hosted CI runs the ROCm-free checks. A ROCm built with Gufo's [queue-memory patch](https://github.com/gufo-org/gufo/blob/v0.27.0/.devops/nix/patches/rocr-fixed-cwsr-rocm10.patch) keeps the same protection against queue evictions during host memory compaction. |
 | Gufo 0.34.0's spoken conversations on `/v1/realtime` (without `intent`) and their browser page `GET /voice`, decision models (`gufo serve decision`, `POST /v1/systemone`, `gufo decide`), `gufo speak`, and `--mmproj` for speech models (Gufo #942) | Not ported: extension contracts that no model here implements. Live transcription and server turn detection (`server_vad`) of the same change are ported. |
 | Ogg Opus audio (Gufo 0.34.0 decodes it through libopus: EmbeddingGemma 2 audio, Nemotron 3.5 ASR uploads) | Not ported: rusty-gufo links no libopus. Ogg Opus is refused as an unsupported codec; every other format of Gufo 0.34.0's audio decoder (`gufo-audio-decode`, symphonia 0.6.1) decodes to Gufo's samples bit for bit. |
@@ -70,8 +77,8 @@ Against Gufo v0.28.1, for users and contributors alike. Everything not listed be
 | Area | Rust |
 | --- | --- |
 | Conversation cache | Gufo 0.34.0's component cache (`gufo-cache`), with its policies, logs, `usage.gufo.component_cache` report and disk format, for every text model; each model's adapter has its C++ adapter's components and identity. In Rust the adapter's slot is the runner's state, and the pool's in-pass captures stop the step at each boundary (`TextPrefillProgress::Boundary`) instead of calling back into the cache from inside the runner. A runner guards the rows a step may write once, before the step, where Gufo's hooks guard at each write. |
-| Component-cache backing | Pinned 64 KiB pages in segments of at least 128 MiB, committed ahead of each prefill on a helper thread until 1 or 2 GiB are free, or by a capture that finds no free space; nothing is committed at load (Gufo commits two segments before readiness), and free segments go back to the system beyond that target and after 30 s without cache work (Gufo keeps what it committed until exit). Pages HIP refuses to register are used pageable. Not ported: the io_uring long-term page pin (`long_term_pinned_bytes` stays 0) and the snapshot alias copy kernel (plain asynchronous copies). |
-| Component-cache transfers | Copies of an idle slot are settled copies on the cache's transfer streams without the model lock, as Gufo's. Flash-Next orders keys converted back to the native rotation and rows lent by another slot on the model's stream; Qwen 27B orders its copies behind the model's stream, which all its sessions share; Gemma 4 captures wait for the model stream's earlier work, also another session's prefill, where the extension waits only for that session's writes. |
+| Component-cache backing | Pinned 64 KiB pages in segments of at least 128 MiB, committed ahead of each prefill on a helper thread until 2 GiB (prompts of at least 512 tokens) or 512 MiB are free (Gufo: 2 GiB or 1 GiB), or by a capture that finds no free space. Before readiness the server commits a free reserve of `--cache-ram-reserve-bytes`, 512 MiB by default (Gufo commits a fixed 2 GiB), and after 30 s without cache work free segments beyond the reserve go back to the system (Gufo keeps what it committed until exit). The backing events (`backing_prepared`, `backing_grown`, `backing_released`, `backing_limited`) reach the server log; Gufo's runners pass no-op log hooks. Pages HIP refuses to register are used pageable. Not ported: the io_uring long-term page pin (`long_term_pinned_bytes` stays 0). |
+| Component-cache transfers | Copies of an idle slot are settled copies on the cache's transfer streams without the model lock, as Gufo's. Flash-Next orders keys converted back to the native rotation and rows lent by another slot on the model's stream; Qwen 27B and Qwen3.5 MoE captures synchronize the model's stream on the host once per capture (Nemotron once per copy) and copy on a transfer stream with nothing ordered behind them, as Gufo synchronizes the session's stream before each copy; the model's stream is shared by all sessions, so a capture also waits for another session's queued work, where Gufo has a stream per session. Rows lent to a checkpoint are settled when lent (one host synchronization per capture, or per borrow outside one) instead of a synchronization per borrow, and lent chunks of one slot join into one copy at restore, as Gufo's. Their restores run on the model's stream as Gufo's `BindTo`; Flash-Next converts keys back to the native rotation into device staging and copies that, where Gufo's conversion kernel writes the registered pages through their alias; Gemma 4 captures wait for the model stream's earlier work, also another session's prefill, where the extension waits only for that session's writes. |
 | Flash-Next n-gram rows across cache checkpoints | A step ending at a cache boundary reads the n-gram rows of the host's lookahead; the next step uses them only if it takes exactly those tokens, where Gufo also accepts a common prefix. Otherwise it reads them again. |
 | Image sessions and HIP graphs | Graph keys carry whether a session has an image RoPE table, so text graphs survive an image's arrival and image graphs are captured once per shape. |
 | JPEG decoding | `zune-jpeg` instead of libjpeg-turbo: pixels may differ by a few levels (another IDCT and upsampling), so outputs on JPEG images may differ. `tests/functional/embedding_images.py` therefore accepts a cosine of 0.999 between a JPEG's embedding and that of Pillow's decoded copy, where Gufo asks for 0.99999 (measured: 0.99983 against C++'s 0.999999). PNG and WebP decode as Gufo's do. |
@@ -84,7 +91,6 @@ Against Gufo v0.28.1, for users and contributors alike. Everything not listed be
 | DFlash2 prompt features | The 27B target captures prompt features into one pinned buffer per model, which grows to the longest prompt and serves every session; Gufo pins about 400 MiB of host memory per session at startup. The cache does not charge the buffer, so `slot_pinned_bytes` reports 0. |
 | Message text that spells a control token | Tokenized as text by whole message span; Gufo decides per tokenized slice, so a prompt slice that cuts such a span can tokenize differently (and reuse less cache). |
 | Responses reasoning | Trimmed like the chat completion's reasoning, as llama.cpp does; Gufo keeps the newline before `</think>`. |
-| `--api-key` | Kept, as in llama-server: `Authorization: Bearer` or `X-Api-Key`, or on a WebSocket upgrade the `openai-insecure-api-key.KEY` subprotocol, on every route but `GET /`, `/health`, `/v1/health` and `/healthz`. Gufo 0.34.0 removed API-key authentication (Gufo #967). |
 | Parsed JSON numbers | Keep the token read only when the canonical spelling would differ (not for integers of at most 15 digits), so arrays of token IDs allocate nothing per number; Gufo keeps every token. What is written is the same. |
 | Deprecated draft options | `serve` warns after the command line parsed; Gufo warns before it checks the rest, so its warning also precedes a usage error. |
 | A stream cancelled before any output | Still commits its empty response (logged as `disconnected` once the client is gone); Gufo writes nothing and logs `completed`. |
@@ -93,10 +99,11 @@ Against Gufo v0.28.1, for users and contributors alike. Everything not listed be
 | A panic on the scheduler thread | Fails resident and queued requests with 503 `scheduler_failed` and exits with status 70 ([lifecycle](../SERVER.md#lifecycle-and-limits)); Gufo terminates. |
 | Structured-output vocabulary at startup | A build failure does not stop the server; the first constrained request builds it again and reports the error. Gufo fails startup. |
 | DeepSeek V4 Flash startup lines | Written to stderr directly, so `--log-level` does not filter them. |
-| Load and image-cache diagnostics | No `phase=artifact_identity` load line and no `event=image_cache` debug line. |
-| Prompt passes beside decoders (Gufo #1039) | The same scheduling decisions as Gufo 0.34.0: a runner with a scheduling profile keeps its full pass width and splits each pass into layer groups, with a decode round between them. The pass returns to the scheduler between groups instead of calling it back, and Qwen3.8 27B and dense Qwen3.5, which share one activation scratch per model where Gufo has one per session, park the first 64 residual rows meanwhile (the most any decode step writes there), and Flash-Next parks the first 64 rows of the buffers its pass carries into the next layer, as Gufo does; the outputs are the same bits. Models without a profile here keep v0.28.1's bounded chunks: DeepSeek V4 Flash until its port, Nemotron 3.5 Bolt (its extension splits by layers), and Gemma 4 and Qwen3.6 35B-A3B (their extensions do not). |
+| Prompt passes beside decoders (Gufo #1039) | The same scheduling decisions as Gufo 0.34.0: a runner with a scheduling profile keeps its full pass width and splits each pass into layer groups, with a decode round between them. The pass returns to the scheduler between groups instead of calling it back, and Qwen3.8 27B and dense Qwen3.5, which share one activation scratch per model where Gufo has one per session, park the first 64 residual rows meanwhile (the most any decode step writes there), Flash-Next parks the first 64 rows of the buffers its pass carries into the next layer, as Gufo does, and DeepSeek V4 Flash parks the paused pass's workspace and lends the other sessions a decode workspace, as Gufo binds its `decode_workspace`; the outputs are the same bits. Nemotron 3.5 Bolt splits as its extension does. Gemma 4 and Qwen3.6 35B-A3B, whose extensions have no profile, keep v0.28.1's bounded chunks. |
 | `--prefill-chunk` | Still bounds passes beside decoders for models without a scheduling profile, so 0 is still refused; for a model with one it is ignored with Gufo's `event=deprecated_option` warning, and the budget is Gufo 0.34.0's fixed 512 tokens. Gufo 0.34.0 ignores it for every model (Gufo #1095). |
 | Dense Qwen3.5 prefill attention (16/4 and 8/2 heads) | The WMMA attention of the Qwen3.8 27B, instantiated for these head counts, at any prompt length; Gufo runs `LaunchBatchedAttention`, which holds a row's scores in LDS up to 16,128 positions. The logits differ in the last bits (FP16 queries and probabilities); the checked prompts give Gufo's tokens but for one near tie of the two best logits ([Qwen3.5 checks](models/qwen3.5/CHECKS.md)). Long prompts prefill many times faster. |
+| Nemotron 3.5 Bolt expert routing with NaN logits | A hardening of the extension's `RouterTopKKernel`: a NaN selection score counts as -inf, so a token whose router logits are all NaN routes to the lowest experts where the extension writes an expert ID out of range (the expert count, or 0x7FFFFFFF with 512 experts), which its routed products read and its prefill route kernels write out of bounds. Rows with at least as many finite scores as experts used route as before; the output of a NaN row stays NaN ([Nemotron checks](models/nemotron-3.5-bolt/CHECKS.md)). |
+| Gemma 4 expert routing with NaN logits | The same hardening of the extension's `TopKRow` (`TopKKernel`, `RouteGroupedKernel`): a NaN logit counts as -inf, so a token whose router logits are all NaN routes to the lowest expert where the extension writes an expert ID out of range (the expert count, or 0x7FFFFFFF with 256 experts), at which `expert_scale`, the group table and the routed products read and the prefill expert counts write out of bounds. Rows with at least as many finite logits as experts used route as before; the output of a NaN row stays NaN ([Gemma 4 checks](models/gemma-4/CHECKS.md)). |
 | Flash-Next in-pass checkpoints with `--enable-yarn` (Gufo #905, #963) | A checkpoint's snapshot header records the YaRN factor its session's keys are rotated with. Gufo 0.34.0 writes the factor of the checkpoint view, which `MakePrefillCheckpoint` leaves at 1, so restoring an in-pass checkpoint of a session past 262,144 tokens re-rotates keys that are already scaled. Within the native context both write 1 and the payloads are the same bytes. |
 
 ### Only in rusty-gufo
@@ -106,6 +113,7 @@ Against Gufo v0.28.1, for users and contributors alike. Everything not listed be
 | `--api-compat gufo\|llama.cpp` | Request semantics where Gufo and llama.cpp differ; `gufo` (the default) is Gufo's ([server](../SERVER.md)). |
 | `--responses-reasoning-target summary\|reasoning-text\|reasoning` | Where `/v1/responses` puts the raw reasoning; `summary` (the default) is Gufo's. |
 | `--sse-ping-interval N` | llama-server's SSE keep-alive interval; Gufo keeps streams alive at a fixed interval. |
+| `--api-key KEY` | API-key authentication as in llama-server: `Authorization: Bearer` or `X-Api-Key`, or on a WebSocket upgrade the `openai-insecure-api-key.KEY` subprotocol, on every route but `GET /`, `/health`, `/v1/health` and `/healthz`. Gufo 0.34.0 removed it (Gufo #967). |
 | `gufo arbiter`, `--arbiter HOST:PORT` | GPU sharing between servers: text generation yields while a streamed TTS falls behind real time ([sharing the GPU](../ARBITER.md)). Under a grant, a model with a scheduling profile pauses between the layer groups of its full-width passes, so its outputs stay those of an unthrottled server; others take bounded chunks. |
 | `POST /detokenize`, `/tokenize` with `with_pieces` | llama-server's token text routes ([tokenizing](../SERVER.md#tokenizing)); Gufo serves `/tokenize` only, without pieces. |
 
@@ -126,8 +134,9 @@ ratio of a Rust run's rounds to the pooled C++ rounds. Peak memory is
 everything a run takes from the machine: host memory the kernel cannot
 reclaim, which on the APU includes the GTT, plus VRAM. Device memory (VRAM
 plus GTT) is reported but not judged, as both sides keep some buffers in
-different places: C++ commits pinned cache backing at load and keeps it,
-Rust commits it ahead of prefills and returns it when idle
+different places: C++ commits 2 GiB of pinned cache backing at load and
+keeps all it commits, Rust commits a 512 MiB reserve at load and returns
+free backing beyond it when idle
 ([component-cache backing](#implemented-differently)).
 
 ### Results
@@ -311,11 +320,13 @@ not the runtime it loads; check that with `ldd`.
 
 ## Open work
 
-- **Conversation cache:** an A/B of captures and restores against Gufo
-  0.34.0. Before captures were committed ahead of prefills, the functional
-  suites' usage data had Rust captures several times slower than C++'s and
-  RAM restores 1.5 to 2 times; a disk restore's CRC-64 runs on tables where
-  Gufo uses carry-less multiplication. Gemma 4's per-session copy fences and
+- **Conversation cache:** in alternating runs of the `cache`, `cache-growth`
+  and `cache-concurrency` suites against Gufo 0.34.0 on the Qwen3.8 27B with
+  two sessions, outputs equal and the cache decides the same, but Rust's
+  captures take 25–31 % longer (about 11.7 ms against 8.6 ms), its RAM
+  restores 7–10 % longer (61 % under concurrency, 11.4 ms against 7.0 ms) and
+  the first token of a restoring request comes 1.2 % later. Gemma 4's
+  per-session copy fences and
   the Flash-Next adapter's transfer-lifetime fault cases and
   `CheckLearnedDraftPolicy` are not ported.
 - **27B DFlash2, short replies:** two requests that arrive together and end

@@ -2,3 +2,22 @@
 [alias]
 gpu-test = "test --profile gpu-test --workspace --features gufo-hip/gpu,gufo-hip-smoke/gpu,gufo-qwen3-asr-kernels/gpu,gufo-cli-kernels/gpu,gufo-qwen-kernels/gpu,gufo-qwen38-flash-next-kernels/gpu,gufo-qwen38-flash-next/gpu,gufo-qwen38-flash-next/models,gufo-qwen/gpu,gufo-qwen/models,gufo-qwen35/gpu,gufo-qwen35/models,gufo-qwen35moe-kernels/gpu,gufo-qwen35moe/gpu,gufo-qwen35moe/models,gufo-qwen3-asr/gpu,gufo-qwen3-tts-kernels/gpu,gufo-qwen3-tts/gpu,gufo-qwen3-tts/models,gufo-qwen-image-21-kernels/gpu,gufo-qwen-image-21/gpu,gufo-qwen-image-21/models,gufo-deepseek-v4-flash-kernels/gpu,gufo-deepseek-v4-flash/gpu,gufo-deepseek-v4-flash/models,gufo-embedding-gemma2-kernels/gpu,gufo-embedding-gemma2/gpu,gufo-embedding-gemma2/models,gufo-gemma4-kernels/gpu,gufo-gemma4/gpu,gufo-gemma4/models,gufo-nemotron-kernels/gpu,gufo-nemotron/gpu,gufo-nemotron/models,gufo-nemotron-asr-kernels/gpu,gufo-nemotron-asr/gpu,gufo-nemotron-asr/models,gufo-omnivoice-kernels/gpu,gufo-omnivoice/gpu,gufo-omnivoice/models,gufo-voxcpm-kernels/gpu,gufo-voxcpm/gpu,gufo-voxcpm/models,gufo/gpu,gufo-core/models"
 gpu-clippy = "clippy --workspace --all-targets --features gufo-hip/gpu,gufo-hip-smoke/gpu,gufo-qwen3-asr-kernels/gpu,gufo-cli-kernels/gpu,gufo-qwen-kernels/gpu,gufo-qwen38-flash-next-kernels/gpu,gufo-qwen38-flash-next/gpu,gufo-qwen38-flash-next/models,gufo-qwen/gpu,gufo-qwen/models,gufo-qwen35/gpu,gufo-qwen35/models,gufo-qwen35moe-kernels/gpu,gufo-qwen35moe/gpu,gufo-qwen35moe/models,gufo-qwen3-asr/gpu,gufo-qwen3-tts-kernels/gpu,gufo-qwen3-tts/gpu,gufo-qwen3-tts/models,gufo-qwen-image-21-kernels/gpu,gufo-qwen-image-21/gpu,gufo-qwen-image-21/models,gufo-deepseek-v4-flash-kernels/gpu,gufo-deepseek-v4-flash/gpu,gufo-deepseek-v4-flash/models,gufo-embedding-gemma2-kernels/gpu,gufo-embedding-gemma2/gpu,gufo-embedding-gemma2/models,gufo-gemma4-kernels/gpu,gufo-gemma4/gpu,gufo-gemma4/models,gufo-nemotron-kernels/gpu,gufo-nemotron/gpu,gufo-nemotron/models,gufo-nemotron-asr-kernels/gpu,gufo-nemotron-asr/gpu,gufo-nemotron-asr/models,gufo-omnivoice-kernels/gpu,gufo-omnivoice/gpu,gufo-omnivoice/models,gufo-voxcpm-kernels/gpu,gufo-voxcpm/gpu,gufo-voxcpm/models,gufo/gpu,gufo-core/models"
+
+# The host CPU target: x86-64-v3 (AVX2, FMA, BMI1/2, F16C, LZCNT, MOVBE; every
+# Strix and Gorgon Halo and the hosted CI runners have it) plus PCLMULQDQ, with
+# which gufo-cache folds the disk checksum. Rust neither contracts nor reorders
+# floating-point operations; the host benchmark of OPTIMIZATIONS.md (B3) found
+# every output unchanged. RUSTFLAGS in the environment replaces these flags.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "target-feature=+pclmulqdq"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "target-feature=+pclmulqdq"]
+
+# symphonia-bundle-flac without SLP vectorization of horizontal reductions
+# (see the script). The path is relative to this directory's parent, from any
+# workspace member; cargo runs the script on the build host, also when
+# cross-compiling. A host without bash (native Windows) sets RUSTC_WRAPPER to
+# an empty value to skip it.
+[build]
+rustc-wrapper = "tools/cargo/rustc-wrapper.sh"

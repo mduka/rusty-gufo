@@ -508,18 +508,41 @@ impl<D: DraftBackend> Verifier<D> {
         prompt: &[u32],
         compute_logits: bool,
     ) -> Result<u32, String> {
-        if prompt.is_empty() {
-            return Err("speculative prompt must not be empty".into());
-        }
-        self.reset();
-        exec.target().reset(st)?;
-        D::capture(exec, st)?;
+        self.begin_prime(exec, st, prompt.len())?;
         let first = exec
             .target()
             .forward_prompt(st, prompt, 0, compute_logits)?
             .unwrap_or(0);
-        self.draft.prime(exec, st, prompt, first)?;
+        self.finish_prime(exec, st, prompt, first)?;
         Ok(first)
+    }
+
+    /// [`prime`](Self::prime) before the target's forward over
+    /// `prompt_len` tokens: both sides reset, the feature capture on.
+    pub fn begin_prime(
+        &mut self,
+        exec: &mut D::Exec<'_>,
+        st: &mut Session,
+        prompt_len: usize,
+    ) -> Result<(), String> {
+        if prompt_len == 0 {
+            return Err("speculative prompt must not be empty".into());
+        }
+        self.reset();
+        exec.target().reset(st)?;
+        D::capture(exec, st)
+    }
+
+    /// [`prime`](Self::prime) after the target's forward over `prompt`,
+    /// which predicted `first`: the draft primes with its features.
+    pub fn finish_prime(
+        &mut self,
+        exec: &mut D::Exec<'_>,
+        st: &Session,
+        prompt: &[u32],
+        first: u32,
+    ) -> Result<(), String> {
+        self.draft.prime(exec, st, prompt, first)
     }
 
     /// Prefills `tokens` at `position` behind the retained prefix and
@@ -532,16 +555,42 @@ impl<D: DraftBackend> Verifier<D> {
         position: u32,
         compute_logits: bool,
     ) -> Result<u32, String> {
-        if tokens.is_empty() || position == 0 {
-            return Err("prompt extension needs a nonempty retained prefix".into());
-        }
-        D::capture(exec, st)?;
+        self.begin_extend(exec, st, tokens.len(), position)?;
         let next = exec
             .target()
             .forward_prompt(st, tokens, position, compute_logits)?
             .unwrap_or(0);
-        self.draft.append_prompt(exec, st, tokens, next, position)?;
+        self.finish_extend(exec, st, tokens, next, position)?;
         Ok(next)
+    }
+
+    /// [`extend_prompt`](Self::extend_prompt) before the target's forward
+    /// over `len` tokens at `position`: the feature capture on.
+    pub fn begin_extend(
+        &mut self,
+        exec: &mut D::Exec<'_>,
+        st: &mut Session,
+        len: usize,
+        position: u32,
+    ) -> Result<(), String> {
+        if len == 0 || position == 0 {
+            return Err("prompt extension needs a nonempty retained prefix".into());
+        }
+        D::capture(exec, st)
+    }
+
+    /// [`extend_prompt`](Self::extend_prompt) after the target's forward
+    /// over `tokens` at `position`, which predicted `next`: the draft
+    /// appends their features.
+    pub fn finish_extend(
+        &mut self,
+        exec: &mut D::Exec<'_>,
+        st: &Session,
+        tokens: &[u32],
+        next: u32,
+        position: u32,
+    ) -> Result<(), String> {
+        self.draft.append_prompt(exec, st, tokens, next, position)
     }
 
     /// A plain decode step whose features go straight to the draft

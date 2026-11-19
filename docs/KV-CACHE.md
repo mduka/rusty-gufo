@@ -125,6 +125,15 @@ then the least recently used, so it does not replace the frontier of a
 conversation that has just replied. A frontier more than 4,096 tokens past
 every checkpoint of its prompt goes last: it is the only copy of that work.
 
+A request cancelled during its prompt leaves a live frontier where its last
+completed prefill pass ended on Qwen3.8 27B, the dense Qwen3.5, Qwen3.6
+35B-A3B, Qwen3.8 Flash-Next and Nemotron 3.5 Bolt (Gufo's
+`partial_prefill_retention`), so the prompt sent again continues there. The
+Qwen models return a pass the cancellation cut short to its start
+(`prefill_rollback`); Flash-Next and Nemotron finish it. A Qwen frontier there
+has no next token yet, so a prompt that ends exactly at it is served from an
+earlier boundary instead.
+
 A **checkpoint** is an immutable retained boundary. Reusing one means
 restoring it into a session: its private state and the rows the session does
 not hold already are copied in, while rows of a shared execution history stay
@@ -456,6 +465,7 @@ Every model uses the cache options with these meanings:
 | Option | Meaning |
 | --- | --- |
 | `--cache-ram-bytes` | The automatic and explicit sizing above, as a cap. Up to about 89% of it is backing for checkpoint state, rows, partial tails and idle-session spill, committed in pinned 64 KiB pages as needed; the rest is reserved for cache metadata, which grows with use. There is no separate spill budget. |
+| `--cache-ram-reserve-bytes` | Free backing committed before readiness and kept through idle periods, within the RAM budget: the first captures, and those after a pause, find it ready. 512 MiB by default; 0 commits nothing before the first prefill and returns all free backing when idle. |
 | `--cache-disk-bytes` | Counts referenced, temporary and orphaned files. A lower budget at startup removes temporaries and orphans, then the oldest checkpoints by creation order: use history does not survive a restart. |
 | `--cache-disk-staging-bytes` | Ignored, with an `event=option_ignored` warning. Disk transfers use an internal 1 MiB pinned buffer; checkpoints of any size stream through it. Its size did not change restore or write speed in Gufo (#562), and a larger value only took pinned RAM and device heap. |
 | `--cache-disk DIR` | Owned by one server. A second one fails at startup, before committing its RAM budget, with an ownership error naming the directory. |
@@ -465,14 +475,16 @@ budget of about 19 GB that state caps the checkpoint count under 128; only
 larger explicit budgets can reach the record limit.
 
 The backing is committed in segments of at least 128 MiB, large enough for two
-of the model's largest payloads; a payload stays within one segment. Nothing
-is committed at load. Before a prefill, a helper thread commits segments until
-the free committed backing reaches 2 GiB (prefills of at least 512 tokens) or
-1 GiB, as Gufo grows ahead of a prefill; a capture that still finds no free
-space commits a segment itself and pays for it on its own thread. A segment
-whose checkpoints all left the cache stays committed while the free backing is
-within that target, and goes back to the system beyond it; after 30 s without
-prefill, capture or restore, every free segment goes back
+of the model's largest payloads; a payload stays within one segment. Before
+readiness the server commits a free reserve of `--cache-ram-reserve-bytes`
+(512 MiB by default; Gufo commits 2 GiB). Before a prefill, a helper thread
+commits segments until the free committed backing reaches 2 GiB (prefills of
+at least 512 tokens) or 512 MiB, as Gufo grows ahead of a prefill (Gufo:
+2 GiB or 1 GiB); a capture
+that still finds no free space commits a segment itself and pays for it on its
+own thread. A segment whose checkpoints all left the cache stays committed
+while the server works; after 30 s without prefill, capture or restore, free
+segments beyond the reserve go back
 ([implemented differently](development/PARITY.md#implemented-differently)).
 A step is skipped while the host would keep less than 4 GiB available, or
 while registering the segment's pages would take the device heap below its

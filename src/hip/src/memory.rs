@@ -135,6 +135,54 @@ impl F16 {
 
 static NEXT_ALLOCATION_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Device memory the current thread took and gave back: [`Allocation`]s it
+/// created (device, exact, managed, host-visible memory and registered file
+/// mappings) and the last holders of [`Allocation`]s it dropped, whatever
+/// backs them and whenever the queue of deferred frees releases them. For
+/// tests that check that a code path allocates and frees nothing
+/// ([`thread_allocation_events`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AllocationEvents {
+    pub allocated: u64,
+    pub released: u64,
+}
+
+thread_local! {
+    static ALLOCATION_EVENTS: std::cell::Cell<AllocationEvents> =
+        const { std::cell::Cell::new(AllocationEvents { allocated: 0, released: 0 }) };
+}
+
+/// The current thread's [`AllocationEvents`] since it started. Per thread,
+/// so tests running beside each other in one process do not count each
+/// other's buffers.
+#[doc(hidden)]
+pub fn thread_allocation_events() -> AllocationEvents {
+    ALLOCATION_EVENTS
+        .try_with(std::cell::Cell::get)
+        .unwrap_or_default()
+}
+
+/// A new allocation's identity, counted for [`thread_allocation_events`].
+fn next_allocation_id() -> u64 {
+    let _ = ALLOCATION_EVENTS.try_with(|events| {
+        let mut counts = events.get();
+        counts.allocated += 1;
+        events.set(counts);
+    });
+    NEXT_ALLOCATION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Counts an allocation's last holder going away. Like the allocation
+/// count, an event while the thread's locals are torn down is not counted.
+fn count_release() {
+    let _ = ALLOCATION_EVENTS.try_with(|events| {
+        let mut counts = events.get();
+        counts.released += 1;
+        events.set(counts);
+    });
+}
+
 /// One device allocation: the unit that buffers, tensors and captured graphs
 /// keep alive. The memory is freed when the last holder drops it.
 ///
@@ -294,6 +342,7 @@ impl Allocation {
 
 impl Drop for Allocation {
     fn drop(&mut self) {
+        count_release();
         match &mut self.backing {
             Backing::Mapped(mapping) => {
                 // Unregistering may synchronise the device like a shared free.
@@ -353,7 +402,7 @@ impl Owner {
             allocation: Arc::new(Allocation {
                 ptr: device,
                 bytes: mapping.len(),
-                id: NEXT_ALLOCATION_ID.fetch_add(1, Ordering::Relaxed),
+                id: next_allocation_id(),
                 home: Arc::clone(home),
                 shared: true,
                 owned: AtomicBool::new(true),
@@ -414,7 +463,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         let allocation = Allocation {
             ptr,
             bytes,
-            id: NEXT_ALLOCATION_ID.fetch_add(1, Ordering::Relaxed),
+            id: next_allocation_id(),
             home: Arc::clone(home),
             shared: false,
             owned: AtomicBool::new(true),
@@ -468,7 +517,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
                 allocation: Arc::new(Allocation {
                     ptr,
                     bytes,
-                    id: NEXT_ALLOCATION_ID.fetch_add(1, Ordering::Relaxed),
+                    id: next_allocation_id(),
                     home: Arc::clone(home),
                     shared: false,
                     owned: AtomicBool::new(true),
@@ -1404,6 +1453,21 @@ impl IndexSliceMut<'_> {
     /// The device pointer, for the generated FFI call.
     pub fn as_mut_ptr(&mut self) -> *mut u32 {
         self.values.as_mut_ptr()
+    }
+
+    /// The derivation a consumer records for the values the current launch
+    /// writes here, for an output the same kernel computes from them (a
+    /// group table built beside the expert IDs). It names the generation
+    /// [`crate::launch::commit`] gives this range, so it is taken after that
+    /// commit; taken before, it names a generation that no longer matches.
+    pub fn derivation(&self, tag: u64) -> Derivation {
+        Derivation {
+            source: self.values.allocation().id(),
+            address: self.values.address(),
+            len: self.values.len(),
+            generation: *self.generation,
+            tag,
+        }
     }
 
     /// Marks the buffer as rewritten by the launch about to run, this range

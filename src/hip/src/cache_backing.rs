@@ -8,26 +8,41 @@
 //! * [`PinnedPages`]: anonymous base pages (no transparent huge pages),
 //!   populated and registered with HIP when committed, unregistered and
 //!   unmapped on a release thread when the last holder drops them. When
-//!   registration is refused they stay pageable host memory. The host reads
-//!   and writes them only through [`Memory::read`] and [`Memory::write`],
-//!   which refuse a range a device transfer is using, so no Rust reference
-//!   ever aliases memory a DMA engine writes.
+//!   registration is refused they stay pageable host memory. At process
+//!   exit releases stop before HIP tears itself down, and the kernel
+//!   reclaims the pages. The host reads and writes them only through
+//!   [`Memory::read`] and [`Memory::write`], which refuse a range a device
+//!   transfer is using, so no Rust reference ever aliases memory a DMA
+//!   engine writes.
 //! * [`TransferPool`]: stream and event pairs created up front (Gufo #1108);
 //!   a [`TransferStream`] lease accepts one transfer and its completion.
 //!   Failed pairs are quarantined.
 //! * Copies: a copy from or into memory of an execution stream (`home`)
 //!   starts after the work queued on `home` so far, and `home` waits for it
 //!   before running anything queued later, like a [`Fork`](crate::Fork).
-//!   Rows an adapter lends as a [`DeviceRows`] view are read after the work
-//!   queued when the view was made; that their bytes do not change while a
-//!   transfer reads them is the cache's guard contract (a reader pin holds
-//!   off the overwrite). Every copy keeps its memory allocated until its
-//!   completion settles.
+//!   Rows an adapter lends as [`DeviceRows`] are settled when lent (their
+//!   stream was synchronized after their writers, [`Settled`]), so copies
+//!   read them without waiting; lent ranges of one allocation join into one
+//!   copy. That their bytes do not change while a transfer reads them is the
+//!   cache's guard contract (a reader pin holds off the overwrite). Every
+//!   copy keeps its memory allocated until its completion settles.
+//! * Snapshot copies: copies with registered pages use Gufo's snapshot kernel
+//!   (`shim/snapshot_copy.hip`, verbatim) on the pages' device alias when
+//!   16-byte aligned and at least 4 KiB, as Gufo's `CopySnapshotToHost` and
+//!   `CopySnapshotToDevice` do; pageable pages, short or unaligned ranges,
+//!   rows another slot lends and observed rows keep `hipMemcpyAsync`.
+//!   [`TransferStream::plain_copies`] opts out for a model whose Gufo adapter
+//!   copies plainly. [`TransferStream::bind`] (Gufo `BindTo`) queues a
+//!   restore's copies on the destination's home stream instead of a pool
+//!   stream joined to it by events.
 //! * [`CopyRuns`]: copies between memory of one stream and registered pages
 //!   that a model's gather kernel performs in one launch on that stream
 //!   (`launch.toml` kind `copy_runs`). This module checks every run and
-//!   writes the device array the kernel reads; the launch's completion
-//!   keeps the memory and the pages' accesses until it settles.
+//!   writes the descriptors, which the kernel reads in place from one of
+//!   two pinned host regions through their device alias (no upload, as in
+//!   the extension); a region is written again only after the gather that
+//!   last read it completed. The launch's completion keeps the memory and
+//!   the pages' accesses until it settles.
 //!
 //! A region never spans two [`PinnedPages`], and each is one registration,
 //! so a copy never crosses a registration boundary (Gufo #1117).
@@ -38,6 +53,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use gufo_cache::backing::{PageProvider, resolve};
 use gufo_cache::resources::{
@@ -49,8 +65,8 @@ use gufo_cache::{
 
 use crate::deferred;
 use crate::error::{HipError, check};
-use crate::memory::{Allocation, DeviceBuffer, DeviceSlice, DeviceSliceMut, PinnedBuffer};
-use crate::stream::{Event, Stream, device_memory};
+use crate::memory::{Allocation, DeviceSlice, DeviceSliceMut, PinnedBuffer};
+use crate::stream::{Event, Stream, StreamInner, device_memory};
 use crate::sys;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -61,6 +77,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub fn cache_error(error: HipError) -> gufo_cache::Error {
     gufo_cache::Error::Runtime(error.to_string())
 }
+
+/// Bytes one population call of [`PinnedPages::commit`] faults at most
+/// (C++ `piece` in `CommittedRange::Populate`).
+const POPULATE_PIECE: usize = 64 << 10;
 
 fn page_size() -> usize {
     // SAFETY: sysconf has no preconditions.
@@ -104,6 +124,10 @@ pub struct PinnedPages {
     mapped: usize,
     len: usize,
     registered: bool,
+    /// The device alias of `host` (`hipHostGetDevicePointer`) while
+    /// registered; zero when unregistered or the lookup failed. One
+    /// registration maps the whole range contiguously.
+    alias: usize,
     accesses: Mutex<Accesses>,
 }
 
@@ -150,10 +174,28 @@ impl PinnedPages {
         // huge pages behind HIP's back. Population commits every page now,
         // not on a later transfer's first touch.
         // SAFETY: advice on the mapping created above.
-        let populated = unsafe {
-            libc::madvise(raw, mapped, libc::MADV_NOHUGEPAGE);
-            libc::madvise(raw, mapped, libc::MADV_POPULATE_WRITE)
-        };
+        unsafe { libc::madvise(raw, mapped, libc::MADV_NOHUGEPAGE) };
+        // A population call holds the process's mapping lock while it faults,
+        // and every mmap of another thread waits for it: one call per 128 MiB
+        // segment held it ~10 ms, and the request running beside the growth
+        // ahead of a prefill waited that long for each module load and
+        // allocation. Bounded pieces, as C++ `CommittedRange::Populate`
+        // (`src/core/platform/pages_posix.cpp`); its split across threads
+        // starts at 256 MiB, which the 128 MiB segments never reach.
+        let mut populated = 0;
+        for offset in (0..mapped).step_by(POPULATE_PIECE) {
+            // SAFETY: advice on a range inside the mapping created above.
+            populated = unsafe {
+                libc::madvise(
+                    raw.cast::<u8>().add(offset).cast(),
+                    POPULATE_PIECE.min(mapped - offset),
+                    libc::MADV_POPULATE_WRITE,
+                )
+            };
+            if populated != 0 {
+                break;
+            }
+        }
         if populated != 0 {
             if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL) {
                 unmap(host);
@@ -175,11 +217,20 @@ impl PinnedPages {
                 }
                 Err(_) => false,
             };
+        let mut alias = std::ptr::null_mut::<c_void>();
+        if registered {
+            // SAFETY: valid out-pointer and memory registered above.
+            let status = unsafe { sys::hipHostGetDevicePointer(&mut alias, raw, 0) };
+            if check(status, "hipHostGetDevicePointer").is_err() {
+                alias = std::ptr::null_mut();
+            }
+        }
         Ok(Arc::new(Self {
             host,
             mapped,
             len: bytes,
             registered,
+            alias: alias as usize,
             accesses: Mutex::new(Accesses::default()),
         }))
     }
@@ -335,11 +386,40 @@ enum Release {
 /// stalling whoever dropped the last payload.
 static RELEASER: Mutex<Option<mpsc::Sender<Release>>> = Mutex::new(None);
 
+/// Set by [`stop_releases_at_exit`]. HIP tears itself down after the exit
+/// handlers (`_dl_fini`), and a release still running then called into
+/// freed runtime state (SIGSEGV in the release thread as every server with
+/// a component cache exited); from now on releases leave the pages to the
+/// kernel, which reclaims them with the process.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// How long the exit handler waits for the release under way, which may be
+/// waiting for a capture to end.
+const EXIT_WAIT: Duration = Duration::from_secs(10);
+
+/// The exit handler registered with the release thread: stops further
+/// releases and waits for the one under way, before HIP's teardown.
+extern "C" fn stop_releases_at_exit() {
+    EXITING.store(true, Ordering::SeqCst);
+    if let Some(sender) = lock(&RELEASER).clone() {
+        let (done, wait) = mpsc::channel();
+        if sender.send(Release::Flush(done)).is_ok() {
+            let _ = wait.recv_timeout(EXIT_WAIT);
+        }
+    }
+}
+
 fn release_now(release: PagesRelease) {
+    if EXITING.load(Ordering::SeqCst) {
+        return;
+    }
     if release.registered {
-        // Waits until no capture runs; never refused here, as the release
-        // thread captures nothing.
-        let _exclusive = deferred::exclusive("hipHostUnregister");
+        // Waits until no capture runs. Only the fallback without a release
+        // thread runs on a thread that may capture, where it is refused:
+        // the pages are leaked rather than unregistered inside a capture.
+        let Ok(_exclusive) = deferred::exclusive("hipHostUnregister") else {
+            return;
+        };
         // SAFETY: registered once by `PinnedPages::commit`; no transfer uses
         // the pages any more.
         unsafe {
@@ -370,6 +450,13 @@ fn releaser() -> Option<mpsc::Sender<Release>> {
                 }
             });
         if spawned.is_ok() {
+            // SAFETY: the handler takes no arguments, cannot unwind and
+            // touches only this module's statics. Exit handlers run in
+            // reverse order of registration and all of them before
+            // `_dl_fini`, where HIP tears itself down.
+            unsafe {
+                libc::atexit(stop_releases_at_exit);
+            }
             *sender = Some(tx);
         }
     }
@@ -425,38 +512,67 @@ pub fn pinned_staging() -> StagingAllocator {
     })
 }
 
+/// Proof that the work queued on a stream until the proof was made has
+/// finished: the host synchronized the stream (Gufo's
+/// `hipStreamSynchronize(arena.stream)` before `BorrowRowsView`). It names
+/// the stream only; whoever holds it promises that no work writing the rows
+/// it lends was queued on that stream since, as an adapter does for the
+/// slot a capture holds ([`Adapter::begin_capture`]).
+#[derive(Debug)]
+pub struct Settled {
+    stream: u64,
+}
+
+impl Settled {
+    /// Synchronizes `stream` on the host. Refused while it records a graph.
+    pub fn new(stream: &Stream) -> Result<Self, HipError> {
+        stream.synchronize()?;
+        Ok(Self {
+            stream: stream.id(),
+        })
+    }
+
+    /// The stream that was synchronized.
+    pub fn stream(&self) -> u64 {
+        self.stream
+    }
+}
+
 /// Completed rows of an execution stream that an adapter lends to the cache
-/// ([`Adapter::borrow_rows_view`]). Transfers read them after the work queued
-/// on their stream when the view was made. The memory stays allocated while
-/// the view lives; that it is not overwritten meanwhile is the cache's
-/// mutation-guard contract.
+/// ([`Adapter::borrow_rows_view`], Gufo `BorrowRowsView`): a settled range
+/// of one device allocation. The rows' writers finished before the lend
+/// ([`Settled`]), so transfers read them without waiting for any stream.
+/// The memory stays allocated while a region of it lives; that it is not
+/// overwritten meanwhile is the cache's mutation-guard contract.
+///
+/// Rows lent from adjacent ranges of one allocation join into one region
+/// ([`Memory::extent`]), so a restore copies a slot's lent chunks of a
+/// component with one transfer, as Gufo joins borrowed rows of one owner.
+/// A joined region covers exactly the lent ranges it was joined from: no
+/// region of lent rows reaches bytes that were not lent.
 pub struct DeviceRows {
-    /// Keeps the memory allocated while the view lives.
-    _allocation: Arc<Allocation>,
+    /// Keeps the memory allocated while the rows live.
+    allocation: Arc<Allocation>,
     address: usize,
     len: usize,
-    ready: Mutex<Event>,
 }
 
 impl DeviceRows {
-    /// A view of `rows`, a range of memory `home` may read.
-    pub fn new(rows: DeviceSlice<'_, u8>, home: &Stream) -> Result<Arc<Self>, HipError> {
-        if rows.home_stream().is_some_and(|stream| stream != home.id()) {
+    /// Lends `rows`, memory of the stream `settled` synchronized after their
+    /// writers, as a cache region. Refused for memory of another stream and
+    /// for memory a fork hands over to (or lends to) its side stream, whose
+    /// writers the proof does not cover.
+    pub fn lend(rows: DeviceSlice<'_, u8>, settled: &Settled) -> Result<Region, HipError> {
+        if rows.allocation().home_stream() != Some(settled.stream)
+            || rows.home_stream() != Some(settled.stream)
+        {
             return Err(HipError::refused("rows of another stream"));
         }
-        let ready = Event::new()?;
-        home.record(&ready)?;
-        Ok(Arc::new(Self {
-            _allocation: rows.allocation().clone(),
+        Ok(Region::new(Arc::new(Self {
+            allocation: rows.allocation().clone(),
             address: rows.address(),
             len: rows.len(),
-            ready: Mutex::new(ready),
-        }))
-    }
-
-    /// The view as a cache region.
-    pub fn region(self: &Arc<Self>) -> Region {
-        Region::new(self.clone())
+        })))
     }
 }
 
@@ -475,6 +591,34 @@ impl Memory for DeviceRows {
 
     fn write(&self, _: usize, _: usize, _: &mut dyn FnMut(&mut [u8])) -> gufo_cache::Result<()> {
         Err(gufo_cache::Error::Logic("device rows have no host bytes"))
+    }
+
+    /// The allocation, and these rows' device address in it.
+    fn extent(&self) -> Option<(u64, usize)> {
+        Some((self.allocation.id(), self.address))
+    }
+
+    fn join(
+        &self,
+        first: std::ops::Range<usize>,
+        next: &dyn Memory,
+        second: std::ops::Range<usize>,
+    ) -> Option<Arc<dyn Memory>> {
+        let any: &dyn Any = next;
+        let next = any.downcast_ref::<Self>()?;
+        let adjacent = first.start <= first.end
+            && first.end <= self.len
+            && second.start <= second.end
+            && second.end <= next.len
+            && Arc::ptr_eq(&self.allocation, &next.allocation)
+            && self.address.checked_add(first.end) == next.address.checked_add(second.start);
+        adjacent.then(|| {
+            Arc::new(Self {
+                allocation: self.allocation.clone(),
+                address: self.address + first.start,
+                len: first.len() + second.len(),
+            }) as Arc<dyn Memory>
+        })
     }
 }
 
@@ -582,6 +726,8 @@ impl TransferPool {
         let index = status.iter().position(|&(busy, failed)| !busy && !failed)?;
         status[index].0 = true;
         Some(TransferStream {
+            snapshot: true,
+            kernel_copies: 0,
             lease: Arc::new(Lease {
                 state: self.state.clone(),
                 index,
@@ -589,6 +735,8 @@ impl TransferPool {
             }),
             sealed: false,
             keep: Vec::new(),
+            bound: false,
+            home: None,
         })
     }
 
@@ -642,6 +790,26 @@ type Keep = Box<dyn Any + Send>;
 struct Signal {
     lease: Arc<Lease>,
     keep: Vec<Keep>,
+    /// A bound transfer's home stream, which holds its copies.
+    home: Option<Arc<StreamInner>>,
+}
+
+impl Signal {
+    /// Settles the transfer: its completion event, and when that fails,
+    /// every stream its copies may still run on (a bound transfer's home
+    /// too), so nothing uses the kept memory afterwards.
+    fn settle(&self) -> TransferResult {
+        // SAFETY: a live event handle of this lease.
+        let status = unsafe { sys::hipEventSynchronize(self.lease.pair().done) };
+        if check(status, "hipEventSynchronize").is_err() {
+            self.lease.failed.store(true, Ordering::Release);
+            if let Some(home) = &self.home {
+                // SAFETY: a live stream, kept by `home`.
+                let _ = unsafe { sys::hipStreamSynchronize(home.raw) };
+            }
+        }
+        self.lease.drain()
+    }
 }
 
 impl CompletionSignal for Signal {
@@ -656,13 +824,7 @@ impl CompletionSignal for Signal {
     }
 
     fn wait(&mut self) -> TransferResult {
-        // SAFETY: a live event handle of this lease.
-        let status = unsafe { sys::hipEventSynchronize(self.lease.pair().done) };
-        if check(status, "hipEventSynchronize").is_err() {
-            self.lease.failed.store(true, Ordering::Release);
-        }
-        // Drain on error too: nothing may still use the kept memory.
-        let result = self.lease.drain();
+        let result = self.settle();
         self.keep.clear();
         result
     }
@@ -671,7 +833,7 @@ impl CompletionSignal for Signal {
 impl Drop for Signal {
     fn drop(&mut self) {
         if !self.keep.is_empty() {
-            let _ = self.lease.drain();
+            let _ = self.settle();
         }
     }
 }
@@ -681,10 +843,27 @@ pub struct TransferStream {
     lease: Arc<Lease>,
     sealed: bool,
     keep: Vec<Keep>,
+    /// Copies with registered pages use the snapshot kernel (Gufo
+    /// `CopySnapshotToHost`/`ToDevice`); false keeps `hipMemcpyAsync`.
+    snapshot: bool,
+    /// Snapshot kernel launches on this lease, for the tests.
+    kernel_copies: usize,
+    /// Gufo's `BindTo`: copies run on their memory's home stream.
+    bound: bool,
+    /// While bound, the home stream the copies were queued on until the
+    /// completion is recorded behind them; drained with the lease.
+    home: Option<Arc<StreamInner>>,
 }
 
-/// The device address of `pages` at `region`, with an access of the range.
-fn host_side(region: &Region, write: bool) -> Result<(*mut u8, Keep), HipError> {
+/// Host pages of a transfer: their address, and the device alias of the same
+/// byte while they are registered.
+struct HostSide {
+    host: *mut u8,
+    alias: Option<usize>,
+}
+
+/// The host side of `region`'s pages, with an access of the range.
+fn host_side(region: &Region, write: bool) -> Result<(HostSide, Keep), HipError> {
     let resolved = resolve(region).map_err(|_| HipError::refused("invalid cache region"))?;
     let memory: Arc<dyn Any + Send + Sync> = resolved.memory().clone();
     let pages = memory
@@ -694,7 +873,37 @@ fn host_side(region: &Region, write: bool) -> Result<(*mut u8, Keep), HipError> 
         .access(resolved.offset(), resolved.len(), write)
         .map_err(|_| HipError::refused("cache memory is in use"))?;
     let address = pages.address(resolved.offset());
-    Ok((address, Box::new((access, region.clone()))))
+    let alias = (pages.registered && pages.alias != 0).then(|| pages.alias + resolved.offset());
+    Ok((
+        HostSide {
+            host: address,
+            alias,
+        },
+        Box::new((access, region.clone())),
+    ))
+}
+
+/// The snapshot copy kernel's launcher (`shim/snapshot_copy.hip`).
+mod snapshot_copy {
+    use std::ffi::c_void;
+
+    use crate::sys;
+
+    unsafe extern "C" {
+        pub fn gufo_hip_copy_aligned_snapshot(
+            destination: *mut c_void,
+            source: *const c_void,
+            bytes: usize,
+            stream: sys::HipStream,
+        ) -> sys::HipError;
+    }
+}
+
+/// The least bytes the snapshot kernel copies (Gufo `CopySnapshot`).
+const SNAPSHOT_KERNEL_BYTES: usize = 4096;
+
+fn aligned16(address: usize) -> bool {
+    address.is_multiple_of(16)
 }
 
 fn device_rows(region: &Region) -> Option<Arc<DeviceRows>> {
@@ -703,8 +912,39 @@ fn device_rows(region: &Region) -> Option<Arc<DeviceRows>> {
 }
 
 impl TransferStream {
+    /// Where the copies go: the bound home stream, else the lease's own.
     fn raw(&self) -> sys::HipStream {
-        self.lease.pair().stream
+        match &self.home {
+            Some(home) => home.raw,
+            None => self.lease.pair().stream,
+        }
+    }
+
+    /// Settles all submitted work, also work queued on a bound home stream.
+    fn drain(&self) -> TransferResult {
+        if let Some(home) = &self.home {
+            // SAFETY: a live stream, kept by `home`.
+            let status = unsafe { sys::hipStreamSynchronize(home.raw) };
+            if check(status, "hipStreamSynchronize").is_err() {
+                self.lease.failed.store(true, Ordering::Release);
+            }
+        }
+        self.lease.drain()
+    }
+
+    /// Gufo's `TransferStream::BindTo` for restores: the copies of this
+    /// lease run on the home stream passed with them, in its order, instead
+    /// of on the lease's stream ordered by events. The completion is recorded
+    /// on the home stream behind them. Copies without a home stream
+    /// (`*_settled`, observed rows) stay on the lease's stream. Only before
+    /// the first copy.
+    pub fn bind(&mut self) -> Result<(), HipError> {
+        self.open()?;
+        if self.home.is_some() || !self.keep.is_empty() {
+            return Err(HipError::refused("transfer stream was already used"));
+        }
+        self.bound = true;
+        Ok(())
     }
 
     fn open(&self) -> Result<(), HipError> {
@@ -717,15 +957,27 @@ impl TransferStream {
     /// Fails the lease after a submission error: drain and report.
     fn fail(&self, error: HipError) -> HipError {
         self.lease.failed.store(true, Ordering::Release);
-        let _ = self.lease.drain();
+        let _ = self.drain();
         error
     }
 
-    /// Orders this stream after the work queued on `home` so far.
+    /// Orders this stream after the work queued on `home` so far; a bound
+    /// transfer queues on `home` itself.
     fn follow(&mut self, home: &Stream) -> Result<(), HipError> {
         home.ensure_healthy()?;
         if home.is_recording() {
             return Err(HipError::capture_violation("cache transfer"));
+        }
+        if self.bound {
+            if self
+                .home
+                .as_ref()
+                .is_some_and(|bound| bound.id != home.id())
+            {
+                return Err(HipError::refused("bound transfer of another stream"));
+            }
+            self.home = Some(home.inner().clone());
+            return Ok(());
         }
         let pair = self.lease.pair();
         // SAFETY: live handles; `home` is not capturing.
@@ -738,6 +990,9 @@ impl TransferStream {
 
     /// Orders the work queued on `home` from now on after this transfer.
     fn join(&mut self, home: &Stream) -> Result<(), HipError> {
+        if self.bound {
+            return Ok(());
+        }
         let pair = self.lease.pair();
         // SAFETY: live handles.
         let status = unsafe { sys::hipEventRecord(pair.join, pair.stream) };
@@ -746,14 +1001,6 @@ impl TransferStream {
         let status = unsafe { sys::hipStreamWaitEvent(home.as_raw(), pair.join, 0) };
         home.observe(check(status, "hipStreamWaitEvent"))
             .map_err(|error| self.fail(error))
-    }
-
-    /// Orders this stream after the work queued when `rows` was made.
-    fn after_rows(&mut self, rows: &DeviceRows) -> Result<(), HipError> {
-        let ready = lock(&rows.ready);
-        // SAFETY: live handles.
-        let status = unsafe { sys::hipStreamWaitEvent(self.raw(), ready.as_raw(), 0) };
-        check(status, "hipStreamWaitEvent").map_err(|error| self.fail(error))
     }
 
     fn copy(
@@ -775,17 +1022,96 @@ impl TransferStream {
         check(status, "hipMemcpyAsync").map_err(|error| self.fail(error))
     }
 
+    /// Gufo's `CopySnapshotToHost` (`download`) and `CopySnapshotToDevice`:
+    /// between `device` (memory of a stream, kept by this transfer) and
+    /// `host` pages, through the snapshot kernel on the pages' device alias
+    /// when they are registered, all three addresses are 16-byte aligned and
+    /// at least 4 KiB move; `hipMemcpyAsync` otherwise (pageable pages,
+    /// unaligned or short ranges). A region never spans two registrations,
+    /// so the alias is contiguous over the copy (Gufo #1117).
+    fn copy_snapshot(
+        &mut self,
+        device: usize,
+        host: &HostSide,
+        bytes: usize,
+        download: bool,
+    ) -> Result<(), HipError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let alias = host.alias.filter(|&alias| {
+            self.snapshot
+                && bytes >= SNAPSHOT_KERNEL_BYTES
+                && aligned16(device)
+                && aligned16(host.host as usize)
+                && aligned16(alias)
+        });
+        let Some(alias) = alias else {
+            return if download {
+                self.copy(
+                    host.host,
+                    device as *const u8,
+                    bytes,
+                    sys::HIP_MEMCPY_DEVICE_TO_HOST,
+                )
+            } else {
+                self.copy(
+                    device as *mut u8,
+                    host.host.cast_const(),
+                    bytes,
+                    sys::HIP_MEMCPY_HOST_TO_DEVICE,
+                )
+            };
+        };
+        let (destination, source) = if download {
+            (alias, device)
+        } else {
+            (device, alias)
+        };
+        // SAFETY: `device` and the pages' range are `bytes` long, 16-byte
+        // aligned and stay allocated (and the range reserved) until the
+        // completion settles; the alias maps the registered range; the kernel
+        // touches exactly `[0, bytes)` of both.
+        let status = unsafe {
+            snapshot_copy::gufo_hip_copy_aligned_snapshot(
+                destination as *mut c_void,
+                source as *const c_void,
+                bytes,
+                self.raw(),
+            )
+        };
+        check(status, "snapshot copy").map_err(|error| self.fail(error))?;
+        self.kernel_copies += 1;
+        Ok(())
+    }
+
+    /// Snapshot kernel launches on this lease so far: which path the copies
+    /// took.
+    #[cfg(feature = "cache-testing")]
+    pub fn kernel_copies(&self) -> usize {
+        self.kernel_copies
+    }
+
+    /// Copies with plain `hipMemcpyAsync`, as a model whose Gufo adapter does
+    /// not use the snapshot copy (Gemma 4).
+    pub fn plain_copies(&mut self) {
+        self.snapshot = false;
+    }
+
     /// Seals the lease: the completion of everything submitted on it.
     pub fn complete(&mut self) -> Result<Completion, HipError> {
         self.open()?;
         let pair = self.lease.pair();
         // SAFETY: live handles.
-        let status = unsafe { sys::hipEventRecord(pair.done, pair.stream) };
+        let status = unsafe { sys::hipEventRecord(pair.done, self.raw()) };
         self.sealed = true;
         check(status, "hipEventRecord").map_err(|error| self.fail(error))?;
+        // The completion's event follows every copy on the home stream; the
+        // completion drains that stream only when the event fails.
         Ok(Completion::new(Box::new(Signal {
             lease: self.lease.clone(),
             keep: std::mem::take(&mut self.keep),
+            home: self.home.take(),
         })))
     }
 
@@ -811,12 +1137,7 @@ impl TransferStream {
         self.keep.push(access);
         self.keep.push(Box::new(source.allocation().clone()));
         self.follow(home)?;
-        self.copy(
-            host,
-            source.as_ptr(),
-            source.len(),
-            sys::HIP_MEMCPY_DEVICE_TO_HOST,
-        )?;
+        self.copy_snapshot(source.address(), &host, source.len(), true)?;
         self.join(home)?;
         self.complete()
     }
@@ -836,31 +1157,39 @@ impl TransferStream {
         if source.len() != destination.len() {
             return Err(HipError::refused("upload length mismatch"));
         }
+        // Rows another slot lends copy device to device (Gufo keeps HIP's
+        // copy for borrowed GPU rows); host pages take the snapshot rule.
+        // Lent rows are settled: their writers finished before the lend.
         let rows = device_rows(source);
-        let (address, kind) = match &rows {
+        let host = match &rows {
             Some(rows) => {
                 if source.offset() + source.len() > rows.len {
                     return Err(HipError::refused("device rows range out of bounds"));
                 }
                 self.keep.push(Box::new(rows.clone()));
-                (
-                    (rows.address + source.offset()) as *const u8,
-                    sys::HIP_MEMCPY_DEVICE_TO_DEVICE,
-                )
+                None
             }
             None => {
                 let (host, access) = host_side(source, false)?;
                 self.keep.push(access);
-                (host.cast_const(), sys::HIP_MEMCPY_HOST_TO_DEVICE)
+                Some(host)
             }
         };
         self.keep.push(Box::new(destination.allocation().clone()));
-        if let Some(rows) = &rows {
-            self.after_rows(rows)?;
-        }
         self.follow(home)?;
         let bytes = destination.len();
-        self.copy(destination.as_mut_ptr(), address, bytes, kind)?;
+        match (&rows, host) {
+            (Some(rows), _) => self.copy(
+                destination.as_mut_ptr(),
+                (rows.address + source.offset()) as *const u8,
+                bytes,
+                sys::HIP_MEMCPY_DEVICE_TO_DEVICE,
+            )?,
+            (None, Some(host)) => {
+                self.copy_snapshot(destination.as_mut_ptr() as usize, &host, bytes, false)?;
+            }
+            (None, None) => return Err(HipError::refused("upload without a source")),
+        }
         self.join(home)?;
         self.complete()
     }
@@ -894,12 +1223,7 @@ impl TransferStream {
         self.follow(home)?;
         for ((source, _), host) in pieces.iter().zip(hosts) {
             self.keep.push(Box::new(source.allocation().clone()));
-            self.copy(
-                host,
-                source.as_ptr(),
-                source.len(),
-                sys::HIP_MEMCPY_DEVICE_TO_HOST,
-            )?;
+            self.copy_snapshot(source.address(), &host, source.len(), true)?;
         }
         self.join(home)?;
         self.complete()
@@ -925,18 +1249,13 @@ impl TransferStream {
         for (source, _) in &pieces {
             let (host, access) = host_side(source, false)?;
             self.keep.push(access);
-            hosts.push(host.cast_const());
+            hosts.push(host);
         }
         self.follow(home)?;
         for ((_, mut destination), host) in pieces.into_iter().zip(hosts) {
             self.keep.push(Box::new(destination.allocation().clone()));
             let bytes = destination.len();
-            self.copy(
-                destination.as_mut_ptr(),
-                host,
-                bytes,
-                sys::HIP_MEMCPY_HOST_TO_DEVICE,
-            )?;
+            self.copy_snapshot(destination.as_mut_ptr() as usize, &host, bytes, false)?;
         }
         self.join(home)?;
         self.complete()
@@ -968,12 +1287,7 @@ impl TransferStream {
             hosts.push(host);
         }
         for ((source, _), host) in pieces.iter().zip(hosts) {
-            self.copy(
-                host,
-                source.as_ptr(),
-                source.len(),
-                sys::HIP_MEMCPY_DEVICE_TO_HOST,
-            )?;
+            self.copy_snapshot(source.address(), &host, source.len(), true)?;
         }
         self.complete()
     }
@@ -998,22 +1312,18 @@ impl TransferStream {
             let (host, access) = host_side(source, false)?;
             self.keep.push(access);
             self.keep.push(Box::new(destination.allocation().clone()));
-            hosts.push(host.cast_const());
+            hosts.push(host);
         }
         for ((_, mut destination), host) in pieces.into_iter().zip(hosts) {
             let bytes = destination.len();
-            self.copy(
-                destination.as_mut_ptr(),
-                host,
-                bytes,
-                sys::HIP_MEMCPY_HOST_TO_DEVICE,
-            )?;
+            self.copy_snapshot(destination.as_mut_ptr() as usize, &host, bytes, false)?;
         }
         self.complete()
     }
 
-    /// Copies lent rows (`source`, a [`DeviceRows`] region) into host pages:
-    /// observed rows written to disk from a slot, without its stream.
+    /// Copies lent rows (`source`, a [`DeviceRows`] region, settled when
+    /// lent) into host pages: observed rows written to disk from a slot,
+    /// without its stream.
     pub fn download_rows(
         &mut self,
         source: &Region,
@@ -1027,9 +1337,9 @@ impl TransferStream {
         let (host, access) = host_side(destination, true)?;
         self.keep.push(access);
         self.keep.push(Box::new(rows.clone()));
-        self.after_rows(&rows)?;
+        // Gufo's observed-row copy is a plain copy, not the snapshot kernel.
         self.copy(
-            host,
+            host.host,
             (rows.address + source.offset()) as *const u8,
             source.len(),
             sys::HIP_MEMCPY_DEVICE_TO_HOST,
@@ -1040,7 +1350,7 @@ impl TransferStream {
 
 impl gufo_cache::Stream for TransferStream {
     fn synchronize(&mut self) -> TransferResult {
-        let result = self.lease.drain();
+        let result = self.drain();
         self.keep.clear();
         result
     }
@@ -1048,7 +1358,7 @@ impl gufo_cache::Stream for TransferStream {
 
 impl Drop for TransferStream {
     fn drop(&mut self) {
-        let _ = self.lease.drain();
+        let _ = self.drain();
         self.keep.clear();
     }
 }
@@ -1099,9 +1409,13 @@ const RUN_WORDS: usize = 3;
 /// The most bytes one run may copy: 65,535 slabs of 64 KiB (the C++
 /// launcher's grid limit).
 const LONGEST_RUN: u64 = 65_535 << 16;
+/// Gathers of one [`CopyRuns`] in flight, each reading its own descriptor
+/// region (the extension's `kGathers`).
+pub const GATHERS: usize = 2;
 
 /// The host header a copy-runs launcher reads (`launch.toml` kind
-/// `copy_runs`): the device array of runs, their count and the longest run.
+/// `copy_runs`): the device address of the descriptor region the kernel
+/// reads, the number of runs in it and the longest run.
 #[repr(C)]
 struct RunsHeader {
     runs: *const c_void,
@@ -1111,13 +1425,14 @@ struct RunsHeader {
 }
 
 /// The device address of `region` and an access of it while it is
-/// registered host pages a kernel reads and writes in place; `None` for any
-/// other memory.
+/// registered host pages a kernel reads and writes in place, which the
+/// device addresses at their host address (the alias HIP reported); `None`
+/// for any other memory.
 fn device_side(region: &Region, write: bool) -> Option<(usize, Keep)> {
     let resolved = resolve(region).ok()?;
     let memory: Arc<dyn Any + Send + Sync> = resolved.memory().clone();
     let pages = memory.downcast::<PinnedPages>().ok()?;
-    if !pages.registered {
+    if !pages.registered || pages.alias != pages.host.as_ptr() as usize {
         return None;
     }
     let access = pages
@@ -1125,6 +1440,39 @@ fn device_side(region: &Region, write: bool) -> Option<(usize, Keep)> {
         .ok()?;
     let address = pages.address(resolved.offset()) as usize;
     Some((address, Box::new((access, region.clone()))))
+}
+
+/// The completion event of one gather, shared by the descriptor region the
+/// gather reads and the gather's [`Completion`].
+struct GatherDone(Event);
+
+// SAFETY: the event is recorded once, before it is shared; afterwards it is
+// only queried and synchronized (`hipEventQuery`, `hipEventSynchronize`),
+// which HIP allows from several threads at once.
+unsafe impl Sync for GatherDone {}
+
+/// Who may use one descriptor region of a [`CopyRuns`].
+enum RegionUse {
+    /// No gather reads it: the host may write it.
+    Free,
+    /// The gather this event follows reads it until the event completes.
+    Read(Arc<GatherDone>),
+    /// A [`PreparedRuns`] holds it: a launch may read it and no event
+    /// follows that launch yet. A leaked batch leaves the region here.
+    Handed,
+    /// A gather that may read it could not be confirmed finished.
+    Lost,
+}
+
+impl RegionUse {
+    /// No gather reads the region, without blocking.
+    fn idle(&self) -> bool {
+        match self {
+            Self::Free => true,
+            Self::Read(done) => done.0.query().unwrap_or(false),
+            Self::Handed | Self::Lost => false,
+        }
+    }
 }
 
 /// Copies between memory of one stream and registered host pages that a
@@ -1135,29 +1483,58 @@ fn device_side(region: &Region, write: bool) -> Option<(usize, Keep)> {
 /// or pages registered with HIP) and its length is a multiple of 16; the
 /// batch keeps each range allocated and its host pages reserved (an access
 /// that refuses conflicting host use and transfers) until the launch's
-/// completion settles. Descriptors live in this object's device buffer,
-/// written only here, so the kernel dereferences no pointer this module did
+/// completion settles.
+///
+/// The kernel reads the descriptors in place from pinned host memory
+/// (`hipHostMalloc`, allocated once), through its device alias, as the
+/// extension does: [`GATHERS`] regions, used in turn, so a launch needs no
+/// upload. Only [`CopyRuns::prepare`] writes a region, and only after the
+/// gather that last read it completed; a region whose reader cannot be
+/// confirmed finished is never written again, and its memory is leaked
+/// rather than freed. The kernel dereferences no pointer this module did
 /// not check.
 pub struct CopyRuns {
     home: u64,
-    staging: PinnedBuffer<u64>,
-    descriptors: DeviceBuffer<u64>,
+    capacity: usize,
+    /// [`GATHERS`] regions of `capacity` descriptors each.
+    descriptors: PinnedBuffer<u64>,
+    /// The device address of `descriptors` (`hipHostGetDevicePointer`).
+    alias: usize,
+    regions: [RegionUse; GATHERS],
+    /// The region the next launch reads.
+    next: usize,
     runs: Vec<[u64; RUN_WORDS]>,
     longest: u64,
     keep: Vec<Keep>,
 }
 
 impl CopyRuns {
-    /// A batch of at most `capacity` runs launched on `stream`.
+    /// A batch of at most `capacity` runs launched on `stream`. Its
+    /// descriptor regions are pinned here, once: pinning later would wait
+    /// for queued work.
     pub fn new(stream: &Stream, capacity: usize) -> Result<Self, HipError> {
         let words = capacity
-            .checked_mul(RUN_WORDS)
+            .max(1)
+            .checked_mul(RUN_WORDS * GATHERS)
             .filter(|_| u32::try_from(capacity).is_ok())
             .ok_or(HipError::refused("copy-run capacity overflow"))?;
+        let descriptors = PinnedBuffer::<u64>::zeroed(words)?;
+        let host = descriptors.host()?.as_ptr();
+        let mut alias = std::ptr::null_mut::<c_void>();
+        // SAFETY: valid out-pointer; `host` is pinned memory hipHostMalloc
+        // returned, live while `descriptors` is.
+        let status = unsafe { sys::hipHostGetDevicePointer(&mut alias, host.cast_mut().cast(), 0) };
+        check(status, "hipHostGetDevicePointer")?;
+        if alias.is_null() {
+            return Err(HipError::refused("hipHostGetDevicePointer returned null"));
+        }
         Ok(Self {
             home: stream.id(),
-            staging: PinnedBuffer::zeroed(words.max(RUN_WORDS))?,
-            descriptors: stream.alloc_persistent::<u64>(words.max(RUN_WORDS))?,
+            capacity,
+            descriptors,
+            alias: alias as usize,
+            regions: std::array::from_fn(|_| RegionUse::Free),
+            next: 0,
             runs: Vec::with_capacity(capacity),
             longest: 0,
             keep: Vec::new(),
@@ -1179,7 +1556,14 @@ impl CopyRuns {
 
     /// Runs the batch takes before it is full.
     pub fn remaining(&self) -> usize {
-        self.descriptors.len() / RUN_WORDS - self.runs.len()
+        self.capacity - self.runs.len()
+    }
+
+    /// No gather launched from this batch still reads its descriptors (the
+    /// extension's `GathersIdleLocked`): event queries, never blocking. A
+    /// region whose reader cannot be confirmed finished never becomes idle.
+    pub fn idle(&self) -> bool {
+        self.regions.iter().all(RegionUse::idle)
     }
 
     /// A run the kernel can copy: 16-byte aligned ends, a nonzero 16-byte
@@ -1256,47 +1640,79 @@ impl CopyRuns {
         self.longest = self.longest.max(bytes as u64);
     }
 
-    /// Writes the descriptors to the device in the order of `stream` (the
-    /// home stream) for one launch; `None` for an empty batch. The launch
-    /// must use the returned batch and end with [`PreparedRuns::finish`].
+    /// Writes the descriptors into the next region for one launch on
+    /// `stream` (the home stream); `None` for an empty batch. When the
+    /// gather that last read that region has not finished, waits for it
+    /// first (the extension's `hipEventSynchronize(region->done)`). The
+    /// launch must use the returned batch and end with
+    /// [`PreparedRuns::finish`]. The prepared batch takes the runs and holds
+    /// their memory and accesses itself, so a batch that is never finished
+    /// (leaked) keeps them, and its region, for good. A refused or failed
+    /// preparation drops the runs: none of their copies happens.
     pub fn prepare<'a>(
         &'a mut self,
         stream: &'a Stream,
     ) -> Result<Option<PreparedRuns<'a>>, HipError> {
         if stream.id() != self.home {
+            self.clear();
             return Err(HipError::refused("copy runs of another stream"));
         }
         if stream.is_recording() {
+            self.clear();
             return Err(HipError::capture_violation("copy runs"));
         }
         if self.runs.is_empty() {
             return Ok(None);
         }
+        let region = self.next;
+        let base = region * self.capacity * RUN_WORDS;
         let words = self.runs.len() * RUN_WORDS;
-        let prepared = (|| {
-            self.staging.host_mut()?[..words].copy_from_slice(self.runs.as_flattened());
-            stream.upload_async_front(
-                &mut self.staging,
-                words,
-                self.descriptors.slice_mut(0..words),
-            )
-        })();
-        if let Err(error) = prepared {
+        let written = self.settle(region).and_then(|()| {
+            self.descriptors.host_mut()?[base..base + words]
+                .copy_from_slice(self.runs.as_flattened());
+            Ok(())
+        });
+        if let Err(error) = written {
             self.clear();
             return Err(error);
         }
-        let header = Box::new(RunsHeader {
-            runs: self.descriptors.as_slice().as_ptr().cast(),
+        self.regions[region] = RegionUse::Handed;
+        self.next = (region + 1) % GATHERS;
+        let header = RunsHeader {
+            runs: (self.alias + base * size_of::<u64>()) as *const c_void,
             count: self.runs.len() as u32,
             reserved: 0,
             longest: self.longest,
-        });
+        };
+        let keep = std::mem::take(&mut self.keep);
+        self.clear();
         Ok(Some(PreparedRuns {
             runs: self,
             stream,
             header,
+            region,
+            keep,
             finished: false,
         }))
+    }
+
+    /// Makes `region` free for host writes: waits for the gather that last
+    /// read it. A region whose reader cannot be confirmed finished stays
+    /// refused.
+    fn settle(&mut self, region: usize) -> Result<(), HipError> {
+        let settled = match &self.regions[region] {
+            RegionUse::Free => return Ok(()),
+            RegionUse::Read(done) => done.0.synchronize(),
+            RegionUse::Handed | RegionUse::Lost => {
+                return Err(HipError::refused("copy-run descriptors may still be read"));
+            }
+        };
+        self.regions[region] = if settled.is_ok() {
+            RegionUse::Free
+        } else {
+            RegionUse::Lost
+        };
+        settled
     }
 
     fn clear(&mut self) {
@@ -1306,12 +1722,27 @@ impl CopyRuns {
     }
 }
 
-/// A batch whose descriptors are on the device, for one launch of a
-/// `copy_runs` launcher on its stream.
+impl Drop for CopyRuns {
+    fn drop(&mut self) {
+        // Gathers may still read the descriptors: the memory is freed after
+        // they finished, or leaked when that cannot be confirmed.
+        if !(0..GATHERS).all(|region| self.settle(region).is_ok()) {
+            self.descriptors
+                .set_unknown(HipError::refused("copy-run descriptors may still be read"));
+        }
+    }
+}
+
+/// A batch whose descriptors are written, for one launch of a `copy_runs`
+/// launcher on its stream. It holds its descriptor region until
+/// [`PreparedRuns::finish`] records the launch's completion behind it.
 pub struct PreparedRuns<'a> {
     runs: &'a mut CopyRuns,
     stream: &'a Stream,
-    header: Box<RunsHeader>,
+    header: RunsHeader,
+    region: usize,
+    /// The runs' memory and page accesses, until the launch settles.
+    keep: Vec<Keep>,
     finished: bool,
 }
 
@@ -1321,21 +1752,21 @@ impl PreparedRuns<'_> {
         self.runs.home
     }
 
-    /// The header the launcher reads, valid while this batch lives.
+    /// The header the launcher reads, valid while this batch is borrowed.
     pub fn header(&self) -> *const c_void {
         std::ptr::from_ref::<RunsHeader>(&self.header).cast()
     }
 
     /// The completion of the launch that `launched` reports: settled after
-    /// every run, keeping their memory until then. A failed launch drains
-    /// the stream before its memory is released.
+    /// every run, keeping their memory until then; the descriptor region is
+    /// written again only after it. A failed launch drains the stream
+    /// before its memory is released.
     pub fn finish(
         mut self,
         launched: Result<(), crate::LaunchError>,
     ) -> Result<Completion, HipError> {
         self.finished = true;
-        let keep = std::mem::take(&mut self.runs.keep);
-        self.runs.clear();
+        let keep = std::mem::take(&mut self.keep);
         let recorded = launched
             .map_err(|_| HipError::refused("copy-runs launch failed"))
             .and_then(|()| {
@@ -1344,38 +1775,54 @@ impl PreparedRuns<'_> {
                 Ok(event)
             });
         match recorded {
-            Ok(event) => Ok(Completion::new(Box::new(RunsSignal { event, keep }))),
+            Ok(event) => {
+                let done = Arc::new(GatherDone(event));
+                self.runs.regions[self.region] = RegionUse::Read(done.clone());
+                Ok(Completion::new(Box::new(RunsSignal { done, keep })))
+            }
             Err(error) => {
-                let _ = self.stream.synchronize();
-                drop(keep);
+                self.drained(keep);
                 Err(error)
             }
+        }
+    }
+
+    /// Releases `keep` and the region after draining the stream; a stream
+    /// that cannot be drained may still run the launch, so its memory stays
+    /// claimed and allocated, and the region is never written again.
+    fn drained(&mut self, keep: Vec<Keep>) {
+        if self.stream.synchronize().is_ok() {
+            self.runs.regions[self.region] = RegionUse::Free;
+        } else {
+            self.runs.regions[self.region] = RegionUse::Lost;
+            std::mem::forget(keep);
         }
     }
 }
 
 impl Drop for PreparedRuns<'_> {
     fn drop(&mut self) {
+        // A launch may have been queued: the memory and the descriptors
+        // stay until it ran.
         if !self.finished {
-            // A launch may have been queued: the memory stays until it ran.
-            let _ = self.stream.synchronize();
-            self.runs.clear();
+            let keep = std::mem::take(&mut self.keep);
+            self.drained(keep);
         }
     }
 }
 
 struct RunsSignal {
-    event: Event,
+    done: Arc<GatherDone>,
     keep: Vec<Keep>,
 }
 
 impl CompletionSignal for RunsSignal {
     fn ready(&self) -> bool {
-        self.event.query().unwrap_or(false)
+        self.done.0.query().unwrap_or(false)
     }
 
     fn wait(&mut self) -> TransferResult {
-        let result = match self.event.synchronize() {
+        let result = match self.done.0.synchronize() {
             Ok(()) => TransferResult::Succeeded,
             Err(_) => TransferResult::Failed,
         };
@@ -1389,7 +1836,7 @@ impl CompletionSignal for RunsSignal {
 impl Drop for RunsSignal {
     fn drop(&mut self) {
         if !self.keep.is_empty() {
-            let _ = self.event.synchronize();
+            let _ = self.done.0.synchronize();
         }
     }
 }
@@ -1398,6 +1845,7 @@ impl Drop for RunsSignal {
 mod tests {
     use super::*;
     use crate::fault;
+    use crate::memory::DeviceBuffer;
 
     #[test]
     fn failed_pairs_are_quarantined() {
@@ -1431,21 +1879,182 @@ mod tests {
 
     #[test]
     fn failed_copies_drain_and_quarantine() {
-        let stream = Stream::new().expect("stream");
-        let mut device = stream.alloc::<u8>(8192).expect("device");
-        let pages = PinnedPages::commit(8192, true).expect("pages");
-        let region = Region::new(pages.clone());
+        for (bound, operation) in [
+            (false, "hipMemcpyAsync"),
+            (true, "hipMemcpyAsync"),
+            (true, "hipEventRecord"),
+        ] {
+            let stream = Stream::new().expect("stream");
+            let mut device = stream.alloc::<u8>(8192).expect("device");
+            let pages = PinnedPages::commit(8192, true).expect("pages");
+            let region = Region::new(pages.clone());
+            let pool = TransferPool::new(1).expect("pool");
+            let mut transfer = pool.try_acquire().expect("transfer");
+            // Pageable-sized copies: 8 KiB of registered pages would take the
+            // snapshot kernel, which has no injected fault.
+            transfer.plain_copies();
+            if bound {
+                transfer.bind().expect("bind");
+            }
+            fault::inject(operation, 1);
+            assert!(
+                transfer
+                    .upload(&region, device.as_mut_slice(), &stream)
+                    .is_err()
+            );
+            // The access ended with the drained lease (and, bound, the
+            // drained home stream): the host may use the pages.
+            drop(transfer);
+            assert!(region.copy_from(&[1; 8192]).is_ok());
+            assert!(pool.try_acquire().is_none());
+        }
+    }
+
+    /// Lending settled rows creates, records and waits for no event, and a
+    /// restore from them waits for none: the proof is the host
+    /// synchronization, which a failure refuses.
+    #[test]
+    fn lent_rows_use_no_event() {
+        let home = Stream::new().expect("stream");
+        let mut rows = home.alloc::<u8>(8192).expect("rows");
+        home.fill_bytes(rows.as_mut_slice(), 7).expect("fill");
+        // A failed (not sticky) synchronization proves nothing.
+        fault::inject("hipStreamSynchronize", 1);
+        assert!(Settled::new(&home).is_err());
+        let settled = Settled::new(&home).expect("settled");
+        for operation in [
+            "hipEventCreateWithFlags",
+            "hipEventRecord",
+            "hipStreamWaitEvent",
+        ] {
+            fault::inject(operation, 1);
+        }
+        let lent: Vec<Region> = (0..4)
+            .map(|i| DeviceRows::lend(rows.slice(i * 2048..(i + 1) * 2048), &settled))
+            .collect::<Result<_, _>>()
+            .expect("lend");
+        let joined = lent[1..]
+            .iter()
+            .try_fold(lent[0].clone(), |joined, next| joined.join(next))
+            .expect("join");
+        for operation in [
+            "hipEventCreateWithFlags",
+            "hipEventRecord",
+            "hipStreamWaitEvent",
+        ] {
+            assert!(fault::take(operation).is_some(), "{operation}");
+        }
+        // A bound restore from them: one copy and the completion's record.
+        let target_stream = Stream::new().expect("stream");
+        let mut target = target_stream.alloc::<u8>(8192).expect("target");
         let pool = TransferPool::new(1).expect("pool");
         let mut transfer = pool.try_acquire().expect("transfer");
-        fault::inject("hipMemcpyAsync", 1);
+        transfer.bind().expect("bind");
+        fault::inject("hipStreamWaitEvent", 1);
+        let mut done = transfer
+            .upload(&joined, target.as_mut_slice(), &target_stream)
+            .expect("upload");
+        assert_eq!(done.wait(), TransferResult::Succeeded);
+        assert!(fault::take("hipStreamWaitEvent").is_some());
+        let mut back = vec![0; 8192];
+        target_stream
+            .download(target.as_slice(), &mut back)
+            .expect("download");
+        assert!(back.iter().all(|&b| b == 7));
+    }
+
+    /// One launch's worth of runs (no kernel: the completion follows the
+    /// work queued on `stream`, which keeps the region read until then).
+    fn gather(
+        runs: &mut CopyRuns,
+        stream: &Stream,
+        source: &Region,
+        device: &mut DeviceBuffer<u8>,
+    ) -> Result<Completion, HipError> {
+        assert!(runs.upload(vec![(source.clone(), device.as_mut_slice())]));
+        let prepared = runs.prepare(stream)?.expect("a batch");
+        prepared.finish(Ok(()))
+    }
+
+    /// A descriptor region is written again only after the gather that last
+    /// read it: the third preparation waits for the first launch. A region
+    /// whose gather cannot be confirmed finished, or that a leaked batch
+    /// holds, is refused for good and never idle. The stream query never
+    /// blocks and refuses a capture.
+    #[test]
+    fn copy_run_regions_wait_for_their_last_gather() {
+        let stream = Stream::new().expect("stream");
+        let mut busy = stream.alloc::<u8>(256 << 20).expect("busy");
+        let mut device = stream.alloc::<u8>(4096).expect("device");
+        let source = Region::new(PinnedPages::commit(4096, true).expect("pages"));
+        let mut runs = CopyRuns::new(&stream, 4).expect("runs");
+        assert!(runs.idle());
+        for _ in 0..16 {
+            stream.fill_bytes(busy.as_mut_slice(), 1).expect("fill");
+        }
+        assert!(!stream.query().expect("query"), "the stream is busy");
+        let first = gather(&mut runs, &stream, &source, &mut device).expect("first");
+        let mut second = gather(&mut runs, &stream, &source, &mut device).expect("second");
+        assert!(!runs.idle(), "both regions are read");
+        let mut third = gather(&mut runs, &stream, &source, &mut device).expect("third");
         assert!(
-            transfer
-                .upload(&region, device.as_mut_slice(), &stream)
-                .is_err()
+            first.ready(),
+            "the first region was reused before its gather"
         );
-        // The access ended with the drained lease: the host may use the pages.
-        drop(transfer);
-        assert!(region.copy_from(&[1; 8192]).is_ok());
-        assert!(pool.try_acquire().is_none());
+        drop(first);
+        assert_eq!(second.wait(), TransferResult::Succeeded);
+        assert_eq!(third.wait(), TransferResult::Succeeded);
+        assert!(runs.idle());
+        assert!(stream.query().expect("query"), "the stream is idle");
+
+        // The next preparation (the second region) cannot confirm its last
+        // gather: refused, its runs dropped, and the region stays refused.
+        fault::inject("hipEventSynchronize", 1);
+        assert!(gather(&mut runs, &stream, &source, &mut device).is_err());
+        assert!(runs.is_empty());
+        assert!(!runs.idle());
+        assert!(gather(&mut runs, &stream, &source, &mut device).is_err());
+
+        // A leaked batch keeps its region; the other one goes on.
+        let mut runs = CopyRuns::new(&stream, 4).expect("runs");
+        assert!(runs.upload(vec![(source.clone(), device.as_mut_slice())]));
+        std::mem::forget(runs.prepare(&stream).expect("prepare").expect("a batch"));
+        assert!(!runs.idle());
+        let mut next = gather(&mut runs, &stream, &source, &mut device).expect("next");
+        assert_eq!(next.wait(), TransferResult::Succeeded);
+        assert!(gather(&mut runs, &stream, &source, &mut device).is_err());
+        drop(runs);
+
+        let graph = crate::Graph::capture(&stream, |stream| {
+            assert!(stream.query().is_err(), "a query during a capture");
+            Ok(())
+        });
+        drop(graph);
+    }
+
+    /// A bound transfer's copies run on its home stream: when its
+    /// completion event fails, the completion drains that stream before it
+    /// releases the copies' memory, not only the lease's own stream.
+    #[test]
+    fn failed_bound_completions_drain_the_home_stream() {
+        let stream = Stream::new().expect("stream");
+        let mut device = stream.alloc::<u8>(8192).expect("device");
+        let mut busy = stream.alloc::<u8>(256 << 20).expect("busy");
+        let region = Region::new(PinnedPages::commit(8192, true).expect("pages"));
+        let pool = TransferPool::new(1).expect("pool");
+        let mut transfer = pool.try_acquire().expect("transfer");
+        transfer.bind().expect("bind");
+        let mut completion = transfer
+            .upload(&region, device.as_mut_slice(), &stream)
+            .expect("upload");
+        // Work queued on the home stream behind the copy.
+        for _ in 0..8 {
+            stream.fill_bytes(busy.as_mut_slice(), 1).expect("fill");
+        }
+        let queued = Event::new().expect("event");
+        stream.record(&queued).expect("record");
+        fault::inject("hipEventSynchronize", 1);
+        assert_eq!(completion.wait(), TransferResult::Failed);
+        assert!(queued.query().expect("query"), "the home stream drained");
     }
 }

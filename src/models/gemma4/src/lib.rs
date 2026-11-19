@@ -2,7 +2,7 @@
 //! the 26B-A4B mixture of experts, with `gemma4-assistant` MTP drafting,
 //! prompt lookup and the BF16 vision sidecar. Ported from Francesco Moca's
 //! [Gemma 4 extension for Gufo](https://github.com/franzmoca/gemma4-gufo-extension)
-//! (`a31ce42`); comments that cite a C++ file mean that tree.
+//! (`4de6bc4`); comments that cite a C++ file mean that tree.
 
 #![forbid(unsafe_code)]
 

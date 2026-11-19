@@ -1095,6 +1095,9 @@ probes = [
   { width = 1024 },
 ]
 
+# F16 projections over weight rows `w_stride` halves apart (padded rows,
+# #1062). The ordered kernels read rows in `__half2` pairs
+# (ds4_rocm_f16_decode.hip.hpp), so every F16 projection takes an even stride.
 [[launcher]]
 name = "matmul_f16_equal_group_pairs"
 cpp = "MatmulF16EqualGroupPairs"
@@ -1110,7 +1113,7 @@ params = [
   { name = "rows_per_group", kind = "scalar", type = "u32" },
   { name = "pairs", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "in_dim <= 4294967039", "out_dim >= 1", "out_dim <= 2147483647", "rows_per_group >= 1", "rows_per_group <= 6", "pairs >= 1", "pairs <= 4", "w_stride >= in_dim"]
+requires = ["in_dim >= 1", "in_dim <= 4294967039", "out_dim >= 1", "out_dim <= 2147483647", "rows_per_group >= 1", "rows_per_group <= 6", "pairs >= 1", "pairs <= 4", "w_stride >= in_dim", "w_stride % 2 == 0"]
 probes = [
   { in_dim = 4096, out_dim = 1024, rows_per_group = 3, pairs = 2, w_stride = 4096 },
   { in_dim = 4096, out_dim = 1024, rows_per_group = 3, pairs = 2, w_stride = 4352 },
@@ -1134,7 +1137,7 @@ params = [
   { name = "rows0", kind = "scalar", type = "u32" },
   { name = "rows1", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "in_dim <= 4294967039", "out_dim >= 1", "out_dim <= 2147483647", "rows0 >= 1", "rows0 <= 6", "rows1 >= 1", "rows1 <= 6", "row0 + rows0 + rows1 <= 4294967295", "w_stride >= in_dim"]
+requires = ["in_dim >= 1", "in_dim <= 4294967039", "out_dim >= 1", "out_dim <= 2147483647", "rows0 >= 1", "rows0 <= 6", "rows1 >= 1", "rows1 <= 6", "row0 + rows0 + rows1 <= 4294967295", "w_stride >= in_dim", "w_stride % 2 == 0"]
 probes = [
   { in_dim = 4096, out_dim = 512, row0 = 3, rows0 = 2, rows1 = 5, w_stride = 4096 },
   { in_dim = 4096, out_dim = 512, row0 = 3, rows0 = 2, rows1 = 5, w_stride = 4352 },
@@ -1158,7 +1161,7 @@ params = [
   { name = "out_dim", kind = "scalar", type = "u32" },
   { name = "n_tok", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "in_dim <= 4294967039", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 2", "n_tok <= 8", "w_stride >= in_dim"]
+requires = ["in_dim >= 1", "in_dim <= 4294967039", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 2", "n_tok <= 8", "w_stride >= in_dim", "w_stride % 2 == 0"]
 probes = [
   { in_dim = 4096, out_dim = 1024, n_tok = 5, w_stride = 4096 },
   { in_dim = 4096, out_dim = 1024, n_tok = 5, w_stride = 4352 },
@@ -1456,7 +1459,7 @@ params = [
   { name = "out_dim", kind = "scalar", type = "u32" },
   { name = "n_tok", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "in_dim <= 4294967263", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 1", "n_tok <= 65535", "w_stride >= in_dim"]
+requires = ["in_dim >= 1", "in_dim <= 4294967263", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 1", "n_tok <= 65535", "w_stride >= in_dim", "w_stride % 2 == 0"]
 probes = [
   { in_dim = 16384, out_dim = 24, n_tok = 6, w_stride = 16384 },
   { in_dim = 16384, out_dim = 24, n_tok = 6, w_stride = 16640 },
@@ -1476,7 +1479,7 @@ params = [
   { name = "out_dim", kind = "scalar", type = "u32" },
   { name = "n_tok", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 1", "n_tok <= 6", "w_stride >= in_dim"]
+requires = ["in_dim >= 1", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 1", "n_tok <= 6", "w_stride >= in_dim", "w_stride % 2 == 0"]
 probes = [
   { in_dim = 16384, out_dim = 24, n_tok = 4, w_stride = 16384 },
   { in_dim = 16384, out_dim = 24, n_tok = 4, w_stride = 16640 },
@@ -1497,7 +1500,7 @@ params = [
   { name = "in_dim", kind = "scalar", type = "u32" },
   { name = "out_dim", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "in_dim <= 8192", "out_dim >= 1", "out_dim <= 4294967264", "w_stride >= in_dim"]
+requires = ["in_dim >= 1", "in_dim <= 8192", "out_dim >= 1", "out_dim <= 4294967264", "w_stride >= in_dim", "w_stride % 2 == 0"]
 probes = [
   { in_dim = 4096, out_dim = 1024, w_stride = 4096 },
   { in_dim = 4096, out_dim = 1024, w_stride = 4352 },
@@ -1517,7 +1520,7 @@ params = [
   { name = "out_dim", kind = "scalar", type = "u32" },
   { name = "n_tok", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 1", "n_tok <= 65535", "w_stride >= in_dim"]
+requires = ["in_dim >= 1", "out_dim >= 1", "out_dim <= 2147483647", "n_tok >= 1", "n_tok <= 65535", "w_stride >= in_dim", "w_stride % 2 == 0"]
 probes = [
   { in_dim = 9000, out_dim = 64, n_tok = 1, w_stride = 9000 },
   { in_dim = 9000, out_dim = 64, n_tok = 1, w_stride = 9256 },
@@ -1538,7 +1541,7 @@ params = [
   { name = "in_dim", kind = "scalar", type = "u32" },
   { name = "out_dim", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "in_dim <= 8192", "out_dim >= 1", "out_dim <= 4294967264", "w_stride >= in_dim"]
+requires = ["in_dim >= 1", "in_dim <= 8192", "out_dim >= 1", "out_dim <= 4294967264", "w_stride >= in_dim", "w_stride % 2 == 0"]
 probes = [
   { in_dim = 4096, out_dim = 1024, w_stride = 4096 },
   { in_dim = 4096, out_dim = 1024, w_stride = 4352 },
@@ -1559,7 +1562,7 @@ params = [
   { name = "in_dim", kind = "scalar", type = "u32" },
   { name = "out_dim", kind = "scalar", type = "u32" },
 ]
-requires = ["in_dim >= 1", "out_dim >= 1", "out_dim <= 2147483647", "w_stride >= in_dim"]
+requires = ["in_dim >= 1", "out_dim >= 1", "out_dim <= 2147483647", "w_stride >= in_dim", "w_stride % 2 == 0"]
 probes = [
   { in_dim = 16384, out_dim = 64, w_stride = 16384 },
   { in_dim = 16384, out_dim = 64, w_stride = 16640 },

@@ -21,4 +21,4 @@ HIP-only dispatch, update the pin, and run the kernel crate's tests
 gufo-hip/gpu,gufo-qwen38-flash-next-kernels/gpu`) plus the model's forward,
 session and MTP parity tests. The C++ operator
 tests that compared every routed format against a floating-point reference
-went with the C++ engine; a Gufo v0.28.1 checkout keeps them.
+went with the C++ engine; a Gufo v0.34.0 checkout keeps them.

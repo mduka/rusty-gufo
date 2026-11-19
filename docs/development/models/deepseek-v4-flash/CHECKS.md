@@ -37,7 +37,7 @@ has the measured values and limits.
 
 ## Retained evidence
 
-Gufo's [`artifacts/`](https://github.com/gufo-org/gufo/tree/v0.28.1/docs/models/deepseek-v4-flash/artifacts)
+Gufo's [`artifacts/`](https://github.com/gufo-org/gufo/tree/v0.34.0/docs/internal/models/deepseek-v4-flash/artifacts)
 retain controller calibration, sampling/qualification summaries and three
 unresolved target-arithmetic audits. Maintained executable fixtures remain with
 their tests.

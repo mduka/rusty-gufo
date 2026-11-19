@@ -65,6 +65,7 @@
 pub mod blas;
 #[cfg(feature = "cache")]
 pub mod cache_backing;
+mod code_objects;
 mod deferred;
 mod device;
 mod error;
@@ -87,6 +88,7 @@ mod table;
 mod weights;
 
 pub use build_info::{BUILD_HIP_VERSION, BUILD_ROCM_ROOT, BUILD_ROCM_VERSION};
+pub use code_objects::{CodeObjectAnchor, CodeObjectLoad, load_code_objects};
 pub use deferred::collect as collect_deferred_frees;
 pub use device::{
     DeviceProperties, MemoryType, PointerAttributes, device_count, device_properties, error_name,
@@ -99,9 +101,9 @@ pub use host::{HostMemory, Residency};
 pub use launch::Launch;
 pub use mapped::{MappedFile, advise_random_access, huge_page_buffer};
 pub use memory::{
-    Allocation, Bf16, Derivation, DeviceBuffer, DeviceCopy, DeviceIndexPair, DeviceIndices,
-    DeviceSlice, DeviceSliceMut, DeviceTensor, F16, IndexSlice, IndexSliceMut, IndexSpec,
-    PinnedBuffer, QuantSlice, QuantTensor, SharedBytes,
+    Allocation, AllocationEvents, Bf16, Derivation, DeviceBuffer, DeviceCopy, DeviceIndexPair,
+    DeviceIndices, DeviceSlice, DeviceSliceMut, DeviceTensor, F16, IndexSlice, IndexSliceMut,
+    IndexSpec, PinnedBuffer, QuantSlice, QuantTensor, SharedBytes, thread_allocation_events,
 };
 pub use probe::{DeviceProbe, DeviceProbeStatus, exit_immediately};
 pub use queues::cap_hardware_queues;

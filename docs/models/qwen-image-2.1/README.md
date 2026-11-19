@@ -1,7 +1,7 @@
 # Qwen-Image-2.1
 
 Speed: [performance](../../PERFORMANCE.md#qwen-image-21) · Quality:
-[Gufo's quality report](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen-image-2.1/QUALITY.md),
+[Gufo's quality report](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen-image-2.1/QUALITY.md),
 which applies because the images are Gufo's ([verification](#verification)).
 
 Native HIP image generation and editing on AMD Strix Halo (`gfx1151`). Loads

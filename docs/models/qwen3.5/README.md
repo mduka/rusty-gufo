@@ -32,9 +32,10 @@ MODEL=models/qwen3.5/Qwen3.5-4B-Q4_K_M.gguf
 ```
 
 Generation is autoregressive; the speculative modes of the 27B need its own
-drafter. Thinking, reasoning controls, tool calls and sampling defaults
-follow the model's chat template as on the 27B
-([reasoning controls](../../SERVER.md#reasoning-controls)).
+drafter. As on the 27B, a request cancelled during its prompt keeps the
+prefill passes it completed for the next request. Thinking, reasoning
+controls, tool calls and sampling defaults follow the model's chat template
+as on the 27B ([reasoning controls](../../SERVER.md#reasoning-controls)).
 
 ## Known limits
 

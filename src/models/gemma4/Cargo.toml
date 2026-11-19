@@ -22,6 +22,7 @@ gufo-cache.workspace = true
 gufo-formats.workspace = true
 gufo-hip = { workspace = true, features = ["cache"] }
 gufo-gemma4-kernels = { path = "kernels" }
+memchr.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]

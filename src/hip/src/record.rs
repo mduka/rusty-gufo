@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::error::LaunchError;
+use crate::error::{HipError, LaunchError};
 use crate::launch::Launch;
 use crate::memory::Allocation;
 use crate::stream::StreamInner;
@@ -62,6 +62,8 @@ pub(crate) struct LaunchRecord {
 
 pub(crate) enum Recorder {
     Capture {
+        /// The stream the capture began on, which every replay runs on.
+        origin: u64,
         launches: Vec<LaunchRecord>,
         retained: Vec<Arc<Allocation>>,
         seen: HashSet<u64>,
@@ -86,8 +88,9 @@ pub(crate) struct Captured {
 }
 
 impl Recorder {
-    pub(crate) fn capture() -> Self {
+    pub(crate) fn capture(origin: u64) -> Self {
         Self::Capture {
+            origin,
             launches: Vec::new(),
             retained: Vec::new(),
             seen: HashSet::new(),
@@ -113,11 +116,30 @@ impl Recorder {
     ) -> Result<Option<Launch>, LaunchError> {
         match self {
             Self::Capture {
+                origin,
                 launches,
                 retained,
                 seen,
                 ..
             } => {
+                // Replays run every launch in the order of the capture's
+                // stream, while memory of a fork's side stream is freed in
+                // the side's order: a launch on the side may take only
+                // memory of the capture's stream (handed over or lent) and
+                // immutable memory.
+                if stream != *origin
+                    && args
+                        .iter()
+                        .filter_map(|arg| arg.allocation)
+                        .any(|allocation| {
+                            allocation.home_stream().is_some_and(|home| home != *origin)
+                        })
+                {
+                    return Err(HipError::capture_violation(
+                        "memory of a forked stream in a graph capture",
+                    )
+                    .into());
+                }
                 for allocation in args.iter().filter_map(|arg| arg.allocation) {
                     if seen.insert(allocation.id()) {
                         retained.push(Arc::clone(allocation));
@@ -246,7 +268,7 @@ mod tests {
     use super::*;
 
     fn capture(args: &[Arg<'_>]) -> Arc<[LaunchRecord]> {
-        let mut recorder = Recorder::capture();
+        let mut recorder = Recorder::capture(1);
         assert_eq!(recorder.record("LaunchOp", 1, args).unwrap(), None);
         recorder.set_result(Launch::Unsupported);
         recorder.into_captured().unwrap().launches

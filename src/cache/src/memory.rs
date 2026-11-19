@@ -9,6 +9,7 @@
 //! downcast a region's memory to their concrete type.
 
 use std::any::Any;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::{Error, Result};
@@ -35,6 +36,27 @@ pub trait Memory: Any + Send + Sync {
     /// Runs `f` on host bytes `[offset, offset + len)` for writing; as
     /// [`Memory::read`], and exclusive against other host accesses.
     fn write(&self, offset: usize, len: usize, f: &mut dyn FnMut(&mut [u8])) -> Result<()>;
+
+    /// Where this memory lies in a larger memory that one transfer may cover
+    /// as a whole: an identity of that memory and this memory's address in
+    /// it (C++ `SameOwner` plus address adjacency, for rows a slot lends
+    /// chunk by chunk). Memories of one identity are of one type, whose
+    /// [`Memory::join`] joins every adjacent pair. `None`: regions join only
+    /// within this memory.
+    fn extent(&self) -> Option<(u64, usize)> {
+        None
+    }
+
+    /// `first` of this memory followed by `second` of `next`, adjacent in one
+    /// [`Memory::extent`], as one memory; `None` when they cannot join.
+    fn join(
+        &self,
+        _first: Range<usize>,
+        _next: &dyn Memory,
+        _second: Range<usize>,
+    ) -> Option<Arc<dyn Memory>> {
+        None
+    }
 }
 
 /// A range of memory that keeps its storage alive.
@@ -121,10 +143,20 @@ impl Region {
         Arc::ptr_eq(&self.memory, &other.memory)
     }
 
-    /// This region starts where `previous` ends, in the same memory, so one
-    /// transfer can cover both.
+    /// This region starts where `previous` ends, in the same memory or in
+    /// one [`Memory::extent`], so one transfer can cover both.
     pub fn follows(&self, previous: &Self) -> bool {
-        self.same_memory(previous) && previous.offset + previous.len == self.offset
+        if self.same_memory(previous) {
+            return previous.offset + previous.len == self.offset;
+        }
+        match (previous.memory.extent(), self.memory.extent()) {
+            (Some((a, base)), Some((b, next))) => {
+                a == b
+                    && base.checked_add(previous.offset + previous.len)
+                        == next.checked_add(self.offset)
+            }
+            _ => false,
+        }
     }
 
     /// `self` extended by the adjacent `next`.
@@ -132,11 +164,25 @@ impl Region {
         if !next.follows(self) {
             return Err(Error::InvalidArgument("regions are not adjacent"));
         }
-        Ok(Self {
-            memory: self.memory.clone(),
-            offset: self.offset,
-            len: self.len + next.len,
-        })
+        if self.same_memory(next) {
+            return Ok(Self {
+                memory: self.memory.clone(),
+                offset: self.offset,
+                len: self.len + next.len,
+            });
+        }
+        let joined = self
+            .memory
+            .join(
+                self.offset..self.offset + self.len,
+                next.memory.as_ref(),
+                next.offset..next.offset + next.len,
+            )
+            .ok_or(Error::InvalidArgument("regions do not join"))?;
+        if joined.len() != self.len + next.len {
+            return Err(Error::Logic("joined memory has the wrong length"));
+        }
+        Ok(Self::new(joined))
     }
 
     /// The memory as its concrete type.
@@ -265,5 +311,96 @@ impl Memory for OpaqueMemory {
 
     fn write(&self, _: usize, _: usize, _: &mut dyn FnMut(&mut [u8])) -> Result<()> {
         Err(Error::Logic("opaque memory has no host bytes"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pieces of one larger memory, as rows a slot lends chunk by chunk.
+    struct Piece {
+        identity: u64,
+        address: usize,
+        len: usize,
+    }
+
+    impl Memory for Piece {
+        fn len(&self) -> usize {
+            self.len
+        }
+
+        fn is_host(&self) -> bool {
+            false
+        }
+
+        fn read(&self, _: usize, _: usize, _: &mut dyn FnMut(&[u8])) -> Result<()> {
+            Err(Error::Logic("no host bytes"))
+        }
+
+        fn write(&self, _: usize, _: usize, _: &mut dyn FnMut(&mut [u8])) -> Result<()> {
+            Err(Error::Logic("no host bytes"))
+        }
+
+        fn extent(&self) -> Option<(u64, usize)> {
+            Some((self.identity, self.address))
+        }
+
+        fn join(
+            &self,
+            first: Range<usize>,
+            next: &dyn Memory,
+            second: Range<usize>,
+        ) -> Option<Arc<dyn Memory>> {
+            let any: &dyn Any = next;
+            let next = any.downcast_ref::<Self>()?;
+            (next.identity == self.identity
+                && self.address + first.end == next.address + second.start)
+                .then(|| {
+                    Arc::new(Self {
+                        identity: self.identity,
+                        address: self.address + first.start,
+                        len: first.len() + second.len(),
+                    }) as Arc<dyn Memory>
+                })
+        }
+    }
+
+    fn piece(identity: u64, address: usize, len: usize) -> Region {
+        Region::new(Arc::new(Piece {
+            identity,
+            address,
+            len,
+        }))
+    }
+
+    #[test]
+    fn regions_join_within_one_extent() {
+        let a = piece(1, 100, 10);
+        let b = piece(1, 110, 10);
+        assert!(b.follows(&a) && !a.follows(&b));
+        let joined = a.join(&b).unwrap();
+        assert_eq!(joined.len(), 20);
+        assert_eq!(joined.memory().extent(), Some((1, 100)));
+        // Subregions join where their bytes meet, and only there.
+        let tail = a.sub(4, 6).unwrap();
+        let head = b.prefix(3).unwrap();
+        assert!(head.follows(&tail));
+        let middle = tail.join(&head).unwrap();
+        assert_eq!(middle.len(), 9);
+        assert_eq!(middle.memory().extent(), Some((1, 104)));
+        assert!(!b.sub(1, 2).unwrap().follows(&tail));
+        assert!(tail.join(&b.sub(1, 2).unwrap()).is_err());
+        // Another extent, or memory without one, never follows.
+        let other = piece(2, 110, 10);
+        assert!(!other.follows(&a));
+        assert!(a.join(&other).is_err());
+        let host = HostMemory::region(10);
+        assert!(!host.follows(&a) && !a.follows(&host));
+        // Within one memory, as before.
+        let left = host.prefix(4).unwrap();
+        let right = host.sub(4, 6).unwrap();
+        assert!(right.follows(&left));
+        assert!(left.join(&right).unwrap().same_memory(&host));
     }
 }

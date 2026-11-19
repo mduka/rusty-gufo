@@ -4,11 +4,15 @@
 //! snapshots that share position blocks.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use gufo_core::prompt_lookup::PromptLookup;
 use gufo_core::sampling::{SamplerState, TokenLogprobs};
-use gufo_hip::{DeviceTensor, MappedFile, Stream};
+use gufo_gemma4_kernels::sizes::MAX_GROUP_SLOTS;
+use gufo_hip::blas::{Blas, Op};
+use gufo_hip::{
+    CodeObjectLoad, DeviceTensor, ErrorKind, HipError, LaunchError, MappedFile, Stream,
+};
 
 use crate::chat_template;
 use crate::config::Config;
@@ -169,6 +173,53 @@ impl std::ops::DerefMut for Exec {
     }
 }
 
+/// Runs the prefill router GEMM (`experts` in `executor.rs`) once on a
+/// throwaway stream and handle, so that rocBLAS reads its kernel library and
+/// loads the GEMM's code object at load. The first prefill otherwise paid
+/// that: 30-40 ms on an idle host, ~270 ms beside the cache backing's growth
+/// ahead of that prefill. The smallest prefill GEMM (one row past an expert
+/// group) loads what every larger one uses; the result is discarded.
+///
+/// Called after the upload, on the loading thread: run on a helper thread
+/// beside the upload, its stream-ordered allocation hung in HIP 10.1 against
+/// the upload workers' `hipStreamSynchronize` (each blocked on a HIP lock;
+/// a synchronization ends in `Device::ReleaseFreedMemory`, which takes the
+/// pool lock that `MemoryPool::AllocateMemory` holds while it allocates).
+fn warm_router_gemm(experts: usize, hidden: usize) -> Result<(), HipError> {
+    let rows = MAX_GROUP_SLOTS + 1;
+    let stream = Stream::new()?;
+    let blas = Blas::with_default_atomics(&stream)?;
+    let mut router = stream.alloc::<f32>(experts * hidden)?;
+    let mut x = stream.alloc::<f32>(rows * hidden)?;
+    let mut logits = stream.alloc::<f32>(rows * experts)?;
+    stream.fill_bytes(router.as_mut_slice(), 0)?;
+    stream.fill_bytes(x.as_mut_slice(), 0)?;
+    blas.sgemm(
+        &stream,
+        Op::T,
+        Op::N,
+        experts,
+        rows,
+        hidden,
+        1.0,
+        router.as_slice(),
+        hidden,
+        x.as_slice(),
+        hidden,
+        logits.as_mut_slice(),
+        experts,
+    )
+    .map_err(|e| match e {
+        LaunchError::Hip(error) => error,
+        _ => HipError {
+            code: 0,
+            operation: "gemma4 router GEMM warm-up",
+            kind: ErrorKind::Refused,
+        },
+    })?;
+    stream.synchronize()
+}
+
 /// Maps a GGUF file.
 fn map(path: &Path) -> Result<Arc<MappedFile>, String> {
     MappedFile::open(path).map_err(|e| format!("open {}: {e}", path.display()))
@@ -181,6 +232,10 @@ impl Model {
         if options.prefill_chunk == 0 || options.max_logit_rows == 0 {
             return Err("gemma4 model options must be positive".into());
         }
+        // The kernels' code objects load while the GGUF is parsed and bound,
+        // before the upload, not at their first launches in the first
+        // request.
+        let code_objects = CodeObjectLoad::start(gufo_gemma4_kernels::load_code_objects);
         let requested_context = options.max_context;
         let mut options = options;
         let mut files = vec![map(path)?];
@@ -262,6 +317,16 @@ impl Model {
             options.max_logit_rows,
             options.max_context,
         )?;
+        code_objects
+            .wait()
+            .map_err(|e| format!("gemma4 kernel code objects: {e}"))?;
+        if weights.config.has_experts() {
+            warm_router_gemm(
+                weights.config.num_experts as usize,
+                weights.config.hidden_size as usize,
+            )
+            .map_err(|e| format!("gemma4 router GEMM: {e}"))?;
+        }
         Ok(Arc::new(Model {
             options,
             name,
@@ -283,6 +348,16 @@ impl Model {
 
     pub(crate) fn exec(&self) -> MutexGuard<'_, Exec> {
         self.exec.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The executor when no thread holds it, without waiting; `None` while
+    /// one does (a forward in flight, or this thread itself).
+    pub(crate) fn try_exec(&self) -> Option<MutexGuard<'_, Exec>> {
+        match self.exec.try_lock() {
+            Ok(exec) => Some(exec),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
     }
 
     /// A session of up to `max_context` tokens (0: the model's maximum).

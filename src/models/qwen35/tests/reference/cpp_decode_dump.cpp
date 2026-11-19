@@ -27,15 +27,26 @@
 //             Needs MTP_MODEL as the last argument.
 // PROMPT is a file of u32 token IDs.
 //
-// Build against a Gufo v0.28.1 checkout ($UPSTREAM), built as in
-// docs/development/PARITY.md ("The C++ reference"):
-//   R=/opt/rocm/core-10.1 O=$UPSTREAM B=$O/build/release
+// Build against a Gufo v0.34.0 checkout ($UPSTREAM), built with the release
+// preset as in docs/development/PARITY.md ("The C++ reference"):
+//   R=/opt/rocm/core-10.1 O=$UPSTREAM B=$O/build/release X=$B/extensions/build
 //   $R/llvm/bin/clang++ -std=c++20 -O2 -DENGINE_ENABLE_HIP=1 \
-//     -D__HIP_PLATFORM_AMD__ -I$O -isystem $R/include \
+//     -D__HIP_PLATFORM_AMD__ -I$O -I$O/include -isystem $R/include \
 //     --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 cpp_decode_dump.cpp \
-//     -o cpp_decode_dump $B/libgufo_core.a -L$R/lib -Wl,-rpath,$R/lib \
-//     -lhipblaslt -lhipblas -lrocblas -lamdhip64 -licuuc -licui18n -lcrypto \
-//     -lpng -lz -ljpeg -lcurl -lgomp -lpthread -ldl
+//     -o cpp_decode_dump -Wl,--start-group $X/qwen/build/libgufo_qwen.a \
+//     $X/qwen/build/libgufo_qwen_hip.a \
+//     $B/src/families/qwen/text/libgufo_qwen_text.a \
+//     $B/src/families/qwen/kernels/libgufo_qwen_kernels.a \
+//     $B/src/families/qwen/config/libgufo_qwen_config.a \
+//     $B/src/families/qwen/vision/libgufo_qwen_vision.a $B/libgufo_core.a \
+//     $B/libgufo_cache_hip.a $B/src/cache/libgufo_cache.a \
+//     $B/src/ext/libgufo_ext_runtime.a $B/src/ext/libgufo_logging.a \
+//     $B/src/sched/libgufo_sched.a $B/libgufo_hip_host.a \
+//     $B/src/core/platform/libgufo_platform.a \
+//     $B/src/core/rust/cargo/relwithdebinfo/libgufo_rust.a -Wl,--end-group \
+//     -L$R/lib -Wl,-rpath,$R/lib -lhipblaslt -lhipblas -lrocblas -lamdhip64 \
+//     -licuuc -licui18n -lcrypto -lpng -lz -ljpeg -lwebp -lcurl -lgomp \
+//     -lpthread -ldl -lm
 //   ./cpp_decode_dump MODEL PROMPT OUTDIR decode|prefill|generate N
 //   [MAX_CONTEXT]
 #include <cstdint>
@@ -58,6 +69,7 @@
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
+#include "src/models/qwen/hip/qwen_speculative_verifier.hpp"
 
 namespace {
 
@@ -165,8 +177,9 @@ int main(int argc, char** argv) {
       options.min_draft_tokens = 1;
       options.initial_draft_tokens = 7;
       options.use_batched_verification = true;
-      gufo::speculative::SpeculativeVerifier verifier(
+      auto verifier_owner = gufo::hip::CreateQwenGpuSpeculativeVerifier(
           *executor, std::move(draft), options);
+      auto& verifier = *verifier_owner;
       std::vector<std::uint32_t> sequence = prompt;
       auto current = verifier.Prime(sequence);
       auto pos = static_cast<std::uint32_t>(sequence.size());
@@ -206,8 +219,9 @@ int main(int argc, char** argv) {
       options.initial_draft_tokens = 7;
       options.enable_adaptive_draft_length = false;
       options.use_batched_verification = true;
-      gufo::speculative::SpeculativeVerifier verifier(
+      auto verifier_owner = gufo::hip::CreateQwenGpuSpeculativeVerifier(
           *executor, std::move(draft), options);
+      auto& verifier = *verifier_owner;
       std::vector<std::uint32_t> sequence = prompt;
       auto current = verifier.Prime(sequence);
       auto pos = static_cast<std::uint32_t>(sequence.size());

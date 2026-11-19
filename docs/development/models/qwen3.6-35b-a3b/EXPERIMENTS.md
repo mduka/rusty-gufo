@@ -12,6 +12,7 @@ perf`, alternating the two builds.
 | Verified rows stay on the device for the MTP draft instead of a host round trip | part of the MTP gain above |
 | The MTP draft allocates no FP16 cache plane, which it never reads | 2 × KV size × context × 2 bytes less per session (0.5 GB at 262,144 tokens) |
 | Batched decode grows its logits buffer to the batch width instead of a fixed 64 rows | 4 MB instead of 63.6 MB at width 4 |
+| The load loads the code objects of the 50 kernel sources on a helper thread while it reads the GGUF, and runs the prefill router's hipBLAS F32 products once after the upload: the shared-expert gate, which rocBLAS serves with a GEMV kernel, and the router of chunks under 128 rows (Tensile). The first request paid these lazy loads beside the cache backing's growth (the GEMV kernel's code object took 220 ms there) | UD-Q4_K_M, first / later request after `gufo serve llm`, two clean rounds: 230 tokens 186 / 148 ms (before 334 / 147, extension 232 / 183), 3.5K tokens 1051 / 1031 ms (1328 / 1031, 1126 / 1089); load 3.09 against 2.97 s before (extension 3.10 s): the products take about 108 ms of it (GEMV code object 64 ms, Tensile library 40 ms), which the extension pays in its first request |
 
 ## Not taken yet
 

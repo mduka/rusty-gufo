@@ -8,8 +8,10 @@ batched sessions, native tool calls and the shared serving cache.
 
 rusty-gufo runs them with the HIP kernels of
 [Francesco Moca's Gemma 4 extension for Gufo](https://github.com/franzmoca/gemma4-gufo-extension)
-(C++, commit `a31ce42`) and its own host code; its outputs equal the
-extension's ([verification](#verification)). Only the 26B-A4B has been
+(C++, commit `a31ce42`; its current `4de6bc4` builds it against Gufo 0.34.0
+and keeps the model's number spelling in tool calls, as rusty-gufo does) and
+its own host code; its outputs equal the extension's
+([verification](#verification)). Only the 26B-A4B has been
 checked.
 
 Speed: [performance](../../PERFORMANCE.md#gemma-4) · Quality: the extension's

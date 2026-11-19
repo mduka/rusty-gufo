@@ -1136,11 +1136,7 @@ impl TextModelRunner for FlashNextRunner {
         )
         .map_err(Error::invalid)?;
         let adapter: Arc<dyn gufo_cache::Adapter<Slot = FlashNextState>> = Arc::new(adapter);
-        let hooks = gufo_cache::resources::ComponentCacheHooks::new(
-            Arc::new(text::host_snapshot_ceiling_bytes),
-            Arc::new(|_: &str| {}),
-            Arc::new(|_: &str| {}),
-        );
+        let hooks = text::component_cache_hooks();
         Ok(gufo_hip::cache_backing::component_cache_resources(
             adapter, ledger, hooks,
         )?)

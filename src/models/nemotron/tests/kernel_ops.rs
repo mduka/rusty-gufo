@@ -743,6 +743,90 @@ fn routing() {
     }
 }
 
+/// Router rows with NaN logits (hardening, not in the extension): a NaN
+/// score selects as -inf, so every id stays below the expert count. A row
+/// with at least `k` finite scores routes as its finite experts alone; a
+/// row without any finite score picks the lowest experts, where the
+/// extension's kernel writes an id out of range (the expert count, or
+/// 0x7FFFFFFF with 512 experts). NaN-free rows are unchanged.
+#[test]
+fn routing_nan_rows() {
+    let s = stream();
+    let mut rng = Rng(0x6B65_726E_656C_0009);
+    const TOKENS: usize = 4;
+    const TOP: usize = 9;
+    for experts in [240usize, 512] {
+        let mut logits = rng.random(TOKENS * experts, -4.0, 4.0);
+        let bias = rng.random(experts, -0.05, 0.05);
+        // Row 0: every logit NaN. Row 1: three finite logits. Row 2: every
+        // other logit NaN. Row 3: none.
+        let finite_one = [5usize, 77, experts - 1];
+        for e in 0..experts {
+            logits[e] = f32::NAN;
+            if !finite_one.contains(&e) {
+                logits[experts + e] = f32::NAN;
+            }
+            if e % 2 == 0 {
+                logits[2 * experts + e] = f32::NAN;
+            }
+        }
+        // The extension's selection over the finite logits of row t.
+        let top = |t: usize| -> Vec<(i32, f32)> {
+            let row = &logits[t * experts..(t + 1) * experts];
+            let sel = |e: usize| sigmoid(row[e]) + bias[e];
+            let mut order: Vec<usize> = (0..experts).filter(|&e| !row[e].is_nan()).collect();
+            order.sort_by(|&x, &y| sel(y).partial_cmp(&sel(x)).unwrap());
+            order.truncate(TOP);
+            let sum: f32 = order.iter().map(|&e| sigmoid(row[e])).sum();
+            order
+                .iter()
+                .map(|&e| (e as i32, sigmoid(row[e]) / sum.max(2f32.powi(-14)) * 5.0))
+                .collect()
+        };
+        let d_logits = up(&s, &logits);
+        let d_bias = up(&s, &bias);
+        let mut d_ids = index_out(&s, TOKENS * TOP, experts as u32);
+        let mut d_w = zeros::<f32>(&s, TOKENS * TOP);
+        ok(
+            k::router_top_k(
+                &s,
+                d_logits.as_slice(),
+                d_bias.as_slice(),
+                experts,
+                TOKENS,
+                TOP,
+                true,
+                5.0,
+                d_ids.view_mut(),
+                d_w.as_mut_slice(),
+            ),
+            "router",
+        );
+        let ids = down_indices(&s, &d_ids, TOKENS * TOP);
+        let w = down(&s, &d_w, TOKENS * TOP);
+        assert!(
+            ids.iter().all(|&id| (0..experts as i32).contains(&id)),
+            "router ids of NaN rows below {experts}: {ids:?}"
+        );
+        assert_eq!(&ids[..TOP], &[0; TOP], "a NaN row picks the lowest expert");
+        let finite: Vec<i32> = top(1).iter().map(|&(e, _)| e).collect();
+        assert_eq!(&ids[TOP..TOP + 3], &finite[..], "the finite experts first");
+        assert_eq!(
+            &ids[TOP + 3..2 * TOP],
+            &[0; TOP - 3],
+            "then the lowest expert"
+        );
+        for t in [2, 3] {
+            let (want_ids, want_w): (Vec<i32>, Vec<f32>) = top(t).into_iter().unzip();
+            assert_eq!(&ids[t * TOP..(t + 1) * TOP], &want_ids[..], "row {t} ids");
+            assert!(
+                rel_err(&w[t * TOP..(t + 1) * TOP], &want_w) < 1e-6,
+                "row {t} weights"
+            );
+        }
+    }
+}
+
 fn sampling(
     temperature: f32,
     top_k: i32,

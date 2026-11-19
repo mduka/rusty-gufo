@@ -210,7 +210,7 @@ impl DeviceModel {
         }
         let grid = iq2xxs_grid_bf16();
         let mut iq2xxs_grid = stream
-            .alloc::<u32>(IQ2XXS_GRID_WORDS)
+            .alloc_persistent::<u32>(IQ2XXS_GRID_WORDS)
             .map_err(|_| "could not upload the IQ2_XXS grid".to_string())?;
         stream
             .upload(&grid, iq2xxs_grid.as_mut_slice())

@@ -14,9 +14,10 @@ use std::sync::Arc;
 
 use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_core::text::CancellationCheck;
+use gufo_hip::blas::{Blas, Op};
 use gufo_hip::{
-    DeviceBuffer, DeviceSlice, DeviceSliceMut, DeviceTensor, Event, F16, Launch, LaunchError,
-    PinnedBuffer, Stream,
+    CodeObjectLoad, DeviceBuffer, DeviceSlice, DeviceSliceMut, DeviceTensor, Event, F16, Launch,
+    LaunchError, PinnedBuffer, Stream,
 };
 use gufo_qwen35moe_kernels as k;
 
@@ -140,11 +141,49 @@ pub fn ssm_replay_bytes(c: &ModelConfig, capacity: usize) -> usize {
 /// The error of a cancelled prompt forward.
 const PREFILL_CANCELLED: &str = "Qwen prefill cancelled";
 
-fn prefill_error(error: PrefillError) -> String {
+/// Why a prompt forward ended without its frontier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptError {
+    /// The session's cancellation check fired before a chunk or a layer
+    /// (`QwenPrefillCancelled`). The forward wrote only KV rows from its
+    /// start on, the scratch and the live recurrent buffer; with the state
+    /// pinned ([`Model::pin_prefill`]) that is the other buffer of the pair,
+    /// so [`Model::rollback_prefill`] returns to the start. The logits are
+    /// untouched: the vocabulary head runs after the last check.
+    Cancelled,
+    /// Any other failure, an image encoding cancelled included (as C++'s
+    /// `vision encoding cancelled`); the session needs a reset.
+    Failed(String),
+}
+
+impl From<String> for PromptError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<&str> for PromptError {
+    fn from(error: &str) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+impl From<PromptError> for String {
+    fn from(error: PromptError) -> Self {
+        match error {
+            PromptError::Cancelled => PREFILL_CANCELLED.into(),
+            PromptError::Failed(error) => error,
+        }
+    }
+}
+
+fn prefill_error(error: PrefillError) -> PromptError {
     match error {
-        PrefillError::Launch(error) => launch(error),
-        PrefillError::Device(error) => format!("Qwen prefill backpressure: {error}"),
-        PrefillError::Cancelled => PREFILL_CANCELLED.into(),
+        PrefillError::Launch(error) => PromptError::Failed(launch(error)),
+        PrefillError::Device(error) => {
+            PromptError::Failed(format!("Qwen prefill backpressure: {error}"))
+        }
+        PrefillError::Cancelled => PromptError::Cancelled,
     }
 }
 
@@ -246,6 +285,10 @@ pub struct Session {
     settled: Event,
     /// Recurrent layers, for component views.
     ssm_layers: usize,
+    /// The position a prefill step pinned the recurrent state at
+    /// ([`Model::pin_prefill`], the adapter's `prefill_position`), until
+    /// the step ends or rolls back; a reset drops it with the pin.
+    prefill_pin: Option<u32>,
 }
 
 /// Device storage of a snapshot's recurrent state, allocated before its
@@ -558,12 +601,66 @@ impl Session {
     }
 }
 
+/// Runs the prefill's hipBLAS F32 products of the router once on a
+/// throwaway stream and handle, so that rocBLAS loads its library and the
+/// code objects of their kernels at load: the shared-expert gate (one output
+/// row, which rocBLAS serves with its GEMV kernels) and the router of chunks
+/// below the BF16 WMMA width (a Tensile GEMM). The first prefill otherwise
+/// paid those loads beside the cache backing's growth ahead of it (the GEMV
+/// kernels' code object took 220 ms there). The results are discarded.
+///
+/// Called after the upload, on the loading thread: stream-ordered allocation
+/// on a helper thread beside the upload hung in HIP 10.1 (see Gemma 4's
+/// `warm_router_gemm`).
+fn warm_router_gemms(experts: usize, hidden: usize) -> Result<(), String> {
+    let rows = k::sizes::BF16_WMMA_MIN_PREFILL_BATCH - 1;
+    let hip = |e: gufo_hip::HipError| e.to_string();
+    let stream = Stream::new().map_err(hip)?;
+    let blas = Blas::with_default_atomics(&stream).map_err(hip)?;
+    let mut router = alloc::<f32>(&stream, experts * hidden)?;
+    let mut x = alloc::<f32>(&stream, rows * hidden)?;
+    let mut logits = alloc::<f32>(&stream, rows * experts)?;
+    stream.fill_bytes(router.as_mut_slice(), 0).map_err(hip)?;
+    stream.fill_bytes(x.as_mut_slice(), 0).map_err(hip)?;
+    // As `moe::blas_gemm`: y[rows][m] = x[rows][hidden] w[m][hidden]^T.
+    for m in [experts, 1] {
+        blas.gemm::<f32, f32, f32>(
+            &stream,
+            Op::T,
+            Op::N,
+            m,
+            rows,
+            hidden,
+            router.slice(0..m * hidden),
+            hidden,
+            x.as_slice(),
+            hidden,
+            logits.slice_mut(0..rows * m),
+            m,
+        )
+        .map_err(launch)?;
+    }
+    stream.synchronize().map_err(hip)
+}
+
 impl Model {
     /// Loads `path` and allocates the scratch for `max_context` positions.
     pub fn load(path: &Path, max_context: u32) -> Result<Self, String> {
+        // The kernels' code objects load while the GGUF is read, before the
+        // upload, not at their first launches in the first request.
+        let code_objects = CodeObjectLoad::start(k::load_code_objects);
         let stream = Stream::new().map_err(|e| format!("HIP stream: {e}"))?;
         let weights = Weights::load(&stream, path)?;
-        Self::new(stream, weights, max_context)
+        let model = Self::new(stream, weights, max_context)?;
+        code_objects
+            .wait()
+            .map_err(|e| format!("Qwen3.6 kernel code objects: {e}"))?;
+        let c = model.config();
+        if c.is_moe() {
+            warm_router_gemms(c.expert_count as usize, c.hidden_size as usize)
+                .map_err(|e| format!("Qwen3.6 router GEMM warm-up: {e}"))?;
+        }
+        Ok(model)
     }
 
     pub fn new(stream: Stream, weights: Weights, max_context: u32) -> Result<Self, String> {
@@ -642,6 +739,7 @@ impl Model {
             verification_offset: 0,
             settled: Event::new().map_err(|e| format!("HIP event: {e}"))?,
             ssm_layers: c.ssm_layer_count() as usize,
+            prefill_pin: None,
         };
         self.reset(&mut session)?;
         Ok(session)
@@ -651,13 +749,8 @@ impl Model {
     /// frontier. KV rows are written before any attention reads them, so the
     /// cache is left as it is (like `QwenGpuArena::Reset`).
     pub fn reset(&self, st: &mut Session) -> Result<(), String> {
-        st.check(self)?;
-        st.next_token = None;
-        st.replaying = false;
-        st.last_hidden_offset = 0;
+        self.forget_sequence(st)?;
         let error = |e| format!("Qwen state reset: {e}");
-        // Buffer 0 becomes the live state again.
-        st.buffers.recurrent.reset();
         let state = st.buffers.recurrent.live_mut();
         self.stream
             .fill_bytes(state.conv.as_mut_slice(), 0)
@@ -665,6 +758,19 @@ impl Model {
         self.stream
             .fill_bytes(state.deltanet.as_mut_slice(), 0)
             .map_err(error)?;
+        Ok(())
+    }
+
+    /// [`Model::reset`] without zeroing the recurrent state: no retained
+    /// token, buffer 0 live, no replay, no prefill pin.
+    fn forget_sequence(&self, st: &mut Session) -> Result<(), String> {
+        st.check(self)?;
+        st.next_token = None;
+        st.replaying = false;
+        st.last_hidden_offset = 0;
+        st.prefill_pin = None;
+        // Buffer 0 becomes the live state again.
+        st.buffers.recurrent.reset();
         self.disable_replay_capture(st)?;
         st.replay = ReplayState::default();
         Ok(())
@@ -740,9 +846,22 @@ impl Model {
         start_pos: u32,
         compute_logits: bool,
     ) -> Result<Option<u32>, String> {
+        Ok(self.run_prompt(st, tokens, start_pos, compute_logits)?)
+    }
+
+    /// [`Model::forward_prompt`], telling a cancelled forward from a failed
+    /// one: the request's cancellation check ends it before a chunk or a
+    /// layer ([`PromptError::Cancelled`]).
+    pub fn run_prompt(
+        &mut self,
+        st: &mut Session,
+        tokens: &[u32],
+        start_pos: u32,
+        compute_logits: bool,
+    ) -> Result<Option<u32>, PromptError> {
         st.check(self)?;
         if st.buffers.cancelled() {
-            return Err(PREFILL_CANCELLED.into());
+            return Err(PromptError::Cancelled);
         }
         if tokens.is_empty() {
             return Ok(None);
@@ -780,7 +899,7 @@ impl Model {
         };
         for (index, chunk) in chunks[..first_small].iter().enumerate() {
             if st.buffers.cancelled() {
-                return Err(PREFILL_CANCELLED.into());
+                return Err(PromptError::Cancelled);
             }
             let offset = (index * max_batch) as u32;
             let last = offset as usize + chunk.len() == tokens.len();
@@ -827,7 +946,7 @@ impl Model {
         let mut next = None;
         for (index, chunk) in chunks.iter().enumerate().skip(first_small) {
             if st.buffers.cancelled() {
-                return Err(PREFILL_CANCELLED.into());
+                return Err(PromptError::Cancelled);
             }
             let offset = (index * max_batch) as u32;
             let last = offset as usize + chunk.len() == tokens.len();
@@ -1174,8 +1293,9 @@ impl Model {
         Ok(rows)
     }
 
-    /// Allocates the second buffer of the rollback pair now, so the first
-    /// verification of `st` allocates nothing (`AllocateRecurrentSnapshot`).
+    /// Allocates the second buffer of the rollback pair now, so neither the
+    /// first prefill pin nor the first verification of `st` allocates
+    /// (`AllocateRecurrentSnapshot`).
     pub fn prepare_rollback(&self, st: &mut Session) -> Result<(), String> {
         st.check(self)?;
         st.buffers.recurrent.allocate_second(&self.stream)
@@ -1232,6 +1352,59 @@ impl Model {
         st.buffers.recurrent.restore();
         st.replaying = true;
         Ok(())
+    }
+
+    /// Pins the recurrent state at `position` for one prefill step, so a
+    /// cancellation can stop the step between layers without losing the
+    /// work before it (`ContinuationAdapter::BeginPrefill`, the arena's
+    /// `SaveState`): the step's first pass reads the pinned buffer and
+    /// writes the other one, every later pass updates that one in place,
+    /// with the same bits as in place throughout. No copy, no device work;
+    /// the second buffer exists from the session's creation in serving
+    /// ([`Model::prepare_rollback`]). Unlike [`Model::save_state`] it records
+    /// no replay. A reset drops the pin, so a step pins after its resets.
+    pub fn pin_prefill(&self, st: &mut Session, position: u32) -> Result<(), String> {
+        st.check(self)?;
+        if position > self.max_context {
+            return Err("saved GPU state exceeds the context length".into());
+        }
+        st.buffers.recurrent.save(&self.stream)?;
+        // The arena's saved-state bookkeeping; the capture flag stays as it
+        // is (`run_prompt` turns it off).
+        let replay = &mut st.replay;
+        replay.has_saved = true;
+        replay.saved_context = position;
+        replay.last_position = position;
+        replay.captured = 0;
+        st.prefill_pin = Some(position);
+        Ok(())
+    }
+
+    /// Ends a prefill step's pin (`ContinuationAdapter::FinishPrefill`):
+    /// the live buffer stays live, and no saved state remains to restore.
+    pub fn unpin_prefill(&self, st: &mut Session) {
+        st.buffers.recurrent.unpin();
+        st.replay.has_saved = false;
+        st.prefill_pin = None;
+    }
+
+    /// Returns a cancelled prefill step to its pin
+    /// (`ContinuationAdapter::RollbackPrefill`) and returns the pinned
+    /// position: the pinned buffer is live again, and the prompt features of
+    /// the abandoned forward are dropped. KV rows past the pin need nothing,
+    /// as the position bounds every read, and the logits were not written.
+    /// The abandoned launches may still run; they write only the other
+    /// buffer, rows past the pin and the scratch, and later work on the
+    /// stream follows them. No device work, no host wait.
+    pub fn rollback_prefill(&mut self, st: &mut Session) -> Result<u32, String> {
+        st.check(self)?;
+        let position = st
+            .prefill_pin
+            .ok_or("Qwen prefill has no rollback frontier")?;
+        st.buffers.recurrent.restore();
+        self.prompt_hidden_len = 0;
+        self.unpin_prefill(st);
+        Ok(position)
     }
 
     /// Ends the replay capture of a verification (`FinishVerification`).
@@ -2276,10 +2449,24 @@ impl Session {
 
 impl Model {
     /// Before a component restore loads a session's rows and state: a fresh
-    /// sequence (buffer 0 live, zero state, no replay), settled so the loads
-    /// on other streams follow it.
+    /// sequence (buffer 0 live, no replay), settled so the loads on other
+    /// streams follow it. As the extension's `BeginRestore`, which only
+    /// synchronizes, the recurrent state is not zeroed: the restore loads
+    /// every byte of the live convolution and DeltaNet buffers before the
+    /// state runs again. Each recurrent layer's component is one slice of
+    /// [`Session::recurrent_layer_mut`], the slices partition each buffer
+    /// exactly (checked here), the adapter loads a component only into a
+    /// slice of its size, and validation refuses a restore that did not
+    /// cover every component whole; a refused or failed restore invalidates
+    /// the state, which zeroes it ([`Model::reset`]).
     pub(crate) fn begin_component_restore(&self, st: &mut Session) -> Result<(), String> {
-        self.reset(st)?;
+        let layers = st.layers_ssm()?;
+        let state = st.buffers.recurrent.live();
+        if !state.conv.len().is_multiple_of(layers) || !state.deltanet.len().is_multiple_of(layers)
+        {
+            return Err("Qwen recurrent state does not split into its layers".into());
+        }
+        self.forget_sequence(st)?;
         self.stream
             .synchronize()
             .map_err(|e| format!("Qwen component restore: {e}"))

@@ -5,7 +5,10 @@
 //! A split pass gives the logits of an unsplit one bit for bit, whatever the
 //! other sessions run between its groups, and through the serving pool every
 //! token and log probability of the prompt and of the decoders stays as it
-//! is alone (`gufo_serve::layered_prefill::check_layered_prefill`). Needs the
+//! is alone (`gufo_serve::layered_prefill::check_layered_prefill`). A
+//! request cancelled between two layer groups of its second pass keeps its
+//! first pass, and the same prompt resent continues there with the output
+//! of an uncancelled run (`check_prefill_cancellation`). Needs the
 //! Qwen3.8 27B UD-Q4_K_XL (`GUFO_QWEN27B_MODEL`, else the pinned file in the
 //! Hugging Face cache) and runs DFlash2 too with its draft
 //! (`GUFO_QWEN27B_DFLASH`, else the pinned file); the dense Qwen3.5 0.8B
@@ -22,7 +25,9 @@ use gufo_qwen35::Model;
 use gufo_qwen35::dflash::policy::DraftPolicy;
 use gufo_qwen35::engine::{MAX_WIDE_VERIFY_ROWS, PromptProgress};
 use gufo_qwen35::runner::{DFlashOptions, QwenRunner, RunnerOptions};
-use gufo_serve::layered_prefill::{LayeredPrefillCase, check_layered_prefill};
+use gufo_serve::layered_prefill::{
+    LayeredPrefillCase, PrefillCancellationCase, check_layered_prefill, check_prefill_cancellation,
+};
 
 /// One target model on the device at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -183,6 +188,43 @@ fn dense_qwen35_layered_passes_keep_every_output() {
         ..LayeredPrefillCase::default()
     };
     assert!(check("dense,5_groups_cached", &runner, &test));
+}
+
+/// A cancelled request keeps its completed pass through the serving pool
+/// (Gufo v0.34.0's `partial_prefill_retention` with `prefill_rollback`).
+fn cancellation(mode: &str, runner: &Arc<QwenRunner>) {
+    let test = PrefillCancellationCase {
+        prompt: tokens(runner, &ledger(600)),
+        layer_groups: 4,
+        ..PrefillCancellationCase::default()
+    };
+    let failures = check_prefill_cancellation(runner, &test);
+    for failure in &failures {
+        eprintln!("{mode}: {failure}");
+    }
+    println!(
+        "{mode},prefill_cancellation,{}",
+        if failures.is_empty() { "PASS" } else { "FAIL" }
+    );
+    assert!(failures.is_empty(), "{mode}: cancelled prefill");
+}
+
+#[test]
+fn autoregressive_cancelled_prefill_keeps_completed_passes() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    cancellation("AR", &runner(&target(), None));
+}
+
+#[test]
+fn dflash2_cancelled_prefill_keeps_completed_passes() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    cancellation("DFlash2", &runner(&target(), Some(&draft())));
+}
+
+#[test]
+fn dense_qwen35_cancelled_prefill_keeps_completed_passes() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    cancellation("dense", &runner(&dense(), None));
 }
 
 /// The pass itself: stopped before its yield layers in both chunks of a

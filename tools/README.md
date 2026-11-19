@@ -18,6 +18,7 @@ not part of the binary; the HIP microbenchmarks build with
 | `qwen-flash/` | Flash-Next projection and MoE microbenchmarks |
 | `audio/` | Audio reference and quality tools |
 | `ci/` | Repository, dependency, and documentation checks |
+| `cargo/` | `rustc-wrapper.sh`, cargo's rustc wrapper (`.cargo/config.toml`): per-crate codegen flags |
 | `gufo/` | Shared Python helpers and model-specific reference implementations |
 
 `gufo/gguf.py` reads metadata and decodes existing GGUF tensors for independent
@@ -82,5 +83,5 @@ dispatch (exact outputs, weights rotated beyond the MALL cache); build
 `sweep.hip` with `tools/bench/build.sh` and run `sweep.py`, see its README.
 `qwen27b/dflash_reference.py` checks a GPU trace against
 pinned upstream PyTorch operators using the same GGUF weights. See
-Gufo's [27B benchmarks](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-27b/BENCHMARKS.md)
-and [quality report](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-27b/QUALITY.md) for commands and evidence.
+Gufo's [27B benchmarks](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-27b/BENCHMARKS.md)
+and [quality report](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-27b/QUALITY.md) for commands and evidence.

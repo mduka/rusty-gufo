@@ -39,6 +39,26 @@ pub trait MutationGuard<S>: Send + Sync {
 /// The guard a slot receives at creation; it outlives nothing it guards.
 pub type SlotGuard<S> = Arc<dyn MutationGuard<S>>;
 
+/// What an adapter keeps while one capture reads a slot
+/// ([`Adapter::begin_capture`]); dropping it ends the capture.
+#[derive(Default)]
+pub struct CaptureScope(Option<Box<dyn Send>>);
+
+impl CaptureScope {
+    /// A scope that drops `end` when the capture ends.
+    pub fn new(end: impl Send + 'static) -> Self {
+        Self(Some(Box::new(end)))
+    }
+}
+
+impl std::fmt::Debug for CaptureScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CaptureScope")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
 /// One pinned-host backing class: block size, block count and per-block host
 /// metadata. Models own the arithmetic that fills it; the backing provider
 /// commits what the plan asks for.
@@ -112,6 +132,17 @@ pub trait Adapter: Send + Sync + 'static {
     /// execution and allow loads. Refuse if any slot transfer is pending or a
     /// failure is latched.
     fn begin_restore(&self, slot: &mut Self::Slot, positions: &[ComponentPosition]) -> Result<()>;
+
+    /// Called once before a capture reads `slot` (its copies, borrowed views
+    /// and host components). The caller holds the slot exclusively and runs
+    /// no work on it until it drops the returned scope, after the capture's
+    /// last transfer was submitted. An adapter may settle the work queued for
+    /// the slot here, once, so that the capture's reads need no ordering of
+    /// their own (Gufo synchronizes the slot's own stream per copy instead).
+    /// The default does nothing.
+    fn begin_capture(&self, _slot: &Self::Slot) -> Result<CaptureScope> {
+        Ok(CaptureScope::default())
+    }
 
     /// Transfers touch exactly the supplied range/buffer. Private state is
     /// copied whole; append rows use component-specific positions, never

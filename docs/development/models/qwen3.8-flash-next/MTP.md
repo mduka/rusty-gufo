@@ -23,7 +23,7 @@ exact sampled acceptance and residual correction. Sampled text can differ
 across builds when proposals change. All-greedy C>1 batches retain their shared
 planner and may use measured cycle costs. Each request keeps private caches,
 rollback and RNG; snapshots preserve the learned acceptance history.
-Gufo's [MTP qualification](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-flash-next/QUALITY.md) measures it.
+Gufo's [MTP qualification](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-flash-next/QUALITY.md) measures it.
 
 MTP decoding also proposes copies from the context, with one to eight sessions.
 The context (committed tokens plus the chain so far) is matched against the

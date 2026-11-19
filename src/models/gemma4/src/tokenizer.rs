@@ -12,6 +12,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::ops::Range;
 use std::sync::Mutex;
 
 use gufo_core::gguf::{Gguf, Value};
@@ -181,16 +182,21 @@ struct WordCache {
 }
 
 impl WordCache {
-    fn get(&mut self, word: &[u8]) -> Option<Vec<TokenId>> {
+    /// Appends the ids of `word` to `out` and marks it used; false when it
+    /// is not cached.
+    fn get(&mut self, word: &[u8], out: &mut Vec<TokenId>) -> bool {
         self.clock += 1;
         let clock = self.clock;
-        let (ids, used) = self.entries.get_mut(word)?;
+        let Some((ids, used)) = self.entries.get_mut(word) else {
+            return false;
+        };
         let key = self.order.remove(used);
         *used = clock;
         if let Some(key) = key {
             self.order.insert(clock, key);
         }
-        Some(ids.clone())
+        out.extend_from_slice(ids);
+        true
     }
 
     fn insert(&mut self, word: &[u8], ids: Vec<TokenId>) {
@@ -249,6 +255,14 @@ struct Symbol {
     id: TokenId,
     prev: i32,
     next: i32,
+}
+
+/// The symbols and merge queue of [`Tokenizer::encode_word`], kept across
+/// the words of one `encode` call.
+#[derive(Default)]
+struct WordScratch {
+    symbols: Vec<Symbol>,
+    queue: BinaryHeap<Bigram>,
 }
 
 /// The `gemma4` tokenizer (`Tokenizer`).
@@ -559,17 +573,22 @@ impl Tokenizer {
         if add_bos && self.add_bos {
             out.push(self.bos);
         }
+        let mut scratch = WordScratch::default();
         for fragment in fragments {
             match fragment {
                 Fragment::Token(token) => out.push(token),
-                Fragment::Text(text) => self.encode_text(text, &mut out),
+                Fragment::Text(text) => self.encode_text(text, &mut out, &mut scratch),
             }
         }
         out
     }
 
-    fn encode_text(&self, raw: &[u8], out: &mut Vec<TokenId>) {
-        let mut escaped = Vec::with_capacity(raw.len());
+    /// Tokens of text between special tokens. The pre-split words are
+    /// encoded independently, so a short word repeated within the text
+    /// reuses its first tokens (the extension encodes each again); long ones
+    /// go through the word cache.
+    fn encode_text(&self, raw: &[u8], out: &mut Vec<TokenId>, scratch: &mut WordScratch) {
+        let mut escaped = Vec::with_capacity(raw.len() + raw.len() / 2);
         for &c in raw {
             if c == b' ' {
                 escaped.extend_from_slice(ESCAPED_SPACE);
@@ -577,44 +596,62 @@ impl Tokenizer {
                 escaped.push(c);
             }
         }
-        let text = canonicalize(&escaped);
+        // Valid UTF-8 stays valid with U+2581 for its spaces, and the
+        // permissive decoder returns valid UTF-8 unchanged.
+        let text = if std::str::from_utf8(raw).is_ok() {
+            escaped
+        } else {
+            canonicalize(&escaped)
+        };
+        // Short word -> the range of `out` that holds its tokens.
+        let mut repeated: HashMap<&[u8], Range<usize>> = HashMap::new();
         // Pre-split into maximal runs of newlines and of everything else.
         let mut start = 0;
         while start < text.len() {
-            let newline = text[start] == b'\n';
-            let mut end = start;
-            while end < text.len() && (text[end] == b'\n') == newline {
-                end += 1;
-            }
+            let end = if text[start] == b'\n' {
+                start + text[start..].iter().take_while(|&&c| c == b'\n').count()
+            } else {
+                memchr::memchr(b'\n', &text[start..]).map_or(text.len(), |at| start + at)
+            };
             let word = &text[start..end];
             start = end;
-            if word.len() < CACHED_WORD_BYTES {
-                self.encode_word(word, out);
+            if word.len() >= CACHED_WORD_BYTES {
+                self.encode_long_word(word, out, scratch);
                 continue;
             }
-            if let Some(ids) = self
-                .word_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(word)
-            {
-                out.extend_from_slice(&ids);
+            if let Some(range) = repeated.get(word) {
+                out.extend_from_within(range.clone());
                 continue;
             }
-            let mut ids = Vec::new();
-            self.encode_word(word, &mut ids);
-            out.extend_from_slice(&ids);
-            if word.len() + ids.len() * size_of::<TokenId>() > WORD_CACHE_BYTES {
-                continue;
-            }
-            self.word_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(word, ids);
+            let first = out.len();
+            self.encode_word(word, out, scratch);
+            repeated.insert(word, first..out.len());
         }
     }
 
-    fn encode_word(&self, word: &[u8], out: &mut Vec<TokenId>) {
+    /// Tokens of a long pre-split word, through the word cache.
+    fn encode_long_word(&self, word: &[u8], out: &mut Vec<TokenId>, scratch: &mut WordScratch) {
+        if self
+            .word_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(word, out)
+        {
+            return;
+        }
+        let first = out.len();
+        self.encode_word(word, out, scratch);
+        let ids = &out[first..];
+        if word.len() + std::mem::size_of_val(ids) > WORD_CACHE_BYTES {
+            return;
+        }
+        self.word_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(word, ids.to_vec());
+    }
+
+    fn encode_word(&self, word: &[u8], out: &mut Vec<TokenId>, scratch: &mut WordScratch) {
         if word[0] == b'\n' {
             // A newline run that is a token stays whole instead of being
             // merged.
@@ -624,7 +661,9 @@ impl Tokenizer {
             }
         }
 
-        let mut symbols: Vec<Symbol> = Vec::new();
+        let WordScratch { symbols, queue } = scratch;
+        symbols.clear();
+        queue.clear();
         let mut offset = 0;
         while offset < word.len() {
             let length = (word.len() - offset).min(utf8_length(word[offset]));
@@ -649,7 +688,6 @@ impl Tokenizer {
             offset += length;
         }
 
-        let mut queue = BinaryHeap::new();
         let add = |queue: &mut BinaryHeap<Bigram>, symbols: &[Symbol], left: i32, right: i32| {
             if left < 0 || right < 0 {
                 return;
@@ -667,7 +705,7 @@ impl Tokenizer {
             }
         };
         for i in 1..symbols.len() as i32 {
-            add(&mut queue, &symbols, i - 1, i);
+            add(queue, symbols, i - 1, i);
         }
         while let Some(b) = queue.pop() {
             let (left, right) = (symbols[b.left as usize], symbols[b.right as usize]);
@@ -691,8 +729,8 @@ impl Tokenizer {
                 symbols[right.next as usize].prev = b.left;
             }
             let (prev, next) = (left.prev, right.next);
-            add(&mut queue, &symbols, prev, b.left);
-            add(&mut queue, &symbols, b.left, next);
+            add(queue, symbols, prev, b.left);
+            add(queue, symbols, b.left, next);
         }
 
         let mut i = 0i32;
@@ -756,17 +794,252 @@ impl Tokenizer {
     }
 }
 
-/// The first occurrence of `needle` in `haystack` (`std::string_view::find`).
+/// The first occurrence of `needle` in `haystack` (`std::string_view::find`:
+/// memchr to each occurrence of the first byte).
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let (&first, rest) = needle.split_first()?;
     let last = haystack.len().checked_sub(needle.len())?;
     let mut at = 0;
     while at <= last {
-        at += haystack[at..=last].iter().position(|&b| b == first)?;
+        at += memchr::memchr(first, &haystack[at..=last])?;
         if &haystack[at + 1..at + needle.len()] == rest {
             return Some(at);
         }
         at += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `encode` as before the speed paths: a naive search for special
+    /// tokens, the permissive re-encode of every text, and every word merged
+    /// on its own with fresh buffers (no repeated-word reuse, no word cache).
+    fn reference_encode(t: &Tokenizer, text: &[u8], parse_special: bool) -> Vec<TokenId> {
+        enum Fragment<'t> {
+            Text(&'t [u8]),
+            Token(TokenId),
+        }
+        let naive = |haystack: &[u8], needle: &[u8]| {
+            haystack
+                .windows(needle.len())
+                .position(|window| window == needle)
+        };
+        let mut fragments = Vec::new();
+        if !text.is_empty() {
+            fragments.push(Fragment::Text(text));
+        }
+        for &special in &t.special {
+            let ty = t.types[special as usize];
+            if !parse_special && matches!(ty, TokenType::Control | TokenType::Unknown) {
+                continue;
+            }
+            let needle = t.tokens[special as usize].as_slice();
+            let mut next = Vec::new();
+            for fragment in fragments {
+                let Fragment::Text(text) = fragment else {
+                    next.push(fragment);
+                    continue;
+                };
+                let mut start = 0;
+                while let Some(found) = naive(&text[start..], needle) {
+                    let at = start + found;
+                    if at > start {
+                        next.push(Fragment::Text(&text[start..at]));
+                    }
+                    next.push(Fragment::Token(special));
+                    start = at + needle.len();
+                }
+                if start < text.len() {
+                    next.push(Fragment::Text(&text[start..]));
+                }
+            }
+            fragments = next;
+        }
+        let mut out = Vec::new();
+        for fragment in fragments {
+            let raw = match fragment {
+                Fragment::Token(token) => {
+                    out.push(token);
+                    continue;
+                }
+                Fragment::Text(raw) => raw,
+            };
+            let mut escaped = Vec::new();
+            for &c in raw {
+                if c == b' ' {
+                    escaped.extend_from_slice(ESCAPED_SPACE);
+                } else {
+                    escaped.push(c);
+                }
+            }
+            let text = canonicalize(&escaped);
+            let mut start = 0;
+            while start < text.len() {
+                let newline = text[start] == b'\n';
+                let mut end = start;
+                while end < text.len() && (text[end] == b'\n') == newline {
+                    end += 1;
+                }
+                t.encode_word(&text[start..end], &mut out, &mut WordScratch::default());
+                start = end;
+            }
+        }
+        out
+    }
+
+    /// A vocabulary shaped like Gemma 4's: control, unknown and
+    /// user-defined specials (one inside another, one not starting with
+    /// `<`), byte fallback, multi-byte pieces and merges.
+    fn tokenizer() -> Tokenizer {
+        let mut v = Vocabulary::default();
+        let mut add = |text: &str, ty: TokenType| {
+            v.tokens.push(text.as_bytes().to_vec());
+            v.types.push(ty);
+        };
+        for (text, ty) in [
+            ("<pad>", TokenType::Control),
+            ("<eos>", TokenType::Normal),
+            ("<bos>", TokenType::Control),
+            ("<unk>", TokenType::Unknown),
+            ("<|turn>", TokenType::Control),
+            ("<turn|>", TokenType::Control),
+            ("<|tool_call>", TokenType::UserDefined),
+            ("<|tool_response>", TokenType::UserDefined),
+            ("<x>", TokenType::UserDefined),
+            ("<<x>>", TokenType::UserDefined),
+            ("[MASK]", TokenType::UserDefined),
+            ("<|\"|>", TokenType::UserDefined),
+        ] {
+            add(text, ty);
+        }
+        for b in 0..256 {
+            add(&format!("<0x{b:02X}>"), TokenType::Byte);
+        }
+        let pieces = "\u{2581} h e l o u s r a b c \n \t é 中 \u{FFFD} he ll llo hello \u{2581}hello \
+                      \n\n \u{2581}\u{2581} \u{2581}\u{2581}\u{2581}\u{2581} us er user ab abc \u{2581}a";
+        for piece in pieces.split(' ') {
+            add(piece, TokenType::Normal);
+        }
+        v.merges = [
+            "h e",
+            "l l",
+            "ll o",
+            "he llo",
+            "\u{2581} hello",
+            "\n \n",
+            "\u{2581} \u{2581}",
+            "\u{2581}\u{2581} \u{2581}\u{2581}",
+            "u s",
+            "e r",
+            "us er",
+            "a b",
+            "ab c",
+            "\u{2581} a",
+        ]
+        .iter()
+        .map(|m| m.as_bytes().to_vec())
+        .collect();
+        v.bos = 2;
+        v.eos = 5;
+        v.pad = 0;
+        v.unknown = 3;
+        Tokenizer::new(v).expect("synthetic vocabulary")
+    }
+
+    /// Random texts over fragments that reach every path: special tokens
+    /// whole, broken and nested, multi-byte and invalid UTF-8, space and
+    /// newline runs, and lines repeated short and long (past the word cache
+    /// threshold).
+    fn random_texts(count: usize) -> Vec<Vec<u8>> {
+        let words = "hello user lll abc \n \n\n \n\n\n é 中 \u{2581} 😀 e\u{301} \t \r\n x < > | \
+                     <|turn> <turn|> <|tur <turn| <|turn|> <x> <<x>> <<x> <x>> <<<x>>> [MASK] [MAS \
+                     [[MASK]] <|tool_call> <|tool_response> <|tool_ <eos> <bos> <pad> <unk> <|\"|> <|\"";
+        let fragments: Vec<&[u8]> = words
+            .split(' ')
+            .chain([" hello", " a", " ", "  ", "     "])
+            .map(str::as_bytes)
+            .chain([
+                &[0xFF][..],
+                &[0xC3],
+                &[0xE2, 0x82],
+                &[0x80],
+                &[0xC0, 0xAF],
+                &[0xED, 0xA0, 0x80],
+                &[0xF4, 0x90, 0x80, 0x80],
+                &[0xF8, 0x88, 0x80, 0x80, 0x80],
+            ])
+            .collect();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        (0..count)
+            .map(|_| {
+                let mut text = Vec::new();
+                for _ in 0..next(12) {
+                    let mut line = Vec::new();
+                    // Short lines and lines past 64 bytes.
+                    let pieces = if next(3) == 0 { 20 + next(20) } else { next(8) };
+                    for _ in 0..pieces {
+                        line.extend_from_slice(fragments[next(fragments.len())]);
+                    }
+                    for _ in 0..1 + next(4) {
+                        text.extend_from_slice(&line);
+                        text.extend_from_slice(if next(2) == 0 { b"\n" } else { b"\n\n" });
+                    }
+                }
+                text
+            })
+            .collect()
+    }
+
+    #[test]
+    fn encoding_equals_the_path_before_the_speed_fixes() {
+        let tokenizer = tokenizer();
+        for text in random_texts(1500) {
+            for parse_special in [true, false] {
+                let expected = reference_encode(&tokenizer, &text, parse_special);
+                // The second pass finds long lines in the word cache.
+                for pass in ["first", "cached"] {
+                    assert_eq!(
+                        tokenizer.encode(&text, false, parse_special),
+                        expected,
+                        "{pass} pass, parse_special {parse_special}: {:?}",
+                        String::from_utf8_lossy(&text)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn find_returns_the_first_occurrence() {
+        for (haystack, needle, expected) in [
+            (&b"abcabc"[..], &b"bc"[..], Some(1)),
+            (b"<<x>>", b"<x>", Some(1)),
+            (b"<x", b"<x>", None),
+            (b"", b"<", None),
+            (b"aaab", b"aab", Some(1)),
+            (b"xyz", b"", None),
+        ] {
+            assert_eq!(find(haystack, needle), expected, "{haystack:?} {needle:?}");
+        }
+    }
+
+    #[test]
+    fn valid_utf8_is_left_unchanged_by_the_permissive_decoder() {
+        let mut text = Vec::new();
+        for cp in (0..0x11_0000u32).step_by(7).filter_map(char::from_u32) {
+            let mut buffer = [0; 4];
+            text.extend_from_slice(cp.encode_utf8(&mut buffer).as_bytes());
+        }
+        text.extend_from_slice("\u{7F}\u{80}\u{7FF}\u{800}\u{FFFF}\u{10000}\u{10FFFF}".as_bytes());
+        assert!(canonicalize(&text) == text);
+    }
 }

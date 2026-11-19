@@ -131,12 +131,116 @@ const LANE_THRESHOLD: usize = 4096;
 const LANES: usize = 4;
 
 /// CRC-64/ECMA-182, initial value zero, no reflection or final xor;
-/// incremental over `previous`. Sixteen bytes per step break the per-byte
-/// dependency chain while keeping streaming seeds. Large inputs run four
-/// interleaved registers over equal quarters, so their table lookups
-/// overlap, and join them by linearity: with no final xor, the CRC of `A`
-/// followed by `B` is `crc(A) * x^(8|B|) + crc(B)` modulo the polynomial.
+/// incremental over `previous`. A build with PCLMUL and SSE4.1 (x86-64-v3
+/// plus `+pclmulqdq`) folds inputs from 256 bytes carry-less as C++ does;
+/// otherwise, and below that, the tables compute it.
 pub fn disk_checksum(bytes: &[u8], previous: u64) -> u64 {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "pclmulqdq",
+        target_feature = "sse4.1"
+    ))]
+    if bytes.len() >= fold::THRESHOLD {
+        return fold::checksum(bytes, previous);
+    }
+    checksum_table(bytes, previous)
+}
+
+/// The table CRC alone, for tests and benchmarks of the folding path.
+#[cfg(feature = "testing")]
+pub fn disk_checksum_table(bytes: &[u8], previous: u64) -> u64 {
+    checksum_table(bytes, previous)
+}
+
+/// Carry-less folding (`ChecksumFold`, `CrcFold` and `CrcLoad` in C++), in
+/// GF(2) modulo the same ECMA polynomial: a 128-bit block's low limb advances
+/// by x^128 (or x^512), its high limb another 64 bits. Four independent lanes
+/// hide the carry-less multiply latency; their merge goes back to bytes for
+/// the table reduction and the partial block. `safe_arch` wraps the
+/// intrinsics this build enables by target feature, so no `unsafe` is needed.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "pclmulqdq",
+    target_feature = "sse4.1"
+))]
+mod fold {
+    use safe_arch::{
+        bitxor_m128i, extract_i64_imm_m128i, get_i64_from_m128i_s, load_unaligned_m128i, m128i,
+        mul_i64_carryless_m128i, set_i64_m128i, shuffle_av_i8z_all_m128i,
+    };
+
+    use super::{POLYNOMIAL, checksum_serial, step16};
+
+    /// Inputs from which folding runs, as in C++ (it needs 64 bytes).
+    pub(super) const THRESHOLD: usize = 256;
+
+    /// `x^exponent mod P` (`CrcPower`).
+    const fn power(mut exponent: u32) -> i64 {
+        let mut result = 1u64;
+        while exponent > 0 {
+            result = (result << 1) ^ if result >> 63 != 0 { POLYNOMIAL } else { 0 };
+            exponent -= 1;
+        }
+        result as i64
+    }
+
+    const POWERS: [i64; 2] = [power(192), power(128)];
+    const WIDE_POWERS: [i64; 2] = [power(576), power(512)];
+
+    /// Byte order reversed: the big-endian block as a polynomial, its low
+    /// limb in the low lane.
+    const REVERSE: [u8; 16] = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+
+    fn load(block: &[u8; 16]) -> m128i {
+        shuffle_av_i8z_all_m128i(load_unaligned_m128i(block), m128i::from(REVERSE))
+    }
+
+    fn fold(previous: m128i, powers: m128i, next: m128i) -> m128i {
+        bitxor_m128i(
+            bitxor_m128i(
+                mul_i64_carryless_m128i::<0x00>(previous, powers),
+                mul_i64_carryless_m128i::<0x11>(previous, powers),
+            ),
+            next,
+        )
+    }
+
+    /// The CRC of `bytes` (at least 64) continued from `previous`.
+    pub(super) fn checksum(bytes: &[u8], previous: u64) -> u64 {
+        let powers = set_i64_m128i(POWERS[0], POWERS[1]);
+        let wide_powers = set_i64_m128i(WIDE_POWERS[0], WIDE_POWERS[1]);
+        let (blocks, rest) = bytes.as_chunks::<16>();
+        let (groups, blocks) = blocks.as_chunks::<4>();
+        let Some(([first, second, third, fourth], groups)) = groups.split_first() else {
+            return checksum_serial(bytes, previous);
+        };
+        let mut a = bitxor_m128i(load(first), set_i64_m128i(previous as i64, 0));
+        let mut b = load(second);
+        let mut c = load(third);
+        let mut d = load(fourth);
+        for [e, f, g, h] in groups {
+            a = fold(a, wide_powers, load(e));
+            b = fold(b, wide_powers, load(f));
+            c = fold(c, wide_powers, load(g));
+            d = fold(d, wide_powers, load(h));
+        }
+        a = fold(fold(fold(a, powers, b), powers, c), powers, d);
+        for block in blocks {
+            a = fold(a, powers, load(block));
+        }
+        let high = extract_i64_imm_m128i::<1>(a) as u64;
+        let low = get_i64_from_m128i_s(a) as u64;
+        let remainder = ((u128::from(high) << 64) | u128::from(low)).to_be_bytes();
+        checksum_serial(rest, step16(0, &remainder))
+    }
+}
+
+/// Sixteen bytes per step break the per-byte dependency chain while keeping
+/// streaming seeds. Large inputs run four interleaved registers over equal
+/// quarters, so their table lookups overlap, and join them by linearity: with
+/// no final xor, the CRC of `A` followed by `B` is `crc(A) * x^(8|B|) +
+/// crc(B)` modulo the polynomial.
+fn checksum_table(bytes: &[u8], previous: u64) -> u64 {
     if bytes.len() < LANE_THRESHOLD {
         return checksum_serial(bytes, previous);
     }
@@ -619,7 +723,7 @@ mod tests {
         for len in [0, 1, 15, 4095, 4096, 4097, 65_536, 65_551, 299_999] {
             for seed in [0, 0x0123_4567_89ab_cdef] {
                 assert_eq!(
-                    disk_checksum(&bytes[..len], seed),
+                    checksum_table(&bytes[..len], seed),
                     checksum_serial(&bytes[..len], seed),
                     "length {len}"
                 );
@@ -631,5 +735,46 @@ mod tests {
             .chunks(70_001)
             .fold(0, |crc, piece| disk_checksum(piece, crc));
         assert_eq!(whole, pieces);
+    }
+
+    /// The folding path of a PCLMUL build equals the tables on random
+    /// lengths, offsets, seeds and odd splits; without PCLMUL both are the
+    /// tables.
+    #[test]
+    fn folding_matches_tables() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let storage: Vec<u8> = (0..100_016).map(|_| next() as u8).collect();
+        let boundaries = [
+            63, 64, 65, 255, 256, 257, 271, 272, 319, 320, 321, 383, 384, 385, 4095, 4096, 4097,
+        ];
+        let random: Vec<usize> = (0..400).map(|_| (next() % 100_001) as usize).collect();
+        for len in boundaries.into_iter().chain(random) {
+            let offset = (next() % 16) as usize;
+            let bytes = &storage[offset..offset + len];
+            let seed = match next() % 3 {
+                0 => 0,
+                1 => u64::MAX,
+                _ => next(),
+            };
+            let expected = checksum_table(bytes, seed);
+            assert_eq!(disk_checksum(bytes, seed), expected, "length {len}");
+            let split = ((next() as usize % (len + 1)) | 1).min(len);
+            assert_eq!(
+                disk_checksum(&bytes[split..], disk_checksum(&bytes[..split], seed)),
+                expected,
+                "length {len}, split {split}"
+            );
+            let piece = (next() % 9000) as usize | 1;
+            let streamed = bytes
+                .chunks(piece)
+                .fold(seed, |crc, piece| disk_checksum(piece, crc));
+            assert_eq!(streamed, expected, "length {len}, pieces of {piece}");
+        }
     }
 }

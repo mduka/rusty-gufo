@@ -5,7 +5,7 @@ Dense text/image model on gfx1151. Production target GGUFs are **UD-Q4_K_XL**
 draft/projector need additional memory. BF16 targets are reference-only.
 
 Speed: [performance](../../PERFORMANCE.md#qwen38-27b) · Quality:
-[Gufo's quality report](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-27b/QUALITY.md),
+[Gufo's quality report](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-27b/QUALITY.md),
 which applies because the outputs are Gufo's ([verification](#verification)).
 
 ## Load and run
@@ -25,8 +25,9 @@ DRAFT=models/qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf
   --dflash-model "$DRAFT" --sessions 2 --context 32768
 ```
 
-Substitute `Qwen3.8-27B-UD-Q8_K_XL.gguf` for Q8. Targets and drafts need not
-have matching precision. Use the Q4_K_M DFlash2 draft with either target.
+Substitute `Qwen3.8-27B-UD-Q8_K_XL.gguf` for Q8, at revision
+`4ca720788d1e01f1bff70c033e0d0028fd02e502`, which the checks use. Targets and
+drafts need not have matching precision. Use the Q4_K_M DFlash2 draft with either target.
 
 | Mode | Selection | Behavior |
 | --- | --- | --- |
@@ -53,9 +54,15 @@ all but the last at once, so snapshots and batched steps still hold at most
 eight pending rows. Seeded sampled requests and batched steps keep the
 ordinary width.
 
+A request cancelled during its prompt keeps the 4,096-token prefill passes it
+completed, in AR and DFlash2: the pass in progress stops between two layers
+and returns to its start, so the prompt sent again continues after the last
+completed one (as in Gufo 0.34.0). Each session holds a second recurrent
+state for this (about 159 MB), which its resource claim includes.
+
 Greedy speculation must match AR. Sampled modes preserve the target policy,
 but AR and speculation need not share the same-seed sequence. See the
-[quality contract](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-27b/QUALITY.md). Thinking/template controls and HTTP
+[quality contract](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-27b/QUALITY.md). Thinking/template controls and HTTP
 sampling defaults are described in [the server guide](../../SERVER.md#reasoning-controls).
 
 ## Images
@@ -98,12 +105,12 @@ default.
 Image numbering is off by default; `--add-vision-id` or
 `chat_template_kwargs: {"add_vision_id": true}` adds `Picture N:` prefixes.
 Cache identity includes processed pixels, placement, preprocessing version and
-projector contents. See [vision checks and limits](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-27b/QUALITY.md#vision).
+projector contents. See [vision checks and limits](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-27b/QUALITY.md#vision).
 
 
 ## Verification
 
-Prefill and greedy generation reproduce the logits of Gufo v0.28.1's C++
+Prefill and greedy generation reproduce the logits of Gufo v0.34.0's C++
 build bit for bit, and every workload of the
 [A/B comparison](../../development/PARITY.md#performance-against-gufo)
 (autoregressive, DFlash2, serving, sampled) gave the same outputs on both

@@ -408,6 +408,37 @@ bool MoeRoute(const float* x, const float* router, const float* expert_scale,
   return true;
 }
 
+bool MoeRouteGrouped(const float* x, const float* router,
+                     const float* expert_scale, float* logits,
+                     std::int32_t* ids, float* weights, std::int32_t* groups,
+                     std::uint32_t* sync, std::uint32_t rows,
+                     std::uint32_t hidden, std::uint32_t experts,
+                     std::uint32_t used, float eps, hipStream_t stream) {
+  // MoeRoute runs RouteGroupedKernel only for these; refuse the rest rather
+  // than fall back to three launches.
+  if (rows == 0 || rows > kMaxGroupSlots) {
+    return false;
+  }
+  MoeRouteArgs args{};
+  args.x = x;
+  args.router = router;
+  args.expert_scale = expert_scale;
+  args.logits = logits;
+  args.raw_logits = false;
+  args.ids = ids;
+  args.weights = weights;
+  args.counts = nullptr;
+  args.groups = groups;
+  args.rows = rows;
+  args.hidden = hidden;
+  args.experts = experts;
+  args.used = used;
+  args.eps = eps;
+  args.sync = sync;
+  rocm::MoeRoute(args, stream);
+  return true;
+}
+
 bool RoutedGemv(const void* w, GgmlType type, const std::int32_t* ids,
                 const std::int32_t* groups, std::uint32_t max_groups,
                 const float* x, std::uint32_t x_div, float* y, std::uint32_t m,

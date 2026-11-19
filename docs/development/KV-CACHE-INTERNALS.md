@@ -21,7 +21,7 @@ logic of `text_model_runner.cpp`), the only continuation contract since Gufo
 | Resource ledger, committed backing | `gufo-cache`: `ledger.rs`, `backing.rs`, `resources.rs` |
 | Disk format, store, catalog | `gufo-cache`: `disk/` (manifests v2/v3, CRC-64, `DiskStore`, `DiskCatalog`) |
 | Disk staging, restores, persistence queue | `gufo-cache`: `streaming.rs` (`StreamedStore`, `PersistenceQueue`, `PrefetchCursor`) |
-| Pinned pages, transfer streams, copies | `gufo-hip`: `src/hip/src/cache_backing.rs` (feature `cache`; `PinnedPages`, `TransferPool`, `DeviceRows`, `CopyRuns`) |
+| Pinned pages, transfer streams, copies | `gufo-hip`: `src/hip/src/cache_backing.rs` (feature `cache`; `PinnedPages`, `TransferPool`, `TransferStream`, `Settled`, `DeviceRows`, `CopyRuns`), Gufo's snapshot copy kernel in `src/hip/shim/snapshot_copy.hip` |
 | Serving cache: slots, leases, captures, persistence, logs | `ComponentTextCache`, `src/cli/serve/src/component_text_cache.rs` |
 | Request logic: alignment, stops, planned and in-pass captures, commit and cancel | `PoolRequest`, `src/cli/serve/src/pool/` (`component.rs`, `acquire.rs`, `batch.rs`) |
 | Shared types (purposes, lookup, input identity) | `src/cli/serve/src/continuation_types.rs` |
@@ -88,10 +88,42 @@ the C++ build of the same model.
 Transfers of an idle slot are settled copies on the cache's transfer streams,
 without the model lock, as Gufo copies on independent streams. Flash-Next
 orders two kinds on the model's stream under its lock: keys converted back
-to the native rotation (#905) and rows another slot lends. Qwen 27B copies
-order behind the model's stream, which all its sessions share. Gemma 4
-captures wait for the model stream's earlier work, also another session's
-prefill; the extension waits only for that session's writes.
+to the native rotation (#905) and rows another slot lends. Every capture
+runs in its adapter's capture scope (`Adapter::begin_capture`): the serving
+cache holds the slot and runs nothing on it until the scope ends. Qwen 27B
+and Qwen3.5 MoE synchronize the model's stream (shared by all sessions) and
+the draft's once per capture, under the model lock once, then copy as
+settled memory on transfer streams (`download_settled`) without the lock;
+Gufo synchronizes the session's own stream before each copy. Taking the lock
+per copy made a capture wait behind another session's whole prefill step for
+every copy. Nemotron captures synchronize the model's stream per copy. The
+slot's guard refuses execution while a copy is pending. Ordering each copy
+before the model's later work instead (an event join per copy) chained a
+capture's copies one after another through the model's stream.
+
+Lent rows (Gufo's `BorrowRowsView`) are `gufo-hip` `DeviceRows`: a range of
+the slot's KV allocation, lent with a `Settled` proof (a host
+synchronization of the rows' stream after their writers; inside a capture
+the scope's, otherwise one per borrow), so no event is created or awaited
+per chunk. Lent ranges of one allocation join (`Memory::extent`), so a
+restore copies a component's chunks that another slot lends with one
+device-to-device copy, as Gufo joins borrowed rows of one owner. Qwen
+restores run on the model's stream itself (`TransferStream::bind`, Gufo's
+`BindTo`), and like Gufo's `BeginRestore` the Qwen restore does not zero the
+recurrent state first: the loads cover every byte of it, and a refused
+restore invalidates the slot, which zeroes it. Gemma 4 captures wait for the
+model stream's earlier work, also another session's prefill; the extension
+waits only for that session's writes.
+
+Copies between device memory and registered pages use Gufo's snapshot copy
+(`CopySnapshotToHost`/`ToDevice`): its kernel, verbatim, reads or writes the
+pages through their device alias when the device address, the pages and the
+alias are 16-byte aligned and at least 4 KiB move; pageable pages, shorter or
+unaligned ranges, rows another slot lends and observed rows keep
+`hipMemcpyAsync`. A region never spans two registrations, so the alias is
+contiguous over a copy (Gufo splits at registration boundaries, #1117).
+Gemma 4 copies plainly (`TransferStream::plain_copies`), as its extension
+does.
 
 ## Window rows
 
@@ -177,11 +209,16 @@ and the blocks into segments of at least 128 MiB that fit two of the largest
 payloads; a payload never spans two segments, so a joined transfer never
 crosses a registration (Gufo #1117). `gufo-hip` commits a segment as
 anonymous base pages registered with HIP, or pageable pages when HIP refuses.
-Nothing is committed at load; segments are committed ahead of a prefill on a
-helper thread up to a free target (2 GiB for prefills of at least 512 tokens,
-else 1 GiB, as Gufo's `PreparePrefill`) or by a capture that finds no free
-run, released beyond that target as checkpoints leave, and all released after
-30 s without prefill, capture or restore. A segment is admitted only while
+Before readiness the server commits a free reserve
+(`--cache-ram-reserve-bytes`, 512 MiB; Gufo commits 2 GiB); further segments
+are committed ahead of a prefill on a helper thread up to a free target
+(2 GiB for prefills of at least 512 tokens, as Gufo's `PreparePrefill`, else
+512 MiB where Gufo takes 1 GiB) or by a capture that finds no free run.
+Segments whose checkpoints left stay committed while the server works, as
+Gufo keeps them; after 30 s without prefill, capture or restore the free ones
+beyond the reserve are released. Releasing while serving unregistered pages beside
+running captures (stalling them 8-20 ms) and committed them again before the
+next prefill. A segment is admitted only while
 the host keeps 4 GiB available and, on hosts that charge registered pages to
 the device heap, while the heap keeps its dispatch reserve (Gufo #903). The
 io_uring long-term pin and the alias copy kernel are not ported.
@@ -217,7 +254,14 @@ Each model's `component_adapter` test (Gemma 4, Nemotron, Qwen 27B, Qwen3.6,
 Flash-Next) or adapter unit tests (DeepSeek, `--lib continuation`) capture and
 restore on real weights and compare tokens, log probabilities and component
 bytes with a directly prefilled session or with the C++ adapter's dump; each
-model's `CHECKS.md` lists them.
+model's `CHECKS.md` lists them. The Qwen 27B and Qwen3.6 ones also port
+`CheckPrefillCancellation`: a step cancelled at its entry, inside its layer
+stack or while paused rolls back to the bytes it started from. Runners with
+a scheduling profile that retain partial prefills pass
+`gufo_serve::layered_prefill::check_prefill_cancellation` (a request
+cancelled inside its second pass keeps the first, or both when the runner
+finishes its steps, and the resent prompt continues there bit for bit);
+the Qwen 27B and Nemotron `layered_prefill` tests run it.
 
 Against a live server:
 

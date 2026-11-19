@@ -34,7 +34,9 @@ fixtures recorded by `tests/reference/cpp_decode_dump.cpp`
 the second attending to the first, and per checkpoint the head shapes (24/4,
 16/4 and 8/2 heads of 256) and projection formats it carries (Q8_0, the
 K-quants and IQ formats, BF16, tied LM heads). The Qwen3.8 27B matches bit
-for bit. The Qwen3.5 checkpoints match the C++ tokens: every generated token,
+for bit (its fixtures come from Gufo v0.34.0). The Qwen3.5 fixtures come from
+an earlier C++ build and still hold with the engine's v0.34.0 kernels; the
+Qwen3.5 checkpoints match the C++ tokens: every generated token,
 and the greedy token of every step after each prompt but the near ties listed
 in the test (`KNOWN_DIVERGENCES`), where C++'s token must be the runner-up
 within 0.1 and the test goes on with it. One is listed: the 2B Q4_K_M after

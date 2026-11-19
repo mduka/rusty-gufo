@@ -14,9 +14,10 @@ use gufo_cache::{
 };
 use gufo_hip::Stream;
 use gufo_hip::cache_backing::{
-    DeviceRows, PinnedPageProvider, PinnedPages, TransferPool, component_cache_resources,
-    copy_observed_rows, flush_page_releases, pinned_staging,
+    CopyRuns, DeviceRows, PinnedPageProvider, PinnedPages, Settled, TransferPool,
+    component_cache_resources, copy_observed_rows, flush_page_releases, pinned_staging,
 };
+use gufo_hip::{Event, Graph, LaunchError};
 
 /// Whether `address` lies in a mapping of this process (`/proc/self/maps`).
 fn mapped(address: usize) -> bool {
@@ -66,6 +67,48 @@ fn pinned_pages_register_and_release() {
     // Pageable pages work without registration.
     let pageable = PinnedPages::commit(4096, false).unwrap();
     assert!(!pageable.is_registered() && !pageable.is_pinned());
+}
+
+/// Set in the child process of
+/// `releases_queued_at_exit_end_before_the_runtime_tears_down`.
+const RELEASE_AT_EXIT_CHILD: &str = "GUFO_TEST_RELEASE_AT_EXIT_CHILD";
+
+/// Pages still queued for release when the process exits must not reach HIP
+/// during its exit teardown: every server with a component cache once
+/// crashed in the release thread as it exited (`cache-page-release`,
+/// SIGSEGV). The child leaves device state for HIP to tear down, as a
+/// server does, queues 4 GiB of registered pages and exits at once.
+#[test]
+fn releases_queued_at_exit_end_before_the_runtime_tears_down() {
+    if std::env::var_os(RELEASE_AT_EXIT_CHILD).is_some() {
+        for _ in 0..64 {
+            let stream = Stream::new().unwrap();
+            for _ in 0..64 {
+                std::mem::forget(stream.alloc::<u8>(1 << 20).unwrap());
+            }
+            std::mem::forget(stream);
+        }
+        let pages: Vec<_> = (0..16)
+            .map(|_| PinnedPages::commit(256 << 20, true).unwrap())
+            .collect();
+        assert!(pages.iter().all(|pages| pages.is_registered()));
+        drop(pages);
+        return;
+    }
+    for _ in 0..3 {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "releases_queued_at_exit_end_before_the_runtime_tears_down",
+                "--test-threads=1",
+            ])
+            .env(RELEASE_AT_EXIT_CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        // A crash in the release thread ends the child by a signal.
+        assert!(status.success(), "child: {status}");
+    }
 }
 
 #[test]
@@ -193,11 +236,14 @@ fn device_rows_views() {
     let home = Stream::new().unwrap();
     let pool = TransferPool::new(2).unwrap();
     const N: usize = 4096 * 3 + 5;
-    let rows = pattern(N, 11);
+    let mut rows = pattern(N, 11);
     let mut device = home.alloc::<u8>(N).unwrap();
     home.upload(&rows, device.as_mut_slice()).unwrap();
-    let view = DeviceRows::new(device.as_slice(), &home).unwrap();
-    let region = view.region();
+    // A queued write, then the lend: the proof synchronizes it.
+    home.fill_bytes(device.slice_mut(0..64), 0xab).unwrap();
+    rows[..64].fill(0xab);
+    let settled = Settled::new(&home).unwrap();
+    let region = DeviceRows::lend(device.as_slice(), &settled).unwrap();
     assert!(!region.is_host());
     assert!(matches!(region.to_vec(), Err(Error::Logic(_))));
     // Observed rows to host pages, through the cache's copy hook.
@@ -220,15 +266,119 @@ fn device_rows_views() {
     let mut back = vec![0; N];
     other.download(target.as_slice(), &mut back).unwrap();
     assert_eq!(back, rows);
-    // A view of another stream's memory is refused.
-    assert!(DeviceRows::new(device.as_slice(), &other).is_err());
-    // The view keeps the memory allocated after its buffer is gone.
+    // Rows of another stream's memory, or settled on another stream, are
+    // refused.
+    let foreign = Settled::new(&other).unwrap();
+    assert!(DeviceRows::lend(device.as_slice(), &foreign).is_err());
+    assert!(DeviceRows::lend(target.as_slice(), &settled).is_err());
+    // A region of lent rows reaches no byte beyond them.
+    assert!(region.sub(N - 7, 8).is_err());
+    // The rows keep the memory allocated after their buffer is gone.
     drop(device);
     let destination = Region::new(PinnedPages::commit(N, true).unwrap());
     let mut transfer = pool.try_acquire().unwrap();
     let mut done = transfer.download_rows(&region, &destination).unwrap();
     assert_eq!(done.wait(), TransferResult::Succeeded);
     assert_eq!(destination.to_vec().unwrap(), rows);
+}
+
+/// Adjacent lent ranges of one allocation join into one region and one copy
+/// (Gufo joins borrowed rows of one owner); ranges that are not adjacent, or
+/// of another allocation, stay apart.
+#[test]
+fn lent_rows_join_adjacent_ranges() {
+    let home = Stream::new().unwrap();
+    let pool = TransferPool::new(1).unwrap();
+    const CHUNK: usize = 2048 * 4;
+    const CHUNKS: usize = 5;
+    let rows = pattern(CHUNK * CHUNKS, 23);
+    let mut device = home.alloc::<u8>(CHUNK * CHUNKS).unwrap();
+    home.upload(&rows, device.as_mut_slice()).unwrap();
+    let mut other = home.alloc::<u8>(CHUNK).unwrap();
+    home.upload(&rows[..CHUNK], other.as_mut_slice()).unwrap();
+    let settled = Settled::new(&home).unwrap();
+    // One lend per chunk, as a capture borrows them.
+    let lent: Vec<Region> = (0..CHUNKS)
+        .map(|i| {
+            let range = device.slice(i * CHUNK..(i + 1) * CHUNK);
+            DeviceRows::lend(range, &settled).unwrap()
+        })
+        .collect();
+    assert!(!lent[1].same_memory(&lent[0]));
+    assert!(lent[1].follows(&lent[0]));
+    assert!(!lent[0].follows(&lent[1]));
+    assert!(!lent[2].follows(&lent[0]));
+    let apart = DeviceRows::lend(other.as_slice(), &settled).unwrap();
+    assert!(!apart.follows(&lent[CHUNKS - 1]));
+    assert!(lent[CHUNKS - 1].join(&apart).is_err());
+    assert!(lent[0].join(&lent[2]).is_err());
+    // A suffix of one chunk joins the next chunk's prefix.
+    let left = lent[1].sub(CHUNK / 2, CHUNK / 2).unwrap();
+    let right = lent[2].prefix(CHUNK / 4).unwrap();
+    assert!(right.follows(&left));
+    let middle = left.join(&right).unwrap();
+    assert_eq!(middle.len(), CHUNK / 2 + CHUNK / 4);
+    // The whole run as one region, copied once into another slot.
+    let mut joined = lent[0].clone();
+    for next in &lent[1..] {
+        joined = joined.join(next).unwrap();
+    }
+    assert_eq!(joined.len(), CHUNK * CHUNKS);
+    assert!(joined.sub(1, CHUNK * CHUNKS).is_err());
+    let target_stream = Stream::new().unwrap();
+    let mut target = target_stream.alloc::<u8>(CHUNK * CHUNKS).unwrap();
+    let mut transfer = pool.try_acquire().unwrap();
+    transfer.bind().unwrap();
+    let mut done = transfer
+        .upload(&joined, target.as_mut_slice(), &target_stream)
+        .unwrap();
+    assert_eq!(done.wait(), TransferResult::Succeeded);
+    drop((done, transfer));
+    assert_eq!(device_bytes(&target_stream, target.as_slice()), rows);
+    // A joined sub-range downloads byte-exact.
+    let piece = joined.sub(CHUNK - 3, 2 * CHUNK).unwrap();
+    let destination = Region::new(PinnedPages::commit(2 * CHUNK, true).unwrap());
+    let mut transfer = pool.try_acquire().unwrap();
+    let mut done = transfer.download_rows(&piece, &destination).unwrap();
+    assert_eq!(done.wait(), TransferResult::Succeeded);
+    assert_eq!(
+        destination.to_vec().unwrap(),
+        rows[CHUNK - 3..3 * CHUNK - 3]
+    );
+    drop((done, transfer));
+    // So does a join of a chunk's suffix and the next chunk's prefix.
+    let destination = Region::new(PinnedPages::commit(middle.len(), true).unwrap());
+    let mut transfer = pool.try_acquire().unwrap();
+    let mut done = transfer.download_rows(&middle, &destination).unwrap();
+    assert_eq!(done.wait(), TransferResult::Succeeded);
+    assert_eq!(
+        destination.to_vec().unwrap(),
+        rows[CHUNK + CHUNK / 2..2 * CHUNK + CHUNK / 4]
+    );
+}
+
+/// Memory a fork hands over to its side stream, or lends to it for reading,
+/// may be written beside the proof's stream: not lent.
+#[test]
+fn lent_rows_refuse_forked_memory() {
+    let (parent, side) = (Stream::new().unwrap(), Stream::new().unwrap());
+    let (start, done) = (Event::new().unwrap(), Event::new().unwrap());
+    let mut handed = parent.alloc::<u8>(4096).unwrap();
+    let mut read = parent.alloc::<u8>(4096).unwrap();
+    parent.fill_bytes(handed.as_mut_slice(), 1).unwrap();
+    parent.fill_bytes(read.as_mut_slice(), 2).unwrap();
+    let settled = Settled::new(&parent).unwrap();
+    {
+        let fork = parent.fork(&side, &start, &done).unwrap();
+        fork.hand_over(handed.allocation()).unwrap();
+        fork.lend(read.allocation()).unwrap();
+        assert!(DeviceRows::lend(handed.as_slice(), &settled).is_err());
+        assert!(DeviceRows::lend(read.as_slice(), &settled).is_err());
+        fork.join().unwrap();
+    }
+    let settled = Settled::new(&parent).unwrap();
+    assert!(DeviceRows::lend(handed.as_slice(), &settled).is_ok());
+    assert!(DeviceRows::lend(read.as_slice(), &settled).is_ok());
 }
 
 #[test]
@@ -247,6 +397,8 @@ fn backing_pool_on_pinned_pages() {
             segment_bytes: 2 * BLOCK,
             admit_segment: None,
             keep_segment: None,
+            idle_release: None,
+            on_event: None,
         },
     )
     .unwrap();
@@ -285,8 +437,11 @@ fn backing_pool_on_pinned_pages() {
     first.convert().unwrap();
     second.convert().unwrap();
     drop((done, transfer, first, second));
-    // The last payload of a segment releases its pages.
+    // Free segments stay committed until released (beyond the grow-ahead
+    // target, or after the idle period); releasing unregisters their pages.
     drop(third);
+    assert_eq!(pool.committed_bytes(), 4 * BLOCK);
+    assert_eq!(pool.release_free(), 4 * BLOCK);
     flush_page_releases();
     assert_eq!(pool.committed_bytes(), 0);
     assert!(!mapped(host));
@@ -422,7 +577,9 @@ fn configured_transfer_streams() {
     assert!(matches!(leased(Some(0)), Err(Error::InvalidArgument(_))));
 }
 
-/// Resources on this device commit pinned backing only for a capture.
+/// Resources on this device commit no backing before readiness; a capture
+/// commits pinned backing, a prefill grows it ahead, and free segments
+/// stay committed until released.
 #[test]
 fn resources_commit_pinned_backing_on_demand() {
     let ledger = ResourceLedger::new(ResourceLimits::new(1 << 30, 1 << 30, 1 << 20, 1 << 30));
@@ -444,5 +601,372 @@ fn resources_commit_pinned_backing_on_demand() {
     let payload = buffer.finish().unwrap();
     assert_eq!(metrics().pinned_bytes, 16 * 4096);
     drop(payload);
-    assert_eq!(metrics().committed_bytes, 0);
+    // Kept until released: the pool's whole capacity is one segment here.
+    assert_eq!(metrics().committed_bytes, 16 * 4096);
+    (resources.prepare_prefill.clone().unwrap())(1024);
+    assert_eq!(metrics().committed_bytes, 16 * 4096);
+}
+
+// Gufo's snapshot copy (`tests/models/qwen38_flash_next/snapshot_copy_test.cpp`):
+// exact bytes and untouched guards for aligned and unaligned offsets and sizes
+// around the kernel's 4 KiB threshold, copies ending at the pages' end, the
+// kernel on registered pages and `hipMemcpyAsync` on pageable ones, borrowed
+// device rows, and a copy while another thread captures a graph. Adjacent
+// registrations need no case: a region never spans two `PinnedPages`.
+
+const SNAPSHOT_BYTES: usize = 4 << 20;
+const SIZES: [usize; 10] = [
+    0,
+    1,
+    15,
+    16,
+    4095,
+    4096,
+    4097,
+    65535,
+    (1 << 20) + 13,
+    3 << 20,
+];
+const OFFSETS: [usize; 5] = [0, 1, 3, 15, 16];
+
+fn device_bytes(stream: &Stream, device: gufo_hip::DeviceSlice<'_, u8>) -> Vec<u8> {
+    let mut bytes = vec![0; device.len()];
+    stream.download_blocking(device, &mut bytes).unwrap();
+    bytes
+}
+
+fn snapshot_pattern() -> Vec<u8> {
+    (0..SNAPSHOT_BYTES)
+        .map(|i| ((i * 37 + (i >> 11) + (i >> 19)) & 255) as u8)
+        .collect()
+}
+
+/// Whether Gufo's rule takes the kernel: registered pages, at least 4 KiB,
+/// 16-byte aligned ends (the device alias equals the host address here).
+fn kernel_copy(registered: bool, size: usize, host: usize, device: usize) -> bool {
+    registered && size >= 4096 && host.is_multiple_of(16) && device.is_multiple_of(16)
+}
+
+fn downloads(pages: &Arc<PinnedPages>, registered: bool) {
+    let expected = snapshot_pattern();
+    let home = Stream::new().unwrap();
+    let mut device = home.alloc::<u8>(SNAPSHOT_BYTES).unwrap();
+    home.upload(&expected, device.as_mut_slice()).unwrap();
+    let pool = TransferPool::new(2).unwrap();
+    let host = Region::new(pages.clone());
+    let base = address(&host);
+    for size in SIZES {
+        for offset in OFFSETS {
+            let destination = SNAPSHOT_BYTES - size - offset;
+            let source = SNAPSHOT_BYTES - size - offset;
+            host.write(&mut |bytes| bytes.fill(0xcd)).unwrap();
+            let mut transfer = pool.try_acquire().unwrap();
+            let mut done = transfer
+                .download(
+                    device.slice(source..source + size),
+                    &home,
+                    &host.sub(destination, size).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(done.wait(), TransferResult::Succeeded);
+            let copies = transfer.kernel_copies();
+            drop((done, transfer));
+            let actual = host.to_vec().unwrap();
+            assert_eq!(
+                &actual[destination..destination + size],
+                &expected[source..source + size]
+            );
+            assert!(actual[..destination].iter().all(|&b| b == 0xcd));
+            assert!(actual[destination + size..].iter().all(|&b| b == 0xcd));
+            let kernel = kernel_copy(
+                registered,
+                size,
+                base + destination,
+                device.as_slice().address() + source,
+            );
+            assert_eq!(copies, usize::from(kernel), "size {size} offset {offset}");
+        }
+    }
+}
+
+fn uploads(pages: &Arc<PinnedPages>, registered: bool) {
+    let expected = snapshot_pattern();
+    let home = Stream::new().unwrap();
+    let mut device = home.alloc::<u8>(SNAPSHOT_BYTES).unwrap();
+    let pool = TransferPool::new(2).unwrap();
+    let host = Region::new(pages.clone());
+    host.copy_from(&expected).unwrap();
+    let base = address(&host);
+    let guard = vec![0xcd_u8; SNAPSHOT_BYTES];
+    for size in SIZES {
+        for offset in OFFSETS {
+            let first = SNAPSHOT_BYTES - size - offset;
+            home.upload(&guard, device.as_mut_slice()).unwrap();
+            let device_address = device.as_slice().address() + first;
+            let mut transfer = pool.try_acquire().unwrap();
+            let mut done = transfer
+                .upload(
+                    &host.sub(first, size).unwrap(),
+                    device.slice_mut(first..first + size),
+                    &home,
+                )
+                .unwrap();
+            assert_eq!(done.wait(), TransferResult::Succeeded);
+            let copies = transfer.kernel_copies();
+            drop((done, transfer));
+            let actual = device_bytes(&home, device.as_slice());
+            assert_eq!(&actual[first..first + size], &expected[first..first + size]);
+            assert!(actual[..first].iter().all(|&b| b == 0xcd));
+            assert!(actual[first + size..].iter().all(|&b| b == 0xcd));
+            let kernel = kernel_copy(registered, size, base + first, device_address);
+            assert_eq!(copies, usize::from(kernel), "size {size} offset {offset}");
+        }
+    }
+}
+
+#[test]
+fn snapshot_copies_registered_and_pageable() {
+    let registered = PinnedPages::commit(SNAPSHOT_BYTES, true).unwrap();
+    assert!(registered.is_registered());
+    downloads(&registered, true);
+    uploads(&registered, true);
+    let pageable = PinnedPages::commit(SNAPSHOT_BYTES, false).unwrap();
+    assert!(!pageable.is_registered());
+    downloads(&pageable, false);
+    uploads(&pageable, false);
+}
+
+/// Settled copies (no stream order) take the same rule.
+#[test]
+fn snapshot_copies_settled() {
+    let expected = snapshot_pattern();
+    let home = Stream::new().unwrap();
+    let mut device = home.alloc::<u8>(SNAPSHOT_BYTES).unwrap();
+    home.upload(&expected, device.as_mut_slice()).unwrap();
+    home.synchronize().unwrap();
+    let pages = PinnedPages::commit(SNAPSHOT_BYTES, true).unwrap();
+    let host = Region::new(pages.clone());
+    let pool = TransferPool::new(1).unwrap();
+    let mut copies = 0;
+    let mut transfer = pool.try_acquire().unwrap();
+    let mut done = transfer
+        .download_settled(&[(device.as_slice(), host.clone())])
+        .unwrap();
+    assert_eq!(done.wait(), TransferResult::Succeeded);
+    copies += transfer.kernel_copies();
+    drop((done, transfer));
+    assert_eq!(host.to_vec().unwrap(), expected);
+    home.upload(&vec![0; SNAPSHOT_BYTES], device.as_mut_slice())
+        .unwrap();
+    home.synchronize().unwrap();
+    let mut transfer = pool.try_acquire().unwrap();
+    let mut done = transfer
+        .upload_settled(vec![(host.clone(), device.as_mut_slice())])
+        .unwrap();
+    assert_eq!(done.wait(), TransferResult::Succeeded);
+    copies += transfer.kernel_copies();
+    drop((done, transfer));
+    assert_eq!(device_bytes(&home, device.as_slice()), expected);
+    assert_eq!(copies, 2);
+}
+
+/// Rows another slot lends copy device to device, and a transfer stream that
+/// opted out copies plainly: neither launches the kernel.
+#[test]
+fn snapshot_copies_skip_borrowed_rows_and_plain_streams() {
+    let expected = snapshot_pattern();
+    let home = Stream::new().unwrap();
+    let mut lent = home.alloc::<u8>(SNAPSHOT_BYTES).unwrap();
+    home.upload(&expected, lent.as_mut_slice()).unwrap();
+    let rows = DeviceRows::lend(lent.as_slice(), &Settled::new(&home).unwrap()).unwrap();
+    let mut destination = home.alloc::<u8>(SNAPSHOT_BYTES).unwrap();
+    let pool = TransferPool::new(1).unwrap();
+    let mut copies = 0;
+    let mut transfer = pool.try_acquire().unwrap();
+    let mut done = transfer
+        .upload(&rows, destination.as_mut_slice(), &home)
+        .unwrap();
+    assert_eq!(done.wait(), TransferResult::Succeeded);
+    copies += transfer.kernel_copies();
+    drop((done, transfer));
+    assert_eq!(device_bytes(&home, destination.as_slice()), expected);
+    let pages = PinnedPages::commit(SNAPSHOT_BYTES, true).unwrap();
+    let host = Region::new(pages.clone());
+    let mut transfer = pool.try_acquire().unwrap();
+    transfer.plain_copies();
+    let mut done = transfer
+        .download(destination.as_slice(), &home, &host)
+        .unwrap();
+    assert_eq!(done.wait(), TransferResult::Succeeded);
+    copies += transfer.kernel_copies();
+    drop((done, transfer));
+    assert_eq!(host.to_vec().unwrap(), expected);
+    assert_eq!(copies, 0);
+}
+
+/// What the slot's thread does with its stream and memory.
+enum SlotJob {
+    Transfer,
+    Fill(u8),
+    Read,
+}
+
+/// A frozen slot downloads (and a slot restores) on its own thread while
+/// another thread records a graph on a third stream: the alias and the kernel
+/// belong only to the transfer stream, and the graph replays without them.
+fn copy_beside_capture(upload: bool) {
+    let expected = snapshot_pattern();
+    let pages = PinnedPages::commit(SNAPSHOT_BYTES, true).unwrap();
+    let host = Region::new(pages.clone());
+    if upload {
+        host.copy_from(&expected).unwrap();
+    } else {
+        host.write(&mut |bytes| bytes.fill(0xcd)).unwrap();
+    }
+    let pool = TransferPool::new(1).unwrap();
+    let (jobs, slot_jobs) = std::sync::mpsc::channel::<SlotJob>();
+    let (slot_replies, replies) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let home = Stream::new().unwrap();
+            let mut device = home.alloc::<u8>(SNAPSHOT_BYTES).unwrap();
+            let initial = if upload {
+                vec![0xcd; SNAPSHOT_BYTES]
+            } else {
+                expected.clone()
+            };
+            home.upload(&initial, device.as_mut_slice()).unwrap();
+            home.synchronize().unwrap();
+            for job in slot_jobs {
+                let reply = match job {
+                    SlotJob::Transfer => {
+                        let mut transfer = pool.try_acquire().unwrap();
+                        let mut done = if upload {
+                            transfer.upload(&host, device.as_mut_slice(), &home)
+                        } else {
+                            transfer.download(device.as_slice(), &home, &host)
+                        }
+                        .unwrap();
+                        assert_eq!(done.wait(), TransferResult::Succeeded);
+                        vec![transfer.kernel_copies() as u8]
+                    }
+                    SlotJob::Fill(byte) => {
+                        home.fill_bytes(device.as_mut_slice(), byte).unwrap();
+                        home.synchronize().unwrap();
+                        Vec::new()
+                    }
+                    SlotJob::Read => device_bytes(&home, device.as_slice()),
+                };
+                slot_replies.send(reply).unwrap();
+            }
+        });
+        let request = |job| {
+            jobs.send(job).unwrap();
+            replies.recv().unwrap()
+        };
+        request(SlotJob::Read);
+        let compute = Stream::new().unwrap();
+        let mut marker = compute.alloc::<u8>(4096).unwrap();
+        compute.fill_bytes(marker.as_mut_slice(), 0x39).unwrap();
+        let mut scratch = compute.alloc::<u8>(4096).unwrap();
+        let mut copies = Vec::new();
+        let graph = Graph::capture(&compute, |stream| {
+            stream.graph_copy(marker.as_slice(), scratch.as_mut_slice())?;
+            copies = request(SlotJob::Transfer);
+            Ok::<(), LaunchError>(())
+        })
+        .unwrap();
+        assert_eq!(copies, [1]);
+        assert_eq!(host.to_vec().unwrap(), expected);
+        assert_eq!(request(SlotJob::Read), expected);
+        host.write(&mut |bytes| bytes.fill(0xcd)).unwrap();
+        if upload {
+            request(SlotJob::Fill(0xcd));
+        }
+        for _ in 0..2 {
+            compute.fill_bytes(scratch.as_mut_slice(), 0).unwrap();
+            graph.launch(&compute).unwrap();
+            compute.synchronize().unwrap();
+            assert!(host.to_vec().unwrap().iter().all(|&b| b == 0xcd));
+            if upload {
+                assert!(request(SlotJob::Read).iter().all(|&b| b == 0xcd));
+            }
+            let actual = device_bytes(&compute, scratch.as_slice());
+            assert!(actual.iter().all(|&b| b == 0x39));
+        }
+        drop(jobs);
+    });
+}
+
+#[test]
+fn snapshot_copies_beside_a_graph_capture() {
+    copy_beside_capture(true);
+    copy_beside_capture(false);
+}
+
+/// Gufo's `BindTo`: a bound restore queues its copies on the destination's
+/// home stream, after the work queued there and before the work queued after
+/// it, with the kernel for registered pages; a used stream refuses to bind.
+#[test]
+fn bound_restores_run_on_the_home_stream() {
+    let expected = snapshot_pattern();
+    let pages = PinnedPages::commit(SNAPSHOT_BYTES, true).unwrap();
+    let host = Region::new(pages.clone());
+    host.copy_from(&expected).unwrap();
+    let home = Stream::new().unwrap();
+    let mut device = home.alloc::<u8>(SNAPSHOT_BYTES).unwrap();
+    let mut after = home.alloc::<u8>(SNAPSHOT_BYTES).unwrap();
+    let pool = TransferPool::new(1).unwrap();
+    for round in 0..2_u8 {
+        // Queued before the restore, read after it: stream order only.
+        home.fill_bytes(device.as_mut_slice(), 0xcd + round)
+            .unwrap();
+        let mut transfer = pool.try_acquire().unwrap();
+        transfer.bind().unwrap();
+        let mut done = transfer
+            .upload(&host, device.as_mut_slice(), &home)
+            .unwrap();
+        assert!(transfer.bind().is_err());
+        assert_eq!(transfer.kernel_copies(), 1);
+        home.copy(device.as_slice(), after.as_mut_slice()).unwrap();
+        assert_eq!(done.wait(), TransferResult::Succeeded);
+        drop((done, transfer));
+        assert_eq!(device_bytes(&home, after.as_slice()), expected);
+    }
+}
+
+/// A prepared gather batch holds its runs' memory and page accesses itself:
+/// a batch that is never finished (leaked while its launch may still run)
+/// keeps the pages reserved after the `CopyRuns` that built it is gone. A
+/// refused preparation drops its runs and their accesses.
+#[test]
+fn prepared_copy_runs_hold_their_accesses() {
+    let stream = Stream::new().unwrap();
+    let device = stream.alloc::<u8>(8192).unwrap();
+    let pages = PinnedPages::commit(8192, true).unwrap();
+    assert!(pages.is_registered());
+    let region = Region::new(pages);
+    let mut runs = CopyRuns::new(&stream, 4).unwrap();
+    assert!(runs.download(vec![(device.as_slice(), region.clone())]));
+    assert!(
+        region.copy_from(&[1; 8192]).is_err(),
+        "the batch holds the pages"
+    );
+    let prepared = runs.prepare(&stream).unwrap().unwrap();
+    assert_eq!(prepared.home(), stream.id());
+    std::mem::forget(prepared);
+    assert!(runs.is_empty());
+    drop(runs);
+    assert!(
+        region.copy_from(&[1; 8192]).is_err(),
+        "a leaked batch keeps its accesses"
+    );
+
+    let other = Stream::new().unwrap();
+    let region = Region::new(PinnedPages::commit(8192, true).unwrap());
+    let mut runs = CopyRuns::new(&stream, 4).unwrap();
+    assert!(runs.download(vec![(device.as_slice(), region.clone())]));
+    assert!(runs.prepare(&other).is_err());
+    assert!(runs.is_empty());
+    assert!(region.copy_from(&[1; 8192]).is_ok());
 }

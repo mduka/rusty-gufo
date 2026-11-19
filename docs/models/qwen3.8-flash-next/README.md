@@ -6,7 +6,7 @@ Optional shared-Q8 MTP predictor; optional BF16 vision projector.
 Original unquantized-model and GGUF-conversion parity remain unqualified.
 
 Speed: [performance](../../PERFORMANCE.md#qwen38-flash-next) · Quality:
-[Gufo's quality report](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-flash-next/QUALITY.md),
+[Gufo's quality report](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-flash-next/QUALITY.md),
 which applies because the outputs are Gufo's ([verification](#verification)).
 
 ## Load and run
@@ -73,9 +73,12 @@ hidden states and mRoPE. Image snapshots require matching prompt attachment.
 
 ## Verification
 
-The session and forward tests match dumps of Gufo v0.28.1's C++ build, and
-every workload of the
+The session and forward tests match dumps of Gufo v0.34.0's C++ build on the
+revision above (`38bb39ee`), and every workload of the
 [A/B comparison](../../development/PARITY.md#performance-against-gufo)
 (autoregressive, MTP, serving, sampled) gave the same outputs on both
 builds. The checks are listed in
 [Qwen3.8 Flash-Next checks](../../development/models/qwen3.8-flash-next/CHECKS.md).
+Gufo 0.34.0's guide pins Unsloth's later Dynamic 3.1 quantization
+(`d96201194f103c906994f283f504209dc8d2a10c`, Gufo #1031), which gives other
+outputs; rusty-gufo has not been checked on it.

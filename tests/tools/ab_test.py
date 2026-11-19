@@ -72,7 +72,11 @@ scale = float(os.environ.get("FAKE_SCALE", "1.0"))
 hold(int(os.environ.get("FAKE_MEMORY", "1000000000")))
 time.sleep(0.05)
 hold(0)
-print("[Model Load]: 0.65 s")
+# Side A speaks like Gufo v0.34.0 (load on stderr in ms), B like rusty-gufo.
+if os.environ["FAKE_SIDE"] == "A":
+    print("Model loaded in 650 ms (success).", file=sys.stderr)
+else:
+    print("[Model Load]: 0.65 s")
 flash = "--mtp-model" in sys.argv
 deepseek = "--dspark-model" in sys.argv
 if deepseek:
@@ -392,6 +396,8 @@ class AbTest(unittest.TestCase):
         code, report = self.run_text(self.fake_bench("A"), self.fake_bench("B"))
         self.assertEqual(code, 0)
         self.assertAlmostEqual(report["request_ms"]["A"]["median"], 1000.0 / 11.0, places=3)
+        # A reports the load on stderr in ms (Gufo v0.34.0), B as "[Model Load]".
+        self.assertEqual([report["load_ms"][side]["median"] for side in "AB"], [650.0, 650.0])
         self.assertEqual(report["identity"]["traces"], ["depth=0 count=128 sha256=ab12"] * 2)
         self.assertEqual(report["workload"]["arguments"][:5], ["bench", "--model", "m.gguf", "-p", "512"])
         self.assertIn("pp_ms_per_token", report["stages_ms"])

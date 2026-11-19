@@ -397,6 +397,22 @@ pub(crate) fn invalidate_slot(state: &mut NemotronState) -> bool {
     true
 }
 
+/// A capture's copy in Gufo's order: the session's stream is synchronized
+/// on the host first, then the copy runs on the transfer stream with nothing
+/// ordered behind it. The slot's guard keeps later writes behind the
+/// completion (`guard_writes` refuses while it is pending). Joining `home`
+/// after each copy instead would chain a capture's copies one after another
+/// through `home`.
+fn settled_download(
+    transfer: &mut TransferStream,
+    source: gufo_hip::DeviceSlice<'_, u8>,
+    home: &gufo_hip::Stream,
+    destination: &Region,
+) -> Result<Completion, gufo_hip::HipError> {
+    home.synchronize()?;
+    transfer.download_settled(&[(source, destination.clone())])
+}
+
 fn transfer(stream: &mut dyn CacheStream) -> CacheResult<&mut TransferStream> {
     stream
         .downcast_mut::<TransferStream>()
@@ -730,7 +746,12 @@ impl Adapter for NemotronAdapter {
         ))?;
         let transfer = transfer(stream)?;
         let completion = self.submit(&state.component.tracking, false, |home| {
-            transfer.download(source.range(offset..offset + len), home, destination)
+            settled_download(
+                transfer,
+                source.range(offset..offset + len),
+                home,
+                destination,
+            )
         })?;
         Ok(completion)
     }
@@ -770,7 +791,7 @@ impl Adapter for NemotronAdapter {
             .ok_or(CacheError::Logic("Nemotron session lacks attention rows"))?;
         let transfer = transfer(stream)?;
         self.submit(&state.component.tracking, false, |home| {
-            transfer.download(source, home, destination)
+            settled_download(transfer, source, home, destination)
         })
     }
 

@@ -156,6 +156,16 @@ __device__ inline void TopKRow(const float* __restrict__ logits,
     const std::uint32_t e = lane + kWave * i;
     v[i] = e < experts ? logits[std::size_t{r} * experts + e] * row_scale
                        : -INFINITY;
+    // Hardening, not in the extension: a NaN logit selects as -INF. A row
+    // whose logits are all NaN (any NaN in its activations) then picks the
+    // lowest expert (the tie) instead of an id out of range: the expert
+    // count (the first padding lane wins the tie) or, with 256 experts,
+    // 0x7FFFFFFF, ids at which expert_scale, the group table and the routed
+    // products read and the expert counts write out of bounds. Rows with
+    // at least `used` finite logits select as before.
+    if (isnan(v[i])) {
+      v[i] = -INFINITY;
+    }
   }
   float chosen[8];
   int chosen_id[8];

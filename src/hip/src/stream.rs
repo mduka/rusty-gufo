@@ -223,8 +223,22 @@ impl Stream {
 
     /// Whether a graph capture or validation is recording launches. Generated
     /// wrappers report their arguments to the recorder while this is true.
+    /// Also true for a stream a fork joined to a capture, after the fork
+    /// ended and until the capture ends: HIP still captures its work, which
+    /// nothing records, so its launches are refused ([`Stream::fork`]).
     pub fn is_recording(&self) -> bool {
-        self.recorder.borrow().is_some()
+        self.recorder.borrow().is_some() || self.inner.is_capturing()
+    }
+
+    /// Whether HIP captures the work queued on this stream
+    /// (`hipStreamIsCapturing`): the stream a capture began on, and a stream
+    /// that joined it through a fork, from the fork until the capture ends.
+    pub fn hip_capturing(&self) -> Result<bool, HipError> {
+        let mut state = 0;
+        // SAFETY: a live stream handle and a valid out-pointer.
+        let status = unsafe { sys::hipStreamIsCapturing(self.inner.raw, &mut state) };
+        check(status, "hipStreamIsCapturing")?;
+        Ok(state == sys::HIP_STREAM_CAPTURE_STATUS_ACTIVE)
     }
 
     pub(crate) fn set_capturing(&self, capturing: bool) {
@@ -271,6 +285,19 @@ impl Stream {
         // SAFETY: the handle is live for the lifetime of `self`.
         let status = unsafe { sys::hipStreamSynchronize(self.inner.raw) };
         self.observe(check(status, "hipStreamSynchronize"))
+    }
+
+    /// Whether all work queued on this stream so far has completed, without
+    /// blocking (`hipStreamQuery`). Refused while the stream records: a
+    /// query is no part of a graph.
+    pub fn query(&self) -> Result<bool, HipError> {
+        self.ensure_healthy()?;
+        self.deny_while_recording("hipStreamQuery")?;
+        // SAFETY: the handle is live for the lifetime of `self`.
+        match unsafe { sys::hipStreamQuery(self.inner.raw) } {
+            sys::HIP_ERROR_NOT_READY => Ok(false),
+            status => self.observe(check(status, "hipStreamQuery")).map(|()| true),
+        }
     }
 
     /// Stream-ordered allocation of `len` elements. Contents are unspecified
@@ -414,11 +441,17 @@ impl Stream {
     /// While this stream records a graph, `side` joins the recording until
     /// the fork ends: its launches are captured into the same graph (or
     /// validated against it) in program order with this stream's, each with
-    /// the stream it went to, and the fork and join are recorded too. A
+    /// the stream it went to, and the fork and join are recorded too. As the
+    /// graph replays on this stream, those launches may take only memory of
+    /// this stream (handed over or lent) and immutable memory, never memory
+    /// of `side`, whose frees follow `side`'s order. A
     /// capture joins `side` to the HIP capture through `start` and back
-    /// through `done`; `side` then counts as capturing until the capture
-    /// ends, so its frees wait for that. A validation enqueues nothing.
-    /// Refused while `side` records already (nested forks).
+    /// through `done`; HIP keeps `side` in the capture until the capture
+    /// ends, so until then `side` counts as capturing (its frees wait) and as
+    /// recording: work queued on it outside a fork would enter the graph
+    /// unrecorded and is refused, while a later fork in the same body joins
+    /// it again. A validation enqueues nothing. Refused while `side` records
+    /// already (nested forks) or belongs to another capture.
     pub fn fork<'f>(
         &'f self,
         side: &'f Stream,
@@ -430,10 +463,13 @@ impl Stream {
         }
         self.ensure_healthy()?;
         side.ensure_healthy()?;
-        side.deny_while_recording("stream fork")?;
-        let recording = if self.is_recording() {
+        if side.recorder.borrow().is_some() {
+            return Err(HipError::capture_violation("stream fork"));
+        }
+        let recording = if self.recorder.borrow().is_some() {
             Some(self.fork_recording(side, start)?)
         } else {
+            // Refused for a stream left in a capture by an earlier fork.
             self.record(start)?;
             side.wait_event(start)?;
             None
@@ -452,6 +488,23 @@ impl Stream {
     /// also joins `side` to the HIP capture. Returns whether it captures.
     fn fork_recording(&self, side: &Stream, start: &Event) -> Result<bool, HipError> {
         let capturing = self.inner.is_capturing();
+        // A side HIP captures already must have joined this capture through
+        // an earlier fork of the same body.
+        if side.inner.is_capturing()
+            && !(capturing
+                && self
+                    .with_recorder(|recorder| {
+                        recorder
+                            .joined()
+                            .iter()
+                            .any(|joined| Arc::ptr_eq(joined, side.inner()))
+                    })
+                    .unwrap_or(false))
+        {
+            return Err(HipError::capture_violation(
+                "fork onto a stream of another capture",
+            ));
+        }
         {
             let mut slot = self.recorder.borrow_mut();
             let shared = match slot.take() {
@@ -474,15 +527,11 @@ impl Stream {
                 // SAFETY: both handles are live.
                 let status = unsafe { sys::hipStreamWaitEvent(side.inner.raw, start.raw, 0) };
                 side.observe(check(status, "hipStreamWaitEvent"))?;
-                let mut state = 0;
-                // SAFETY: live handle and a valid out-pointer.
-                let status = unsafe { sys::hipStreamIsCapturing(side.inner.raw, &mut state) };
-                check(status, "hipStreamIsCapturing")?;
                 // A free on the side would now be captured: frees wait until
-                // the capture ends.
+                // the capture ends, which clears the flag again.
                 side.set_capturing(true);
                 self.with_recorder(|recorder| recorder.join_capture(side.inner()));
-                if state != sys::HIP_STREAM_CAPTURE_STATUS_ACTIVE {
+                if !side.hip_capturing()? {
                     return Err(HipError::refused(
                         "the forked stream did not join the graph capture",
                     ));

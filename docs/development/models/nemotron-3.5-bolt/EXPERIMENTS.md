@@ -24,11 +24,6 @@ development notes are in its
   converted on its own; loading and preparing took 12.3 s and 5.5 s against
   about 8 s for the extension. Not measured further yet.
 
-- **Not ported from 0.2.3.** The extension splits a prompt pass beside
-  decoding sessions into layer groups and pauses the vision encoder about
-  every 250 ms, through the scheduler's layer-group yields (Gufo #1039, after
-  v0.28.1).
-
 ## Tried
 
 - **The shared expert on a side stream** (gufo-hip's fork, as the extension
@@ -40,6 +35,17 @@ development notes are in its
   C++, Rust, Rust, C++, November 11, 2026.
 - **Verified rows kept across rounds**, as the extension's thread-local
   buffers keep them, instead of a cleared 4 MB buffer per round.
+- **Kernel code objects and the router GEMM at load.** The first request
+  after `gufo serve llm` loaded the model paid the lazy loads: the code
+  object of each kernel source at its first launch, and rocBLAS's library and
+  code object at the first prefill router GEMM (a 124 ms module load and a
+  203 ms GPU gap, beside the cache backing's growth ahead of that prefill).
+  The load now loads the 15 kernel sources' code objects on a helper thread
+  while it parses the GGUF (54 ms) and runs the router GEMM once after the
+  upload. Two clean rounds each, first / later request: 250 tokens
+  394 / 383 ms (extension 434 / 379, before 599 / 383), 3.6K tokens
+  3377 / 3637 ms (3375 / 3584, 3681 / 3630); load 6.27 s against 6.38 s
+  before and 6.52 s for the extension.
 
 ## Not tried yet
 

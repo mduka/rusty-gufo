@@ -13,14 +13,14 @@ pub use error::{
     DEVICE_LOST_MESSAGE, Error, ErrorKind, GenerationErrorCode, Result, SCHEDULER_FAILED_MESSAGE,
 };
 pub use runner::{
-    CancellationCheck, ComponentCacheResources, ContinuationInputPrefix, DeviceStatus,
+    CacheLog, CancellationCheck, ComponentCacheResources, ContinuationInputPrefix, DeviceStatus,
     HOST_SNAPSHOT_HEADROOM_BYTES, InitialOutputState, NoPromptContext, PromptContext,
     ReasoningMarkup, ReasoningTags, Sampler, TextDecodeSelection, TextDecodeStep,
     TextExecutionPlan, TextExecutionPlanKind, TextModelRunner, TextPrefillPass,
     TextPrefillProgress, TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance,
     TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerMeasuredResources,
     TextRunnerNgramRows, TextRunnerResourceClaim, TextRunnerState, TextSchedulingProfile, Token,
-    cgroup_available_bytes, default_advance_batch, default_decode_batch, default_decode_step,
-    host_snapshot_budget_bytes, host_snapshot_ceiling_bytes, meminfo_available_bytes,
-    prefix_input_identity,
+    cgroup_available_bytes, component_cache_hooks, default_advance_batch, default_decode_batch,
+    default_decode_step, host_snapshot_budget_bytes, host_snapshot_ceiling_bytes,
+    meminfo_available_bytes, prefix_input_identity, set_cache_log,
 };

@@ -23,12 +23,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gufo_cache::{
-    Adapter, BackingClass, Capabilities, Completion, CompletionSignal, ComponentDescriptor,
-    ComponentId, ComponentKind, ComponentPosition, Error as CacheError, Identity, Region,
-    Result as CacheResult, Rows, SlotGuard, Stream as CacheStream, TransferResult,
+    Adapter, BackingClass, Capabilities, CaptureScope, Completion, CompletionSignal,
+    ComponentDescriptor, ComponentId, ComponentKind, ComponentPosition, Error as CacheError,
+    Identity, Region, Result as CacheResult, Rows, SlotGuard, Stream as CacheStream,
+    TransferResult,
 };
 use gufo_core::prompt_lookup::LookupState;
-use gufo_hip::cache_backing::{DeviceRows, TransferStream};
+use gufo_hip::cache_backing::{DeviceRows, Settled, TransferStream};
 use gufo_hip::{DeviceSlice, Stream};
 
 use crate::config::ModelConfig;
@@ -452,6 +453,10 @@ pub(crate) struct ComponentSlot<D: ServeDraft> {
     pub(crate) restore: Option<Restore>,
     /// A restore or execution failed; cleared by invalidation.
     pub(crate) failed: bool,
+    /// While a capture holds the state ([`Adapter::begin_capture`]): the
+    /// proof that the model stream (and the draft's) finished the state's
+    /// work, taken once for the whole capture.
+    pub(crate) capture: CaptureCell,
 }
 
 impl<D: ServeDraft> Default for ComponentSlot<D> {
@@ -461,7 +466,20 @@ impl<D: ServeDraft> Default for ComponentSlot<D> {
             tracking: Arc::default(),
             restore: None,
             failed: false,
+            capture: CaptureCell::default(),
         }
+    }
+}
+
+/// The settled streams of the capture in progress, if any.
+pub(crate) type CaptureCell = Arc<Mutex<Option<Settled>>>;
+
+/// Ends a capture's settled reads when the cache drops its scope.
+struct CaptureEnd(CaptureCell);
+
+impl Drop for CaptureEnd {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -493,6 +511,14 @@ impl<D: ServeDraft> ComponentSlot<D> {
 
     pub(crate) fn pending(&self) -> bool {
         self.tracking.pending.load(Ordering::Acquire) != 0
+    }
+
+    /// A capture holds the state and settled its streams.
+    fn capture_settled(&self) -> bool {
+        self.capture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 }
 
@@ -585,6 +611,31 @@ fn transfer(stream: &mut dyn CacheStream) -> CacheResult<&mut TransferStream> {
         .ok_or(CacheError::InvalidArgument(
             "Qwen components need a HIP transfer stream",
         ))
+}
+
+/// A capture's copy in Gufo's order: the slot's stream is synchronized on
+/// the host first (`hipStreamSynchronize(arena.stream)` in Gufo's
+/// `CopyRowsOut`/`CapturePrivatePiece`), then the copy runs on the transfer
+/// stream with nothing ordered behind it. The slot's guard keeps later
+/// writes behind the completion (`guard_writes` refuses while it is
+/// pending). Joining `home` after each copy instead would chain a
+/// capture's copies one after another through `home`.
+fn settled_download(
+    transfer: &mut TransferStream,
+    source: gufo_hip::DeviceSlice<'_, u8>,
+    home: &gufo_hip::Stream,
+    destination: &Region,
+) -> Result<Completion, gufo_hip::HipError> {
+    home.synchronize()?;
+    transfer.download_settled(&[(source, destination.clone())])
+}
+
+/// A restore's transfer: Gufo's `Transfer(load)` binds it to the
+/// destination's execution stream (`BindTo`).
+fn load_transfer(stream: &mut dyn CacheStream) -> CacheResult<&mut TransferStream> {
+    let transfer = transfer(stream)?;
+    transfer.bind().map_err(hip)?;
+    Ok(transfer)
 }
 
 /// Covered when the sorted ranges reach `end` without a gap (`Covered`).
@@ -986,6 +1037,53 @@ impl<D: ServeDraft> QwenAdapter<D> {
     }
 }
 
+/// The stream whose work writes a captured buffer.
+#[derive(Debug, Clone, Copy)]
+enum Home {
+    Model,
+    Draft,
+}
+
+impl<D: ServeDraft> QwenAdapter<D> {
+    /// A capture's copy of `source` into `destination`: settled already
+    /// inside a capture ([`Adapter::begin_capture`]); otherwise in Gufo's
+    /// order under the model lock ([`settled_download`]).
+    fn download(
+        &self,
+        state: &QwenState<D>,
+        transfer: &mut TransferStream,
+        source: DeviceSlice<'_, u8>,
+        home: Home,
+        destination: &Region,
+    ) -> CacheResult<Completion> {
+        self.begin_transfer(state);
+        let submitted = if state.component.capture_settled() {
+            transfer
+                .download_settled(&[(source, destination.clone())])
+                .map_err(hip)
+        } else {
+            let exec = lock(&self.exec);
+            match home {
+                Home::Model => settled_download(transfer, source, exec.model.stream(), destination)
+                    .map_err(hip),
+                Home::Draft => match exec.draft.as_ref().and_then(D::draft_stream) {
+                    Some(stream) => {
+                        settled_download(transfer, source, stream, destination).map_err(hip)
+                    }
+                    None => Err(CacheError::Logic("Qwen runner has no draft stream")),
+                },
+            }
+        };
+        match submitted {
+            Ok(completion) => Ok(self.track(state, false, completion)),
+            Err(error) => {
+                self.abort_transfer(state, false);
+                Err(error)
+            }
+        }
+    }
+}
+
 impl<D: ServeDraft> Adapter for QwenAdapter<D> {
     type Slot = QwenState<D>;
 
@@ -1111,6 +1209,29 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
         Ok(())
     }
 
+    /// Settles the model stream (and the draft's) once for the whole
+    /// capture, under the model lock once: the capture's copies and borrowed
+    /// rows then read the state without the lock and without waiting behind
+    /// another session's work on the shared stream. The cache holds the
+    /// state until it drops the scope, so no work for it is queued meanwhile.
+    fn begin_capture(&self, state: &QwenState<D>) -> CacheResult<CaptureScope> {
+        let settled = {
+            let exec = lock(&self.exec);
+            if let Some(draft) = exec.draft.as_ref().and_then(D::draft_stream) {
+                draft.synchronize().map_err(hip)?;
+            }
+            Settled::new(exec.model.stream()).map_err(hip)?
+        };
+        *state
+            .component
+            .capture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(settled);
+        Ok(CaptureScope::new(CaptureEnd(
+            state.component.capture.clone(),
+        )))
+    }
+
     fn capture_private(
         &self,
         state: &QwenState<D>,
@@ -1149,11 +1270,9 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
         }
         let len = destination.len();
         let transfer = transfer(stream)?;
-        let exec = lock(&self.exec);
         let (source, home) = match component.part {
             Part::Logits => {
                 if !state.logits_valid() {
-                    drop(exec);
                     destination.write(&mut |bytes| bytes.fill(0))?;
                     return Ok(Completion::succeeded());
                 }
@@ -1162,7 +1281,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
                         .session_ref()
                         .logits_bytes(self.config.vocab_size as usize)
                         .map_err(runtime)?,
-                    exec.model.stream(),
+                    Home::Model,
                 )
             }
             Part::Convolution | Part::Recurrent => (
@@ -1173,7 +1292,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
                         self.config.ssm_layer_index(component.layer) as usize,
                     )
                     .map_err(runtime)?,
-                exec.model.stream(),
+                Home::Model,
             ),
             Part::MtpHidden => (
                 state
@@ -1183,7 +1302,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
                     .target_row()
                     .cast::<u8>()
                     .ok_or(CacheError::Logic("MTP row is not byte addressable"))?,
-                exec.model.stream(),
+                Home::Model,
             ),
             Part::DraftKey | Part::DraftValue => {
                 let draft = state
@@ -1214,41 +1333,29 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
                 if copied == 0 {
                     return Ok(Completion::succeeded());
                 }
-                let home = exec
-                    .draft
-                    .as_ref()
-                    .and_then(D::draft_stream)
-                    .ok_or(CacheError::Logic("Qwen runner has no draft stream"))?;
-                self.begin_transfer(state);
-                let submitted = transfer.download(
+                if offset + copied > ring.len() {
+                    return Err(CacheError::InvalidArgument("invalid Qwen private piece"));
+                }
+                return self.download(
+                    state,
+                    transfer,
                     ring.range(offset..offset + copied),
-                    home,
+                    Home::Draft,
                     &destination.sub(0, copied)?,
                 );
-                drop(exec);
-                return match submitted {
-                    Ok(completion) => Ok(self.track(state, false, completion)),
-                    Err(error) => {
-                        self.abort_transfer(state, false);
-                        Err(hip(error))
-                    }
-                };
             }
             _ => return Err(CacheError::InvalidArgument("invalid Qwen private piece")),
         };
         if offset + len > source.len() {
             return Err(CacheError::InvalidArgument("invalid Qwen private piece"));
         }
-        self.begin_transfer(state);
-        let submitted = transfer.download(source.range(offset..offset + len), home, destination);
-        drop(exec);
-        match submitted {
-            Ok(completion) => Ok(self.track(state, false, completion)),
-            Err(error) => {
-                self.abort_transfer(state, false);
-                Err(hip(error))
-            }
-        }
+        self.download(
+            state,
+            transfer,
+            source.range(offset..offset + len),
+            home,
+            destination,
+        )
     }
 
     fn copy_rows_out(
@@ -1286,8 +1393,10 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
             return Ok(Completion::succeeded());
         }
         let transfer = transfer(stream)?;
-        let exec = lock(&self.exec);
         if mtp {
+            // The gather queues work on the model stream: under the model
+            // lock, then settled on the host.
+            let exec = lock(&self.exec);
             let plane = state
                 .verifier_ref()
                 .and_then(|verifier| D::mtp(verifier))
@@ -1301,7 +1410,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
                 .as_slice()
                 .cast::<u8>()
                 .ok_or(CacheError::Logic("MTP staging is not byte addressable"))?;
-            let submitted = transfer.download(bytes, home, destination);
+            let submitted = settled_download(transfer, bytes, home, destination);
             drop(staging);
             drop(exec);
             return match submitted {
@@ -1321,16 +1430,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
                 end as usize,
             )
             .map_err(runtime)?;
-        self.begin_transfer(state);
-        let submitted = transfer.download(source, exec.model.stream(), destination);
-        drop(exec);
-        match submitted {
-            Ok(completion) => Ok(self.track(state, false, completion)),
-            Err(error) => {
-                self.abort_transfer(state, false);
-                Err(hip(error))
-            }
-        }
+        self.download(state, transfer, source, Home::Model, destination)
     }
 
     fn borrow_rows_view(
@@ -1360,9 +1460,22 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
                 end as usize,
             )
             .ok()?;
+        // Gufo's `BorrowRowsView`: settled rows. Inside a capture the
+        // capture's proof covers them; otherwise the model stream is
+        // synchronized for this borrow, as C++ synchronizes the slot's
+        // stream.
+        let capture = state
+            .component
+            .capture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(settled) = capture.as_ref() {
+            return DeviceRows::lend(rows, settled).ok();
+        }
+        drop(capture);
         let exec = lock(&self.exec);
-        let view = DeviceRows::new(rows, exec.model.stream()).ok()?;
-        Some(view.region())
+        let settled = Settled::new(exec.model.stream()).ok()?;
+        DeviceRows::lend(rows, &settled).ok()
     }
 
     fn copy_rows_in(
@@ -1407,7 +1520,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
         if first == end {
             return Ok(Completion::succeeded());
         }
-        let transfer = match transfer(stream) {
+        let transfer = match load_transfer(stream) {
             Ok(transfer) => transfer,
             Err(error) => {
                 state.component.failed = true;
@@ -1808,7 +1921,7 @@ impl<D: ServeDraft> QwenAdapter<D> {
         if len == 0 {
             return Ok(Completion::succeeded());
         }
-        let transfer = transfer(stream)?;
+        let transfer = load_transfer(stream)?;
         let tracking = state.component.tracking.clone();
         let exec = lock(&self.exec);
         let vocab = self.config.vocab_size as usize;
@@ -1831,6 +1944,14 @@ impl<D: ServeDraft> QwenAdapter<D> {
                     .session_mut()
                     .recurrent_layer_mut(component.part == Part::Recurrent, index)
                     .map_err(runtime)?;
+                // The component is the layer's whole slice: a covered
+                // restore writes every byte the zero fill would have
+                // (`Model::begin_component_restore`).
+                if target.len() != total {
+                    return Err(CacheError::Logic(
+                        "Qwen recurrent layer differs from its component",
+                    ));
+                }
                 if offset + len > target.len() {
                     return Err(CacheError::InvalidArgument("invalid Qwen private piece"));
                 }

@@ -4,9 +4,12 @@
 //! The model supplies physical storage for captures; queueing, retention
 //! and admission policy stay in the serving layer. [`component_cache_resources`]
 //! builds the resources of any adapter with a backing plan from a page
-//! provider and a transfer-stream pool (gufo-hip supplies both). Backing is
-//! committed only when a capture needs it: `commit_backing` sizes the pool
-//! without committing pages, and `prepare_prefill` stays unset.
+//! provider and a transfer-stream pool (gufo-hip supplies both).
+//! `commit_backing` sizes the pool without committing pages;
+//! `reserve_backing` commits the free reserve before readiness (C++: a
+//! fixed 2 GiB); `prepare_prefill` grows free backing ahead of each prefill
+//! as C++ does, and the pool keeps fully free segments until an idle period,
+//! then those beyond the reserve go ([`crate::backing`]).
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -15,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use crate::adapter::Adapter;
 use crate::backing::{
-    BackingBlock, BackingPoolConfig, CommittedBackingPool, PageProvider, heap_fits_above_reserve,
-    registration_charged, registration_keeps_reserve,
+    BackingBlock, BackingPoolConfig, CommittedBackingPool, PageProvider, grow_ahead_target,
+    heap_fits_above_reserve, registration_charged, registration_keeps_reserve,
 };
 use crate::checkpoint::{Payload, PayloadRequest};
 use crate::completion::StreamLease;
@@ -90,6 +93,8 @@ pub struct BackingMetrics {
 
 pub type Allocate<A> = Arc<dyn Fn(&PayloadRequest) -> Result<CaptureBuffer<A>> + Send + Sync>;
 pub type PreparePrefill = Arc<dyn Fn(usize) + Send + Sync>;
+pub type ReserveBacking = Arc<dyn Fn(usize) + Send + Sync>;
+pub type BackingActivity = Arc<dyn Fn() + Send + Sync>;
 pub type CanCapture = Arc<dyn Fn(&[PayloadRequest]) -> bool + Send + Sync>;
 pub type CommitBacking = Arc<dyn Fn(usize) -> Result<()> + Send + Sync>;
 pub type PinnedBytes = Arc<dyn Fn() -> usize + Send + Sync>;
@@ -104,9 +109,15 @@ pub struct ComponentCacheResources<A: Adapter + ?Sized> {
     pub stream: StreamLease,
     pub allocate: Allocate<A>,
     pub staging: StagingAllocator,
-    /// Prepares backing before the next prefill chunk. The on-demand backing
-    /// leaves it unset: nothing is committed ahead of a capture.
+    /// Prepares backing before the next prefill chunk of the given tokens,
+    /// after any fallback capture, alongside the prefill's GPU work.
     pub prepare_prefill: Option<PreparePrefill>,
+    /// After `commit_backing`, before readiness: commits this many bytes of
+    /// free backing and keeps them free through idle periods
+    /// (`--cache-ram-reserve-bytes`); returns when they are committed.
+    pub reserve_backing: Option<ReserveBacking>,
+    /// Records a restore for the backing's idle release.
+    pub backing_activity: Option<BackingActivity>,
     /// Optional capacity bound before assigning a complete capture. False
     /// takes the ordinary reclamation path; true still requires every
     /// allocation.
@@ -353,6 +364,8 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                     segment_bytes: segment,
                     admit_segment: Some(admit),
                     keep_segment: keep,
+                    idle_release: None,
+                    on_event: Some(hooks.info.clone()),
                 },
             )?;
             (hooks.info)(&format!(
@@ -409,6 +422,35 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         )
     };
 
+    // Prepare after any fallback capture, alongside the prefill's work.
+    // Short turns need a smaller reserve for private states and row tails.
+    let prepare_prefill: PreparePrefill = {
+        let current = current.clone();
+        Arc::new(move |tokens: usize| {
+            if let Some(pool) = current() {
+                pool.grow_ahead(grow_ahead_target(tokens));
+            }
+        })
+    };
+
+    let reserve_backing: ReserveBacking = {
+        let current = current.clone();
+        Arc::new(move |bytes: usize| {
+            if let Some(pool) = current() {
+                pool.reserve(bytes);
+            }
+        })
+    };
+
+    let backing_activity: BackingActivity = {
+        let current = current.clone();
+        Arc::new(move || {
+            if let Some(pool) = current() {
+                pool.note_activity();
+            }
+        })
+    };
+
     let can_capture = {
         let current = current.clone();
         Arc::new(move |payloads: &[PayloadRequest]| {
@@ -435,7 +477,9 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         stream: backing.streams,
         allocate,
         staging: backing.staging,
-        prepare_prefill: None,
+        prepare_prefill: Some(prepare_prefill),
+        reserve_backing: Some(reserve_backing),
+        backing_activity: Some(backing_activity),
         can_capture: Some(can_capture),
         commit_backing: Some(commit_backing),
         pinned_bytes: None,

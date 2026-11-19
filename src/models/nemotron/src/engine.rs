@@ -3,15 +3,19 @@
 //! decoding, draft verification and commit, batched decoding, host snapshots
 //! and the device state the component cache moves.
 //!
+//! Session state, chunk scratch and the batch scratch are exactly sized
+//! `hipMalloc` memory (`Stream::alloc_persistent`), as the C++'s
+//! `Buffer::Allocate`, and everything a forward pass routes with is
+//! allocated with them: no pass allocates or frees device memory.
+//!
 //! Unlike the C++, whose sessions each own a stream, the model owns one
 //! stream and hipBLAS handle that every session's work runs on, under a
 //! lock: device work is serialized by the serving runtime anyway, and one
 //! stream lets a batched decode write the state of several sessions. This
 //! port launches the forward pass directly: the C++ captures the one-token
-//! decode and the batched decode in HIP graphs and runs the shared expert of
-//! short chunks on a side stream. Both are optimizations with the same
-//! arithmetic; the shared expert runs first on the main stream here, which
-//! accumulates into the residual stream in the same order.
+//! decode and the batched decode in HIP graphs, an optimization with the
+//! same arithmetic. The shared expert of short chunks runs on a side stream
+//! of the model, as on the C++ session's (`Forward::moe`).
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -20,8 +24,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use gufo_hip::blas::{Blas, Op};
 use gufo_hip::{
-    Bf16, DeviceBuffer, DeviceCopy, DeviceIndices, DeviceSlice, DeviceSliceMut, Event, F16,
-    HipError, Launch, LaunchError, MappedFile, Stream,
+    Bf16, CodeObjectLoad, DeviceBuffer, DeviceCopy, DeviceIndices, DeviceSlice, DeviceSliceMut,
+    Event, F16, HipError, Launch, LaunchError, MappedFile, Stream,
 };
 use gufo_nemotron_kernels as k;
 use gufo_nemotron_kernels::sizes;
@@ -128,8 +132,9 @@ impl Drop for Exec {
 }
 
 /// The scratch of batched decoding: chunk buffers of `MAX_BATCH` rows, the
-/// device table the row kernels read the sessions' buffers through, and the
-/// rows' positions by their bound.
+/// device tables the row kernels read the sessions' buffers through (one
+/// per row launch of a step, [`row_table`]), and the rows' positions by
+/// their bound.
 struct Batch {
     st: State,
     tables: DeviceBuffer<u8>,
@@ -139,7 +144,8 @@ struct Batch {
 /// The sessions of a batched decode as the forward pass reads them.
 struct BatchRows<'a, 'b> {
     sessions: &'a mut [&'b mut Session],
-    tables: DeviceSliceMut<'a, u8>,
+    /// Every block's row tables of the step ([`row_table`]).
+    tables: &'a mut DeviceBuffer<u8>,
     positions: gufo_hip::IndexSlice<'a>,
     /// The smallest context of the rows.
     capacity: usize,
@@ -153,9 +159,51 @@ fn launch(error: LaunchError) -> String {
     error.to_string()
 }
 
+/// Runs the prefill router GEMM (`moe`: more than
+/// [`sizes::ROUTER_MAX_TOKENS`] rows take hipBLAS) once on a throwaway stream
+/// and handle, so that rocBLAS reads its kernel library and loads the GEMM's
+/// code object at load. The first prefill otherwise paid that, 330 ms beside
+/// the cache backing's growth ahead of it. The smallest such product loads
+/// what the larger ones use; the result is discarded.
+///
+/// Called after the upload, on the loading thread: stream-ordered allocation
+/// on a helper thread beside the upload hung in HIP 10.1 (see Gemma 4's
+/// `warm_router_gemm`).
+fn warm_router_gemm(experts: usize, hidden: usize) -> Result<(), String> {
+    let rows = sizes::ROUTER_MAX_TOKENS + 1;
+    let stream = Stream::new().map_err(hip)?;
+    let blas = Blas::with_default_atomics(&stream).map_err(hip)?;
+    let mut router = alloc::<f32>(&stream, experts * hidden)?;
+    let mut x = alloc::<f32>(&stream, rows * hidden)?;
+    let mut logits = alloc::<f32>(&stream, rows * experts)?;
+    stream.fill_bytes(router.as_mut_slice(), 0).map_err(hip)?;
+    stream.fill_bytes(x.as_mut_slice(), 0).map_err(hip)?;
+    blas.sgemm(
+        &stream,
+        Op::T,
+        Op::N,
+        experts,
+        rows,
+        hidden,
+        1.0,
+        router.as_slice(),
+        hidden,
+        x.as_slice(),
+        hidden,
+        logits.as_mut_slice(),
+        experts,
+    )
+    .map_err(launch)?;
+    stream.synchronize().map_err(hip)
+}
+
 impl Model {
     /// Maps and binds the trunk GGUF and uploads it.
     pub fn load(model_path: &Path, options: ModelOptions) -> Result<Model, String> {
+        // The kernels' code objects load while the GGUF is parsed and bound,
+        // before the upload, not at their first launches in the first
+        // request.
+        let code_objects = CodeObjectLoad::start(k::load_code_objects);
         let name = model_path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
@@ -187,6 +235,20 @@ impl Model {
         )?;
         let device = DeviceModel::upload(&weights, &files, &stream)?;
         stream.synchronize().map_err(hip)?;
+        code_objects
+            .wait()
+            .map_err(|e| format!("Nemotron kernel code objects: {e}"))?;
+        let experts = weights
+            .config
+            .blocks
+            .iter()
+            .zip(&device.layers)
+            .find(|(block, _)| **block == BlockType::Moe)
+            .map(|(_, layer)| layer.num_experts);
+        if let Some(experts) = experts {
+            warm_router_gemm(experts, weights.config.hidden_size as usize)
+                .map_err(|e| format!("Nemotron router GEMM warm-up: {e}"))?;
+        }
         Ok(Model {
             options,
             name,
@@ -316,19 +378,85 @@ impl Model {
     }
 }
 
-/// Allocates `n` elements (at least one) on `stream`.
+/// Allocates `n` elements (at least one) on `stream` for a session's or the
+/// batch scratch's lifetime: exactly sized `hipMalloc` memory outside the
+/// stream-ordered pool, as the extension's `Buffer::Allocate`. The pool maps
+/// and unmaps its blocks as they fall free; the memory a session keeps
+/// stays out of it.
 fn alloc<T: DeviceCopy>(stream: &Stream, n: usize) -> Result<DeviceBuffer<T>, String> {
     stream
-        .alloc::<T>(n.max(1))
+        .alloc_persistent::<T>(n.max(1))
         .map_err(|_| "could not allocate session memory".to_string())
 }
 
+/// `n` zeroed indices (at least one) below `bound`, allocated as [`alloc`].
+fn alloc_indices(stream: &Stream, n: usize, bound: usize) -> Result<DeviceIndices, String> {
+    let bound = u32::try_from(bound).map_err(|_| "index bound too large".to_string())?;
+    stream
+        .zeroed_indices(alloc::<u32>(stream, n)?, bound)
+        .map_err(hip)
+}
+
 /// The routing of a short chunk's expert slots by expert
-/// (`iq2xxs_route_short`): slot order, tiles and tile count.
+/// (`iq2xxs_route_short`): slot order, tiles and tile count, bounded for
+/// exactly one geometry.
 struct ShortRoute {
     order: DeviceIndices,
     tiles: DeviceIndices,
     num_tiles: DeviceIndices,
+}
+
+impl ShortRoute {
+    /// The route of `slots` slots over `experts` experts.
+    fn new(stream: &Stream, slots: usize, experts: usize) -> Result<Self, String> {
+        Ok(Self {
+            order: alloc_indices(stream, slots, slots)?,
+            tiles: alloc_indices(stream, slots * 4, slots + experts + 1)?,
+            num_tiles: alloc_indices(stream, 1, slots + 1)?,
+        })
+    }
+}
+
+/// The routing of a prefill chunk's expert slots by expert
+/// (`iq2xxs_route_slots`), sized for the most slots of a chunk as the
+/// extension's `route_order`, `route_tiles` and `route_count`: every MoE
+/// block of every chunk uses the front of these buffers. Their common index
+/// bound covers every geometry up to that size (`route_bound` of the routed
+/// products).
+struct PrefillRoute {
+    order: DeviceIndices,
+    tiles: DeviceIndices,
+    num_tiles: DeviceIndices,
+    bound: usize,
+}
+
+impl PrefillRoute {
+    fn new(stream: &Stream, max_slots: usize, max_experts: usize) -> Result<Self, String> {
+        let bound = max_slots + max_experts + 33;
+        Ok(Self {
+            order: alloc_indices(stream, max_slots, bound)?,
+            tiles: alloc_indices(
+                stream,
+                sizes::iq2xxs_route_max_tiles(max_slots, max_experts) * 4,
+                bound,
+            )?,
+            num_tiles: alloc_indices(stream, 1, bound)?,
+            bound,
+        })
+    }
+}
+
+/// Bytes of one pointer table of a batched step: K and V lists of up to
+/// `MAX_BATCH` rows.
+const ROW_TABLE_BYTES: usize = 2 * MAX_BATCH * 8;
+
+/// The range of `Batch::tables` that the first (`launch` 0) or second row
+/// launch of block `il` in a step writes and reads: its own, so no launch of
+/// a step overwrites a table an earlier one still reads (the extension's
+/// `row_tables`, one per step and block).
+fn row_table(il: usize, launch: usize, bytes: usize) -> std::ops::Range<usize> {
+    let start = (il * 2 + launch) * ROW_TABLE_BYTES;
+    start..start + bytes
 }
 
 /// Device buffers of a session (`Session::State`).
@@ -368,15 +496,23 @@ struct State {
     latent_bf16: DeviceBuffer<Bf16>,
     shared_up_bf16: DeviceBuffer<Bf16>,
     up_bf16: DeviceBuffer<Bf16>,
-    /// Routed expert IDs, by expert count (their index bound).
+    /// Routed expert IDs of a chunk, by expert count (their index bound):
+    /// one buffer per count of the MoE blocks, for the most slots of a
+    /// chunk.
     ids: HashMap<usize, DeviceIndices>,
-    /// Short routings, by slot and expert count (their index bounds).
+    /// Short routings, by slot and expert count (their index bounds): one
+    /// per geometry the short chunks of the MoE blocks route.
     short_routes: HashMap<(usize, usize), ShortRoute>,
+    /// The routing of prefill chunks; `None` for scratch of short chunks
+    /// only (batched decoding).
+    prefill_route: Option<PrefillRoute>,
     route_cursor: DeviceBuffer<i32>,
     /// Q8_1 activations of short chunks for the vector products.
     xq: DeviceBuffer<u8>,
     /// The chunk's first position, by token count (index bounds depend on
-    /// it); short chunks keep theirs.
+    /// it); short chunks keep theirs. Each is allocated, from the stream
+    /// pool, before the first launch of a chunk of its count, never inside
+    /// a pass.
     positions: HashMap<usize, DeviceIndices>,
     attention_partial: DeviceBuffer<f32>,
     /// One row: the frontier after the last token.
@@ -471,11 +607,39 @@ impl State {
             max_used = max_used.max(used as usize);
         }
         let vocab = c.vocab_size as usize;
-        let vocab_bound = u32::try_from(vocab).map_err(|_| "vocabulary too large".to_string())?;
         let head_rows = MAX_BATCH;
         let _ = blas;
+        // Everything a forward pass routes with, allocated here so that no
+        // pass allocates or frees device memory (`AllocateChunk`): the IDs
+        // per expert count, the short routes of 2 to 8 tokens per geometry
+        // and one prefill route.
+        let mut ids = HashMap::new();
+        let mut short_routes = HashMap::new();
+        for (il, layer) in device.layers.iter().enumerate() {
+            if c.blocks[il] != BlockType::Moe {
+                continue;
+            }
+            let (used, experts) = (layer.experts_used, layer.num_experts);
+            if let Entry::Vacant(slot) = ids.entry(experts) {
+                slot.insert(alloc_indices(stream, t * max_used, experts)?);
+            }
+            for n in 2..=t.min(sizes::GEMV_MAX_TOKENS) {
+                let slots = n * used;
+                if slots > sizes::ROUTE_SHORT_SLOTS {
+                    break;
+                }
+                if let Entry::Vacant(slot) = short_routes.entry((slots, experts)) {
+                    slot.insert(ShortRoute::new(stream, slots, experts)?);
+                }
+            }
+        }
+        let prefill_route = if t > sizes::GEMV_MAX_TOKENS {
+            Some(PrefillRoute::new(stream, t * max_used, max_experts)?)
+        } else {
+            None
+        };
         let mut st = State {
-            tokens: stream.alloc_indices(t, vocab_bound).map_err(hip)?,
+            tokens: alloc_indices(stream, t, vocab)?,
             x: alloc(stream, t * h)?,
             h: alloc(stream, t * h)?,
             proj: alloc(stream, t * c.ssm_in_projection() as usize)?,
@@ -500,8 +664,9 @@ impl State {
             latent_bf16: alloc(stream, g * c.latent_size as usize)?,
             shared_up_bf16: alloc(stream, g * c.shared_expert_ff as usize)?,
             up_bf16: alloc(stream, g * max_used * max_ff)?,
-            ids: HashMap::new(),
-            short_routes: HashMap::new(),
+            ids,
+            short_routes,
+            prefill_route,
             route_cursor: alloc(stream, max_experts)?,
             xq: alloc(
                 stream,
@@ -553,27 +718,17 @@ impl State {
                 }
             }
             st.feature_width = dc.feature_size() as usize;
-            st.features = stream
-                .alloc(t * st.feature_width)
-                .map_err(|_| "could not allocate drafter feature memory".to_string())?;
+            st.features = alloc(stream, t * st.feature_width)?;
         }
         for &block in &c.blocks {
             let mamba = block == BlockType::Mamba && max_context.is_some();
             let proj = if mamba {
-                Some(
-                    stream
-                        .alloc(MAX_BATCH * c.ssm_in_projection() as usize)
-                        .map_err(|_| "could not allocate verification memory".to_string())?,
-                )
+                Some(alloc(stream, MAX_BATCH * c.ssm_in_projection() as usize)?)
             } else {
                 None
             };
             let xbc = if mamba {
-                Some(
-                    stream
-                        .alloc(MAX_BATCH * c.ssm_conv_channels() as usize)
-                        .map_err(|_| "could not allocate verification memory".to_string())?,
-                )
+                Some(alloc(stream, MAX_BATCH * c.ssm_conv_channels() as usize)?)
             } else {
                 None
             };
@@ -1044,7 +1199,7 @@ impl Forward<'_> {
                     f32s(&l.ssm_conv1d)?,
                     f32s(&l.ssm_conv1d_b)?,
                     &mut states,
-                    rows.tables.reborrow(),
+                    rows.tables.slice_mut(row_table(il, 0, n * 8)),
                     xbc.slice_mut(0..n * channels),
                     n,
                     channels,
@@ -1071,7 +1226,7 @@ impl Forward<'_> {
                     f32s(&l.ssm_a)?,
                     f32s(&l.ssm_d)?,
                     &mut states,
-                    rows.tables.reborrow(),
+                    rows.tables.slice_mut(row_table(il, 1, n * 8)),
                     st.y.slice_mut(0..n * inner),
                     n,
                     c.ssm_heads as usize,
@@ -1284,7 +1439,7 @@ impl Forward<'_> {
                     st.v.slice(0..n * kvd),
                     &mut k_caches,
                     &mut v_caches,
-                    rows.tables.reborrow(),
+                    rows.tables.slice_mut(row_table(il, 0, 2 * n * 8)),
                     rows.positions,
                     n,
                     kvd,
@@ -1300,7 +1455,7 @@ impl Forward<'_> {
                     st.q.slice(0..n * qd),
                     &k_caches,
                     &v_caches,
-                    rows.tables.reborrow(),
+                    rows.tables.slice_mut(row_table(il, 1, 2 * n * 8)),
                     st.ctx.slice_mut(0..n * qd),
                     rows.positions,
                     n,
@@ -1550,16 +1705,11 @@ impl Forward<'_> {
                 )
                 .map_err(|_| "router GEMM failed".to_string())?;
         }
-        if let Entry::Vacant(slot) = st.ids.entry(experts) {
-            let bound = u32::try_from(experts).map_err(|_| "too many experts".to_string())?;
-            slot.insert(
-                self.s
-                    .alloc_indices(PREFILL_CHUNK * used.max(1), bound)
-                    .map_err(hip)?,
-            );
-        }
         let ids = st.ids.get_mut(&experts).ok_or("no expert IDs")?;
         let slots = n * used;
+        if slots > ids.len() {
+            return Err("a chunk exceeds its expert IDs".into());
+        }
         supported(
             k::router_top_k(
                 s,
@@ -1609,20 +1759,10 @@ impl Forward<'_> {
                 ),
                 "activations_to_bf16",
             )?;
-            let route = match st.short_routes.entry((slots, experts)) {
-                Entry::Occupied(route) => route.into_mut(),
-                Entry::Vacant(slot) => {
-                    let bound =
-                        |v: usize| u32::try_from(v).map_err(|_| "too many slots".to_string());
-                    slot.insert(ShortRoute {
-                        order: s.alloc_indices(slots, bound(slots)?).map_err(hip)?,
-                        tiles: s
-                            .alloc_indices(slots * 4, bound(slots + experts + 1)?)
-                            .map_err(hip)?,
-                        num_tiles: s.alloc_indices(1, bound(slots + 1)?).map_err(hip)?,
-                    })
-                }
-            };
+            let route = st
+                .short_routes
+                .get_mut(&(slots, experts))
+                .ok_or("no short route for the chunk")?;
             supported(
                 k::iq2xxs_route_short(
                     s,
@@ -1734,27 +1874,24 @@ impl Forward<'_> {
             return self.q8_residual(st, latent_up, 1.0, n, "ffn_latent_up");
         }
         // Routed experts over the slots grouped by expert (the routed product
-        // applies ReLU² as it stores), then the dense shared expert.
-        let slot_bound = u32::try_from(slots).map_err(|_| "too many slots".to_string())?;
-        let mut order = self.s.alloc_indices(slots, slot_bound).map_err(hip)?;
-        let max_tiles = sizes::iq2xxs_route_max_tiles(slots, experts);
-        let tile_bound =
-            u32::try_from(slots + experts + 33).map_err(|_| "too many tiles".to_string())?;
-        let mut tiles = self
-            .s
-            .alloc_indices(max_tiles * 4, tile_bound)
-            .map_err(hip)?;
-        let count_bound =
-            u32::try_from(slots / 32 + experts + 1).map_err(|_| "too many tiles".to_string())?;
-        let mut num_tiles = self.s.alloc_indices(1, count_bound).map_err(hip)?;
+        // applies ReLU² as it stores), then the dense shared expert. The
+        // route is the front of the session's prefill route.
+        let route = st
+            .prefill_route
+            .as_mut()
+            .ok_or("no prefill route for the chunk")?;
+        let tiles_len = sizes::iq2xxs_route_max_tiles(slots, experts) * 4;
+        if slots > route.order.len() || tiles_len > route.tiles.len() {
+            return Err("a chunk exceeds its prefill route".into());
+        }
         supported(
             k::iq2xxs_route_slots(
                 s,
                 ids.slice(0..slots),
                 st.route_cursor.slice_mut(0..experts),
-                order.view_mut(),
-                tiles.view_mut(),
-                num_tiles.view_mut(),
+                route.order.slice_mut(0..slots),
+                route.tiles.slice_mut(0..tiles_len),
+                route.num_tiles.view_mut(),
                 slots,
                 experts,
             ),
@@ -1768,15 +1905,16 @@ impl Forward<'_> {
                 grid,
                 st.latent.slice(0..n * latent),
                 st.up.slice_mut(0..slots * ff),
-                order.view(),
-                tiles.view(),
-                num_tiles.view(),
+                route.order.slice(0..slots),
+                route.tiles.slice(0..tiles_len),
+                route.num_tiles.view(),
                 ff,
                 latent,
                 true,
                 slots,
                 experts,
                 used,
+                route.bound,
             ),
             "iq2xxs_routed_gemm",
         )?;
@@ -1788,15 +1926,16 @@ impl Forward<'_> {
                 grid,
                 st.up.slice(0..slots * ff),
                 st.down.slice_mut(0..slots * latent),
-                order.view(),
-                tiles.view(),
-                num_tiles.view(),
+                route.order.slice(0..slots),
+                route.tiles.slice(0..tiles_len),
+                route.num_tiles.view(),
                 latent,
                 ff,
                 false,
                 slots,
                 experts,
                 used,
+                route.bound,
             ),
             "iq2xxs_routed_gemm",
         )?;
@@ -2232,9 +2371,10 @@ impl Session {
                 // The last row's head always runs, so last_logits holds the
                 // frontier for read_logits.
                 let head_rows = if all_positions { n } else { usize::from(last) };
+                // Grown before the chunk's first launch; the old buffer's
+                // last reader finished at the previous synchronization.
                 if all_positions && st.logits.len() < n * vocab {
-                    st.logits = s
-                        .alloc(n * vocab)
+                    st.logits = alloc(s, n * vocab)
                         .map_err(|_| "could not allocate the logits buffer".to_string())?;
                 }
                 forward.enqueue(st, n, head_rows, all_positions, rows, first, None)?;
@@ -2482,9 +2622,9 @@ impl Session {
         };
         let st = &mut self.st;
         let result = (|| -> Result<bool, String> {
+            // Grown before the pass, as in `append_rows`.
             if st.logits.len() < n * vocab {
-                st.logits = s
-                    .alloc(n * vocab)
+                st.logits = alloc(s, n * vocab)
                     .map_err(|_| "could not allocate the logits buffer".to_string())?;
             }
             st.inject_skip = 0;
@@ -2663,7 +2803,7 @@ impl Session {
             st.logits = alloc(s, MAX_BATCH * vocab)?;
             exec.batch = Some(Batch {
                 st,
-                tables: alloc(s, 2 * MAX_BATCH * 8)?,
+                tables: alloc(s, c.num_layers as usize * 2 * ROW_TABLE_BYTES)?,
                 positions: HashMap::new(),
             });
         }
@@ -2699,7 +2839,7 @@ impl Session {
             {
                 let mut rows = BatchRows {
                     sessions: &mut *sessions,
-                    tables: batch.tables.as_mut_slice(),
+                    tables: &mut batch.tables,
                     positions: row_positions.slice(0..n),
                     capacity,
                 };

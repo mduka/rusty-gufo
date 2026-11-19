@@ -1,4 +1,4 @@
-//! Server log lines (`src/cli/serve/logging.cpp`):
+//! Server log lines (`src/core/logging/logging.cpp`):
 //! `YYYY-MM-DD HH:MM:SS [INFO] [component] message` on stderr, with control
 //! bytes escaped and the level tinted on a terminal unless `NO_COLOR` is set.
 

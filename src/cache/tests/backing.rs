@@ -104,6 +104,8 @@ fn config(ram: usize, block: usize, metadata: usize, segment: usize) -> BackingP
         segment_bytes: segment,
         admit_segment: None,
         keep_segment: None,
+        idle_release: None,
+        on_event: None,
     }
 }
 
@@ -290,7 +292,10 @@ fn backing() {
                     .is_none()
             );
             held.clear();
-            // The last payload released the segment.
+            // The free segment stays until released (here explicitly; the
+            // server's pool releases it when idle).
+            assert_eq!(large.block_count(), COUNT);
+            assert!(large.trim(0) > 0);
             assert_eq!(large.block_count(), 0);
             assert_eq!(free(&large_ledger), 0);
         }
@@ -370,7 +375,10 @@ fn grouped_backing() {
             .expect("acquire");
         assert!(state.is_some() && pages.commits.load(Ordering::Relaxed) == commits);
         drop((state, holder));
-        // Without payloads the segment is gone; the next capture commits.
+        // Without payloads the segment stays until released (idle or an
+        // explicit trim); the next capture then commits again.
+        assert_eq!(pool.block_count(), PAGES);
+        pool.trim(0);
         assert_eq!(pool.block_count(), 0);
         let mut whole = pool
             .try_acquire(Category::PrivateState, PAGES * BLOCK)
@@ -597,8 +605,11 @@ fn on_demand_backing() {
         last.convert().expect("convert");
         pin = last.pin_persistence().expect("pin");
         // Released blocks serve later captures without another segment: the
-        // pair's segment goes with it, and the next pair commits it again.
+        // pair's segment stays until a trim, then the next pair commits it
+        // again.
         drop(pair);
+        assert_eq!(pool.page_commit_allocations(), 3);
+        pool.trim(0);
         assert_eq!(pool.page_commit_allocations(), 2);
         let again = pool
             .try_acquire(Category::PrivateState, 2 * BLOCK)
@@ -672,6 +683,8 @@ fn on_demand_backing() {
     assert_eq!(every.len(), MANY);
     assert_eq!(pool.page_commit_allocations(), MANY / 8);
     drop(every);
+    assert_eq!(pool.page_commit_allocations(), MANY / 8);
+    pool.release_free();
     assert_eq!(pool.page_commit_allocations(), 0);
 }
 
@@ -902,8 +915,8 @@ fn borrowed_pool_lifetime() {
     assert_eq!(pages.live(), 0);
 }
 
-/// The user's rule: a segment is committed only for a capture and released
-/// when the last checkpoint payload in it leaves the cache.
+/// A segment without payloads is released by a trim (the idle release's),
+/// never while any region of it is held.
 #[test]
 fn release_on_last_drop() {
     const CAPACITY: usize = 4 * BLOCK + METADATA;
@@ -938,7 +951,12 @@ fn release_on_last_drop() {
     assert!(resolved.downcast::<HostMemory>().is_some());
     assert_eq!(resolved.offset(), bytes.offset());
     drop(pin);
+    assert_eq!(pool.trim(0), 0, "a held region keeps its segment");
     drop(bytes);
+    assert_eq!(pages.live(), 1, "kept until trimmed");
+    // A resolved region keeps the pages alive, not the segment's blocks.
+    assert_eq!(pool.trim(0), 2 * BLOCK);
+    assert_eq!(pages.live(), 1);
     drop(resolved);
     assert_eq!(pages.live(), 0);
     assert_eq!(pool.block_count(), 0);
@@ -1102,7 +1120,7 @@ fn resources_commit_on_demand() {
     }];
     let (built, logs) = resources(plan, &pages, &ledger, 4, usize::MAX);
     let cache = built.expect("resources");
-    assert!(cache.prepare_prefill.is_none());
+    assert!(cache.prepare_prefill.is_some() && cache.backing_activity.is_some());
     (cache.commit_backing.clone().expect("commit"))(1 << 20).expect("commit");
     // Sizing commits nothing.
     assert_eq!(pages.commits.load(Ordering::Relaxed), 0);
@@ -1133,9 +1151,9 @@ fn resources_commit_on_demand() {
     assert_eq!(payload.category(), Category::PrivateState);
     assert_eq!(metrics().segments, 1);
     drop(payload);
-    // The last payload released the segment.
-    assert_eq!(metrics().segments, 0);
-    assert_eq!(pages.live(), 0);
+    // A free segment stays committed until a trim or the idle release.
+    assert_eq!(metrics().segments, 1);
+    assert_eq!(pages.live(), 1);
     // Growth refused by the host reserve is logged once.
     let plan = vec![BackingClass {
         block_bytes: 4096,

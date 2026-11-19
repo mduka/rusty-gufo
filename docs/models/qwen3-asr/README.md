@@ -5,7 +5,7 @@ supported; 0.6B, forced alignment and audio GGUFs are unsupported. Python runs
 only offline reference checks. Generation is deterministic greedy decoding.
 
 Speed: [performance](../../PERFORMANCE.md#qwen3-asr) · Quality:
-[Gufo's quality report](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3-asr/QUALITY.md),
+[Gufo's quality report](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3-asr/QUALITY.md),
 which applies because the transcriptions are Gufo's ([verification](#verification)).
 
 ```sh
@@ -66,7 +66,7 @@ Two requests can prepare CPU frontends concurrently. Device state remains
 isolated by FIFO admission between audio chunks; cancellation removes queued
 work. `--context` controls capacity per chunk; `--served-model-name` sets
 the public model ID. TTS runs separately with `gufo serve tts`.
-See [server limits](../../SERVER.md) and [quality gaps](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3-asr/QUALITY.md).
+See [server limits](../../SERVER.md) and [quality gaps](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3-asr/QUALITY.md).
 
 
 ## Verification

@@ -6,7 +6,8 @@
 //! what the full-vocabulary selector selects when every other ID scores
 //! -inf: the same tokens, candidates, probabilities and confidences, bit for
 //! bit, greedy and sampled, over full rows whose table scores are gathered
-//! from them and over prefix-wide rows with the table's own scores.
+//! from them and over prefix-wide rows with the table's own scores. Either
+//! way the selector launcher scores the table's empty slots -inf itself.
 
 #![cfg(feature = "gpu")]
 #![allow(clippy::unwrap_used)]
@@ -57,11 +58,13 @@ type Selected = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
 enum Rows<'a> {
     /// Full-vocabulary rows with every ID outside the vocabulary at -inf.
     Masked(&'a DeviceBuffer<f32>),
-    /// Rows `stride` apart and the table's scores.
+    /// Rows `stride` apart and the table's scores, gathered from `source`
+    /// (full rows) when given; the selector scores empty slots -inf.
     Vocab {
         logits: &'a DeviceBuffer<f32>,
         stride: u32,
-        table: &'a DeviceBuffer<f32>,
+        source: Option<&'a DeviceBuffer<f32>>,
+        table: &'a mut DeviceBuffer<f32>,
     },
 }
 
@@ -110,9 +113,9 @@ fn draft_vocabulary_selects_as_the_masked_full_vocabulary() {
             let full = &logits[row * vocab..(row + 1) * vocab];
             narrow[row * prefix..(row + 1) * prefix].copy_from_slice(&full[..prefix]);
             for (slot, &id) in ids.iter().enumerate() {
-                // Empty slots hold garbage the table kernel masks.
+                // Empty slots hold scores that would win unless masked.
                 own[row * table_rows + slot] = if id == u32::MAX {
-                    sample(slot, 5)
+                    1e4 + sample(slot, 5)
                 } else {
                     full[id as usize]
                 };
@@ -200,6 +203,7 @@ fn draft_vocabulary_selects_as_the_masked_full_vocabulary() {
                 Rows::Vocab {
                     logits,
                     stride,
+                    source,
                     table,
                 } => {
                     let (candidate_ids, candidate_probabilities) = if sampled {
@@ -214,6 +218,7 @@ fn draft_vocabulary_selects_as_the_masked_full_vocabulary() {
                         s,
                         logits.slice(0..(n - 1) * stride as usize + prefix),
                         stride,
+                        source.map(DeviceBuffer::as_slice),
                         d_hidden.as_slice(),
                         predecessor.as_slice(),
                         successor.as_slice(),
@@ -225,7 +230,7 @@ fn draft_vocabulary_selects_as_the_masked_full_vocabulary() {
                         d_uniforms.as_slice(),
                         candidate_ids,
                         candidate_probabilities,
-                        table.as_slice(),
+                        table.as_mut_slice(),
                         table_ids.view(),
                         TABLE_ROWS,
                         PREFIX,
@@ -254,45 +259,28 @@ fn draft_vocabulary_selects_as_the_masked_full_vocabulary() {
             )
         };
         let expected = run(Rows::Masked(&d_masked));
-        // Full rows: the table gathers each row's own scores.
-        let mut table = upload(s, &vec![0f32; n * table_rows]);
-        k::dflash_draft_table_logits(
-            s,
-            Some(d_logits.as_slice()),
-            VOCAB,
-            table_ids.view(),
-            table.as_mut_slice(),
-            count,
-            TABLE_ROWS,
-            VOCAB,
-        )
-        .unwrap();
+        // Full rows: the selector gathers each row's own table scores over
+        // whatever the table held.
+        let mut table = upload(s, &vec![1e4f32; n * table_rows]);
         assert!(
             run(Rows::Vocab {
                 logits: &d_logits,
                 stride: VOCAB,
-                table: &table,
+                source: Some(&d_logits),
+                table: &mut table,
             }) == expected,
             "{what}: the draft vocabulary over full rows differs from the masked vocabulary"
         );
-        // Prefix-wide rows: the table's own scores, empty slots masked.
+        // Prefix-wide rows: the table's own scores, whose empty slots hold
+        // finite garbage the selector scores -inf itself (taken as
+        // candidates, they would send it outside the codebooks).
         let mut table = upload(s, &own);
-        k::dflash_draft_table_logits(
-            s,
-            None,
-            0,
-            table_ids.view(),
-            table.as_mut_slice(),
-            count,
-            TABLE_ROWS,
-            VOCAB,
-        )
-        .unwrap();
         assert!(
             run(Rows::Vocab {
                 logits: &d_narrow,
                 stride: PREFIX,
-                table: &table,
+                source: None,
+                table: &mut table,
             }) == expected,
             "{what}: the draft vocabulary over prefix rows differs from the masked vocabulary"
         );

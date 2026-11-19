@@ -43,9 +43,16 @@ pub fn record(
     launcher: &'static str,
     args: &[Arg<'_>],
 ) -> Result<Option<Launch>, LaunchError> {
-    stream
-        .with_recorder(|recorder| recorder.record(launcher, stream.id(), args))
-        .unwrap_or(Ok(None))
+    match stream.with_recorder(|recorder| recorder.record(launcher, stream.id(), args)) {
+        Some(recorded) => recorded,
+        // A stream an ended fork left in a capture: HIP would capture the
+        // launch, but nothing records it or retains its buffers.
+        None if stream.is_recording() => Err(HipError::capture_violation(
+            "launch on a stream joined to a graph capture outside its fork",
+        )
+        .into()),
+        None => Ok(None),
+    }
 }
 
 pub fn add(a: usize, b: usize, param: &'static str) -> Result<usize, LaunchError> {
@@ -466,5 +473,34 @@ mod gpu_tests {
         )));
         stream.upload_indices(&[0], &mut counts).unwrap();
         assert_eq!(counts.derived(), None);
+    }
+
+    #[test]
+    fn an_output_derives_from_another_output_of_the_same_launch() {
+        let stream = Stream::new().unwrap();
+        let mut ids = stream.alloc_indices(8, 4).unwrap();
+        let mut groups = stream.alloc_indices_with(8, IndexSpec::below(9)).unwrap();
+        // What a generated wrapper does when one kernel writes ids[0..6] and
+        // groups[0..4] from them: commit the source, then the output that
+        // records the source's new generation.
+        {
+            let mut source = ids.slice_mut(0..6);
+            let stale = source.derivation(4);
+            // SAFETY: the test stands in for such a launch; the values are
+            // only compared, never passed to a kernel.
+            unsafe { commit(&mut source, None) };
+            let from = source.derivation(4);
+            assert_ne!(stale, from);
+            // SAFETY: as above.
+            unsafe { commit(&mut groups.slice_mut(0..4), Some(from)) };
+        }
+        require_derived("groups", &groups.slice(0..4), "ids", &ids.slice(0..6), 4).unwrap();
+
+        // The next write of the ids ends the relation.
+        stream.upload_indices(&[1; 8], &mut ids).unwrap();
+        assert!(matches!(
+            require_derived("groups", &groups.slice(0..4), "ids", &ids.slice(0..6), 4),
+            Err(LaunchError::Provenance { .. })
+        ));
     }
 }

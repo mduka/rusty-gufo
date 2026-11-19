@@ -68,6 +68,10 @@ DRAFT=models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-DFlash2-Q8_0.gguf
   Qwen3.8 template instead, which adds "Reasoning effort is set to xhigh" by
   default, so prompts with thinking on differ from it on purpose.
 - The context defaults to the native 262,144 tokens.
+- A request cancelled during its prompt keeps the prefill passes it
+  completed: the pass in progress stops between two layers and returns to
+  its start, so the prompt sent again continues after the last completed one
+  (as in the extension).
 - Without sampling settings in the request, decoding is greedy, as in the
   extension.
 

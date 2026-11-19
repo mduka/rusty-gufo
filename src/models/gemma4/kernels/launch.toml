@@ -1251,10 +1251,12 @@ probes = [{ vocab = 262144 }, { vocab = 64 }, { vocab = 5000 }]
 #
 # Routing writes each row's `used` expert IDs; the group table of the routed
 # GEMV and the per-expert counts of the prefill buckets derive from exactly
-# those IDs (`expert_groups`, `expert_counts`), so their consumers can
-# require them. Trusted: for rows with finite logits the IDs are below
-# `experts` (TopKKernel picks no expert for a row of NaN logits and then
-# reads expert_scale at 0x7FFFFFFF).
+# those IDs (`expert_groups`, `expert_counts`, or for decode rows the table
+# written beside them by `moe_route_grouped`), so their consumers can
+# require them. Trusted: the IDs are below `experts` for any logits.
+# TopKRow selects a NaN logit as -inf, a hardening the extension lacks: its
+# kernel writes the expert count (the first padding lane wins the tie), or
+# 0x7FFFFFFF with 256 experts, for a row whose logits are all NaN.
 
 [[launcher]]
 name = "scale_router"
@@ -1274,7 +1276,7 @@ probes = [{ experts = 128, hidden = 2816 }]
 name = "moe_route"
 cpp = "flat::MoeRoute"
 returns = "supported"
-doc = "Routing of `rows` rows: `logits[r][e] = router[e] . x[r] * rms(x[r]) / sqrt(hidden)` (scale-folded router), the `used` largest in descending order (lower expert on ties) as ids[r], weights = softmax over them times expert_scale[id]."
+doc = "Routing of `rows` rows: `logits[r][e] = router[e] . x[r] * rms(x[r]) / sqrt(hidden)` (scale-folded router), the `used` largest in descending order (lower expert on ties) as ids[r], weights = softmax over them times expert_scale[id]. A NaN logit selects as -inf (hardening, not in the extension): ids and weights are unchanged for rows with at least `used` finite logits, and a row whose logits are all NaN routes to the lowest expert instead of an id out of range."
 params = [
   { name = "x", kind = "in", elem = "f32", len = "rows * hidden" },
   { name = "router", kind = "in", elem = "f32", len = "experts * hidden" },
@@ -1300,7 +1302,7 @@ probes = [
 name = "moe_route_raw"
 cpp = "flat::MoeRoute"
 returns = "supported"
-doc = "`moe_route` whose router dot products a prefill GEMM already wrote to `logits`: scales them by the rows' rms(x) / sqrt(hidden) in place and selects."
+doc = "`moe_route` whose router dot products a prefill GEMM already wrote to `logits`: scales them by the rows' rms(x) / sqrt(hidden) as it reads them, and selects."
 params = [
   { name = "x", kind = "in", elem = "f32", len = "rows * hidden" },
   { name = "router", kind = "const", cpp_type = "const float*", value = "nullptr" },
@@ -1345,6 +1347,38 @@ params = [
 ]
 requires = ["slots >= 1", "slots <= 128", "experts >= 1", "experts <= 256"]
 probes = [{ slots = 128, experts = 128, ids = 5 }, { slots = 1, experts = 1 }]
+
+[[launcher]]
+name = "moe_route_grouped"
+cpp = "flat::MoeRouteGrouped"
+returns = "supported"
+doc = "`moe_route` and `expert_groups` of up to 16 rows in one launch, as the extension's decode routes (RouteGroupedKernel, the arithmetic of RouterKernel, TopKKernel and GroupsKernel): the last block to finish its experts' logits selects every row and builds the group table of these IDs. `sync` is a counter private to the stream that must be zero; the launch leaves it zero."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * hidden" },
+  { name = "router", kind = "in", elem = "f32", len = "experts * hidden" },
+  { name = "expert_scale", kind = "in", elem = "f32", len = "experts" },
+  { name = "logits", kind = "out", elem = "f32", len = "rows * experts" },
+  { name = "ids", kind = "indices_out", signed = true, len = "rows * used", below = "experts" },
+  { name = "weights", kind = "out", elem = "f32", len = "rows * used" },
+  { name = "groups", kind = "indices_out", signed = true, len = "1 + experts * 18", below = "experts + rows * used + 17", derived_from = "ids", tag = "rows * used * 1024 + experts" },
+  { name = "sync", kind = "inout", elem = "u32", len = "1" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "hidden", kind = "scalar", type = "u32" },
+  { name = "experts", kind = "scalar", type = "u32" },
+  { name = "used", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+# That `sync` is zero when a launch starts is not part of the contract: the
+# executor zeroes it once and only this launcher writes it. A nonzero
+# counter lets no block or an early one select; the IDs and the table then
+# keep values of an earlier launch or come from logits not all written,
+# within the declared buffers and below their bounds either way.
+requires = ["rows >= 1", "rows <= 16", "hidden >= 128", "hidden <= 3072", "hidden % 128 == 0", "experts >= 1", "experts <= 256", "used >= 1", "used <= 8", "used <= experts"]
+probes = [
+  { rows = 1, hidden = 2816, experts = 128, used = 8, eps = 1e-6, sync = 0 },
+  { rows = 16, hidden = 2816, experts = 128, used = 8, eps = 1e-6, sync = 0 },
+  { rows = 3, hidden = 128, experts = 9, used = 2, eps = 1e-6, sync = 0 },
+]
 
 [[launcher]]
 name = "routed_gemv"

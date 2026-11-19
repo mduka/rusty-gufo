@@ -12,7 +12,7 @@
 
 mod kernel_common;
 
-use gufo_hip::{Bf16, DeviceBuffer, F16, Stream};
+use gufo_hip::{Bf16, DeviceBuffer, F16, LaunchError, Stream};
 use gufo_nemotron::iq2xxs::{dequantize_iq2xxs, iq2xxs_grid_bf16};
 use gufo_nemotron::nvfp4::dequantize_nvfp4;
 use gufo_nemotron_kernels as k;
@@ -482,16 +482,22 @@ fn iq2xxs_gemm_case(
     let dids = indices(s, &ids, experts as u32);
     let max_tiles = sizes::iq2xxs_route_max_tiles(slots, experts);
     let mut cursor = zeros::<i32>(s, experts);
-    let mut order = index_out(s, slots, slots as u32);
-    let mut tiles = index_out(s, max_tiles * 4, (slots + experts + 33) as u32);
-    let mut num_tiles = index_out(s, 1, (max_tiles + 1) as u32);
+    // As the engine's prefill route: buffers for more slots than this
+    // geometry, with one bound for all three, whose front the routing
+    // writes.
+    let capacity = slots + 100;
+    let route_bound = capacity + experts + 33;
+    let capacity_tiles = sizes::iq2xxs_route_max_tiles(capacity, experts);
+    let mut order = index_out(s, capacity, route_bound as u32);
+    let mut tiles = index_out(s, capacity_tiles * 4, route_bound as u32);
+    let mut num_tiles = index_out(s, 1, route_bound as u32);
     ok(
         k::iq2xxs_route_slots(
             s,
             dids.view(),
             cursor.as_mut_slice(),
-            order.view_mut(),
-            tiles.view_mut(),
+            order.slice_mut(0..slots),
+            tiles.slice_mut(0..max_tiles * 4),
             num_tiles.view_mut(),
             slots,
             experts,
@@ -512,8 +518,8 @@ fn iq2xxs_gemm_case(
             grid.as_slice(),
             dx.as_slice(),
             out.as_mut_slice(),
-            order.view(),
-            tiles.view(),
+            order.slice(0..slots),
+            tiles.slice(0..max_tiles * 4),
             num_tiles.view(),
             rows,
             cols,
@@ -521,8 +527,37 @@ fn iq2xxs_gemm_case(
             slots,
             experts,
             used,
+            route_bound,
         ),
         "routed gemm",
+    );
+    // The bound covers more than this geometry; the derivation keeps the
+    // product on exactly the range the routing wrote from these IDs.
+    let mut refused = zeros::<f32>(s, slots * rows);
+    let whole_order = launch(
+        s,
+        dids.view(),
+        dw.as_slice(),
+        grid.as_slice(),
+        dx.as_slice(),
+        refused.as_mut_slice(),
+        order.slice(0..slots + 1),
+        tiles.slice(0..max_tiles * 4),
+        num_tiles.view(),
+        rows,
+        cols,
+        relu2,
+        slots,
+        experts,
+        used,
+        route_bound,
+    );
+    assert!(
+        matches!(
+            whole_order,
+            Err(LaunchError::Provenance { param: "order", .. })
+        ),
+        "a route view other than the written range is refused"
     );
     let got = down(s, &out, slots * rows);
     let expert: Vec<usize> = ids.iter().map(|&e| e as usize).collect();

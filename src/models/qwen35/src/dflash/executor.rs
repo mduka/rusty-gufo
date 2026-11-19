@@ -1500,50 +1500,27 @@ fn run_blocks(
             stride,
             hidden,
         )?;
-        for ((block, st), &first) in blocks.iter().zip(sessions).zip(&firsts) {
-            if !block.subset {
-                continue;
-            }
+        // Each draft-vocabulary block's table scores: its own projection
+        // when every block drafts through a table; a mixed pass gathers them
+        // from the block's full rows in the selector, which also scores
+        // every empty slot -inf.
+        let own_tables = blocks.iter().zip(sessions).zip(&firsts);
+        for ((block, st), &first) in own_tables.filter(|_| all_subset) {
             let table = st.table.as_ref().ok_or(LaunchError::InvalidArgument {
                 param: "draft_subset",
                 reason: "the session has no draft table",
             })?;
             let n = block.count;
-            if all_subset {
-                table_gemm(
-                    s,
-                    QuantSlice::new(table.rows.as_slice(), model.output.format()),
-                    x.block_hidden.slice(first * hidden..(first + n) * hidden),
-                    x.draft_logits
-                        .slice_mut(first * TABLE_ROWS..(first + n) * TABLE_ROWS),
-                    n,
-                    blocks.len() == 1,
-                    hidden,
-                )?;
-                k::dflash_draft_table_logits(
-                    s,
-                    None,
-                    0,
-                    table.ids.view(),
-                    x.draft_logits
-                        .slice_mut(first * TABLE_ROWS..(first + n) * TABLE_ROWS),
-                    n as u32,
-                    TABLE_ROWS as u32,
-                    vocab,
-                )?;
-            } else {
-                k::dflash_draft_table_logits(
-                    s,
-                    Some(x.logits.slice(first * stride..(first + n) * stride)),
-                    stride as u32,
-                    table.ids.view(),
-                    x.draft_logits
-                        .slice_mut(first * TABLE_ROWS..(first + n) * TABLE_ROWS),
-                    n as u32,
-                    TABLE_ROWS as u32,
-                    vocab,
-                )?;
-            }
+            table_gemm(
+                s,
+                QuantSlice::new(table.rows.as_slice(), model.output.format()),
+                x.block_hidden.slice(first * hidden..(first + n) * hidden),
+                x.draft_logits
+                    .slice_mut(first * TABLE_ROWS..(first + n) * TABLE_ROWS),
+                n,
+                blocks.len() == 1,
+                hidden,
+            )?;
         }
         // The finished FFN rows hold the selector's top-k partials.
         let per_row = (vocab as usize).div_ceil(SELECTOR_SLICE) * 16;
@@ -1610,6 +1587,7 @@ fn run_blocks(
                     s,
                     logits,
                     stride as u32,
+                    (!all_subset).then(|| x.logits.slice(first * stride..(first + n) * stride)),
                     selector,
                     model.selector_predecessor.view(),
                     model.selector_successor.view(),
@@ -1622,7 +1600,7 @@ fn run_blocks(
                     candidate_ids,
                     candidate_probabilities,
                     x.draft_logits
-                        .slice(first * TABLE_ROWS..(first + n) * TABLE_ROWS),
+                        .slice_mut(first * TABLE_ROWS..(first + n) * TABLE_ROWS),
                     table.ids.view(),
                     TABLE_ROWS as u32,
                     prefix as u32,

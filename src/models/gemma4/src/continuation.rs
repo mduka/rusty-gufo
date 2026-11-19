@@ -15,11 +15,18 @@
 //! rows; the adapter lends none. The extension's executor calls the slot's
 //! guard before each forward through installed hooks; here the runner calls
 //! it before every engine call that writes rows ([`guard_writes`]), for
-//! those rows and the ring slots they evict. Copies use gufo-hip transfer
-//! streams, one per range, ordered after the model's stream; a window range
-//! that wraps the ring copies its second piece on a stream of its own (the
-//! extension gathers all of a slot's runs in one kernel launch on its own
-//! copy stream, waiting only for that session's writes).
+//! those rows and the ring slots they evict. A slot's device copies gather
+//! into one kernel launch on the model's stream (`GatherQueue`, the
+//! extension's `CopyRuns` batch): a copy that finds no gather of the slot
+//! copying and nothing queued on the model's stream launches the batch at
+//! once; otherwise the batch launches at the first wait or when full. The
+//! kernel reads the descriptors in place from pinned host memory. Copies
+//! the gather cannot take (pageable pages, unaligned ranges) use gufo-hip
+//! transfer streams ordered after the model's stream; a window range that
+//! wraps the ring copies its second piece on a stream of its own. The
+//! extension gathers on a copy stream of its own, waiting only for that
+//! session's writes (per-session fences); here gathers wait for everything
+//! queued on the model's stream.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -32,7 +39,7 @@ use gufo_cache::{
 };
 use gufo_gemma4_kernels as k;
 use gufo_hip::cache_backing::{CopyRuns, TransferPool, TransferStream};
-use gufo_hip::{DeviceSlice, DeviceSliceMut};
+use gufo_hip::{DeviceSlice, DeviceSliceMut, Stream};
 
 use crate::config::Config;
 use crate::engine::{ImageSpan, Model, Session, SpeculativeStats};
@@ -203,32 +210,57 @@ pub fn decode_metadata(bytes: &[u8], n: Rows) -> Option<Vec<ImageSpan>> {
     Some(images)
 }
 
-/// Bytes `[offset, offset + len)` of `values` in little-endian order.
-fn f32_bytes(values: &[f32], offset: usize, len: usize) -> Vec<u8> {
-    let first = offset / 4;
-    let last = (offset + len).div_ceil(4);
-    let words: Vec<u8> = values[first..last]
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect();
-    let skip = offset - first * 4;
-    words[skip..skip + len].to_vec()
+/// Writes bytes `[offset, offset + bytes.len())` of `values` in
+/// little-endian order into `bytes`: whole values in one pass, as the
+/// extension's `memcpy`, a partial value at either end byte by byte.
+fn load_f32_bytes(values: &[f32], offset: usize, bytes: &mut [u8]) {
+    let mut at = offset;
+    let mut out = bytes;
+    let within = at % 4;
+    if within != 0 && !out.is_empty() {
+        let take = (4 - within).min(out.len());
+        out[..take].copy_from_slice(&values[at / 4].to_le_bytes()[within..within + take]);
+        at += take;
+        out = &mut out[take..];
+    }
+    let (words, tail) = out.as_chunks_mut::<4>();
+    let first = at / 4;
+    let last = first + words.len();
+    for (word, value) in words.iter_mut().zip(&values[first..last]) {
+        *word = value.to_le_bytes();
+    }
+    if !tail.is_empty() {
+        let value = values[last].to_le_bytes();
+        tail.copy_from_slice(&value[..tail.len()]);
+    }
 }
 
 /// Writes `bytes` over bytes `[offset, ..)` of `values` (little-endian),
-/// keeping the other bytes of a partly written value.
+/// keeping the other bytes of a partly written value: whole values in one
+/// pass, as the extension's `memcpy`, a partial value at either end byte by
+/// byte.
 fn store_f32_bytes(values: &mut [f32], offset: usize, bytes: &[u8]) {
     let mut at = offset;
     let mut rest = bytes;
-    while !rest.is_empty() {
-        let word = at / 4;
-        let within = at % 4;
+    let within = at % 4;
+    if within != 0 && !rest.is_empty() {
         let take = (4 - within).min(rest.len());
-        let mut value = values[word].to_le_bytes();
+        let mut value = values[at / 4].to_le_bytes();
         value[within..within + take].copy_from_slice(&rest[..take]);
-        values[word] = f32::from_le_bytes(value);
+        values[at / 4] = f32::from_le_bytes(value);
         at += take;
         rest = &rest[take..];
+    }
+    let (words, tail) = rest.as_chunks::<4>();
+    let first = at / 4;
+    for (value, word) in values[first..first + words.len()].iter_mut().zip(words) {
+        *value = f32::from_le_bytes(*word);
+    }
+    if !tail.is_empty() {
+        let last = first + words.len();
+        let mut value = values[last].to_le_bytes();
+        value[..tail.len()].copy_from_slice(tail);
+        values[last] = f32::from_le_bytes(value);
     }
 }
 
@@ -312,6 +344,27 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The stream a slot's gathers launch on, under the lock that guards it:
+/// the model's stream and its executor lock.
+pub(crate) trait GatherHome: Send + Sync {
+    /// Runs `f` on the stream, waiting for the lock.
+    fn with_stream(&self, f: &mut dyn FnMut(&Stream));
+
+    /// Runs `f` on the stream when no thread holds the lock, without
+    /// waiting; false, without calling `f`, while one does.
+    fn try_with_stream(&self, f: &mut dyn FnMut(&Stream)) -> bool;
+}
+
+impl GatherHome for Model {
+    fn with_stream(&self, f: &mut dyn FnMut(&Stream)) {
+        f(self.exec().stream());
+    }
+
+    fn try_with_stream(&self, f: &mut dyn FnMut(&Stream)) -> bool {
+        self.try_exec().map(|exec| f(exec.stream())).is_some()
+    }
+}
+
 /// A launched gather, shared by the copies it carries.
 struct Launched {
     completion: Completion,
@@ -331,11 +384,14 @@ struct GatherJob {
 }
 
 /// A slot's device copies waiting for one gather launch on the model's
-/// stream (`State::{batch, batch_runs, gathers}`): they launch together at
-/// the first wait for one of them, or when the batch is full, instead of
-/// each queueing a copy of its own.
+/// stream (`State::{batch, batch_runs, gathers}`). A copy that joins the
+/// batch while no gather of the slot is copying and the model's stream has
+/// no queued work launches the batch at once (`Transfer`); otherwise the
+/// batch launches at the first wait for any copy of the slot, or when it is
+/// full. The descriptors of a launch stay in one of the batch's two pinned
+/// regions, which the kernel reads in place (`cache_backing::CopyRuns`).
 pub(crate) struct GatherQueue {
-    model: Arc<Model>,
+    home: Arc<dyn GatherHome>,
     batch: Mutex<Batch>,
 }
 
@@ -351,13 +407,12 @@ impl std::fmt::Debug for GatherQueue {
 }
 
 impl GatherQueue {
-    fn new(model: Arc<Model>) -> Result<Self, String> {
-        let runs = {
-            let exec = model.exec();
-            CopyRuns::new(exec.stream(), GATHER_RUNS).map_err(|e| e.to_string())?
-        };
+    fn new(home: Arc<dyn GatherHome>) -> Result<Self, String> {
+        let mut runs = None;
+        home.with_stream(&mut |stream| runs = Some(CopyRuns::new(stream, GATHER_RUNS)));
+        let runs = runs.ok_or("no gather stream")?.map_err(|e| e.to_string())?;
         Ok(Self {
-            model,
+            home,
             batch: Mutex::new(Batch {
                 runs,
                 jobs: Vec::new(),
@@ -381,6 +436,20 @@ impl GatherQueue {
         }
         let job = Arc::new(GatherJob::default());
         batch.jobs.push(job.clone());
+        // Launch once the previous gather has finished: the stream copies
+        // while the caller queues its next copies, which then launch
+        // together instead of each paying for a launch. A batch that would
+        // wait for queued work (another session's forward, or one in flight
+        // that holds the model's lock) launches at the first wait instead
+        // and gathers the copies queued meanwhile. Event queries, a lock
+        // attempt and a stream query: nothing here blocks.
+        if batch.runs.idle() {
+            self.home.try_with_stream(&mut |stream| {
+                if stream.query().unwrap_or(false) {
+                    Self::launch_on(&mut batch, stream);
+                }
+            });
+        }
         Some(Completion::new(Box::new(GatherSignal {
             queue: self.clone(),
             job,
@@ -388,23 +457,28 @@ impl GatherQueue {
     }
 
     /// Launches the batch on the model's stream, after the work queued
-    /// there; every copy in it shares the launch's completion.
+    /// there.
     fn launch(&self, batch: &mut Batch) {
+        if !batch.jobs.is_empty() {
+            self.home
+                .with_stream(&mut |stream| Self::launch_on(batch, stream));
+        }
+    }
+
+    /// Launches the batch on `stream`; every copy in it shares the launch's
+    /// completion.
+    fn launch_on(batch: &mut Batch, stream: &Stream) {
         if batch.jobs.is_empty() {
             return;
         }
-        let completion = {
-            let exec = self.model.exec();
-            let stream = exec.stream();
-            match batch.runs.prepare(stream) {
-                Ok(Some(prepared)) => {
-                    let launched = k::copy_runs(stream, Some(&prepared)).map(|_| ());
-                    prepared
-                        .finish(launched)
-                        .unwrap_or_else(|_| Completion::settled(TransferResult::Failed))
-                }
-                Ok(None) | Err(_) => Completion::settled(TransferResult::Failed),
+        let completion = match batch.runs.prepare(stream) {
+            Ok(Some(prepared)) => {
+                let launched = k::copy_runs(stream, Some(&prepared)).map(|_| ());
+                prepared
+                    .finish(launched)
+                    .unwrap_or_else(|_| Completion::settled(TransferResult::Failed))
             }
+            Ok(None) | Err(_) => Completion::settled(TransferResult::Failed),
         };
         let launched = Arc::new(Mutex::new(Launched {
             completion,
@@ -422,22 +496,34 @@ struct GatherSignal {
     job: Arc<GatherJob>,
 }
 
+impl GatherSignal {
+    /// The launch that carries this copy, once launched.
+    fn launched(&self) -> Option<Arc<Mutex<Launched>>> {
+        lock(&self.job.launched).clone()
+    }
+}
+
 impl CompletionSignal for GatherSignal {
+    /// A copy is not ready before its batch launches.
     fn ready(&self) -> bool {
-        lock(&self.job.launched).as_ref().is_some_and(|launched| {
-            let launched = lock(launched);
+        self.launched().is_some_and(|launched| {
+            let launched = lock(&launched);
             launched.result.is_some() || launched.completion.ready()
         })
     }
 
     fn wait(&mut self) -> TransferResult {
-        let pending = lock(&self.job.launched).is_none();
-        if pending {
+        if let Some(result) = self.launched().and_then(|launched| lock(&launched).result) {
+            return result;
+        }
+        // The slot's batch launches first, also when this copy launched
+        // before (`Job::Wait` flushes its slot): the stream copies the rest
+        // while this caller waits.
+        {
             let mut batch = lock(&self.queue.batch);
             self.queue.launch(&mut batch);
         }
-        let launched = lock(&self.job.launched).clone();
-        match launched {
+        match self.launched() {
             Some(launched) => lock(&launched).wait(),
             None => TransferResult::Failed,
         }
@@ -595,12 +681,16 @@ fn hip(error: gufo_hip::HipError) -> CacheError {
     gufo_hip::cache_backing::cache_error(error)
 }
 
+/// The HIP transfer stream, with plain copies: the Gemma 4 extension's
+/// adapter copies with `hipMemcpyAsync`, not Gufo's snapshot kernel.
 fn transfer(stream: &mut dyn CacheStream) -> CacheResult<&mut TransferStream> {
-    stream
+    let transfer = stream
         .downcast_mut::<TransferStream>()
         .ok_or(CacheError::InvalidArgument(
             "Gemma 4 components need a HIP transfer stream",
-        ))
+        ))?;
+    transfer.plain_copies();
+    Ok(transfer)
 }
 
 /// Covered when the sorted ranges reach `end` from `begin` without a gap
@@ -1066,12 +1156,12 @@ impl Gemma4Adapter {
                 Ok(Completion::succeeded())
             }
             Part::Logits => {
-                let mut bytes = vec![0; len];
-                source.copy_to(&mut bytes)?;
                 if state.session.logits.len() * 4 != total {
                     return Err(CacheError::Logic("Gemma 4 restore has no logits"));
                 }
-                store_f32_bytes(&mut state.session.logits, offset, &bytes);
+                // Straight from the cache's pages into the logits.
+                let logits = &mut state.session.logits;
+                source.read(&mut |bytes| store_f32_bytes(logits, offset, bytes))?;
                 Ok(Completion::succeeded())
             }
             Part::Hidden => {
@@ -1330,7 +1420,8 @@ impl Adapter for Gemma4Adapter {
                 if session.logits.len() * 4 != total {
                     return Err(CacheError::Logic("Gemma 4 session has no frontier logits"));
                 }
-                destination.copy_from(&f32_bytes(&session.logits, offset, len))?;
+                let logits = &session.logits;
+                destination.write(&mut |bytes| load_f32_bytes(logits, offset, bytes))?;
                 Ok(Completion::succeeded())
             }
             Part::Logits | Part::Hidden => {
@@ -1591,13 +1682,43 @@ mod tests {
     #[test]
     fn private_bytes_round_trip_in_any_pieces() {
         let values: Vec<f32> = (0..9).map(|i| i as f32 * 1.25 - 3.0).collect();
-        let all = f32_bytes(&values, 0, 36);
-        for split in [0, 1, 5, 17, 35, 36] {
+        let all: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let mut loaded = vec![0; 36];
+        load_f32_bytes(&values, 0, &mut loaded);
+        assert_eq!(loaded, all);
+        for split in [0, 1, 2, 5, 17, 35, 36] {
             let mut restored = vec![0.0f32; 9];
             store_f32_bytes(&mut restored, split, &all[split..]);
             store_f32_bytes(&mut restored, 0, &all[..split]);
             assert_eq!(restored, values);
-            assert_eq!(f32_bytes(&values, split, 36 - split), all[split..]);
+            let mut piece = vec![0; 36 - split];
+            load_f32_bytes(&values, split, &mut piece);
+            assert_eq!(piece, all[split..]);
+        }
+        // Pieces inside one value and across several, both ends partial.
+        for (offset, len) in [(1, 2), (2, 1), (3, 6), (5, 22), (6, 0)] {
+            let mut piece = vec![0; len];
+            load_f32_bytes(&values, offset, &mut piece);
+            assert_eq!(piece, all[offset..offset + len]);
+            let mut restored = values.clone();
+            restored[1] = 0.0;
+            restored[2] = 0.0;
+            store_f32_bytes(&mut restored, offset, &all[offset..offset + len]);
+            let mut expected = values.clone();
+            for word in [1, 2] {
+                let mut bytes = [0u8; 4];
+                for (i, byte) in bytes.iter_mut().enumerate() {
+                    let at = word * 4 + i;
+                    if at >= offset && at < offset + len {
+                        *byte = all[at];
+                    }
+                }
+                expected[word] = f32::from_le_bytes(bytes);
+            }
+            assert_eq!(restored, expected, "offset {offset} len {len}");
         }
     }
 
@@ -1616,5 +1737,155 @@ mod tests {
         assert!(!covered(vec![(0, 60), (64, 128)], 0, 128));
         assert!(!covered(vec![(0, 64)], 0, 128));
         assert!(covered(Vec::new(), 0, 0));
+    }
+}
+
+/// The gather queue on a stream of its own under a lock, as the model's
+/// stream under its executor lock (no model needed): a copy launches at
+/// once while nothing is queued, and joins the batch while the stream is
+/// busy, a gather copies or the lock is held; a wait launches the batch,
+/// also when its own copy launched before.
+#[cfg(all(test, feature = "gpu"))]
+mod gather_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use gufo_hip::DeviceBuffer;
+    use gufo_hip::cache_backing::PinnedPages;
+
+    use super::*;
+
+    struct Home(Mutex<Stream>);
+
+    impl GatherHome for Home {
+        fn with_stream(&self, f: &mut dyn FnMut(&Stream)) {
+            f(&lock(&self.0));
+        }
+
+        fn try_with_stream(&self, f: &mut dyn FnMut(&Stream)) -> bool {
+            self.0.try_lock().map(|stream| f(&stream)).is_ok()
+        }
+    }
+
+    fn setup() -> (Arc<Home>, Arc<GatherQueue>) {
+        let home = Arc::new(Home(Mutex::new(Stream::new().unwrap())));
+        let queue = Arc::new(GatherQueue::new(home.clone()).unwrap());
+        (home, queue)
+    }
+
+    /// Registered pages of `n` bytes holding a pattern of `seed`.
+    fn source(n: usize, seed: u8) -> (Region, Vec<u8>) {
+        let pattern: Vec<u8> = (0..n).map(|i| (i as u8).wrapping_mul(29) ^ seed).collect();
+        let pages = PinnedPages::commit(n, true).unwrap();
+        assert!(pages.is_registered());
+        let region = Region::new(pages).prefix(n).unwrap();
+        region.copy_from(&pattern).unwrap();
+        (region, pattern)
+    }
+
+    /// `n` device bytes of the home stream, with the stream idle afterwards.
+    fn target(home: &Home, n: usize) -> DeviceBuffer<u8> {
+        let stream = lock(&home.0);
+        let buffer = stream.alloc::<u8>(n).unwrap();
+        stream.synchronize().unwrap();
+        buffer
+    }
+
+    fn upload(
+        queue: &Arc<GatherQueue>,
+        source: &Region,
+        target: &mut DeviceBuffer<u8>,
+    ) -> Completion {
+        queue
+            .queue(1, |runs| {
+                runs.upload(vec![(source.clone(), target.as_mut_slice())])
+            })
+            .expect("a gatherable copy")
+    }
+
+    /// Copies waiting in the batch.
+    fn queued(queue: &GatherQueue) -> usize {
+        lock(&queue.batch).jobs.len()
+    }
+
+    fn read(home: &Home, target: &DeviceBuffer<u8>) -> Vec<u8> {
+        let mut bytes = vec![0; target.len()];
+        lock(&home.0)
+            .download(target.as_slice(), &mut bytes)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn copies_launch_at_once_while_nothing_is_queued() {
+        let (home, queue) = setup();
+        let n = 1 << 20;
+        let (source, pattern) = source(n, 1);
+        let mut target = target(&home, n);
+        let mut done = upload(&queue, &source, &mut target);
+        assert_eq!(queued(&queue), 0, "an idle stream launches at once");
+        assert!(done.succeeded_after_wait());
+        assert!(read(&home, &target) == pattern);
+    }
+
+    #[test]
+    fn copies_join_the_batch_while_the_stream_is_busy_or_held() {
+        let (home, queue) = setup();
+        let n = 1 << 20;
+        let (first, first_pattern) = source(n, 2);
+        let (second, second_pattern) = source(n, 3);
+        let mut a = target(&home, n);
+        let mut b = target(&home, n);
+        let mut busy = target(&home, 256 << 20);
+        {
+            let stream = lock(&home.0);
+            for _ in 0..16 {
+                stream.fill_bytes(busy.as_mut_slice(), 1).unwrap();
+            }
+        }
+        let mut done_a = upload(&queue, &first, &mut a);
+        let mut done_b = upload(&queue, &second, &mut b);
+        assert_eq!(queued(&queue), 2, "a busy stream gathers the copies");
+        assert!(!done_a.ready(), "not ready before the batch launches");
+        assert!(done_a.succeeded_after_wait());
+        assert_eq!(queued(&queue), 0, "the wait launched the batch");
+        assert!(done_b.succeeded_after_wait());
+        assert!(read(&home, &a) == first_pattern);
+        assert!(read(&home, &b) == second_pattern);
+
+        // A held lock (a forward in flight) also defers the launch. The
+        // completion outlives the guard, so a failing check never waits
+        // for the lock this thread holds.
+        let mut done;
+        let held = lock(&home.0);
+        done = upload(&queue, &first, &mut b);
+        assert_eq!(queued(&queue), 1, "a held lock gathers the copies");
+        drop(held);
+        assert!(done.succeeded_after_wait());
+        assert!(read(&home, &b) == first_pattern);
+    }
+
+    #[test]
+    fn copies_join_the_batch_while_a_gather_copies() {
+        let (home, queue) = setup();
+        let big = 512 << 20;
+        let n = 1 << 20;
+        let (large, large_pattern) = source(big, 4);
+        let (small, small_pattern) = source(n, 5);
+        let mut a = target(&home, big);
+        let mut b = target(&home, n);
+        let mut done_a = upload(&queue, &large, &mut a);
+        assert_eq!(queued(&queue), 0, "an idle stream launches at once");
+        let mut done_b = upload(&queue, &small, &mut b);
+        assert_eq!(
+            queued(&queue),
+            1,
+            "a gather in flight gathers the next copy"
+        );
+        // Waiting for the launched copy launches the batch first.
+        assert!(done_a.succeeded_after_wait());
+        assert_eq!(queued(&queue), 0, "the wait launched the batch");
+        assert!(done_b.succeeded_after_wait());
+        assert!(read(&home, &a) == large_pattern);
+        assert!(read(&home, &b) == small_pattern);
     }
 }

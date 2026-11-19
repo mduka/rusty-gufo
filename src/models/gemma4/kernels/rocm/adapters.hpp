@@ -16,7 +16,9 @@
 // the counts TopKKernel accumulates beside them) and ExpertGroups (a copy of
 // moe.hip.cpp's GroupsKernel) run kernels of adapters_routing.hip, so the
 // group table and the counts derive from expert IDs in launches of their own
-// (see launch.toml); LogitCandidates zeroes its workspace on every launch.
+// (see launch.toml), except that MoeRouteGrouped writes the IDs and their
+// group table in one launch as the extension's decode does; LogitCandidates
+// zeroes its workspace on every launch.
 
 #ifndef GUFO_MODELS_GEMMA4_KERNELS_ROCM_ADAPTERS_HPP_
 #define GUFO_MODELS_GEMMA4_KERNELS_ROCM_ADAPTERS_HPP_
@@ -137,6 +139,12 @@ bool MoeRoute(const float* x, const float* router, const float* expert_scale,
               float* logits, bool raw_logits, std::int32_t* ids, float* weights,
               std::uint32_t rows, std::uint32_t hidden, std::uint32_t experts,
               std::uint32_t used, float eps, hipStream_t stream);
+bool MoeRouteGrouped(const float* x, const float* router,
+                     const float* expert_scale, float* logits,
+                     std::int32_t* ids, float* weights, std::int32_t* groups,
+                     std::uint32_t* sync, std::uint32_t rows,
+                     std::uint32_t hidden, std::uint32_t experts,
+                     std::uint32_t used, float eps, hipStream_t stream);
 bool ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
                   std::uint32_t slots, std::uint32_t experts,
                   hipStream_t stream);

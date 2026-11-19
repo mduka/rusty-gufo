@@ -11,9 +11,16 @@ python3 tools/qwen27b/check.py model --model "$MODEL" --mtp-model "$MTP" \
 ```
 
 The comparison against a BF16 reference GGUF (Gufo's
-[quantization comparison](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-27b/QUALITY.md#quantization-comparison)) ran in the C++ test
-`qwen27b_target_test`; a Gufo v0.28.1 checkout keeps it. The Rust engine
-reproduces the C++ logits bit for bit, so the recorded result stands.
+[quantization comparison](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-27b/QUALITY.md#quantization-comparison)) ran in the C++ test
+`qwen27b_target_test`, which a Gufo v0.34.0 checkout keeps, on the
+UD-Q8_K_XL and on the UD-Q4_K_XL of revision `4ca72078`, which Unsloth has
+since replaced by `ce331efc` (Gufo #1167). The Rust engine reproduces the C++
+logits bit for bit, so the recorded result stands for those files.
+
+The 27B's decode, prefill, session, MTP and DFlash2 fixtures
+(`src/models/qwen35/tests/fixtures`) come from Gufo v0.34.0's C++ build with
+ROCm 10.1, on the UD-Q4_K_XL of `ce331efc` and the UD-Q8_K_XL of
+`4ca72078`; each names its source.
 
 [Draft oracle](../../../../tools/qwen27b/dflash_reference.py),
 [vision oracle](../../../../tools/qwen27b/vision_reference.py) and
@@ -72,8 +79,7 @@ residual correction do not. The Rust checks:
   full-layer capture for 2,048 rows at depth 0 and 1,025 rows behind 8,192
   cached tokens, with and without DFlash2 taps; the WMMA attention's
   retained rows equal the full call's bytes across packed head groups, and
-  skipped rows stay untouched. The DFlash2 step fixtures hold; the Q4 haiku
-  fixture records the C++ engine's copied verse at the same output.
+  skipped rows stay untouched. The DFlash2 step fixtures hold.
 
 Snapshots keep only the images their context consumed, so a request that
 appends an image restores the earlier checkpoint
@@ -81,3 +87,24 @@ appends an image restores the earlier checkpoint
 never fires keeps the logits bit for bit; one that fires inside the layer
 stack stops the prefill, and the reset session prefills exactly again
 (`src/models/qwen35/tests/prefill.rs`).
+
+Prefill rollback, as Gufo 0.34.0's (`CheckPrefillCancellation`), on the 27B
+and the dense 0.8B:
+
+- `tests/prefill.rs`: a step pinned at its start, which reads one recurrent
+  buffer and writes the other, gives the token, logits and KV, conv and
+  DeltaNet bytes of the same step in place, and so does a decode step after
+  it, for 129 and 2,000 rows (the FP16 half prefill) from position 0 and
+  behind 37 rows; a cancellation at the step's entry or inside its layer
+  stack rolls back to the bytes before it.
+- `tests/component_adapter.rs`: through the runner and the adapter, with
+  AR and DFlash2, a 129-token step cancelled at its entry, inside its layer
+  stack or while it waits between layer groups returns every component to
+  its bytes from before the step, also with a pending token the step's
+  first token does not match; run again, it leaves the bytes and the
+  continuation of a slot that never saw the cancellation.
+- `tests/layered_prefill.rs`: through the serving pool, a request cancelled
+  between layer groups of its second 4,096-token pass keeps the first, and
+  the prompt sent again continues there with the tokens and log
+  probabilities of an uncancelled run, as does the kept prompt alone
+  (`check_prefill_cancellation`).

@@ -1,5 +1,5 @@
 //! DeepSeek V4 Flash text generation on gfx1151: the C++ DS4 engine's host
-//! code (Gufo v0.28.1's `src/models/deepseek_v4_flash`) in Rust, over the
+//! code (Gufo v0.34.0's `src/models/deepseek_v4_flash`) in Rust, over the
 //! kernels of `gufo-deepseek-v4-flash-kernels`.
 
 #![forbid(unsafe_code)]

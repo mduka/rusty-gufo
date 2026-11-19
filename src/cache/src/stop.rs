@@ -85,6 +85,41 @@ pub fn wait_until<'a, T>(
     }
 }
 
+/// [`wait_until`] without polling the token, for a thread that waits for
+/// long stretches: polling would wake its core every [`POLL`], which on
+/// Strix Halo keeps an otherwise sleeping CCD awake and takes package power
+/// from the GPU. The stopping side requests the stop and then notifies
+/// `condvar` while holding the mutex, as the stop callback that C++
+/// `condition_variable_any` registers does; otherwise a stop that falls
+/// between the waiter's check and its wait is lost.
+pub fn wait_until_notified<'a, T>(
+    condvar: &Condvar,
+    guard: MutexGuard<'a, T>,
+    stop: &StopToken,
+    mut ready: impl FnMut(&mut T) -> bool,
+) -> (MutexGuard<'a, T>, bool) {
+    let mut guard = condvar
+        .wait_while(guard, |inner| !ready(inner) && !stop.stop_requested())
+        .unwrap_or_else(PoisonError::into_inner);
+    let ready = ready(&mut guard);
+    (guard, ready)
+}
+
+/// Waits `timeout` or until the token stops, without polling the token
+/// (same contract as [`wait_until_notified`]). Notifications do not end the
+/// wait, as in C++ `wait_for` with a false predicate.
+pub fn wait_for_notified<'a, T>(
+    condvar: &Condvar,
+    guard: MutexGuard<'a, T>,
+    stop: &StopToken,
+    timeout: Duration,
+) -> MutexGuard<'a, T> {
+    condvar
+        .wait_timeout_while(guard, timeout, |_| !stop.stop_requested())
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+}
+
 /// Waits up to `timeout` or until the token stops; spurious wakeups return
 /// early, as C++ `wait_for` with a false predicate does on notification.
 pub fn wait_for<'a, T>(

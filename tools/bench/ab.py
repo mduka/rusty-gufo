@@ -185,6 +185,9 @@ BENCH_TRACE = re.compile(
     r" skipped=\S+ output_sha256=\S+))"
 )
 BENCH_ACCEPTANCE = re.compile(r"^(?P<test>\S+) acceptance=(?P<value>[0-9.]+)")
+# Gufo v0.34.0 (text models as extensions) reports the load on stderr in
+# milliseconds; rusty-gufo and older Gufo print "[Model Load]: <s> s".
+BENCH_LOAD = re.compile(r"^Model loaded in (?P<ms>[0-9]+) ms \(success\)\.$")
 
 
 @dataclass
@@ -206,6 +209,8 @@ class TextWorkload(Workload):
                 rows[match["test"]] = float(match["mean"])
         tg = [value for test, value in rows.items() if test.startswith("tg")]
         pp = [value for test, value in rows.items() if test.startswith("pp")]
+        if load is None:
+            load = next((float(m["ms"]) for line in stderr.splitlines() if (m := BENCH_LOAD.match(line))), None)
         if load is None or len(tg) != 1 or len(pp) > 1:
             raise ValueError(f"{side}: expected one tg row and a load time in the bench output")
         traces = [m["trace"] or m["flash"] or m["deepseek"]

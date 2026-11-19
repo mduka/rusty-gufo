@@ -4,7 +4,7 @@ What has been tried on this engine for Qwen3.8 Flash-Next, so that later
 optimization rounds do not try it again. Above all it keeps what did not help
 or made things worse, with the measurement and the reason; what the code
 already does gets a line. Gufo's
-[experiments](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-flash-next/EXPERIMENTS.md)
+[experiments](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-flash-next/EXPERIMENTS.md)
 keep the same for its C++ engine, whose kernels this engine runs: read both
 before an optimization round. Ideas not tried yet come last. The core and what
 spans models are in [optimizations](../../OPTIMIZATIONS.md). The techniques
@@ -93,6 +93,13 @@ from load, which this engine does not reserve.
   capture, where the executor measured it to pay for its fork and join at
   load (`calibrate_decode_overlap`, about 120 ms); upstream measured decode
   about 1.5% faster on Linux/ROCm 10.1.
+- **Kernel code objects at load**: the load loads the code objects of the
+  nine kernel sources on a helper thread while it reads the GGUF headers,
+  instead of at their first launches in the first request (the quantized
+  tier already resolved its decode functions at load). UD-Q4_K_XL, two clean
+  rounds, first / later request: 3.5K tokens 1911 / 1892 ms (before 2153 /
+  1993, Gufo 2258 / 2057), 270 tokens 325 / 296 ms (370 / 303, 356 / 401);
+  loads 21 to 26 s on every side, bound by the disk.
 - **Settled snapshots:** after 10 generated tokens a request's frozen
   snapshot state moves into pageable huge-page host memory on a thread, in
   16 MiB pieces (`SETTLE_AFTER_TOKENS` in `src/runner.rs`), and a serving

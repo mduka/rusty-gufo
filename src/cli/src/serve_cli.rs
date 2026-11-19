@@ -620,6 +620,7 @@ struct LlmCli {
     max_buffered_output_bytes: usize,
     max_buffered_output_bytes_total: usize,
     cache_ram: TextRunnerRamCacheOptions,
+    cache_ram_reserve_bytes: usize,
     cache_disk_directory: PathBuf,
     cache_disk_bytes: usize,
     cache_disk_staging_bytes: usize,
@@ -663,6 +664,7 @@ impl LlmCli {
             max_buffered_output_bytes: DEFAULT_MAX_BUFFERED_OUTPUT_BYTES,
             max_buffered_output_bytes_total: DEFAULT_MAX_BUFFERED_OUTPUT_BYTES_TOTAL,
             cache_ram: TextRunnerRamCacheOptions::default(),
+            cache_ram_reserve_bytes: TextRunnerRamCacheOptions::DEFAULT_RESERVE_BYTES,
             cache_disk_directory: PathBuf::new(),
             cache_disk_bytes: TextRunnerDiskCacheOptions::DEFAULT_CAPACITY_BYTES,
             // Zero: automatic, see `ContinuationDiskStoreOptions`.
@@ -713,6 +715,7 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
         max_buffered_output_bytes,
         max_buffered_output_bytes_total,
         cache_ram,
+        cache_ram_reserve_bytes,
         cache_disk_directory,
         cache_disk_bytes,
         cache_disk_staging_bytes,
@@ -989,6 +992,17 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
                 *cache_ram = parse_ram_cache_option(value)?;
                 Ok(())
             },
+        )
+        .add_option(
+            "",
+            "--cache-ram-reserve-bytes",
+            "N",
+            "Free RAM-cache memory committed before the server is ready and kept when idle, \
+             within the RAM-cache budget, so the first requests and those after a pause find it \
+             ready (default: 536870912; 0 commits it as prefills need it and returns it after 30 s \
+             idle)",
+            "Cache",
+            cache_ram_reserve_bytes,
         )
         .add_option(
             "",
@@ -1554,7 +1568,10 @@ fn resolve_llm(mut cli: LlmCli) -> Result<LlmOptions, String> {
             log_progress: cli.log_progress,
             ..TextSchedulerPolicy::default()
         },
-        cache_ram: cli.cache_ram,
+        cache_ram: TextRunnerRamCacheOptions {
+            reserve_bytes: cli.cache_ram_reserve_bytes,
+            ..cli.cache_ram
+        },
         cache_disk_directory: cli.cache_disk_directory,
         cache_disk_bytes: cli.cache_disk_bytes,
         cache_disk_staging_bytes: cli.cache_disk_staging_bytes,
@@ -2002,6 +2019,10 @@ mod tests {
                 "2",
                 "--request-timeout-ms",
                 "1500",
+                "--cache-ram-reserve-bytes",
+                "0",
+                "--cache-ram-bytes",
+                "1073741824",
                 "--cache-disk",
                 "cache",
                 "-j",
@@ -2059,6 +2080,15 @@ mod tests {
         assert_eq!(options.cache_disk_directory, PathBuf::from("cache"));
         assert_eq!(options.cache_disk_bytes, 8 << 30);
         assert_eq!(options.cache_disk_staging_bytes, 0, "no staging option");
+        // The reserve stays set whatever the budget option's position.
+        assert_eq!(
+            options.cache_ram,
+            TextRunnerRamCacheOptions {
+                capacity_bytes: 1 << 30,
+                enabled: true,
+                reserve_bytes: 0,
+            }
+        );
 
         // Defaults, and DSpark selected by its model alone.
         let request = run_request(
@@ -2083,6 +2113,7 @@ mod tests {
         assert_eq!(options.prefill, TextPrefillPolicy::default());
         assert_eq!(options.reasoning, ReasoningOptions::default());
         assert_eq!(options.sampling, SamplingConfig::default());
+        assert_eq!(options.cache_ram.reserve_bytes, 512 << 20);
 
         let request = run_request(
             &["--dflash-model", "d.gguf", "-m", "m.gguf"],

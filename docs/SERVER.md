@@ -139,7 +139,7 @@ probabilistic proposals with exact p/q acceptance and residual correction.
 That route preserves the target distribution with its own seeded trace.
 Request decoding leaves EOS and later speculative tokens out of the reusable
 checkpoint. Fixed-length benchmarks may continue through EOS.
-See the [DS4 benchmark and quality contract](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/deepseek-v4-flash/BENCHMARKS.md).
+See the [DS4 benchmark and quality contract](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/deepseek-v4-flash/BENCHMARKS.md).
 
 Qwen3.8-Flash-Next uses the same scheduler, with independent recurrent, KV,
 indexer, sampling and MTP state per session. Prefix checkpoints retain complete
@@ -147,7 +147,7 @@ state; `--cache-disk` adds restart-safe reuse. MTP draft length adapts within th
 configured ceiling. Sampled MTP proposals use p/q acceptance and residual
 correction; greedy verification follows target argmax. Draft and verification
 work can batch across ready requests. See the
-[Flash-Next benchmark and quality contract](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-flash-next/BENCHMARKS.md).
+[Flash-Next benchmark and quality contract](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-flash-next/BENCHMARKS.md).
 Flash-Next's native context is 262144. `--context` above it requires
 `--enable-yarn`, which enables YaRN up to factor context / 262144; the server
 refuses to start without the flag, and the flag is an error at or below
@@ -163,8 +163,8 @@ and [Qwen3.8 Flash-Next](models/qwen3.8-flash-next/README.md) for the memory
 cost.
 
 Each model chooses its prefill chunk. Beside decoding requests, a model that
-splits prompt passes by layers (Qwen3.8 27B, Qwen3.8 Flash-Next and dense
-Qwen3.5) keeps that
+splits prompt passes by layers (Qwen3.8 27B, dense Qwen3.5, Qwen3.8
+Flash-Next, DeepSeek V4 Flash and Nemotron 3.5 Bolt) keeps that
 width and runs a decode round of the other requests between layer groups, so
 they keep decoding while a long prompt prefills; the groups take about 250 ms
 each, from the measured prefill rate. Other models bound prompt work between
@@ -202,10 +202,11 @@ excludes it.
 The 128 checkpoint records are independent of `--sessions`; more than one can
 belong to a conversation.
 The cache pins pages for up to about 89% of its budget: before each prefill a
-helper thread commits them until 1 GiB is free (2 GiB before 512 prompt tokens
+helper thread commits them until 512 MiB is free (2 GiB before 512 prompt tokens
 or more), and a capture that finds no free space commits more; the rest covers
-cache metadata as it grows. Nothing is committed at load, and free pages go back to the system after
-30 s without cache work. Growth stops early while the host would keep less than
+cache metadata as it grows. Before readiness it commits 512 MiB of them
+(`--cache-ram-reserve-bytes`), and free pages beyond that go back to the system
+after 30 s without cache work. Growth stops early while the host would keep less than
 4 GiB available. The pages hold checkpoint state and rows, partial tails and
 idle-session spill; there is no separate spill option.
 Under pressure, optional copies give way before another conversation's last
@@ -223,8 +224,14 @@ Every text model continues through Gufo's component cache
 Qwen27B retains checkpoints in both AR and DFlash2 modes. A checkpoint
 includes target KV and recurrent state, image-prefix identity, sampled frontier
 and pending output tokens. DFlash2 also retains its independently positioned
-ring KV, pending target features and draft controller state. Completed prefill
-steps can be retained after cancellation. MTP is unsupported on Qwen27B.
+ring KV, pending target features and draft controller state. MTP is
+unsupported on Qwen27B.
+
+On Qwen27B, the dense Qwen3.5, Qwen3.6 35B-A3B and Nemotron 3.5 Bolt, a
+prompt cancelled during prefill keeps the passes it completed, as in Gufo
+0.34.0: the prompt sent again continues after them. The Qwen models stop the
+pass in progress between two layers and return to its start without copying
+the state; Nemotron finishes it first.
 
 Qwen3.8 Flash-Next captures the intermediate and prompt checkpoints a prefill
 pass covers inside that pass, up to four per pass, instead of ending the pass
@@ -1343,11 +1350,13 @@ Admission groups text requests by the socket peer's IP address across chat and
 compatibility endpoints. Caller-provided identity headers do not affect quotas;
 clients behind the same proxy or NAT share a peer quota.
 
-Cancellation retains the last successfully executed conversation frontier and
-the immutable prompt snapshot. It does not execute a selected but unfinished
-token to populate the cache. A failed model operation invalidates its mutable
-state; the prompt snapshot remains available for safe replay. Image identity,
-positions and speculative state participate in restoration and cache isolation.
+Cancellation retains the last successfully executed conversation frontier,
+on some models also a prompt's completed prefill passes
+([text serving](#text-serving)), and the immutable prompt snapshot. It does
+not execute a selected but unfinished token to populate the cache. A failed
+model operation invalidates its mutable state; the prompt snapshot remains
+available for safe replay. Image identity, positions and speculative state
+participate in restoration and cache isolation.
 
 `GET /health` reports process liveness. `GET /ready` returns 503 until a model
 service is ready, then reports `status` and the active model. Both read the

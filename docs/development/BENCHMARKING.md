@@ -6,13 +6,13 @@ page, its speed against Gufo's C++ engine in
 [relation to Gufo](PARITY.md#performance-against-gufo). Per-model results of the C++
 engine, with their settings and qualification gaps, are Gufo's records:
 
-- [DeepSeek V4 Flash](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/deepseek-v4-flash/BENCHMARKS.md)
-- [Qwen3.8 27B](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-27b/BENCHMARKS.md)
-- [Qwen3.8 Flash-Next](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3.8-flash-next/BENCHMARKS.md)
-- [Qwen3-TTS](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3-tts/BENCHMARKS.md)
-- [Qwen3-ASR](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen3-asr/BENCHMARKS.md)
-- [EmbeddingGemma 2](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/embeddinggemma-2/BENCHMARKS.md)
-- [Qwen-Image-2.1](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/qwen-image-2.1/BENCHMARKS.md)
+- [DeepSeek V4 Flash](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/deepseek-v4-flash/BENCHMARKS.md)
+- [Qwen3.8 27B](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-27b/BENCHMARKS.md)
+- [Qwen3.8 Flash-Next](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-flash-next/BENCHMARKS.md)
+- [Qwen3-TTS](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3-tts/BENCHMARKS.md)
+- [Qwen3-ASR](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3-asr/BENCHMARKS.md)
+- [EmbeddingGemma 2](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/embeddinggemma-2/BENCHMARKS.md)
+- [Qwen-Image-2.1](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen-image-2.1/BENCHMARKS.md)
 
 ## Model benchmark driver
 
@@ -50,7 +50,7 @@ server's existing stage timers from its log and checks them against HTTP token
 counts. Native `ds4-bench` also supports single-session AR/DSpark, but not
 concurrency. The pinned ROCm server disables DSpark when batching, so C>1
 DSpark comparisons are **N/A**. See the
-[DS4 method](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/deepseek-v4-flash/QUALITY.md#benchmark-method).
+[DS4 method](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/deepseek-v4-flash/QUALITY.md#benchmark-method).
 
 New or refreshed text-model cards use the same pp2048 prose/copying prompts
 for single-user d0 and concurrency, with tg128. The driver shares their prompt

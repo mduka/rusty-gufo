@@ -3,7 +3,7 @@
 Native safetensors text, image, video and audio embeddings on gfx1151. rusty-gufo runs [google/embeddinggemma-2](https://huggingface.co/google/embeddinggemma-2), a 768-dimensional embedding model for 100+ languages and code, through `POST /v1/embeddings`. Text, images, video and audio share one vector space. Python runs only in offline reference checks.
 
 Speed: [performance](../../PERFORMANCE.md#embeddinggemma-2) · Quality:
-[Gufo's quality report](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/embeddinggemma-2/QUALITY.md),
+[Gufo's quality report](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/embeddinggemma-2/QUALITY.md),
 which applies because the embeddings are Gufo's ([verification](#verification)).
 
 ```sh
@@ -72,13 +72,13 @@ use 27,648 bytes per soft token, so 32 full-budget 1120-token images across
 multiple inputs can retain about 945 MiB of patch data, plus decoding and
 framing overhead. The shared media byte/read-time and per-image pixel limits
 still apply. Smaller budgets reduce vision work and memory at the cost of
-spatial detail; [benchmarks](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/embeddinggemma-2/BENCHMARKS.md#image-budgets) record measured costs.
+spatial detail; [benchmarks](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/embeddinggemma-2/BENCHMARKS.md#image-budgets) record measured costs.
 Text parts containing literal `<|image|>` placeholders are refused when images
 are present. Unsupported processor or vision configurations are refused.
 
 The server's reference-matched resize differs from llama.cpp's preprocessing.
 Re-embed an existing llama.cpp image index before switching servers; the
-vectors are not interchangeable. [Quality](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/embeddinggemma-2/QUALITY.md) records agreement with
+vectors are not interchangeable. [Quality](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/embeddinggemma-2/QUALITY.md) records agreement with
 the official float32 model, rather than a retrieval benchmark or full Frigate
 integration test.
 
@@ -267,7 +267,7 @@ One device batch of up to 8,192 tokens runs at a time.  Text requests that wait 
 
 The engine is the Rust crate [`src/models/embedding_gemma2`](../../../src/models/embedding_gemma2) over the HIP kernels of its `kernels` crate; the service and the HTTP API live in `gufo-serve`.
 
-See [server limits](../../SERVER.md#embeddings) and [quality gaps](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/embeddinggemma-2/QUALITY.md).
+See [server limits](../../SERVER.md#embeddings) and [quality gaps](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/embeddinggemma-2/QUALITY.md).
 
 
 ## Verification

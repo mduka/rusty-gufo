@@ -7,10 +7,10 @@ Notable user-facing changes are recorded here. Versions follow
 
 * Nemotron 3.5 ASR Streaming 0.6B (NVIDIA) speech recognition in 40
   languages through `gufo serve asr`, from the Nemotron ASR extension for
-  Gufo: language detection or a requested language, WAV uploads of any
-  sample rate up to four hours long, text streamed pass by pass, live
-  transcription on the realtime WebSocket (text every 0.56 s while audio
-  arrives) and `gufo transcribe`, `--live` included.
+  Gufo: language detection or a requested language, WAV, FLAC, MP3 and Ogg
+  Vorbis uploads of any sample rate up to four hours long, text streamed pass
+  by pass, live transcription on the realtime WebSocket (text every 0.56 s
+  while audio arrives) and `gufo transcribe`, `--live` included.
 * The realtime transcription WebSocket finds turns itself with
   `turn_detection: {"type": "server_vad"}`, as in Gufo 0.34.0.
 * VoxCPM2 (OpenBMB) text-to-speech in 30 languages through `gufo serve
@@ -35,13 +35,51 @@ Notable user-facing changes are recorded here. Versions follow
   (PEFT, DiffSynth, ComfyUI, Diffusers and kohya layouts, `.diff` deltas,
   DoRA) and `GET /sdapi/v1/loras`, and the eight-step Qwen-Image-2.1-Turbo
   checkpoint; an omitted `steps` takes the checkpoint's default.
-* Beside decoding requests, Qwen3.8 27B and dense Qwen3.5 prompts keep
-  their full prefill pass and split it by layers, with a decode round for
-  the other requests between layer groups, as in Gufo 0.34.0; `usage.gufo`
-  reports `max_prefill_layer_groups` and `prefill_yield_rounds`, and
-  `--prefill-chunk` no longer applies to these models (a warning says so).
-  Under an arbiter grant they pause between layer groups instead of
+* Beside decoding requests, Qwen3.8 27B, dense Qwen3.5, Qwen3.8 Flash-Next,
+  DeepSeek V4 Flash and Nemotron 3.5 Bolt prompts keep their full prefill
+  pass and split it by layers, with a decode round for the other requests
+  between layer groups, as in Gufo 0.34.0 and the Nemotron extension;
+  `usage.gufo` reports `max_prefill_layer_groups` and `prefill_yield_rounds`,
+  and `--prefill-chunk` no longer applies to these models (a warning says
+  so). Under an arbiter grant they pause between layer groups instead of
   prefilling bounded chunks, so TTS pressure no longer changes their output.
+* A cancelled prompt keeps its completed part for the next request on
+  Qwen3.8 27B, dense Qwen3.5, Qwen3.6 35B-A3B and Nemotron 3.5 Bolt, as in
+  Gufo 0.34.0: the prefill passes it finished stay in the session, so the
+  prompt sent again continues after them. The Qwen models stop the pass in
+  progress between two layers and return to its start without a copy;
+  Nemotron finishes it. Autoregressive Qwen sessions now also hold the
+  second recurrent state this needs (about 159 MB per session on the 27B),
+  as in Gufo; outputs are unchanged.
+* Audio inputs decode as in Gufo 0.34.0 (symphonia), to Gufo's samples bit
+  for bit: EmbeddingGemma 2 takes WAV (A-law, µ-law and ADPCM included),
+  FLAC, MP3 and Ogg Vorbis, and its resampled audio now embeds as Gufo's
+  does; Ogg Opus is refused, as for Nemotron 3.5 ASR uploads.
+  `video_options.max_soft_tokens` sets EmbeddingGemma 2's video budget per
+  request, and PNG inputs follow Gufo 0.34.0: animated PNGs read as their
+  default image, malformed palettes are refused.
+* Qwen3.8 27B follows Gufo 0.34.0: its UD-Q4_K_XL is Unsloth's re-quantized
+  revision `ce331efc`, with other outputs than the earlier file; DFlash2
+  drafts score a vocabulary prefix and a per-request table (greedy output
+  unchanged, seeded sampled DFlash2 output changes); a long prompt-lookup
+  copy verifies in one pass of up to 64 rows; the K-quant and IQ4 decode
+  kernels, which the dense Qwen3.5 share, are faster.
+* Qwen3.8 Flash-Next follows Gufo 0.34.0: with `--enable-yarn` a session
+  keeps the native rotation up to 262,144 tokens and beyond takes the
+  smallest YaRN factor that covers it; a prompt prefilled in several passes
+  gives the outputs of one pass, and verification rows before the 2,048-key
+  budget those of plain decoding; up to four prompt checkpoints land inside
+  a prefill pass; a long prompt-lookup copy verifies in one pass of up to 64
+  rows; decoding overlaps the shared expert with the routed experts, more
+  kernels are fused, and GGUFs with Q8_0 PLE n-gram tables load.
+* DeepSeek V4 Flash follows Gufo 0.34.0: `serve llm` without `--context`
+  gives each session the GGUF's native context, message text that spells a
+  control token reaches the model as text, and decoding takes fewer, fused
+  launches.
+* Qwen3.8 Flash-Next prompts prefilled beside decoding requests could give
+  other outputs than Gufo's: a pass whose n-gram rows another session's
+  decode had waited for read stale rows for all but the first head. Fixed;
+  the bug was in 0.1.0.
 * **Breaking:** request heads are parsed per RFC 9112 (httparse): double
   spaces in the request line or control bytes in fields get 400, more than 100
   header fields 431. `--draft-tokens`, `--min-draft-tokens` and
@@ -60,7 +98,55 @@ Notable user-facing changes are recorded here. Versions follow
   are neither read nor removed. Nemotron 3.5 Bolt gains a disk tier.
   `--cache-disk-staging-bytes` is ignored with a warning, and `usage.gufo`
   drops `cache_shared_prefix_snapshots`, `cache_shared_prefix_bytes` and
-  `cache_shared_prefix_ms`.
+  `cache_shared_prefix_ms`. The cache's pinned host memory grows ahead of
+  each prefill from a free reserve committed before readiness
+  (`--cache-ram-reserve-bytes`, 512 MiB by default), and what checkpoints do
+  not use beyond that reserve goes back to the system after 30 s without
+  cache work.
+* **Breaking:** the binary targets x86-64-v3 with PCLMULQDQ, which every
+  Strix Halo has, and does not run on older x86-64 CPUs; host-side image
+  resizing, JSON escaping, base64 and the disk cache's CRC-64 run faster.
+* Qwen prompts tokenize about ten times faster, ahead of Gufo 0.34.0 (a
+  3,300-token chat in 0.15 ms instead of 1.9 ms): added tokens are found with
+  memchr, long spans reuse the tokens of repeated words as Gufo does, ASCII
+  characters are classified by table, and text already in NFC is not
+  normalised again. The tokens are unchanged.
+* Nemotron 3.5 Bolt beside other GPU work could give corrupted outputs and
+  GPU memory faults (since 0.1.0): session state and pass scratch came from
+  the stream-ordered memory pool and were allocated within passes. They are
+  now allocated up front as in the Nemotron extension, batched decoding
+  gives every row launch its own table slot, and a token whose router
+  logits are NaN no longer routes to an expert ID out of range. Outputs are
+  unchanged.
+* Gemma 4 cache restores are faster than Gufo's (a 255 MB restore 1.3 ms
+  quicker than before): cache copies gather from pinned descriptors and
+  launch early, as in the Gemma 4 extension, and the logits go back in one
+  pass. A server with a component cache no longer crashes as it exits.
+* Gemma 4 prompts tokenize faster, ahead of Gufo 0.34.0 with the Gemma 4
+  extension (a 3,300-token chat in 0.03 ms instead of 0.75 ms, the extension
+  0.61 ms; 8-64 KiB of Markdown 1.5-2 times faster): special tokens are found
+  with memchr, valid UTF-8 is not decoded and encoded again, a short line
+  repeated within a message reuses its tokens, and the merge buffers are kept
+  from line to line. The tokens are unchanged.
+* The first request after loading Gemma 4 or Qwen3.8 27B no longer waits for
+  kernel code: the load brings the kernels' code objects onto the GPU (for
+  Gemma 4 also rocBLAS's router GEMM), and the cache's pinned memory fills in
+  64 KiB pieces as in Gufo 0.34.0. Gemma 4 26B-A4B's first request takes
+  777 instead of 1,071 ms at 2.7K tokens (Gufo 796 ms) and 101 instead of
+  314 ms at 190 tokens (Gufo 145 ms); load times are unchanged.
+* The first request after loading Qwen3.6 35B-A3B, Qwen3.8 Flash-Next,
+  Nemotron 3.5 Bolt or DeepSeek V4 Flash no longer waits for kernel code
+  either; for Qwen3.6 and Nemotron the load also runs rocBLAS's router
+  products once. First requests at about 3.5K tokens: Qwen3.6 1,051 instead
+  of 1,328 ms, Nemotron 3,377 instead of 3,681 ms, Flash-Next 1,911 instead
+  of 2,153 ms. Qwen3.6 loads about 0.1 s longer, as long as Gufo's
+  extension; the other load times are unchanged.
+* Gemma 4 decodes as fast as Gufo 0.34.0 with the Gemma 4 extension (0.7 %
+  faster than before): each layer routes a decode step's experts in one
+  launch, as the extension does.
+* A Gemma 4 token whose router logits are NaN no longer routes to an expert
+  ID out of range, where the Gemma 4 extension reads and writes outside its
+  buffers. Outputs are unchanged.
 
 ## 0.1.0 (2026-11-12)
 

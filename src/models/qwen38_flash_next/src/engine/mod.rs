@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use gufo_core::qwen_tokenizer::QwenTokenizer;
 use gufo_core::sampling::{self, SamplerState, TokenId};
-use gufo_hip::{MappedFile, Stream};
+use gufo_hip::{CodeObjectLoad, MappedFile, Stream};
 use gufo_qwen::vision::{Encoder, Prompt};
 
 use crate::batch::{BATCH_SESSIONS, BatchItem, MtpBatchItem, MtpHeadItem};
@@ -306,6 +306,10 @@ impl Model {
         if options.mtp_model_path.is_some() && options.max_draft_tokens > MAX_DRAFT_TOKENS {
             return Err("Flash-Next MTP supports at most seven draft tokens".into());
         }
+        // The kernels' code objects load while the GGUF headers are read,
+        // before the upload, not at their first launches in the first
+        // request.
+        let code_objects = CodeObjectLoad::start(gufo_qwen38_flash_next_kernels::load_code_objects);
         let files = GgufFiles::open(path)?;
         let headers = files.parse()?;
         let mut tensors = ModelTensors::bind(&headers)?;
@@ -403,6 +407,9 @@ impl Model {
             vocab: executor.config().vocab_size,
             concurrency: options.decode_concurrency,
         };
+        code_objects
+            .wait()
+            .map_err(|e| format!("Flash-Next kernel code objects: {e}"))?;
         Ok(Self {
             options,
             snapshots,

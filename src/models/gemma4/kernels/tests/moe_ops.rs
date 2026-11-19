@@ -10,7 +10,8 @@
 //! Differences from the C++ test: the group tables, counts and tile maps come
 //! from the device chain the launch contracts require (the C++ builds some on
 //! the host; the values are the same), the one-launch routing of the decode
-//! path is not declared (see launch.toml), and the timings are not repeated.
+//! path is checked against the three launches, and the timings are not
+//! repeated.
 //!
 //! cargo test --profile gpu-test -p gufo-gemma4-kernels --features gpu --test moe_ops
 
@@ -102,6 +103,65 @@ fn route(
     Routing {
         ids: down_indices(s, &ids, rows * USED),
         weights: down(s, &weights, rows * USED),
+        groups: down_indices(s, &groups, sizes::expert_group_table_len(EXPERTS))
+            .into_iter()
+            .map(|v| v as i32)
+            .collect(),
+        logits: down(s, &logits, rows * EXPERTS),
+    }
+}
+
+/// `route` in one launch (`moe_route_grouped`, the decode path), with the
+/// stream's zero counter `sync`; checks that the table records these IDs
+/// and the counter is zero again.
+fn route_grouped(
+    s: &Stream,
+    x: gufo_hip::DeviceSlice<'_, f32>,
+    router: &DeviceBuffer<f32>,
+    expert_scale: &DeviceBuffer<f32>,
+    sync: &mut DeviceBuffer<u32>,
+    rows: usize,
+) -> Routing {
+    let slots = rows * USED;
+    let mut logits = zeros::<f32>(s, rows * EXPERTS);
+    let mut ids = index_out(s, slots, ids_spec(EXPERTS));
+    let mut weights = zeros::<f32>(s, slots);
+    let mut groups = index_out(
+        s,
+        sizes::expert_group_table_len(EXPERTS),
+        groups_spec(EXPERTS, slots),
+    );
+    ok(
+        k::moe_route_grouped(
+            s,
+            x,
+            router.as_slice(),
+            expert_scale.as_slice(),
+            logits.as_mut_slice(),
+            ids.view_mut(),
+            weights.as_mut_slice(),
+            groups.view_mut(),
+            sync.as_mut_slice(),
+            rows as u32,
+            HIDDEN as u32,
+            EXPERTS as u32,
+            USED as u32,
+            EPS,
+        ),
+        "moe_route_grouped",
+    );
+    assert_eq!(
+        groups.derived(),
+        Some(
+            ids.slice(0..slots)
+                .derivation((slots * 1024 + EXPERTS) as u64)
+        ),
+        "the group table records other IDs than routed_gemv requires"
+    );
+    assert_eq!(down(s, sync, 1), [0], "the routing counter stays set");
+    Routing {
+        ids: down_indices(s, &ids, slots),
+        weights: down(s, &weights, slots),
         groups: down_indices(s, &groups, sizes::expert_group_table_len(EXPERTS))
             .into_iter()
             .map(|v| v as i32)
@@ -218,6 +278,27 @@ fn routing() {
             "routing depends on the batch"
         );
     }
+    // The decode form in one launch: the same bits and table as the three
+    // launches, for every batch size the executor uses it for.
+    let mut sync = zeros::<u32>(&s, 1);
+    for rows in [ROWS, 1, 3, ROWS] {
+        let three = route(&s, d_x.slice(0..rows * HIDDEN), &d_router, &d_es, rows);
+        let one = route_grouped(
+            &s,
+            d_x.slice(0..rows * HIDDEN),
+            &d_router,
+            &d_es,
+            &mut sync,
+            rows,
+        );
+        assert!(
+            same_bits(&one.logits, &three.logits)
+                && same_bits(&one.weights, &three.weights)
+                && one.ids == three.ids
+                && one.groups == three.groups,
+            "one-launch routing of {rows} rows differs from three launches"
+        );
+    }
     // The prefill form: raw dot products from a GEMM, scaled and selected.
     let mut raw = vec![0f32; ROWS * EXPERTS];
     for r in 0..ROWS {
@@ -281,6 +362,168 @@ fn routing() {
         assert_eq!(counts[e] as usize, want, "expert count");
     }
     println!("routing: {} expert groups for {ROWS} rows", all.groups[0]);
+}
+
+/// NaN router logits (the hardening of TopKRow, not in the extension): a
+/// NaN logit selects as -inf, so every ID stays below `experts`, also with
+/// 256 experts, where no padding lane exists; rows with at least `used`
+/// finite logits select as before.
+#[test]
+fn routing_nan_rows() {
+    let s = stream();
+    let mut rng = Rng(0x6E61_6E72_6F75_7465);
+    const ROWS: usize = 4;
+    const HID: usize = 128;
+    let x = rng.normals(ROWS * HID, 1.0);
+    let d_x = up(&s, &x);
+    for experts in [128usize, 256] {
+        let mut raw = rng.normals(ROWS * experts, 1.0);
+        // Row 0: every logit NaN. Row 1: three finite logits. Row 2: every
+        // other logit NaN. Row 3: none.
+        let finite_one = [5usize, 77, experts - 1];
+        for e in 0..experts {
+            raw[e] = f32::NAN;
+            if !finite_one.contains(&e) {
+                raw[experts + e] = f32::NAN;
+            }
+            if e % 2 == 0 {
+                raw[2 * experts + e] = f32::NAN;
+            }
+        }
+        let expert_scale: Vec<f32> = rng
+            .normals(experts, 0.01)
+            .into_iter()
+            .map(|v| v + 1.0)
+            .collect();
+        let d_es = up(&s, &expert_scale);
+        let mut d_raw = up(&s, &raw);
+        let mut ids = index_out(&s, ROWS * USED, ids_spec(experts));
+        let mut weights = zeros::<f32>(&s, ROWS * USED);
+        ok(
+            k::moe_route_raw(
+                &s,
+                d_x.as_slice(),
+                d_es.as_slice(),
+                d_raw.as_mut_slice(),
+                ids.view_mut(),
+                weights.as_mut_slice(),
+                ROWS as u32,
+                HID as u32,
+                experts as u32,
+                USED as u32,
+                EPS,
+            ),
+            "moe_route_raw",
+        );
+        let got = down_indices(&s, &ids, ROWS * USED);
+        let w = down(&s, &weights, ROWS * USED);
+        assert!(
+            got.iter().all(|&id| (id as usize) < experts),
+            "{experts} experts: a NaN row routes out of range: {got:?}"
+        );
+        for r in 0..ROWS {
+            let row = &raw[r * experts..(r + 1) * experts];
+            // The extension's order over the finite logits (larger, then
+            // lower expert); once they run out, the lowest expert.
+            let mut order: Vec<usize> = (0..experts).filter(|&e| !row[e].is_nan()).collect();
+            order.sort_by(|&a, &b| row[b].partial_cmp(&row[a]).unwrap().then(a.cmp(&b)));
+            order.truncate(USED);
+            let finite = order.len();
+            order.resize(USED, 0);
+            let ids_r: Vec<usize> = got[r * USED..(r + 1) * USED]
+                .iter()
+                .map(|&id| id as usize)
+                .collect();
+            assert_eq!(ids_r, order, "{experts} experts, row {r}: experts");
+            if finite == 0 {
+                continue;
+            }
+            // The kernel scales the raw products as it loads them by the
+            // row's rms(x) / sqrt(hidden); the buffer keeps them raw.
+            let ss: f64 = x[r * HID..(r + 1) * HID]
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum();
+            let hid = HID as f64;
+            let row_scale = 1.0 / (ss / hid + f64::from(EPS)).sqrt() / hid.sqrt();
+            let logit = |e: usize| f64::from(row[e]) * row_scale;
+            let top = logit(order[0]);
+            let total: f64 = (0..finite).map(|j| (logit(order[j]) - top).exp()).sum();
+            for j in 0..USED {
+                let want = if j < finite {
+                    (logit(order[j]) - top).exp() / total * f64::from(expert_scale[order[j]])
+                } else {
+                    0.0
+                };
+                assert!(
+                    (f64::from(w[r * USED + j]) - want).abs() < 1e-5,
+                    "{experts} experts, row {r}: mixture weight {j}"
+                );
+            }
+        }
+        // The prefill counts of those IDs stay within the experts.
+        let mut counts = index_out(&s, experts, IndexSpec::below((ROWS * USED + 1) as u32));
+        ok(
+            k::expert_counts(
+                &s,
+                ids.view(),
+                counts.view_mut(),
+                (ROWS * USED) as u32,
+                experts as u32,
+            ),
+            "expert_counts",
+        );
+        let counts = down_indices(&s, &counts, experts);
+        for e in 0..experts {
+            let want = got.iter().filter(|&&id| id as usize == e).count();
+            assert_eq!(counts[e] as usize, want, "{experts} experts: count of {e}");
+        }
+    }
+
+    // The decode form: a row of NaN activations (every logit NaN) routes to
+    // expert 0 in one launch as in three, with a group table in range.
+    let router = rng.normals(EXPERTS * HIDDEN, 0.05);
+    let expert_scale: Vec<f32> = rng
+        .normals(EXPERTS, 0.01)
+        .into_iter()
+        .map(|v| v + 1.0)
+        .collect();
+    let mut x = rng.normals(ROWS * HIDDEN, 3.0);
+    x[HIDDEN..2 * HIDDEN].fill(f32::NAN);
+    let d_router = up(&s, &router);
+    let d_es = up(&s, &expert_scale);
+    let d_x = up(&s, &x);
+    let mut sync = zeros::<u32>(&s, 1);
+    let three = route(&s, d_x.as_slice(), &d_router, &d_es, ROWS);
+    let one = route_grouped(&s, d_x.as_slice(), &d_router, &d_es, &mut sync, ROWS);
+    assert_eq!(
+        three.ids[USED..2 * USED],
+        [0; USED],
+        "the NaN row's experts"
+    );
+    assert!(
+        one.ids == three.ids && one.groups == three.groups,
+        "one-launch routing of a NaN row differs from three launches"
+    );
+    for r in [0, 2, 3] {
+        let alone = route(
+            &s,
+            d_x.slice(r * HIDDEN..(r + 1) * HIDDEN),
+            &d_router,
+            &d_es,
+            1,
+        );
+        assert!(
+            alone.ids == three.ids[r * USED..(r + 1) * USED]
+                && same_bits(&alone.weights, &three.weights[r * USED..(r + 1) * USED]),
+            "a NaN row changes row {r}"
+        );
+    }
+    assert!(
+        (0..one.groups[0] as usize)
+            .all(|g| (one.groups[1 + g * sizes::GROUP_INTS] as usize) < EXPERTS),
+        "group table names an expert out of range"
+    );
 }
 
 /// One projection shape: m outputs over k per expert; `row_div` maps a slot

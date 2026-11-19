@@ -1,6 +1,7 @@
 //! The component cache's gather (`copy_runs`, the extension's `CopyRuns`)
-//! between device memory and registered host pages, and the runs gufo-hip
-//! refuses: cargo test --profile gpu-test -p gufo-gemma4-kernels --features gpu --test copy_runs
+//! between device memory and registered host pages, the runs gufo-hip
+//! refuses, and the pinned descriptor regions the kernel reads in place:
+//! cargo test --profile gpu-test -p gufo-gemma4-kernels --features gpu --test copy_runs
 
 #![cfg(feature = "gpu")]
 #![allow(clippy::unwrap_used)]
@@ -99,4 +100,49 @@ fn gathers_copy_every_run_and_refuse_what_the_kernel_cannot_touch() {
     assert!(runs.is_empty(), "a refused batch kept runs");
     assert!(runs.prepare(&stream).unwrap().is_none());
     assert!(runs.prepare(&other).is_err(), "prepared on another stream");
+}
+
+/// The kernel reads each launch's descriptors in place from one of two
+/// pinned regions: a third launch reuses the first region only after the
+/// first gather finished, so every gather copies its own runs, also while
+/// work queued ahead keeps all of them pending.
+#[test]
+fn descriptor_regions_wait_for_the_gather_that_read_them() {
+    let stream = Stream::new().unwrap();
+    let n = 1 << 20;
+    let patterns: Vec<Vec<u8>> = (0..3u8)
+        .map(|seed| (0..n).map(|i| (i as u8).wrapping_mul(13) ^ seed).collect())
+        .collect();
+    let sources: Vec<Region> = patterns
+        .iter()
+        .map(|pattern| {
+            let region = Region::new(PinnedPages::commit(n, true).unwrap())
+                .prefix(n)
+                .unwrap();
+            region.copy_from(pattern).unwrap();
+            region
+        })
+        .collect();
+    let mut targets: Vec<_> = (0..3).map(|_| stream.alloc::<u8>(n).unwrap()).collect();
+    let mut runs = CopyRuns::new(&stream, 4).unwrap();
+    let mut busy = stream.alloc::<u8>(256 << 20).unwrap();
+    for _ in 0..16 {
+        stream.fill_bytes(busy.as_mut_slice(), 1).unwrap();
+    }
+    let mut done = Vec::new();
+    for (source, target) in sources.iter().zip(&mut targets) {
+        assert!(runs.upload(vec![(source.clone(), target.as_mut_slice())]));
+        if done.len() == 2 {
+            assert!(!runs.idle(), "both regions are read");
+        }
+        done.push(launch(&stream, &mut runs));
+    }
+    assert!(done[0].ready(), "the first region was written again early");
+    for (i, (mut done, target)) in done.into_iter().zip(&targets).enumerate() {
+        assert!(done.succeeded_after_wait());
+        let mut read = vec![0u8; n];
+        stream.download(target.as_slice(), &mut read).unwrap();
+        assert!(read == patterns[i], "gather {i} copied other runs");
+    }
+    assert!(runs.idle());
 }

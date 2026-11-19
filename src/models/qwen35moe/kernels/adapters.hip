@@ -388,7 +388,7 @@ void LaunchDFlashSelectorVocabFlat(
     const std::uint32_t* anchor, std::uint32_t* tokens, float* confidences,
     float* partial_scores, std::uint32_t* partial_ids, const float* uniforms,
     std::uint32_t* candidate_ids, float* candidate_probabilities,
-    const float* table_logits, const std::int32_t* table_ids,
+    float* table_logits, const std::int32_t* table_ids,
     std::uint32_t table_rows, std::uint32_t prefix, std::uint32_t count,
     float temperature, std::uint32_t vocab_size, std::uint32_t selector_rank,
     std::uint32_t selector_top_k, float repeat_penalty, float frequency_penalty,
@@ -396,37 +396,25 @@ void LaunchDFlashSelectorVocabFlat(
     const std::uint32_t* penalties, std::uint32_t penalty_count,
     const std::uint32_t* history, std::uint32_t history_count,
     hipStream_t stream) {
-  if (prefix == 0)
-    throw std::invalid_argument("draft vocabulary without a prefix");
-  if (!CopyAnchor(tokens, anchor, stream))
-    return;
-  const kernels::DFlashSelectorSequence sequence{
-      .count = count,
-      .temperature = temperature,
-      .sampling = DraftSampling(repeat_penalty, frequency_penalty,
-                                presence_penalty, repeat_last_n, penalties,
-                                penalty_count, history, history_count),
-      .vocab = {.prefix = prefix,
-                .logits = table_logits,
-                .ids = table_ids,
-                .rows = table_rows}};
   // The logits rows hold only the prefix columns.
-  kernels::LaunchDFlashSelectorBatch(
-      logits, projected_hidden, predecessor_codebook_bf16,
-      successor_codebook_bf16, tokens, confidences, partial_scores, partial_ids,
-      temperature > 0.0F ? uniforms : nullptr, candidate_ids,
-      candidate_probabilities, std::span(&sequence, 1), vocab_size,
-      selector_rank, selector_top_k, stream, prefix);
+  LaunchDFlashSelectorVocabStridedFlat(
+      logits, prefix, nullptr, projected_hidden, predecessor_codebook_bf16,
+      successor_codebook_bf16, anchor, tokens, confidences, partial_scores,
+      partial_ids, uniforms, candidate_ids, candidate_probabilities,
+      table_logits, table_ids, table_rows, prefix, count, temperature,
+      vocab_size, selector_rank, selector_top_k, repeat_penalty,
+      frequency_penalty, presence_penalty, repeat_last_n, penalties,
+      penalty_count, history, history_count, stream);
 }
 
 void LaunchDFlashSelectorVocabStridedFlat(
-    const float* logits, std::uint32_t logits_stride,
+    const float* logits, std::uint32_t logits_stride, const float* table_source,
     const float* projected_hidden, const void* predecessor_codebook_bf16,
     const void* successor_codebook_bf16, const std::uint32_t* anchor,
     std::uint32_t* tokens, float* confidences, float* partial_scores,
     std::uint32_t* partial_ids, const float* uniforms,
     std::uint32_t* candidate_ids, float* candidate_probabilities,
-    const float* table_logits, const std::int32_t* table_ids,
+    float* table_logits, const std::int32_t* table_ids,
     std::uint32_t table_rows, std::uint32_t prefix, std::uint32_t count,
     float temperature, std::uint32_t vocab_size, std::uint32_t selector_rank,
     std::uint32_t selector_top_k, float repeat_penalty, float frequency_penalty,
@@ -438,6 +426,13 @@ void LaunchDFlashSelectorVocabStridedFlat(
     throw std::invalid_argument("draft vocabulary without a prefix");
   if (!CopyAnchor(tokens, anchor, stream))
     return;
+  // The table's scores, every empty slot at -inf: the selector reads the
+  // codebook row of each candidate, and a finite score would make -1 one.
+  kernels::LaunchDFlashDraftTableLogits(table_source, logits_stride, table_ids,
+                                        table_logits, count, table_rows,
+                                        stream);
+  if (hipPeekAtLastError() != hipSuccess)
+    return;  // The shim reports the error from hipGetLastError.
   const kernels::DFlashSelectorSequence sequence{
       .count = count,
       .temperature = temperature,

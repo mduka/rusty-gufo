@@ -912,6 +912,44 @@ pub fn host_snapshot_budget_bytes() -> usize {
     usize::try_from(host_available_bytes() / 2).unwrap_or(usize::MAX)
 }
 
+/// A line sink of the component cache's backing events.
+pub type CacheLog = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Where `backing_prepared`, `backing_grown`, `backing_released` (info) and
+/// `backing_limited` (warning) go: the server's log once it set it, else
+/// nowhere.
+static CACHE_LOG: std::sync::RwLock<Option<(CacheLog, CacheLog)>> = std::sync::RwLock::new(None);
+
+/// Routes the component cache's backing events: `info` and `warn` receive
+/// whole `schema=component-cache-v1` lines. The server sets it once, before
+/// it creates a runner's cache resources.
+pub fn set_cache_log(info: CacheLog, warn: CacheLog) {
+    *CACHE_LOG
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((info, warn));
+}
+
+fn cache_log(warn: bool, line: &str) {
+    let sinks = CACHE_LOG
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some((info, warning)) = sinks {
+        if warn { warning(line) } else { info(line) }
+    }
+}
+
+/// The hooks a runner gives its cache backing (Gufo `ComponentCacheHooks`):
+/// the host ceiling and the log [`set_cache_log`] routes to.
+pub fn component_cache_hooks() -> gufo_cache::resources::ComponentCacheHooks {
+    // `new` takes the warning sink before the info sink, as Gufo's hooks.
+    gufo_cache::resources::ComponentCacheHooks::new(
+        Arc::new(host_snapshot_ceiling_bytes),
+        Arc::new(|line: &str| cache_log(true, line)),
+        Arc::new(|line: &str| cache_log(false, line)),
+    )
+}
+
 /// RAM an explicit retained-snapshot limit always leaves to the OS and other
 /// processes.
 pub const HOST_SNAPSHOT_HEADROOM_BYTES: u64 = 4 << 30;

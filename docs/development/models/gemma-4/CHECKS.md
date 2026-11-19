@@ -15,9 +15,14 @@ GUFO_GEMMA4_MMPROJ=$MMPROJ cargo test --profile gpu-test -p gufo-gemma4 \
 The CPU tests compare the tokenizer with llama.cpp's and the chat template
 with the Jinja template (27 golden renders, byte for byte). The kernel tests
 check every kernel against a CPU evaluation within the extension's
-tolerances, and the batch-invariant kernels bit for bit; `tests/copy_runs.rs`
-checks the cache's gather byte for byte in both directions and the runs
-gufo-hip refuses. The model tests
+tolerances, and the batch-invariant kernels bit for bit (`routing_nan_rows`
+checks the routing's NaN hardening below); `tests/copy_runs.rs`
+checks the cache's gather byte for byte in both directions, the runs
+gufo-hip refuses, and that a launch reuses a pinned descriptor region only
+after the gather that read it. The adapter's unit tests check the gather
+queue's batching on a plain stream: a copy launches at once while nothing
+is queued, joins the batch while the stream is busy, its lock is held or a
+gather copies, and a wait launches the batch. The model tests
 check the engine against the CPU reference (a port of the extension's,
 bit-identical to it), multi-row forwards, prefix reuse and rewinds,
 snapshots after the sliding ring wraps, lookahead, prefill weight copies,
@@ -72,6 +77,24 @@ The vision encoder gives the extension encoder's embeddings bit for bit,
 on the released sidecar and on a synthetic one with random weights. Every kernel the two builds share uses the same scratch memory
 (`tools/ci/check-kernel-resources.py --compare`).
 
+One deliberate deviation from the extension's kernels, a hardening:
+`TopKRow` (`kernels/rocm/moe.hip.cpp`, in `TopKKernel` and
+`RouteGroupedKernel`) selects a NaN logit as -inf, as Nemotron's router
+does. For a token whose router logits are all NaN (any NaN in its residual
+stream makes them all NaN), the extension's kernel finds no logit above -inf
+and writes an expert ID out of range in every round: the expert count, where
+the first padding lane wins the tie, or 0x7FFFFFFF with 256 experts.
+`expert_scale`, the group table and the routed products then read, and the
+prefill expert counts write, outside their buffers. A row with some finite
+logits stays in range (once they are chosen, the tie picks a chosen expert
+again). With the hardening a row without finite logits routes to the lowest
+expert, so every ID stays below the expert count and the output stays
+visibly NaN. Rows with at least as many finite logits as experts used, in
+particular all rows without NaN, route exactly as before: the outputs above
+do not change, and only the two routing kernels' code differs (a compare
+and a select per logit). The routing launch contracts therefore hold for
+any logits.
+
 Speed in single runs, not a clean A/B measurement: autoregressive decoding
 57.0 against 57.6 tokens/s, MTP decoding 137.6 against 137.4 tokens/s, a
 4,114-token prefill 1.22 s against 1.21 s; the first prompt of a process is
@@ -79,10 +102,11 @@ about 20 ms slower and the first image encode about 40 ms slower
 ([experiments](EXPERIMENTS.md)).
 
 Constrained output and tool calls share the core grammar, sampler and
-parsers, which follow Gufo 0.34.0. The reference's Gufo (`0e2de43e`) has
-every grammar change of that release but one: Gufo #1168 caps JSON numbers at
-16 digits per part, so the two differ only where a constrained answer would
-write a longer number.
+parsers, which follow Gufo 0.34.0. The probes' Gufo (`0e2de43e`) has every
+grammar change of that release but one: Gufo #1168 caps JSON numbers at 16
+digits per part, so the two differ only where a constrained answer would
+write a longer number. The extension's `4de6bc4`, which builds on Gufo
+0.34.0, has that cap too.
 
 The template and tool calls also follow the extension's `4de6bc4`: a number
 in a tool call keeps the model's spelling (`9007199254740993`, `1.0`, `1E5`)

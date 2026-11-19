@@ -209,6 +209,13 @@ impl RecurrentState {
         self.live = self.saved;
     }
 
+    /// Releases the pin (`has_saved_state_ = false` in
+    /// `ContinuationAdapter::FinishPrefill`): later passes update the live
+    /// buffer in place, whichever it is.
+    pub(crate) fn unpin(&mut self) {
+        self.has_saved = false;
+    }
+
     /// Starts one forward, replay or prefill pass (`BeginRecurrentWrite`):
     /// called once before the pass's first launch. Writing into the pinned
     /// buffer would destroy the rollback point, so the first pass after a

@@ -894,8 +894,9 @@ impl<A: Adapter + ?Sized> LeaseState<A> {
         let mut inner = lock(&guard.inner);
         while !cancelled.stop_requested() {
             // No polling once retained ranges are complete. Only a released
-            // lease adds work; stop-aware waiting also lets the facade drain.
-            let (next, _) = stop::wait_until(&guard.changed, inner, cancelled, |inner| {
+            // lease adds work; stop-aware waiting also lets the facade drain
+            // (`stop_idle_spill` notifies under the lock).
+            let (next, _) = stop::wait_until_notified(&guard.changed, inner, cancelled, |inner| {
                 !inner.leased && inner.live && inner.idle_pending && !inner.idle_failed
             });
             inner = next;
@@ -956,7 +957,7 @@ impl<A: Adapter + ?Sized> LeaseState<A> {
             if admitted {
                 defer = DEFER_MIN;
             } else {
-                inner = stop::wait_for(&guard.changed, inner, cancelled, defer);
+                inner = stop::wait_for_notified(&guard.changed, inner, cancelled, defer);
                 defer = (defer * 2).min(DEFER_MAX);
             }
         }
@@ -1429,7 +1430,12 @@ impl<A: Adapter + ?Sized> LeasedSlot<A> {
         let worker = lock(&self.worker).take();
         if let Some((source, handle)) = worker {
             source.request_stop();
-            self.state.guard.changed.notify_all();
+            // The worker does not poll its token: notify under its mutex so
+            // the stop cannot fall between its check and its wait.
+            {
+                let _inner = lock(&self.state.guard.inner);
+                self.state.guard.changed.notify_all();
+            }
             let _ = handle.join();
         }
     }

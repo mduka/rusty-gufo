@@ -1283,7 +1283,8 @@ impl Cache {
     }
 
     /// A checkpoint of the lease's frontier: private state copied, rows
-    /// borrowed from the live slot or copied.
+    /// borrowed from the live slot or copied. A borrowing capture runs in
+    /// the adapter's capture scope, as the serving cache's.
     fn capture(
         &self,
         lease: &mut SlotLease<FlashAdapter>,
@@ -1292,6 +1293,7 @@ impl Cache {
         borrow: bool,
     ) -> Arc<gufo_cache::Checkpoint> {
         let adapter = self.adapter();
+        let _scope = borrow.then(|| adapter.begin_capture(lease.slot().unwrap()).unwrap());
         let positions = adapter.positions(lease.slot().unwrap());
         let request = CheckpointRequest {
             tokens,
@@ -1360,10 +1362,39 @@ impl Cache {
                     .unwrap();
                 assert!(done.succeeded_after_wait());
             }
-            let mut rows = |first: Rows, end: Rows, payload: &gufo_cache::Payload| {
-                let pin = payload.pin_rows(&StopToken::none()).unwrap();
-                let bytes = (end - first) as usize * d.row_bytes;
-                let source = pin.bytes().unwrap().prefix(bytes).unwrap();
+            // Pins of the component's chunks and tail, held through the
+            // copies; adjacent sources join into one transfer as the serving
+            // cache joins them (rows a live slot lends, backing blocks).
+            let mut pieces = Vec::new();
+            for chunk in &c.chunks {
+                pieces.push((chunk.first(), chunk.end(), chunk.storage()));
+            }
+            if let Some(tail) = &c.tail {
+                let first = c.position.valid_rows / d.rows_per_chunk * d.rows_per_chunk;
+                pieces.push((first, c.position.valid_rows, tail));
+            }
+            let pins: Vec<_> = pieces
+                .iter()
+                .map(|(_, _, payload)| payload.pin_rows(&StopToken::none()).unwrap())
+                .collect();
+            let view = |j: usize| {
+                let (first, end, _) = pieces[j];
+                pins[j]
+                    .bytes()
+                    .unwrap()
+                    .prefix((end - first) as usize * d.row_bytes)
+                    .unwrap()
+            };
+            let mut i = 0;
+            while i < pieces.len() {
+                let (first, mut end, _) = pieces[i];
+                let mut source = view(i);
+                let mut next = i + 1;
+                while next < pieces.len() && pieces[next].0 == end && view(next).follows(&source) {
+                    source = source.join(&view(next)).unwrap();
+                    end = pieces[next].1;
+                    next += 1;
+                }
                 let mut stream = self.stream();
                 let mut done = adapter
                     .copy_rows_in(
@@ -1376,13 +1407,7 @@ impl Cache {
                     )
                     .unwrap();
                 assert!(done.succeeded_after_wait());
-            };
-            for chunk in &c.chunks {
-                rows(chunk.first(), chunk.end(), chunk.storage());
-            }
-            if let Some(tail) = &c.tail {
-                let first = c.position.valid_rows / d.rows_per_chunk * d.rows_per_chunk;
-                rows(first, c.position.valid_rows, tail);
+                i = next;
             }
         }
         assert!(

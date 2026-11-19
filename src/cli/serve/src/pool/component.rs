@@ -1634,6 +1634,9 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
                 ),
             );
         }
+        if ram_cache.enabled {
+            cache.reserve_backing(ram_cache.reserve_bytes);
+        }
         Ok(cache)
     }
 }

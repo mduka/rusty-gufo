@@ -4,7 +4,10 @@
 //! The C++ shim `static_assert`s each launcher's exact signature, so a drifted
 //! declaration fails the build instead of passing mismatched arguments. The
 //! Rust wrappers check stream health, buffer ownership and declared extents
-//! before anything is enqueued. See docs/development/DESIGN.md.
+//! before anything is enqueued. Every source compiles with an appended
+//! anchor kernel, through which the generated `load_code_objects()` loads
+//! the source's code object before its first launch. See
+//! docs/development/DESIGN.md.
 //!
 //! The only `unsafe` here is the jobserver handoff in `compile.rs`, which runs
 //! at build time.
@@ -53,14 +56,24 @@ fn try_compile_kernels(manifest_path: &Path) -> Result<(), String> {
     let shim = out.join("launch_shim.hip");
     write_if_changed(&shim, &codegen::cpp_shim(&manifest))?;
 
-    let mut units: Vec<Source> = manifest
-        .sources
-        .iter()
-        .map(|s| Source {
-            path: root.join(&s.path),
+    // Each source compiles inside a generated unit that appends its anchor
+    // kernel (`codegen::anchored_unit`).
+    let unit_dir = out.join("units");
+    fs::create_dir_all(&unit_dir).map_err(|e| format!("{}: {e}", unit_dir.display()))?;
+    let mut units = Vec::with_capacity(manifest.sources.len() + 1);
+    for (index, s) in manifest.sources.iter().enumerate() {
+        let source = root.join(&s.path);
+        let name = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("source {} has no file name", source.display()))?;
+        let unit = unit_dir.join(format!("{index}-{name}.hip"));
+        write_if_changed(&unit, &codegen::anchored_unit(&manifest, index, &source)?)?;
+        units.push(Source {
+            path: unit,
             ..s.clone()
-        })
-        .collect();
+        });
+    }
     units.push(Source {
         path: shim,
         std: default_std(),
@@ -82,7 +95,9 @@ fn try_compile_kernels(manifest_path: &Path) -> Result<(), String> {
 
 /// Compiles hand-written host C++ of the calling crate (paths relative to
 /// its manifest) against the ROCm prefix `rocm` and links it statically. For
-/// gufo-hip's BLAS shim, whose build script knows the prefix itself.
+/// gufo-hip's shims, whose build script knows the prefix itself. A `.hip`
+/// source is compiled as HIP for the device too (gufo-hip's snapshot copy
+/// kernel); other sources as host C++.
 pub fn compile_host_cpp(name: &str, sources: &[&str], rocm: &Path) {
     let result = (|| {
         let crate_dir = PathBuf::from(
@@ -95,7 +110,11 @@ pub fn compile_host_cpp(name: &str, sources: &[&str], rocm: &Path) {
                 path: crate_dir.join(source),
                 std: default_std(),
                 // After `-x hip`: compile these inputs as host C++.
-                flags: vec!["-x".into(), "c++".into()],
+                flags: if source.ends_with(".hip") {
+                    Vec::new()
+                } else {
+                    vec!["-x".into(), "c++".into()]
+                },
                 defines: vec!["__HIP_PLATFORM_AMD__=1".into()],
             })
             .collect();

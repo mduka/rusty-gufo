@@ -113,10 +113,12 @@ are set at build time.
   numerical contracts live in its package, and no model calls another
   model's kernels.
 - **Comments that cite a C++ file or function** mean the reference's tree:
-  Gufo v0.28.1, or for the Qwen3.6 35B-A3B, Gemma 4, Nemotron, Nemotron 3.5
+  Gufo v0.34.0, or for the Qwen3.6 35B-A3B, Gemma 4, Nemotron, Nemotron 3.5
   ASR, OmniVoice and VoxCPM2 packages the extension commit their crate
-  documentation names. Kernel sources taken
-  from there keep their comments.
+  documentation names. The Qwen family's shared sources and the comments
+  that cite them keep v0.28.1's `src/models/qwen` paths, which Gufo 0.34.0
+  moved to `src/families/qwen` ([relation to Gufo](PARITY.md)). Kernel
+  sources taken from there keep their comments.
 
 Style: Rust follows `rustfmt` and the workspace lints; HIP and C++ follow
 [.clang-format](../../.clang-format) (Google style, C++20, two-space indent,

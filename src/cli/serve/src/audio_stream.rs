@@ -5,37 +5,43 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 
 /// Little-endian PCM16; empty for nonempty input with a non-finite sample.
 pub fn encode_pcm16(samples: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(samples.len() * 2);
-    for &sample in samples {
-        if !sample.is_finite() {
-            return Vec::new();
-        }
-        let value = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
-        bytes.extend_from_slice(&value.to_le_bytes());
+    if !samples.iter().all(|sample| sample.is_finite()) {
+        return Vec::new();
+    }
+    // Checked first, so this loop has no early exit and vectorizes.
+    let mut bytes = vec![0; samples.len() * 2];
+    for (pair, &sample) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+        *pair = ((sample.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes();
     }
     bytes
 }
 
 pub fn encode_audio_base64(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let a = chunk[0];
-        let b = chunk.get(1).copied().unwrap_or(0);
-        let c = chunk.get(2).copied().unwrap_or(0);
-        encoded.push(char::from(ALPHABET[usize::from(a >> 2)]));
-        encoded.push(char::from(ALPHABET[usize::from(((a & 3) << 4) | (b >> 4))]));
-        encoded.push(if chunk.len() > 1 {
-            char::from(ALPHABET[usize::from(((b & 15) << 2) | (c >> 6))])
-        } else {
-            '='
-        });
-        encoded.push(if chunk.len() > 2 {
-            char::from(ALPHABET[usize::from(c & 63)])
-        } else {
-            '='
-        });
+    let (triples, tail) = bytes.as_chunks::<3>();
+    let mut encoded = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    for &[a, b, c] in triples {
+        encoded.extend_from_slice(&[
+            ALPHABET[usize::from(a >> 2)],
+            ALPHABET[usize::from(((a & 3) << 4) | (b >> 4))],
+            ALPHABET[usize::from(((b & 15) << 2) | (c >> 6))],
+            ALPHABET[usize::from(c & 63)],
+        ]);
     }
-    encoded
+    if let [a, rest @ ..] = tail {
+        let b = rest.first().copied().unwrap_or(0);
+        encoded.extend_from_slice(&[
+            ALPHABET[usize::from(a >> 2)],
+            ALPHABET[usize::from(((a & 3) << 4) | (b >> 4))],
+            if rest.is_empty() {
+                b'='
+            } else {
+                ALPHABET[usize::from((b & 15) << 2)]
+            },
+            b'=',
+        ]);
+    }
+    // The alphabet and '=' are ASCII, so the conversion cannot fail.
+    String::from_utf8(encoded).unwrap_or_default()
 }
 
 /// Strict canonical base64 (padding only at the end, zero pad bits) of at
@@ -102,6 +108,19 @@ mod tests {
         );
         assert!(decode_audio_base64(b"Zm9v", 2).is_none(), "limit");
         assert!(decode_audio_base64(b"Zm9", 16).is_none(), "length");
+    }
+
+    #[test]
+    fn base64_round_trips_every_tail_length() {
+        let bytes: Vec<u8> = (0..300u32).map(|i| (i * 89 + 7) as u8).collect();
+        for len in 0..bytes.len() {
+            let encoded = encode_audio_base64(&bytes[..len]);
+            assert_eq!(encoded.len(), len.div_ceil(3) * 4);
+            assert_eq!(
+                decode_audio_base64(encoded.as_bytes(), len).as_deref(),
+                Some(&bytes[..len])
+            );
+        }
     }
 
     #[test]

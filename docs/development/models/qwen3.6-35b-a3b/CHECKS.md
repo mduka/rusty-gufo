@@ -53,6 +53,14 @@ On UD-Q4_K_M and Q8_0, logits and tokens:
 growing SSM replay ring against single-token decoding, including a decode
 step captured and replayed after the ring grew.
 
+`tests/component_adapter.rs` restores checkpoints through the component
+cache (target, DFlash2, MTP), and ports the extension's prefill rollback
+(`PrefillScope`, Gufo's `CheckPrefillCancellation`): a 129-token step from
+position 0 or behind 37 tokens, cancelled at its entry or inside its layer
+stack, returns every component to its bytes from before the step, also with
+a pending token the step's first token does not match; run again, it leaves
+the bytes and the continuation of a slot that never saw the cancellation.
+
 The CLI and the server were compared with the extension's: `gufo prompt`
 gives the same prompt ids and tokens (greedy, seeded sampled, MTP, DFlash2,
 images), and `gufo serve llm` the same responses and draft counters for

@@ -98,35 +98,44 @@ pub fn resize_bicubic(image: &Image, width: u32, height: u32) -> Result<Image, S
     }
     let horizontal = filters(image.width, width);
     let vertical = filters(image.height, height);
-    let (in_width, width_us, height_us) = (image.width as usize, width as usize, height as usize);
-    let mut intermediate = vec![0u8; width_us * image.height as usize * 3];
+    // Both passes read memory in order: the horizontal one a filter's RGB
+    // triples, the vertical one whole intermediate rows into per-row sums.
+    // Integer sums are exact, so the pixels do not depend on the loop order.
+    let (in_row, out_row) = (image.width as usize * 3, width as usize * 3);
+    let mut intermediate = vec![0u8; out_row * image.height as usize];
     let round_h = (1i64 << horizontal.precision) >> 1;
-    for y in 0..image.height as usize {
-        for x in 0..width_us {
-            let filter = &horizontal.rows[x];
-            for c in 0..3 {
-                let mut value = round_h;
-                for (j, &weight) in filter.weights.iter().enumerate() {
-                    value += i64::from(image.pixels[(y * in_width + filter.begin + j) * 3 + c])
-                        * i64::from(weight);
+    for (source, target) in image
+        .pixels
+        .chunks_exact(in_row)
+        .zip(intermediate.chunks_exact_mut(out_row))
+    {
+        for (filter, out) in horizontal.rows.iter().zip(target.as_chunks_mut::<3>().0) {
+            let taps = &source[filter.begin * 3..(filter.begin + filter.weights.len()) * 3];
+            let mut value = [round_h; 3];
+            for (&weight, rgb) in filter.weights.iter().zip(taps.as_chunks::<3>().0) {
+                for (v, &channel) in value.iter_mut().zip(rgb) {
+                    *v += i64::from(channel) * i64::from(weight);
                 }
-                intermediate[(y * width_us + x) * 3 + c] = pixel(value, horizontal.precision);
+            }
+            for (o, v) in out.iter_mut().zip(value) {
+                *o = pixel(v, horizontal.precision);
             }
         }
     }
-    let mut pixels = vec![0u8; width_us * height_us * 3];
+    let mut pixels = vec![0u8; out_row * height as usize];
     let round_v = (1i64 << vertical.precision) >> 1;
-    for y in 0..height_us {
-        let filter = &vertical.rows[y];
-        for x in 0..width_us {
-            for c in 0..3 {
-                let mut value = round_v;
-                for (j, &weight) in filter.weights.iter().enumerate() {
-                    value += i64::from(intermediate[((filter.begin + j) * width_us + x) * 3 + c])
-                        * i64::from(weight);
-                }
-                pixels[(y * width_us + x) * 3 + c] = pixel(value, vertical.precision);
+    let mut sums = vec![0i64; out_row];
+    for (filter, target) in vertical.rows.iter().zip(pixels.chunks_exact_mut(out_row)) {
+        sums.fill(round_v);
+        let rows =
+            &intermediate[filter.begin * out_row..(filter.begin + filter.weights.len()) * out_row];
+        for (&weight, row) in filter.weights.iter().zip(rows.chunks_exact(out_row)) {
+            for (sum, &value) in sums.iter_mut().zip(row) {
+                *sum += i64::from(value) * i64::from(weight);
             }
+        }
+        for (o, &sum) in target.iter_mut().zip(&sums) {
+            *o = pixel(sum, vertical.precision);
         }
     }
     Ok(Image {

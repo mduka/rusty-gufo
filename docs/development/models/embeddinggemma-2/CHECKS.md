@@ -44,7 +44,7 @@ records the C++ decoder's samples of every case of `audio_decoder_golden.json`
 in `audio_decoder_cpp.json`; its header gives the build command.
 
 This engine has not been benchmarked yet. Gufo's
-[benchmarks](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/embeddinggemma-2/BENCHMARKS.md) measured the C++ engine, whose
+[benchmarks](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/embeddinggemma-2/BENCHMARKS.md) measured the C++ engine, whose
 kernels, launch shapes, row-chunked GEMMs and hipBLASLt timing this engine
 keeps. Measure HTTP latency and the encoder GEMMs with:
 

@@ -5,7 +5,11 @@
 //! (`gufo_serve::layered_prefill::check_layered_prefill`), autoregressive
 //! and with NVIDIA's LiLiCorr drafter; and an image prompt, whose encoder
 //! pauses between its blocks and after its last one, gives the outputs of
-//! its unsplit prefill while another state decodes in every pause.
+//! its unsplit prefill while another state decodes in every pause. A request
+//! cancelled inside its second pass keeps both passes, as the extension's
+//! runner (`partial_prefill_retention`, the step runs to its end), and the
+//! resent prompt continues there with the uncancelled output
+//! (`check_prefill_cancellation`).
 //!
 //! GUFO_NEMOTRON_BOLT_GGUF=... cargo test --profile gpu-test -p gufo-nemotron \
 //!   --features gpu,models --test layered_prefill -- --nocapture
@@ -19,7 +23,7 @@
 mod common;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gufo_cache::{Adapter, ComponentId, MutationGuard, Result as CacheResult, Rows};
 use gufo_core::sampling::{SamplerState, SamplingConfig, TokenLogprobs};
@@ -31,9 +35,14 @@ use gufo_nemotron::continuation::NemotronAdapter;
 use gufo_nemotron::engine::{Model, ModelOptions, yield_points};
 use gufo_nemotron::runner::{NemotronRunner, NemotronState};
 use gufo_nemotron::vision_encoder::{VisionEncoder, VisionEncoderOptions};
-use gufo_serve::layered_prefill::{LayeredPrefillCase, check_layered_prefill};
+use gufo_serve::layered_prefill::{
+    LayeredPrefillCase, PrefillCancellationCase, check_layered_prefill, check_prefill_cancellation,
+};
 
 const CONTEXT: u32 = 16384;
+
+/// One trunk on the device at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 /// Varied text, so drafts are rejected as well as accepted.
 fn ledger(entries: usize) -> String {
@@ -275,15 +284,65 @@ fn sibling(trunk: &std::path::Path, name: String) -> PathBuf {
     trunk.with_file_name(name)
 }
 
-#[test]
-fn layered_prefill() {
-    let trunk = common::trunk_path();
+fn drafter_path(trunk: &std::path::Path) -> PathBuf {
     let stem = trunk.file_stem().unwrap().to_string_lossy().into_owned();
-    let file = trunk.file_name().unwrap().to_string_lossy().into_owned();
-    let drafter = std::env::var_os("GUFO_NEMOTRON_BOLT_DRAFTER")
+    std::env::var_os("GUFO_NEMOTRON_BOLT_DRAFTER")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| sibling(&trunk, format!("{stem}-LiLiCorr.gguf")));
+        .unwrap_or_else(|| sibling(trunk, format!("{stem}-LiLiCorr.gguf")))
+}
+
+#[test]
+fn cancelled_prefill_keeps_completed_steps() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let trunk = common::trunk_path();
+    let mut model = Arc::new(
+        Model::load(
+            &trunk,
+            ModelOptions {
+                max_context: CONTEXT,
+            },
+        )
+        .unwrap(),
+    );
+    let mut ok = true;
+    for (mode, draft_tokens) in [("autoregressive", 0), ("lilicorr", 7)] {
+        if draft_tokens != 0 {
+            Arc::get_mut(&mut model)
+                .expect("no runner holds the model")
+                .load_drafter(&drafter_path(&trunk))
+                .unwrap();
+        }
+        let runner =
+            Arc::new(NemotronRunner::new(Arc::clone(&model), CONTEXT, draft_tokens, None).unwrap());
+        let test = PrefillCancellationCase {
+            // Three passes: two full 2,048-row ones and a tail.
+            prompt: tokens(&runner, &ledger(330)),
+            layer_groups: 4,
+            ..PrefillCancellationCase::default()
+        };
+        let failures = check_prefill_cancellation(&runner, &test);
+        for failure in &failures {
+            eprintln!("{mode}: {failure}");
+        }
+        println!(
+            "{mode},prefill_cancellation,{}",
+            if failures.is_empty() { "PASS" } else { "FAIL" }
+        );
+        ok &= failures.is_empty();
+    }
+    assert!(
+        ok,
+        "a cancelled prefill lost a completed step or changed an output"
+    );
+}
+
+#[test]
+fn layered_prefill() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let trunk = common::trunk_path();
+    let file = trunk.file_name().unwrap().to_string_lossy().into_owned();
+    let drafter = drafter_path(&trunk);
     let projector = sibling(&trunk, format!("mmproj-{file}"));
     let mut model = Arc::new(
         Model::load(

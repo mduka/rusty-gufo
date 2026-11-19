@@ -29,14 +29,14 @@ use gufo_core::text::{
 use gufo_hip::{DeviceProbe, DeviceProbeStatus, Stream};
 
 use crate::config::ModelConfig;
-use crate::continuation::{self, ComponentSlot, Frontier, QwenAdapter};
+use crate::continuation::{self, ComponentSlot, Frontier, FrontierRef, QwenAdapter};
 use crate::dflash::draft::{DraftConfig, DraftContext, MAX_PENDING_ROWS};
 use crate::dflash::executor::{DraftScratch, DraftSession};
 use crate::dflash::model::DFlashModel;
 use crate::dflash::policy::DraftPolicy;
 use crate::engine::{
-    MAX_WIDE_VERIFY_ROWS, Model, PromptPass, PromptProgress, SSM_REPLAY_CAPACITY, Session,
-    ssm_replay_bytes,
+    MAX_WIDE_VERIFY_ROWS, Model, PromptError, PromptPass, PromptProgress, SSM_REPLAY_CAPACITY,
+    Session, ssm_replay_bytes,
 };
 use crate::verifier::{SpecExec, StepRequest, StepResult, Verifier};
 use gufo_qwen::chat_template::{
@@ -235,10 +235,41 @@ pub(crate) struct Exec {
 const MAX_PREFILL_LAYER_GROUPS: usize = 16;
 
 /// A prefill step stopped between two layer groups (#1079), with the work
-/// that finishes it after the pass.
+/// that finishes it after the pass and the entry a cancellation returns
+/// to. Its session holds the step's prefill pin while it waits.
 struct PausedPrefill {
     pass: PromptPass,
     end: PassEnd,
+    entry: PrefillEntry,
+}
+
+/// Where a prefill step started (the C++ runner's `PrefillScope` with the
+/// adapter's `prefill_position`): what a step the request's cancellation
+/// cuts short returns to. The session keeps the recurrent state pinned
+/// ([`Model::pin_prefill`]); position, logits flag, frontier, frontier
+/// logits and sequence change only once the pass has ended, so of the host
+/// state only the pending tokens need a copy, which a mismatched first
+/// token clears before the pass. A fixed array, as C++'s: no allocation per
+/// step.
+struct PrefillEntry {
+    pending: [u32; MAX_RESUME_TOKENS],
+    pending_len: usize,
+    position: usize,
+}
+
+impl PrefillEntry {
+    fn new(state: &QwenState) -> Result<Self> {
+        let mut pending = [0; MAX_RESUME_TOKENS];
+        pending
+            .get_mut(..state.resume_tokens.len())
+            .ok_or_else(|| Error::logic("Qwen state has too many pending tokens"))?
+            .copy_from_slice(&state.resume_tokens);
+        Ok(Self {
+            pending,
+            pending_len: state.resume_tokens.len(),
+            position: state.position,
+        })
+    }
 }
 
 /// What finishes a prefill step once its pass ends.
@@ -405,12 +436,13 @@ impl QwenState {
         self.logits_valid && self.frontier.is_some()
     }
 
-    pub(crate) fn frontier_view(&self) -> Frontier {
-        Frontier {
+    /// The frontier a capture writes, borrowed (no copy of the logits).
+    pub(crate) fn frontier_ref(&self) -> FrontierRef<'_> {
+        FrontierRef {
             token: self.frontier,
             published: self.frontier_published,
-            pending: self.resume_tokens.clone(),
-            logits: self.frontier_logits.clone(),
+            pending: &self.resume_tokens,
+            logits: &self.frontier_logits,
         }
     }
 
@@ -575,7 +607,7 @@ impl text::TextRunnerState for QwenState {
     }
 }
 
-/// A fresh state on the model: a session, with the rollback pair and the
+/// A fresh state on the model: a session with the rollback pair, and the
 /// draft of a DFlash runner (`ContinuationAdapter::CreateSlot`).
 pub(crate) fn new_state(
     exec: &Mutex<Exec>,
@@ -587,14 +619,12 @@ pub(crate) fn new_state(
         .model
         .new_session()
         .map_err(|e| Error::runtime(format!("Failed to create GPU session: {e}")))?;
-    if dflash.is_some() {
-        // The rollback pair exists before readiness, as in C++
-        // (`ContinuationAdapter::CreateSlot`): a request's first
-        // verification then allocates nothing.
-        exec.model
-            .prepare_rollback(&mut session)
-            .map_err(|e| Error::runtime(format!("Failed to create GPU session: {e}")))?;
-    }
+    // The rollback pair exists before readiness, as in C++
+    // (`ContinuationAdapter::CreateSlot`): pinning a prefill step and a
+    // request's first verification then allocate nothing.
+    exec.model
+        .prepare_rollback(&mut session)
+        .map_err(|e| Error::runtime(format!("Failed to create GPU session: {e}")))?;
     let verifier = match dflash {
         Some(dflash) => {
             let spec = spec_parts(Some(dflash), &mut exec)?;
@@ -753,13 +783,16 @@ impl QwenRunner {
             config.kv_size() as usize,
         );
         let ssm = config.ssm_layer_count() as usize;
-        let state_bytes = 2 * layers * kv * options.max_context as usize * 2
-            + ssm * config.ssm_qkv_size() as usize * config.ssm_conv_kernel as usize * 4
+        let recurrent = ssm * config.ssm_qkv_size() as usize * config.ssm_conv_kernel as usize * 4
             + ssm
                 * config.ssm_time_step_rank as usize
                 * config.ssm_state_size as usize
                 * config.ssm_value_size() as usize
-                * 4
+                * 4;
+        let state_bytes = 2 * layers * kv * options.max_context as usize * 2
+            // Both buffers of the rollback pair: the second is
+            // `RecurrentStateBytes` in `ResourceClaim`.
+            + 2 * recurrent
             + config.vocab_size as usize * 4
             + crate::MAX_TARGET_TAPS * config.hidden_size as usize * 4
             // The draft's window rings (`QwenDFlashGpuExecutor::EstimateMemoryUsage`).
@@ -874,10 +907,16 @@ impl QwenRunner {
         }
     }
 
-    /// `PrimeSpeculative`: a fresh target and draft over `prompt`.
     /// `Prefill` as a pass split into `groups` layer groups; one runs it
-    /// through. The AR, DFlash prime and DFlash extension steps all run
-    /// their target prompt as a [`PromptPass`].
+    /// through. The AR, DFlash prime (`PrimeSpeculative`: a fresh target and
+    /// draft) and DFlash extension steps all run their target prompt as a
+    /// [`PromptPass`]. The step pins the recurrent state after its resets
+    /// (C++ pins before them and pins again in `AfterReset`), so the request's
+    /// cancellation may stop it between layers: it then rolls back to its
+    /// entry and returns [`TextPrefillProgress::Interrupted`], keeping every
+    /// earlier step (`partial_prefill_retention`, `prefill_rollback`). A
+    /// pending token the previous request published runs first, unpinned:
+    /// decode arithmetic that no cancellation stops.
     fn start_prefill(
         &self,
         state: &mut QwenState,
@@ -895,6 +934,8 @@ impl QwenRunner {
         if offset >= prompt.len() {
             return Err(Error::logic("Qwen prefill has no remaining input"));
         }
+        // Before the resume path, which clears a mismatched pending token.
+        let entry = PrefillEntry::new(state)?;
         let max_input_tokens = max_input_tokens.min(self.max_prompt_batch);
         if max_input_tokens != 0
             && offset != 0
@@ -915,7 +956,7 @@ impl QwenRunner {
             .map_err(|_| Error::length("prompt exceeds the GPU context length"))?;
         continuation::guard_writes(state, offset, offset + consumed)?;
         let mut exec = self.exec();
-        let paused = if state.verifier.is_some() {
+        let begun = if state.verifier.is_some() {
             if offset != 0 && (state.frontier.is_none() || state.sequence.len() != state.position) {
                 return Err(Error::logic(
                     "Qwen speculative sequence does not match retained position",
@@ -942,48 +983,105 @@ impl QwenRunner {
                     decode_ready,
                 }
             };
-            let pass = spec
-                .model
+            spec.model.pin_prefill(session, start).map_err(engine)?;
+            spec.model
                 .begin_prompt(session, tokens, start, decode_ready, groups)
-                .map_err(engine)?;
-            PausedPrefill { pass, end }
+                .map(|pass| (pass, end))
         } else {
             self.reset_if_pending(&exec.model, state)?;
-            let pass = exec
-                .model
-                .begin_prompt(&mut state.session, tokens, start, decode_ready, groups)
+            exec.model
+                .pin_prefill(&mut state.session, start)
                 .map_err(engine)?;
-            PausedPrefill {
-                pass,
-                end: PassEnd::Autoregressive {
-                    offset,
-                    consumed,
-                    decode_ready,
-                },
-            }
+            let end = PassEnd::Autoregressive {
+                offset,
+                consumed,
+                decode_ready,
+            };
+            exec.model
+                .begin_prompt(&mut state.session, tokens, start, decode_ready, groups)
+                .map(|pass| (pass, end))
         };
-        self.run_prefill(&mut exec, state, paused)
+        match begun {
+            Ok((pass, end)) => {
+                self.run_prefill(&mut exec, state, PausedPrefill { pass, end, entry })
+            }
+            Err(PromptError::Cancelled) => Self::rollback_prefill(&mut exec, state, &entry),
+            Err(PromptError::Failed(error)) => {
+                exec.model.unpin_prefill(&mut state.session);
+                Err(engine(error))
+            }
+        }
     }
 
     /// Runs a prefill step's pass to its next stop, which keeps it in
-    /// `state`, or to its end, which finishes the step.
+    /// `state` with its pin, or to its end, which finishes the step and
+    /// releases the pin (after the draft's catch-up, as C++'s
+    /// `FinishPrefill` runs when the step returns). A cancellation the pass
+    /// sees, also one while it waited between groups, rolls the step back.
     fn run_prefill(
         &self,
         exec: &mut Exec,
         state: &mut QwenState,
         mut paused: PausedPrefill,
     ) -> Result<TextPrefillProgress> {
-        let progress = exec
-            .model
-            .run_prompt(&mut state.session, &mut paused.pass)
-            .map_err(engine)?;
-        let PromptProgress::Done(frontier) = progress else {
-            state.paused = Some(paused);
-            return Ok(TextPrefillProgress::Paused);
+        let frontier = match exec.model.run_prompt(&mut state.session, &mut paused.pass) {
+            Ok(PromptProgress::Done(frontier)) => frontier,
+            Ok(PromptProgress::Stopped) => {
+                state.paused = Some(paused);
+                return Ok(TextPrefillProgress::Paused);
+            }
+            Err(PromptError::Cancelled) => {
+                return Self::rollback_prefill(exec, state, &paused.entry);
+            }
+            Err(PromptError::Failed(error)) => {
+                exec.model.unpin_prefill(&mut state.session);
+                return Err(engine(error));
+            }
         };
-        let PausedPrefill { pass, end } = paused;
-        let tokens = pass.tokens();
-        let step = match end {
+        let PausedPrefill { pass, end, .. } = paused;
+        let step = self.finish_pass(exec, state, pass.tokens(), end, frontier);
+        exec.model.unpin_prefill(&mut state.session);
+        step.map(TextPrefillProgress::Done)
+    }
+
+    /// `PrefillScope::Rollback`: a step the request's cancellation cut short
+    /// returns to its entry. The device state was pinned there
+    /// ([`Model::rollback_prefill`]); the host state changes only after a
+    /// pass, so only the pending tokens come back. The draft needs nothing:
+    /// its catch-up runs after the pass, and a prime's reset left the empty
+    /// state of position 0. The serving pool keeps the entry frontier.
+    fn rollback_prefill(
+        exec: &mut Exec,
+        state: &mut QwenState,
+        entry: &PrefillEntry,
+    ) -> Result<TextPrefillProgress> {
+        let position = exec
+            .model
+            .rollback_prefill(&mut state.session)
+            .map_err(engine)?;
+        if position as usize != entry.position || state.position != entry.position {
+            return Err(Error::logic(
+                "Qwen prefill rollback does not match its entry",
+            ));
+        }
+        state.resume_tokens.clear();
+        state
+            .resume_tokens
+            .extend_from_slice(&entry.pending[..entry.pending_len]);
+        Ok(TextPrefillProgress::Interrupted)
+    }
+
+    /// The host side of a prefill step whose pass over `tokens` ended with
+    /// `frontier`: the draft's catch-up and the new frontier.
+    fn finish_pass(
+        &self,
+        exec: &mut Exec,
+        state: &mut QwenState,
+        tokens: &[u32],
+        end: PassEnd,
+        frontier: Option<u32>,
+    ) -> Result<TextPrefillStep> {
+        Ok(match end {
             PassEnd::Autoregressive {
                 offset,
                 consumed,
@@ -1048,8 +1146,7 @@ impl QwenRunner {
                     decode_ready,
                 }
             }
-        };
-        Ok(TextPrefillProgress::Done(step))
+        })
     }
 
     /// `AppendSpeculativeSelection`: publishes `token` with its log
@@ -1276,6 +1373,10 @@ impl TextModelRunner for QwenRunner {
                 batched_multi_token_decode_max_width: if speculative { width } else { 0 },
                 prefix_reuse: true,
                 in_pass_checkpoint: false,
+                // A cancelled step rolls back to its entry, and every
+                // completed step stays ([`QwenRunner::start_prefill`]).
+                partial_prefill_retention: true,
+                prefill_rollback: true,
                 ..TextRunnerCapabilities::default()
             },
         }
@@ -1457,6 +1558,8 @@ impl TextModelRunner for QwenRunner {
     ) -> Result<TextPrefillStep> {
         match self.start_prefill(state, prompt, offset, max_input_tokens, 1)? {
             TextPrefillProgress::Done(step) => Ok(step),
+            // Rolled back to its entry, which stays valid.
+            TextPrefillProgress::Interrupted => Err(Error::runtime("Qwen prefill cancelled")),
             _ => Err(Error::logic("Qwen prefill stopped without a layer group")),
         }
     }
@@ -1750,11 +1853,7 @@ impl TextModelRunner for QwenRunner {
         )
         .map_err(Error::invalid)?;
         let adapter: Arc<dyn gufo_cache::Adapter<Slot = QwenState>> = Arc::new(adapter);
-        let hooks = gufo_cache::resources::ComponentCacheHooks::new(
-            Arc::new(text::host_snapshot_ceiling_bytes),
-            Arc::new(|_: &str| {}),
-            Arc::new(|_: &str| {}),
-        );
+        let hooks = text::component_cache_hooks();
         let mut resources =
             gufo_hip::cache_backing::component_cache_resources(adapter, ledger, hooks)?;
         resources.reassignment_batch_size = 16;

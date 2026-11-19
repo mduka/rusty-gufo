@@ -7,7 +7,7 @@ Target-model parity remains open; see the quality limits before relying on
 AR/DSpark agreement as a quality claim.
 
 Speed: [performance](../../PERFORMANCE.md#deepseek-v4-flash) · Quality:
-[Gufo's quality report](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/deepseek-v4-flash/QUALITY.md),
+[Gufo's quality report](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/deepseek-v4-flash/QUALITY.md),
 which applies because the outputs are Gufo's ([verification](#verification)).
 
 ## Load and run

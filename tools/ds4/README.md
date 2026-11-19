@@ -1,7 +1,7 @@
 # DS4 development tools
 
 Run from the repository root. The `reference` suite also needs CMake and Ninja. Build, correctness, and benchmark requirements
-are in [the DS4 benchmark README](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/deepseek-v4-flash/BENCHMARKS.md).
+are in [the DS4 benchmark README](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/deepseek-v4-flash/BENCHMARKS.md).
 
 | Tool | Purpose |
 | --- | --- |
@@ -64,4 +64,4 @@ variant. The ordinary `--prompt` benchmark inserts a random nonce into the
 prompt; separate invocations therefore cannot establish identical-input output
 or acceptance comparisons. Report cache hits explicitly. Sampling contracts
 and the retained confidence/proposal controls are in the
-[DSpark sampling report](https://github.com/gufo-org/gufo/blob/v0.28.1/docs/models/deepseek-v4-flash/QUALITY.md).
+[DSpark sampling report](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/deepseek-v4-flash/QUALITY.md).
