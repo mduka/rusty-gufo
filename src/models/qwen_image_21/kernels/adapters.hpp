@@ -67,6 +67,18 @@ void LaunchFusedAttention128Flat(const void* queries, const void* keys,
                                  const std::int32_t* limits,
                                  hipStream_t stream);
 
+/// FusedAttention128Segmented over head-major queries and up to three
+/// head-major key/value segments: segment i holds `rows_i` rows at a per-head
+/// stride of `stride_i` rows. An empty segment is never read.
+void LaunchFusedAttention128SegmentedFlat(
+    const void* queries, const void* keys0, const void* values0,
+    std::uint32_t rows0, std::uint32_t stride0, const void* keys1,
+    const void* values1, std::uint32_t rows1, std::uint32_t stride1,
+    const void* keys2, const void* values2, std::uint32_t rows2,
+    std::uint32_t stride2, void* output, std::uint32_t heads,
+    std::uint32_t rows, std::uint32_t query_start, std::uint32_t query_count,
+    const std::int32_t* limits, hipStream_t stream);
+
 /// NormalizeRows with the norm kind as its integer value; false for an
 /// unknown kind or a zero-centred RMSNorm without weight.
 [[nodiscard]] bool LaunchNormalizeRowsFlat(const void* input, void* output,

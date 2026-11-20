@@ -234,39 +234,7 @@ fn norm(values: &[f32]) -> f64 {
 }
 
 fn decode_base64(text: &str) -> Vec<u8> {
-    let value = |c: u8| -> Option<u32> {
-        Some(match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        } as u32)
-    };
-    assert_eq!(text.len() % 4, 0, "base64 length is a multiple of four");
-    let mut bytes = Vec::new();
-    for quad in text.as_bytes().chunks(4) {
-        let mut word = 0u32;
-        let mut padding = 0;
-        for &c in quad {
-            word <<= 6;
-            if c == b'=' {
-                padding += 1;
-            } else {
-                assert!(padding == 0, "valid base64 character");
-                word |= value(c).expect("valid base64 character");
-            }
-        }
-        bytes.push((word >> 16) as u8);
-        if padding < 2 {
-            bytes.push((word >> 8) as u8);
-        }
-        if padding < 1 {
-            bytes.push(word as u8);
-        }
-    }
-    bytes
+    gufo_base64::decode_to_vec(text.as_bytes(), true, usize::MAX).expect("valid base64")
 }
 
 fn embedding_of(body: &Value, index: usize) -> &Value {

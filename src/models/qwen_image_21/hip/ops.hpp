@@ -36,6 +36,20 @@ bool ExpandConvolution3(const std::uint16_t* input, std::uint16_t* output,
 void ReorderHeads(const std::uint16_t* input, std::uint16_t* output, int rows,
                   int heads, int kv_heads, int dim, bool inverse,
                   hipStream_t stream);
+/// Up to three head-major key/value buffers read as one key sequence:
+/// segment i holds rows [end[i-1], end[i]) at a per-head stride of stride[i]
+/// rows. Unused trailing segments repeat the previous end.
+struct KeySegments {
+  const std::uint16_t* keys[3]{};
+  const std::uint16_t* values[3]{};
+  int end[3]{};
+  int stride[3]{};
+};
+void FusedAttention128Segmented(const std::uint16_t* queries,
+                                const KeySegments& segments,
+                                std::uint16_t* output, int heads, int rows,
+                                int query_start, int query_count,
+                                hipStream_t stream, const int* limits);
 void FusedAttention128(const std::uint16_t* queries, const std::uint16_t* keys,
                        const std::uint16_t* values, std::uint16_t* output,
                        int heads, int rows, int count, int query_start,
@@ -67,6 +81,13 @@ void LaunchAdd(const void* left, const void* right, void* output,
                std::size_t count, hipStream_t stream);
 void LaunchEuler(const void* sample, const void* velocity, void* output,
                  std::size_t count, float dt, hipStream_t stream);
+// True CFG: negative + scale * (positive - negative), each operation rounded
+// to BF16.
+void LaunchGuidance(const void* positive, const void* negative, void* output,
+                    std::size_t count, float scale, hipStream_t stream);
+// Image to image start: sigma * noise + (1 - sigma) * image in FP32.
+void LaunchNoiseMix(const void* noise, const void* image, void* output,
+                    std::size_t count, float sigma, hipStream_t stream);
 void LaunchPrepareModulation(const void* input, void* output,
                              std::uint32_t count, bool gates,
                              hipStream_t stream);

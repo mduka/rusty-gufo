@@ -92,8 +92,10 @@ or the MTP head), with the extension's differences:
 - **Context.** `--context 0` (the default) serves the native 262,144 tokens
   (`qwen35moe.context_length`), as the extension's `max_context == 0`.
 - **Prefill budget.** A prefill step takes at most `min(budget, 4096)` tokens
-  (`GetMaxPromptBatch`); the scheduler's `--prefill-chunk` (512) while others
-  decode is the same in both servers. Chunks of up to eight rows run the
+  (`GetMaxPromptBatch`). Beside decoders the runner declares unsplit passes of
+  512 tokens with one session per decode step between them, the budget Gufo
+  gave the extension's runner, which declares no scheduling profile (Gufo
+  0.35.0 requires one). Chunks of up to eight rows run the
   decode-equivalent verification forward, longer ones the prompt forward.
 - **Continuations.** The extension keeps its state in Gufo main's component
   cache (`cache::Slot`, prefill rollback, partial prefill retention,

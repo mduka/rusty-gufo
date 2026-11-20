@@ -91,6 +91,32 @@ void LaunchFusedAttention128Flat(const void* queries, const void* keys,
                     Int(query_count), limits);
 }
 
+void LaunchFusedAttention128SegmentedFlat(
+    const void* queries, const void* keys0, const void* values0,
+    std::uint32_t rows0, std::uint32_t stride0, const void* keys1,
+    const void* values1, std::uint32_t rows1, std::uint32_t stride1,
+    const void* keys2, const void* values2, std::uint32_t rows2,
+    std::uint32_t stride2, void* output, std::uint32_t heads,
+    std::uint32_t rows, std::uint32_t query_start, std::uint32_t query_count,
+    const std::int32_t* limits, hipStream_t stream) {
+  KeySegments segments;
+  const void* keys[3] = {keys0, keys1, keys2};
+  const void* values[3] = {values0, values1, values2};
+  const std::uint32_t counts[3] = {rows0, rows1, rows2};
+  const std::uint32_t strides[3] = {stride0, stride1, stride2};
+  int end = 0;
+  for (int i = 0; i < 3; ++i) {
+    segments.keys[i] = Bf16(keys[i]);
+    segments.values[i] = Bf16(values[i]);
+    end += Int(counts[i]);
+    segments.end[i] = end;
+    segments.stride[i] = Int(strides[i]);
+  }
+  FusedAttention128Segmented(Bf16(queries), segments, Bf16(output), Int(heads),
+                             Int(rows), Int(query_start), Int(query_count),
+                             stream, limits);
+}
+
 bool LaunchNormalizeRowsFlat(const void* input, void* output,
                              const void* weight, const void* bias,
                              std::uint32_t rows, std::uint32_t columns,

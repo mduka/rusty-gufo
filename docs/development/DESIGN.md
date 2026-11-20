@@ -64,6 +64,7 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | `gufo-serve` | `src/cli/serve` | HTTP server, APIs, scheduler, runner pool, the continuation cache's serving side |
 | `gufo-cache` | `src/cache` | Gufo's component cache: checkpoints, retention, prefix index, disk tier ([internals](KV-CACHE-INTERNALS.md)) |
 | `gufo-core` | `src/core` | GGUF, tokenizers, sampling, grammars, the text runner interface |
+| `gufo-audio-decode`, `gufo-base64`, `gufo-http`, `gufo-png-decode`, `gufo-resample`, `gufo-wav-decode`, `gufo-websocket` | `src/core/<component>` | Gufo's Rust components at Gufo's paths: their inner modules verbatim, a safe Rust interface instead of the C ABI |
 | `gufo-eval` | `src/eval` | `gufo eval` against an OpenAI-compatible server |
 | `gufo-formats` | `src/formats` | GGML storage formats and block geometry |
 | `gufo-hip` | `src/hip` | Streams, memory, graphs, weights, BLAS: the hand-written `unsafe` of the GPU |

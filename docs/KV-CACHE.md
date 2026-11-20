@@ -155,9 +155,13 @@ turn after an assistant reply is ordinary chat and keeps the boundary before
 the assistant framing.
 
 A re-tokenized conversation can split a previous answer differently from the
-tokens the model sampled. When a text-only prompt repeats an idle live
-frontier's text that way, the server uses the frontier's tokens for it, so the
-frontier is still continued (Gufo #1158).
+tokens the model sampled. At admission, after earlier requests committed their
+frontiers, a text-only prompt whose text repeats an idle live frontier or a
+retained generated checkpoint that way is rewritten to the frontier's tokens,
+so the frontier is still continued (Gufo #1158, #1183). An unchanged retry of
+such a prompt is rewritten to the same tokens when a checkpoint retains them,
+so an identical request samples identical output. A prompt whose own tokens
+already begin a frontier is never rewritten.
 
 ### Worked example
 
@@ -466,7 +470,7 @@ Every model uses the cache options with these meanings:
 | --- | --- |
 | `--cache-ram-bytes` | The automatic and explicit sizing above, as a cap. Up to about 89% of it is backing for checkpoint state, rows, partial tails and idle-session spill, committed in pinned 64 KiB pages as needed; the rest is reserved for cache metadata, which grows with use. There is no separate spill budget. |
 | `--cache-ram-reserve-bytes` | Free backing committed before readiness and kept through idle periods, within the RAM budget: the first captures, and those after a pause, find it ready. 512 MiB by default; 0 commits nothing before the first prefill and returns all free backing when idle. |
-| `--cache-disk-bytes` | Counts referenced, temporary and orphaned files. A lower budget at startup removes temporaries and orphans, then the oldest checkpoints by creation order: use history does not survive a restart. |
+| `--cache-disk-bytes` | Counts referenced, temporary, orphaned and use-history files. A lower budget at startup removes temporaries and orphans, then applies the runtime's lineage-aware eviction order with the persisted use history. |
 | `--cache-disk-staging-bytes` | Ignored, with an `event=option_ignored` warning. Disk transfers use an internal 1 MiB pinned buffer; checkpoints of any size stream through it. Its size did not change restore or write speed in Gufo (#562), and a larger value only took pinned RAM and device heap. |
 | `--cache-disk DIR` | Owned by one server. A second one fails at startup, before committing its RAM budget, with an ownership error naming the directory. |
 
@@ -533,28 +537,41 @@ before any prefill was measured. Agent loops whose next turn arrives while the
 previous checkpoint is written to disk restore it instead of prefilling the
 conversation again.
 
-**Disk checkpoints are spaced at least 2048 tokens apart.** A conversation
+A finished request retains its exact executed frontier, generated tokens
+included, as a generated checkpoint when the budgets allow it; the disk tier
+writes it during idle work, so it survives RAM eviction and restarts. The
+capture runs after the request completed while the device is idle, and the
+next admission waits for it. Before its first restore a generated copy uses
+free capacity or replaces an older unused frontier and leaves room for one
+more capture; prompt captures reclaim it first.
+
+**Prompt checkpoints on disk are spaced at least 2048 tokens apart.** A conversation
 advances a few hundred tokens per turn, so writing every turn serialises, fsyncs
 and retains a nearly identical checkpoint. A checkpoint less than 2048 tokens
 past the longest stored entry that is still a prefix of it is not written and
 is logged as `event=persistence_refused reason=min_step`; the RAM tier still
 retains it. When RAM does not retain it either, the device state is not copied
 at all, so a skipped checkpoint costs no capture time on the request path.
-Learned shared-prefix boundaries are exempt, because they sit close to a deeper
-entry by construction. On a Qwen3.8-27B functional run this cut disk writes
+Learned shared-prefix boundaries, generated frontiers and RAM checkpoints
+demoted to disk under pressure are exempt (logged `spacing_exempt=1`). On a Qwen3.8-27B functional run this cut disk writes
 from 31 to 5 and written bytes from 6.97 GiB to 1.37 GiB **(measured)**.
 
-The trade-off is what a disk-only restore resumes from. After a restart, or
-once RAM evicted the conversation, a request restores the nearest stored entry
-and re-prefills up to 2048 tokens plus its own turn, instead of resuming
-exactly at the previous frontier. Greedy output is unchanged. Sampled output can
+The trade-off is what a disk-only restore resumes from when no generated
+frontier was written (a full queue or budget, a refused capture). After a
+restart, or once RAM evicted the conversation, a request then restores the
+nearest stored entry and re-prefills up to 2048 tokens plus its own turn,
+instead of resuming exactly at the previous frontier. Greedy output is unchanged. Sampled output can
 differ from the pre-restart response, because the re-prefilled gap follows
 different chunk shapes, as with any partial hit. Plain continuation from RAM is
 unaffected.
 
-Disk entries are evicted by global LRU on last access, so one active run whose
-checkpoints are all recent will displace every other conversation in age order
-**(measured)**. See Gufo #275.
+Disk eviction is lineage-aware (Gufo #1183): superseded history leaves first
+(a generated frontier with three newer generated frontiers of its lineage),
+then conversations not reused within one disk budget of newly admitted bytes,
+by the access recency of their newest descendant; covered entries go before
+leaves and forks, and ties free the most unique bytes. Use history lives in
+checksummed 40-byte files under `v2/uses`, counts against the budget and
+survives a clean restart.
 
 Do not share a directory with another model server: the cache removes files
 it does not reference, including another server's checkpoints and writes in
@@ -600,19 +617,22 @@ Cache lines start with `schema=component-cache-v1`:
 
 | Log line | Meaning |
 | --- | --- |
-| `event=configured` | RAM, staging and disk budgets at startup, with the automatic budget and the most an explicit `--cache-ram-bytes` may claim; `ram_cache=on` or `ram_cache=off`, and `disk_backing_bytes` for the backing an off cache keeps for disk captures |
+| `event=configured` | RAM, staging and disk budgets at startup, with the automatic budget and the most an explicit `--cache-ram-bytes` may claim; `owned_manifest_bytes` of recovered disk manifests; `ram_cache=on` or `ram_cache=off`, and `disk_backing_bytes` for the backing an off cache keeps for disk captures |
+| `event=ram_admission` | the startup RAM sizing: requested and granted bytes, the host ceiling, recovered `owned_manifest_bytes` (counted once inside the budget), slot pins, staging, the ledger and the `additional_bytes` still to allocate |
 | `event=ram_cache_trimmed` | an explicit `--cache-ram-bytes` exceeds what the host keeps above its 4 GiB reserve after the sessions allocated; reports `requested_bytes` and the granted `capacity_bytes` |
 | `event=option_ignored option=--cache-disk-staging-bytes` | the staging option is ignored; disk transfers use the internal buffer |
 | `event=backing_prepared`, `event=backing_grown`, `event=backing_released reason=idle` | committed backing: the pool was created, grew ahead of a prefill or for a capture (`acquire_ms`), or gave idle segments back; each reports `committed_bytes` |
 | `event=backing_limited reason=host_reserve` or `reason=device_heap_reserve` | the backing stopped growing below its budget, because the host would keep less than 4 GiB available or the device heap less than its dispatch reserve |
 | `event=acquire` | a request's reuse (`live`, `ram`, `disk` or `none`), the restored tokens and bytes and `restore_ms` |
+| `event=cost_estimate` | Qwen 27B and dense Qwen3.5, Flash-Next and DeepSeek V4 Flash: the fixed calibration's estimated `prefill_ms` for the prompt rows after `from` and `restore_ms` for the restored bytes, beside the measured times; diagnostic only, it changes no policy (Gufo #1183) |
 | `event=captured`, `event=capture_refused`, `event=capture_failed` | a checkpoint was captured (`capture_ms`), refused by the RAM budget, or failed |
 | `event=snapshot_skipped` | a planned checkpoint was not retained: `reason=0` byte capacity, `1` capture failure, `2` a payload that does not match its reservation |
 | `event=retention` | a record admitted, refused, removed or touched, with numeric `action`, `reason` and `purpose`, its `tokens` and the bytes freed |
 | `event=disk_restore` | a disk restore's bytes and pieces with its stream, filesystem, checksum and staging times |
-| `event=published` | a checkpoint finished disk publication; `checkpoint_id` identifies the capture and `tokens` its boundary |
+| `event=published` | a checkpoint finished disk publication; `checkpoint_id` identifies the capture, `tokens` its boundary, `purpose` its kind (0 prompt, 1 generated, 2 grid, 3 learned) and `spacing_exempt=1` one the disk step did not apply to |
+| `event=frontier_capture_refused` | the optional generated-frontier capture after a request did not run (`reason=headroom` when it would leave no room for the next capture); the live frontier stays usable |
 | `event=persistence_refused reason=min_step` | a captured checkpoint is too close to an existing publication; includes `checkpoint_id` and `tokens` |
-| `event=disk_evicted reason=budget` | startup removed the oldest checkpoints (creation order) to fit a lowered `--cache-disk-bytes` |
+| `event=disk_evicted reason=budget` | startup applied the lineage-aware eviction order with the persisted use history to fit a lowered `--cache-disk-bytes` |
 | `event=disk_over_budget` | the directory still exceeds `--cache-disk-bytes` after startup reclamation and eviction; publication is refused until it fits |
 
 Per-request outcomes appear in the completion log as `cache` (`memory`,

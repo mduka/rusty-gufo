@@ -176,48 +176,8 @@ fn download(url: &str, remaining: Duration, budget: &mut ImageReadBudget) -> Res
     Ok(bytes)
 }
 
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-/// The value of each byte as a base64 digit; 0xff for every other byte,
-/// padding included.
-const DIGITS: [u8; 256] = {
-    let mut table = [0xff; 256];
-    let mut i = 0;
-    while i < 64 {
-        table[BASE64[i] as usize] = i as u8;
-        i += 1;
-    }
-    table
-};
-
-/// One quad the way `DecodeBase64` reads it, character by character, with
-/// its error messages; `last` allows padding.
-fn decode_quad(quad: &[u8], last: bool) -> Result<(u32, u32)> {
-    let mut bits: u32 = 0;
-    let mut padding = 0;
-    for (j, &c) in quad.iter().enumerate() {
-        if c == b'=' {
-            if j < 2 || !last {
-                return Err(Error::invalid("invalid base64 image padding"));
-            }
-            padding += 1;
-            bits <<= 6;
-        } else {
-            match DIGITS[usize::from(c)] {
-                digit if digit != 0xff && padding == 0 => bits = (bits << 6) | u32::from(digit),
-                _ => return Err(Error::invalid("invalid base64 image character")),
-            }
-        }
-    }
-    if (padding == 1 && bits & 0xff != 0) || (padding == 2 && bits & 0xffff != 0) {
-        return Err(Error::invalid("noncanonical base64 image"));
-    }
-    Ok((bits, padding))
-}
-
-/// Canonical base64 of an encoded image (`DecodeBase64`). Whole quads
-/// decode through a table; a quad with anything else takes the
-/// character-by-character path for its error.
+/// Canonical base64 of an encoded image (`DecodeBase64` of
+/// `src/core/image.cpp`).
 pub fn decode_base64(input: &[u8]) -> Result<Vec<u8>> {
     if input.is_empty()
         || !input.len().is_multiple_of(4)
@@ -225,29 +185,16 @@ pub fn decode_base64(input: &[u8]) -> Result<Vec<u8>> {
     {
         return Err(Error::invalid("invalid or oversized base64 image"));
     }
-    let mut output = Vec::with_capacity(input.len() / 4 * 3);
-    let (body, last) = input.split_at(input.len() - 4);
-    for quad in body.as_chunks::<4>().0 {
-        let digits = quad.map(|c| DIGITS[usize::from(c)]);
-        if digits.contains(&0xff) {
-            decode_quad(quad, false)?;
-            return Err(Error::invalid("invalid base64 image character"));
-        }
-        let bits = u32::from(digits[0]) << 18
-            | u32::from(digits[1]) << 12
-            | u32::from(digits[2]) << 6
-            | u32::from(digits[3]);
-        output.extend_from_slice(&[(bits >> 16) as u8, (bits >> 8) as u8, bits as u8]);
-    }
-    let (bits, padding) = decode_quad(last, true)?;
-    output.push((bits >> 16) as u8);
-    if padding < 2 {
-        output.push((bits >> 8) as u8);
-    }
-    if padding < 1 {
-        output.push(bits as u8);
-    }
-    Ok(output)
+    gufo_base64::decode_to_vec(input, true, MAX_ENCODED_IMAGE_BYTES).map_err(|error| {
+        Error::invalid(match error {
+            gufo_base64::Error::Padding => "invalid base64 image padding",
+            gufo_base64::Error::NonCanonical => "noncanonical base64 image",
+            gufo_base64::Error::TooLong => "image exceeds encoded byte limit",
+            gufo_base64::Error::Length
+            | gufo_base64::Error::AfterPadding
+            | gufo_base64::Error::Character => "invalid base64 image character",
+        })
+    })
 }
 
 /// The media a URL must hold (`MediaKind`).
@@ -514,19 +461,7 @@ mod tests {
         let bytes: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
         for len in 1..40 {
             let data = &bytes[..len];
-            let mut text = String::new();
-            for chunk in data.chunks(3) {
-                let n = u32::from(chunk[0]) << 16
-                    | u32::from(*chunk.get(1).unwrap_or(&0)) << 8
-                    | u32::from(*chunk.get(2).unwrap_or(&0));
-                for i in 0..4 {
-                    text.push(if i <= chunk.len() {
-                        char::from(BASE64[(n >> (18 - 6 * i) & 63) as usize])
-                    } else {
-                        '='
-                    });
-                }
-            }
+            let text = gufo_base64::encode_to_string(data);
             assert_eq!(decode_base64(text.as_bytes()).expect("decode"), data);
         }
         let error = |text: &str| {

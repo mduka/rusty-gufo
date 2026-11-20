@@ -1,8 +1,6 @@
 //! PCM16 and strict base64 for audio APIs and the WebSocket handshake
 //! (`src/cli/serve/audio_stream.hpp`).
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 /// Little-endian PCM16; empty for nonempty input with a non-finite sample.
 pub fn encode_pcm16(samples: &[f32]) -> Vec<u8> {
     if !samples.iter().all(|sample| sample.is_finite()) {
@@ -16,72 +14,19 @@ pub fn encode_pcm16(samples: &[f32]) -> Vec<u8> {
     bytes
 }
 
+/// `EncodeAudioBase64`.
 pub fn encode_audio_base64(bytes: &[u8]) -> String {
-    let (triples, tail) = bytes.as_chunks::<3>();
-    let mut encoded = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
-    for &[a, b, c] in triples {
-        encoded.extend_from_slice(&[
-            ALPHABET[usize::from(a >> 2)],
-            ALPHABET[usize::from(((a & 3) << 4) | (b >> 4))],
-            ALPHABET[usize::from(((b & 15) << 2) | (c >> 6))],
-            ALPHABET[usize::from(c & 63)],
-        ]);
-    }
-    if let [a, rest @ ..] = tail {
-        let b = rest.first().copied().unwrap_or(0);
-        encoded.extend_from_slice(&[
-            ALPHABET[usize::from(a >> 2)],
-            ALPHABET[usize::from(((a & 3) << 4) | (b >> 4))],
-            if rest.is_empty() {
-                b'='
-            } else {
-                ALPHABET[usize::from((b & 15) << 2)]
-            },
-            b'=',
-        ]);
-    }
-    // The alphabet and '=' are ASCII, so the conversion cannot fail.
-    String::from_utf8(encoded).unwrap_or_default()
+    gufo_base64::encode_to_string(bytes)
 }
 
 /// Strict canonical base64 (padding only at the end, zero pad bits) of at
-/// most `limit` decoded bytes.
+/// most `limit` decoded bytes, with the allocation bounded before decoding
+/// (`DecodeAudioBase64`).
 pub fn decode_audio_base64(text: &[u8], limit: usize) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(4) || text.len() / 4 > limit.saturating_add(2) / 3 {
         return None;
     }
-    let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
-    for (index, quad) in text.chunks(4).enumerate() {
-        let last = (index + 1) * 4 == text.len();
-        let mut word: u32 = 0;
-        let mut padding = 0;
-        for (j, &c) in quad.iter().enumerate() {
-            if c == b'=' {
-                if j < 2 || !last {
-                    return None;
-                }
-                padding += 1;
-                word <<= 6;
-            } else {
-                let value = ALPHABET.iter().position(|&a| a == c)?;
-                if padding != 0 {
-                    return None;
-                }
-                word = (word << 6) | value as u32;
-            }
-        }
-        if (padding == 1 && (word & 255) != 0) || (padding == 2 && (word & 65535) != 0) {
-            return None;
-        }
-        let count = 3 - padding;
-        if count > limit - bytes.len() {
-            return None;
-        }
-        for j in 0..count {
-            bytes.push(((word >> (16 - j * 8)) & 255) as u8);
-        }
-    }
-    Some(bytes)
+    gufo_base64::decode_to_vec(text, true, limit).ok()
 }
 
 #[cfg(test)]

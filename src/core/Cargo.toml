@@ -24,12 +24,14 @@ unicode-normalization.workspace = true
 unicode-properties.workspace = true
 rustix.workspace = true
 sha2.workspace = true
-png.workspace = true
+gufo-png-decode.workspace = true
 image-webp.workspace = true
 zune-core.workspace = true
 zune-jpeg.workspace = true
 
 [dev-dependencies]
+# Writes the fixtures of the PNG decoding tests.
+png.workspace = true
 serde_json.workspace = true
 
 [lints]

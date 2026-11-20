@@ -6,8 +6,9 @@
 #include <cstdint>
 
 /// Element-wise kernels of the Qwen3.8 ViT (FP32 math, BF16 rounding where
-/// the reference rounds) and the language-side embedding injection. The
-/// encoder host code runs them between hipBLAS(Lt) GEMMs.
+/// the reference rounds), its fused attention and the language-side
+/// embedding injection. The encoder host code runs them between hipBLAS(Lt)
+/// GEMMs.
 namespace gufo::models::qwen::vision {
 
 inline constexpr unsigned kHidden = 1152;
@@ -43,13 +44,11 @@ void LaunchActivate(const float* input, const float* bias, void* output,
 void LaunchQkvRope(const float* input, const float* bias, void* q, void* k,
                    void* v, unsigned count, unsigned grid_width,
                    hipStream_t stream);
-/// probabilities[r] (BF16) = softmax(bf16(bf16(scores[r]) / sqrt(72))).
-void LaunchSoftmax(const float* scores, void* probabilities, unsigned rows,
-                   unsigned length, hipStream_t stream);
-/// Rows begin..begin + rows of the token-major attention output (BF16) from
-/// a head-major tile.
-void LaunchAttentionRows(const float* input, void* output, unsigned begin,
-                         unsigned rows, hipStream_t stream);
+/// output (token-major BF16) = softmax(q k^T / sqrt(72)) v per head over all
+/// `count` keys, from head-major q, k and v (BF16): one fused kernel with
+/// BF16 WMMA scores, an FP32 online softmax and an FP32 value product.
+void LaunchFusedAttention(const void* q, const void* k, const void* v,
+                          void* output, unsigned count, hipStream_t stream);
 /// output = bf16(output + bias).
 void LaunchFinish(float* output, const float* bias, unsigned size,
                   unsigned width, hipStream_t stream);

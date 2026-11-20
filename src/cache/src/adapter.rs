@@ -92,6 +92,13 @@ pub trait Adapter: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// An optional fixed model and mode estimate. Adapters without one keep
+    /// the token-based behavior; estimates are diagnostic until
+    /// independently qualified.
+    fn cost(&self) -> Option<crate::cost::CostEstimate> {
+        None
+    }
+
     fn capabilities(&self) -> Capabilities;
 
     /// Stable for the adapter's lifetime; each ID is unique.

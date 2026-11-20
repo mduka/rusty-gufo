@@ -25,7 +25,7 @@ use gufo_core::text::{
     ReasoningMarkup, ReasoningTags, Result, TextDecodeSelection, TextDecodeStep, TextExecutionPlan,
     TextModelRunner, TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextPreparedPrompt,
     TextRunnerAdvance, TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor,
-    TextRunnerMeasuredResources, TextRunnerResourceClaim, Token, ToolChoice,
+    TextRunnerMeasuredResources, TextRunnerResourceClaim, TextSchedulingProfile, Token, ToolChoice,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus, DeviceTensor};
 
@@ -789,6 +789,18 @@ impl TextModelRunner for Gemma4Runner {
         std::iter::once(TextExecutionPlan::SERIAL)
             .chain((2..=MAX_BATCH).map(TextExecutionPlan::batched))
             .collect()
+    }
+
+    /// Beside decoders, prompts keep the 512-token passes Gufo gave runners
+    /// without a profile. The runner has no prefill yield, so a pass runs
+    /// unsplit; between passes a decode step batches up to the eight
+    /// sessions one forward serves (the extension's profile).
+    fn scheduling_profile(&self) -> TextSchedulingProfile {
+        TextSchedulingProfile {
+            pass_tokens: (self.max_context as usize).min(512),
+            max_layer_groups: 1,
+            max_yield_decode_width: MAX_BATCH,
+        }
     }
 
     /// Special tokens parsed, no BOS: rendered chat prompts carry their own

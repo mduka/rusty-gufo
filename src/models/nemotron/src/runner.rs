@@ -1,8 +1,7 @@
 //! The serving runner of Nemotron 3.5 Bolt: the extension's runner
 //! (`runner.cpp`) on the text runner API this server keeps, Gufo v0.34.0's
 //! `TextModelRunner`, with images through NVIDIA's vision projector, the
-//! device logit heads of top-k sampling, the separator after a reasoning
-//! block the prompt closed, and NVIDIA's recommended sampling.
+//! device logit heads of top-k sampling, and NVIDIA's recommended sampling.
 //!
 //! One engine session per cache slot: chunked prefill, split into layer
 //! groups beside decoding sessions, one decode step per token or one
@@ -150,10 +149,9 @@ pub fn supports(path: &Path) -> bool {
     crate::probe::probe_bolt(path)
 }
 
-/// The prompt ends at the session's position; `closed_reasoning` when it
-/// ends in "</think>". Rates of earlier requests describe other text.
-fn start_answer(state: &mut NemotronState, closed_reasoning: bool) {
-    state.leading_separator = closed_reasoning;
+/// The prompt ends at the session's position. Rates of earlier requests
+/// describe other text.
+fn start_answer(state: &mut NemotronState) {
     state.round_rate = RoundRate::default();
     state.answer_start = state.session.position();
 }
@@ -203,8 +201,6 @@ struct PausedPrefill {
     offset: usize,
     consumed: usize,
     decode_ready: bool,
-    /// The prompt ends in "</think>".
-    closes_reasoning: bool,
     tokens: Vec<i32>,
     groups: usize,
     stage: PrefillStage,
@@ -239,10 +235,6 @@ pub struct NemotronState {
     /// The head filter of the request decoding from this state, for the
     /// device summary of each next row.
     head_filter: Option<LogitHeadFilter>,
-    /// The prompt closed reasoning itself ("<think></think>") and no answer
-    /// text has been emitted yet: whitespace the model writes first is the
-    /// separator after that block, framing rather than answer.
-    leading_separator: bool,
     /// False for an `ignore_eos` request.
     stop_at_eos: bool,
     /// The current prompt's images, and the embeddings of those that
@@ -281,7 +273,6 @@ impl NemotronState {
             answer_start: 0,
             logits_ready: false,
             head_filter: None,
-            leading_separator: false,
             stop_at_eos: true,
             vision: None,
             embeddings: BTreeMap::new(),
@@ -325,7 +316,6 @@ impl NemotronState {
         self.round_rate = RoundRate::default();
         self.answer_start = 0;
         self.head_filter = None;
-        self.leading_separator = false;
     }
 
     /// Refuses work while a prefill step waits at a yield, and on a cache
@@ -369,8 +359,6 @@ pub struct NemotronRunner {
     vision_identity: String,
     context: u32,
     draft_tokens: u32,
-    /// "</think>", which ends the prompt when it closed reasoning itself.
-    thought_close: TokenId,
     /// Decayed mean wall time of a shared decode pass, by width; zero
     /// before the first.
     pass_seconds: Mutex<[f64; MAX_BATCH + 1]>,
@@ -455,10 +443,6 @@ impl NemotronRunner {
         let draft_tokens = model
             .drafter()
             .map_or(0, |d| draft_tokens.min(d.config().slots()));
-        let close = model.tokenizer().encode("</think>", true);
-        let [thought_close] = close[..] else {
-            return Err(Error::invalid("Nemotron vocabulary has no </think> token"));
-        };
         let (framing, vision_identity) = match &vision {
             Some(encoder) => {
                 let framing = find_image_framing(model.tokenizer()).map_err(Error::invalid)?;
@@ -492,7 +476,6 @@ impl NemotronRunner {
             vision_identity,
             context,
             draft_tokens,
-            thought_close,
             pass_seconds: Mutex::new([0.0; MAX_BATCH + 1]),
         })
     }
@@ -509,13 +492,6 @@ impl NemotronRunner {
         self.model.tokenizer().is_stop(token)
     }
 
-    /// The text of `token` in the answer. The host trims the separator after
-    /// a "</think>" the model writes, but it has no state for a block the
-    /// prompt closed, where the template continues
-    /// "<think></think>\n<tool_call>". Without this, a reply's leading
-    /// newline would reach clients as text, and a client sending it back
-    /// would no longer match the generated tokens. The tokens themselves
-    /// stay as the model wrote them.
     /// Whether the requests emit tokens faster drafting in turn than in a
     /// shared pass, by their recent rounds and the recent passes of this
     /// width.
@@ -561,19 +537,10 @@ impl NemotronRunner {
         }
     }
 
-    fn piece(&self, state: &mut NemotronState, token: TokenId) -> Vec<u8> {
-        let piece = self.model.tokenizer().token_bytes(token);
-        if !state.leading_separator {
-            return piece.to_vec();
-        }
-        let is_space = |b: &u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0x0b);
-        match piece.iter().position(|b| !is_space(b)) {
-            None => Vec::new(),
-            Some(first) => {
-                state.leading_separator = false;
-                piece[first..].to_vec()
-            }
-        }
+    /// The text of `token`; the host drops the separator after a reasoning
+    /// block the prompt closed ([`InitialOutputState::ContentAfterReasoning`]).
+    fn piece(&self, token: TokenId) -> Vec<u8> {
+        self.model.tokenizer().token_bytes(token).to_vec()
     }
 
     /// After a restore or a failure the host copy of the frontier is stale.
@@ -768,11 +735,7 @@ impl NemotronRunner {
         Ok(TextDecodeSelection {
             stop,
             token,
-            piece: if stop {
-                Vec::new()
-            } else {
-                self.piece(state, token)
-            },
+            piece: if stop { Vec::new() } else { self.piece(token) },
             logprobs,
         })
     }
@@ -860,7 +823,6 @@ impl NemotronRunner {
             offset,
             consumed,
             decode_ready: offset + consumed == prompt.len(),
-            closes_reasoning: prompt.last() == Some(&self.thought_close),
             tokens,
             groups,
             stage: PrefillStage::Encoded,
@@ -1017,7 +979,7 @@ impl NemotronRunner {
         }
         state.logits_ready = step.decode_ready;
         if step.decode_ready {
-            start_answer(state, step.closes_reasoning);
+            start_answer(state);
         }
         Ok(TextPrefillProgress::Done(TextPrefillStep {
             consumed_tokens: step.consumed,
@@ -1162,11 +1124,14 @@ impl TextModelRunner for NemotronRunner {
     }
 
     fn initial_output_state(&self, request: &ChatRequest) -> InitialOutputState {
-        // Without thinking the prompt ends in "<think></think>".
+        // Without thinking the prompt ends in "<think></think>", and the host
+        // drops the separator the model writes after it, as after a
+        // "</think>" it wrote: the template continues
+        // "<think></think>\n<tool_call>".
         if chat_template::resolve_chat_options(&request.reasoning).enable_thinking {
             InitialOutputState::Reasoning
         } else {
-            InitialOutputState::Content
+            InitialOutputState::ContentAfterReasoning
         }
     }
 
@@ -1218,7 +1183,7 @@ impl TextModelRunner for NemotronRunner {
         }
         // A prompt served whole from the cache ends here; prefill overrides
         // it when more of the prompt follows.
-        start_answer(state, prefix.last() == Some(&self.thought_close));
+        start_answer(state);
         Ok(())
     }
 
@@ -1235,12 +1200,12 @@ impl TextModelRunner for NemotronRunner {
         }
     }
 
-    fn scheduling_profile(&self) -> Option<TextSchedulingProfile> {
-        Some(TextSchedulingProfile {
+    fn scheduling_profile(&self) -> TextSchedulingProfile {
+        TextSchedulingProfile {
             pass_tokens: PREFILL_CHUNK,
             max_layer_groups: MAX_PREFILL_LAYER_GROUPS,
             max_yield_decode_width: MAX_BATCH,
-        })
+        }
     }
 
     /// Beside decoding sessions the host asks for layer groups: the encoder
@@ -1376,7 +1341,7 @@ impl TextModelRunner for NemotronRunner {
                 step.terminal_logprobs = token_logprobs;
                 break;
             }
-            let piece = self.piece(state, token);
+            let piece = self.piece(token);
             step.selections.push(TextDecodeSelection {
                 stop: false,
                 token,

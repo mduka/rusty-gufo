@@ -7,10 +7,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use gufo_core::json::Value;
-use gufo_core::text::Result;
+use gufo_core::text::{Error, Result};
 
 use crate::http::{HttpRequest, HttpResponse};
-use crate::multipart;
+use crate::multipart::{self, Failure, Limits};
 use crate::video_jobs::{VideoJobRequest, VideoJobResult, VideoJobService, VideoJobSnapshot};
 use crate::video_model::{
     resolve_duration_frames, resolve_generation_preset, validate_generation_parameters,
@@ -19,6 +19,7 @@ use crate::video_model::{
 pub const VIDEO_API_SCHEMA: &str = "gufo.video-api.v1";
 const VIDEOS_PATH: &str = "/v1/videos";
 const MAXIMUM_EXACT_JSON_INTEGER: f64 = 9_007_199_254_740_991.0;
+const MAXIMUM_MULTIPART_FIELDS: usize = 16;
 
 fn dump(value: &Value) -> Vec<u8> {
     // Every value built here holds finite numbers only.
@@ -88,21 +89,42 @@ fn media_type(content_type: &str) -> &str {
     media.trim_matches(|c: char| c.is_ascii() && (c.is_ascii_whitespace() || c == '\x0b'))
 }
 
+/// What `parse_multipart_body` read.
+enum Form {
+    /// The body is not `multipart/form-data`: the JSON path reads it.
+    NotFormData,
+    /// The form's fields as a JSON object.
+    Fields(Value),
+    /// A malformed form, with the message of its 400.
+    Invalid(String),
+}
+
 /// `ParseMultipartBody`: text fields become strings, file fields empty
-/// strings, and a text `gufo` field its JSON object.
-fn parse_multipart_body(request: &HttpRequest) -> std::result::Result<Value, String> {
+/// strings, and a text `gufo` field its JSON object. `Err` only when the
+/// parser cannot allocate.
+fn parse_multipart_body(request: &HttpRequest) -> Result<Form> {
     let mut result = Value::object();
-    multipart::video::parse(
+    let mut error = String::new();
+    let form = multipart::parse(
         &request.header("content-type"),
         &request.body,
+        Limits {
+            max_fields: MAXIMUM_MULTIPART_FIELDS,
+            unique_names: true,
+        },
         &mut |field| {
             if field.name == "gufo" && !field.has_filename {
-                let extension = gufo_core::json::parse(field.content)
-                    .map_err(|_| "multipart 'gufo' field must contain valid JSON".to_owned())?;
-                if !extension.is_object() {
-                    return Err("multipart 'gufo' field must contain a JSON object".into());
+                match gufo_core::json::parse(field.content) {
+                    Ok(extension) if extension.is_object() => result.set(&field.name, extension),
+                    Ok(_) => {
+                        error = "multipart 'gufo' field must contain a JSON object".into();
+                        return false;
+                    }
+                    Err(_) => {
+                        error = "multipart 'gufo' field must contain valid JSON".into();
+                        return false;
+                    }
                 }
-                result.set(&field.name, extension);
             } else if field.has_filename {
                 result.set(&field.name, "");
             } else {
@@ -111,10 +133,27 @@ fn parse_multipart_body(request: &HttpRequest) -> std::result::Result<Value, Str
                     String::from_utf8_lossy(field.content).into_owned(),
                 );
             }
-            Ok(())
+            true
         },
-    )?;
-    Ok(result)
+    );
+    Ok(match form {
+        Ok(()) => Form::Fields(result),
+        Err(Failure::NotFormData) => Form::NotFormData,
+        Err(Failure::Stopped) => Form::Invalid(error),
+        Err(Failure::Boundary) => {
+            Form::Invalid("multipart video request has an invalid boundary".into())
+        }
+        Err(Failure::TooManyFields) => {
+            Form::Invalid("multipart video request contains too many fields".into())
+        }
+        Err(Failure::Duplicate(_)) => {
+            Form::Invalid("multipart video request repeats a field".into())
+        }
+        Err(Failure::Malformed(message)) => Form::Invalid(message.into()),
+        Err(Failure::NoMemory) => {
+            return Err(Error::runtime("Rust multipart parser failed internally"));
+        }
+    })
 }
 
 fn json_unsigned(value: Option<&Value>) -> Option<u64> {
@@ -143,36 +182,47 @@ fn is_unsupported_conditioning(body: &Value) -> bool {
         .any(|key| body.contains(key))
 }
 
-fn create_video(request: &HttpRequest, service: &VideoJobService) -> HttpResponse {
-    let content_type = request.header("content-type");
-    let body = if multipart::video::is_multipart_form_data(&content_type) {
-        match parse_multipart_body(request) {
-            Ok(body) => body,
-            Err(message) => return error(400, "Bad Request", &message, "invalid_multipart_form"),
+fn create_video(request: &HttpRequest, service: &VideoJobService) -> Result<HttpResponse> {
+    let body = match parse_multipart_body(request)? {
+        Form::Fields(body) => body,
+        Form::Invalid(message) => {
+            return Ok(error(
+                400,
+                "Bad Request",
+                &message,
+                "invalid_multipart_form",
+            ));
         }
-    } else {
-        if !content_type.is_empty()
-            && !media_type(&content_type).eq_ignore_ascii_case("application/json")
-        {
-            return error(
-                415,
-                "Unsupported Media Type",
-                "video requests must use application/json or multipart/form-data",
-                "unsupported_media_type",
-            );
-        }
-        match gufo_core::json::parse(&request.body) {
-            Ok(body) => body,
-            Err(_) => {
-                return error(
-                    400,
-                    "Bad Request",
-                    "request body must be valid JSON",
-                    "parse_error",
-                );
+        Form::NotFormData => {
+            let content_type = request.header("content-type");
+            if !content_type.is_empty()
+                && !media_type(&content_type).eq_ignore_ascii_case("application/json")
+            {
+                return Ok(error(
+                    415,
+                    "Unsupported Media Type",
+                    "video requests must use application/json or multipart/form-data",
+                    "unsupported_media_type",
+                ));
+            }
+            match gufo_core::json::parse(&request.body) {
+                Ok(body) => body,
+                Err(_) => {
+                    return Ok(error(
+                        400,
+                        "Bad Request",
+                        "request body must be valid JSON",
+                        "parse_error",
+                    ));
+                }
             }
         }
     };
+    Ok(create_video_job(body, service))
+}
+
+/// The job a request body asks for, or why it is refused.
+fn create_video_job(body: Value, service: &VideoJobService) -> HttpResponse {
     if !body.is_object() {
         return error(
             400,
@@ -601,11 +651,11 @@ pub fn handle_video_api_request(
         )
     };
     if request.path == VIDEOS_PATH {
-        return Ok(if request.method == "POST" {
+        return if request.method == "POST" {
             create_video(request, service)
         } else {
-            method_not_allowed()
-        });
+            Ok(method_not_allowed())
+        };
     }
     let Some((id, content)) = parse_video_path(&request.path) else {
         return Ok(error(

@@ -35,6 +35,32 @@ Notable user-facing changes are recorded here. Versions follow
   (PEFT, DiffSynth, ComfyUI, Diffusers and kohya layouts, `.diff` deltas,
   DoRA) and `GET /sdapi/v1/loras`, and the eight-step Qwen-Image-2.1-Turbo
   checkpoint; an omitted `steps` takes the checkpoint's default.
+* Image requests take Gufo 0.35.0's flat `negative_prompt`, `guidance_scale`
+  and `strength` fields and a JSON `image` start image (base64 or a data
+  URL, never fetched) on `/v1/images/generations` and `/v1/images/edits`;
+  below full strength an edit's first image is the start image, and with
+  `size` `auto` a start image keeps its size on the 32-pixel grid. A request
+  that does not fit into the free GPU memory answers 503
+  `insufficient_gpu_memory`, a lost GPU context fails health with 503
+  `device_lost`, and `event=generated` lines name the start image, strength
+  and guidance scale.
+* **Breaking:** `gufo serve image` speaks the A1111 Stable Diffusion WebUI
+  API in stable-diffusion.cpp's dialect, as Gufo 0.35.0: `/sdapi/v1/txt2img`
+  and `/sdapi/v1/img2img` with `cfg_scale`, `denoising_strength`,
+  `batch_size` and `lora` lists, and the discovery routes `options`,
+  `sd-models`, `samplers`, `schedulers`, `upscalers`, `latent-upscale-modes`
+  and `progress`, so Open WebUI and SillyTavern work unchanged. A non-GET
+  `/sdapi/v1/loras` now answers 405 with `{"error": ...}` instead of 400 with
+  the OpenAI error object.
+* Qwen-Image-2.1 and its Turbo checkpoint run true classifier-free guidance
+  (`guidance_scale` above 1: a second, negative pass per step that reuses the
+  reference images' condition rows), image to image (`strength` below 1: the
+  tail of the schedule from the noised start image), and edits with several
+  megapixel references: above about one megapixel of references the text
+  encoder leaves the GPU until the next request and the condition caches fill
+  in 4096-row chunks before the first step, with the 503 when they cannot
+  fit. Images equal Gufo 0.35.0's bit for bit. `gufo serve image` accepts
+  32 MiB request bodies by default.
 * Beside decoding requests, Qwen3.8 27B, dense Qwen3.5, Qwen3.8 Flash-Next,
   DeepSeek V4 Flash and Nemotron 3.5 Bolt prompts keep their full prefill
   pass and split it by layers, with a decode round for the other requests
@@ -147,6 +173,17 @@ Notable user-facing changes are recorded here. Versions follow
 * A Gemma 4 token whose router logits are NaN no longer routes to an expert
   ID out of range, where the Gemma 4 extension reads and writes outside its
   buffers. Outputs are unchanged.
+* **Breaking:** multipart form bodies of `/v1/audio/transcriptions`,
+  `/v1/images/edits` and `/v1/videos` are read per RFC 7578, as in Gufo
+  0.35.0, by one parser. Forms as clients send them read as before; a
+  preamble, bare LF line ends, a repeated `Content-Disposition`, header
+  lines without a colon, a boundary that is not 1-70 RFC 2046 characters
+  and a close delimiter followed by more than blanks and a line end are
+  refused with 400, and some 400 messages changed. Quoted parameters may
+  hold `;` and escapes, the media type ignores case, and an epilogue after
+  the close delimiter's line is ignored.
+* A server whose port is taken says so: `bind() failed on HOST:PORT (error
+  98): the port is already in use, another server (gufo?) listens on it`.
 
 ## 0.1.0 (2026-11-12)
 

@@ -80,6 +80,17 @@ fn manifest() -> DiskManifest {
     }
 }
 
+/// The initialized storage of a decoded manifest's vectors.
+fn manifest_storage(m: &DiskManifest) -> usize {
+    m.input.len()
+        + m.tokens.len() * std::mem::size_of::<Token>()
+        + m.components.len() * std::mem::size_of::<DiskComponent>()
+        + m.components
+            .iter()
+            .map(|c| c.chunks.len() * std::mem::size_of::<DiskPayload>())
+            .sum::<usize>()
+}
+
 fn write(path: &Path, bytes: &[u8]) {
     std::fs::write(path, bytes).expect("write");
 }
@@ -352,7 +363,10 @@ fn ownership() {
 fn index() {
     let ledger = ledger();
     let (_dir, path) = temp();
-    drop(open(&ledger, &path, u64::MAX));
+    {
+        let init = open(&ledger, &path, u64::MAX);
+        assert_eq!(init.owned_manifest_bytes().expect("owned"), 0);
+    }
     let mut m = manifest();
     payloads(&path, &m);
     put(&path, &m, 7);
@@ -365,10 +379,29 @@ fn index() {
         assert_eq!(entries.len(), 1);
         assert!(entries[0].durable() && !entries[0].payload_verified());
         assert_eq!(store.stats().manifest_bytes_read, encoded_size);
+        assert_eq!(store.stats().dependency_references, 3);
+        assert_eq!(store.stats().distinct_dependency_files, 3);
         assert_eq!(store.stats().dependency_stats, 3);
         assert_eq!(faults.manifest_bytes.load(Ordering::SeqCst), encoded_size);
         assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), 0);
         assert_eq!(store.stats().managed_bytes, encoded_size + 28);
+        assert_eq!(
+            store.owned_manifest_bytes().expect("owned"),
+            manifest_storage(&m)
+        );
+        // Logical estimates and pending allocations do not establish owned
+        // bytes.
+        let _pending = ledger
+            .reserve(ResourceCategory::Metadata, 8192)
+            .expect("reserve");
+        let _estimated = ledger
+            .reserve(ResourceCategory::Metadata, 16384)
+            .and_then(|mut r| r.convert())
+            .expect("estimate");
+        assert_eq!(
+            store.owned_manifest_bytes().expect("owned"),
+            manifest_storage(&m)
+        );
     }
     // Sparse files scale declared payload by 1 GiB, without increasing
     // metadata or startup reads. Their contents fail the declared CRCs.
@@ -392,6 +425,10 @@ fn index() {
         let store = open(&ledger, &path, u64::MAX);
         assert!(store.entries().is_empty());
         assert_eq!(store.stats().rejected_manifests, 1);
+        // The retained entry-table capacity and its charge are not manifest
+        // data.
+        assert_ne!(ledger.snapshot().ram_bytes, 0);
+        assert_eq!(store.owned_manifest_bytes().expect("owned"), 0);
     }
     payloads(&path, &m);
     let dependency = path.join("v2/private").join(disk_file_name(id(3)));
@@ -450,6 +487,499 @@ fn conflicts() {
     std::fs::remove_file(path.join("v2/manifests").join(disk_file_name(id(8)))).expect("remove");
     put(&path, &a, 9);
     assert!(open(&ledger, &path, u64::MAX).entries().is_empty());
+}
+
+/// The next permutation in lexicographic order (`std::next_permutation`).
+fn next_permutation(order: &mut [usize]) -> bool {
+    let Some(i) = (1..order.len()).rev().find(|&i| order[i - 1] < order[i]) else {
+        order.reverse();
+        return false;
+    };
+    let j = (i..order.len())
+        .rev()
+        .find(|&j| order[j] > order[i - 1])
+        .expect("a larger element");
+    order.swap(i - 1, j);
+    order[i..].reverse();
+    true
+}
+
+#[test]
+fn all_conflict_owners() {
+    // Three owners share a claim, including two agreeing owners and an
+    // outlier. Every side must be rejected, even if the outlier is visited
+    // first or last.
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    for conflict in 0..4u32 {
+        let (_dir, path) = temp();
+        drop(open(&ledger, &path, u64::MAX));
+        let mut manifests: Vec<DiskManifest> = (0..4u32)
+            .map(|i| {
+                let mut m = manifest();
+                m.checkpoint = CheckpointId(u64::from(7 + i));
+                m.components[0].tail.as_mut().expect("tail").file = id(20 + i);
+                m.components[1].private_state.as_mut().expect("state").file = id(30 + i);
+                if i == 3 || conflict >= 2 {
+                    m.components[0].chunks[0].file = id(40 + i);
+                }
+                m
+            })
+            .collect();
+        match conflict {
+            0 => manifests[2].components[0].chunks[0].checksum += 1,
+            1 => manifests[2].compatibility[0] += 1,
+            2 => {
+                for m in &mut manifests[..3] {
+                    m.components[1].private_state.as_mut().expect("state").file = id(30);
+                }
+            }
+            _ => {
+                for m in &mut manifests[..3] {
+                    m.checkpoint = CheckpointId(7);
+                }
+            }
+        }
+        for m in &manifests {
+            payloads(&path, m);
+        }
+        let mut order = [0usize, 1, 2, 3];
+        loop {
+            // Reassign contents to file names, exercising every enumeration
+            // order without relying on the filesystem's directory order.
+            for (i, &m) in order.iter().enumerate() {
+                put(&path, &manifests[m], 100 + i as u32);
+            }
+            faults.manifest_bytes.store(0, Ordering::SeqCst);
+            faults.payload_bytes.store(0, Ordering::SeqCst);
+            {
+                let store = DiskStore::open_with_faults(&ledger, &path, u64::MAX, faults.clone())
+                    .expect("open");
+                let entries = store.entries();
+                assert_eq!(entries.len(), 1, "conflict {conflict} order {order:?}");
+                assert_eq!(entries[0].manifest().checkpoint, CheckpointId(10));
+                assert_eq!(store.stats().rejected_manifests, 3);
+                assert_ne!(faults.manifest_bytes.load(Ordering::SeqCst), 0);
+                assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), 0);
+            }
+            assert_eq!(ledger.snapshot().total_bytes, 0);
+            if !next_permutation(&mut order) {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_dependencies_and_restart() {
+    let ledger = ledger();
+    let (_dir, path) = temp();
+    let m = manifest();
+    drop(open(&ledger, &path, u64::MAX));
+    put(&path, &m, 7);
+    for failure in 0..3 {
+        payloads(&path, &m);
+        match failure {
+            0 => std::fs::remove_file(path.join("v2/chunks").join(disk_file_name(id(1))))
+                .expect("remove"),
+            1 => std::fs::remove_file(path.join("v2/private").join(disk_file_name(id(3))))
+                .expect("remove"),
+            _ => resize(&path.join("v2/private").join(disk_file_name(id(3))), 15),
+        }
+        {
+            let rejected = open(&ledger, &path, u64::MAX);
+            assert!(rejected.entries().is_empty());
+            assert_eq!(rejected.stats().rejected_manifests, 1);
+        }
+        payloads(&path, &m);
+        assert_eq!(open(&ledger, &path, u64::MAX).entries().len(), 1);
+    }
+}
+
+#[test]
+fn shared_dependency_recovery() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    let (_dir, path) = temp();
+    drop(open(&ledger, &path, u64::MAX));
+    let bytes = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let owners: Vec<DiskManifest> = (0..3u32)
+        .map(|i| {
+            let mut m = manifest();
+            m.checkpoint = CheckpointId(u64::from(7 + i));
+            m.components[0].chunks[0].checksum = disk_checksum(&bytes, 0);
+            m.components[0].tail.as_mut().expect("tail").file = id(10 + i);
+            // Equal IDs in the two namespaces name different dependencies,
+            // whose sizes also differ: a file-name-only observation cache
+            // would be wrong.
+            m.components[1].private_state.as_mut().expect("state").file =
+                id(if i == 0 { 1 } else { 20 + i });
+            payloads(&path, &m);
+            put(&path, &m, 100 + i);
+            m
+        })
+        .collect();
+    let shared = path.join("v2/chunks").join(disk_file_name(id(1)));
+    let alias = path.join("alias");
+    write(&shared, &bytes);
+    let counts = |store: &DiskStore| {
+        let stats = store.stats();
+        assert_eq!(stats.dependency_references, 9);
+        assert_eq!(stats.distinct_dependency_files, 7);
+        assert_eq!(stats.dependency_stats, 7);
+    };
+    let reset = || {
+        faults.manifest_bytes.store(0, Ordering::SeqCst);
+        faults.payload_bytes.store(0, Ordering::SeqCst);
+    };
+    for failure in 0..5 {
+        // Each recovery gets fresh metadata; observations do not persist
+        // across stores. Every owner of the unavailable shared dependency is
+        // rejected.
+        match failure {
+            0 => std::fs::remove_file(&shared).expect("remove"),
+            1 => resize(&shared, bytes.len() as u64 - 1),
+            2 => {
+                std::fs::remove_file(&shared).expect("remove");
+                write(&alias, &bytes);
+                std::os::unix::fs::symlink(&alias, &shared).expect("symlink");
+            }
+            3 => std::fs::hard_link(&shared, &alias).expect("hard link"),
+            _ => {
+                std::fs::remove_file(&shared).expect("remove");
+                std::fs::create_dir(&shared).expect("directory");
+            }
+        }
+        reset();
+        {
+            let rejected = DiskStore::open_with_faults(&ledger, &path, u64::MAX, faults.clone())
+                .expect("open");
+            counts(&rejected);
+            assert!(rejected.entries().is_empty(), "failure {failure}");
+            assert_eq!(rejected.stats().rejected_manifests, owners.len() as u64);
+            assert_ne!(faults.manifest_bytes.load(Ordering::SeqCst), 0);
+            assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), 0);
+        }
+        // Absent paths are fine, as for `fs::remove`.
+        if shared.is_dir() {
+            std::fs::remove_dir(&shared).expect("remove");
+        } else {
+            let _ = std::fs::remove_file(&shared);
+        }
+        let _ = std::fs::remove_file(&alias);
+        write(&shared, &bytes);
+        reset();
+        {
+            let restored = DiskStore::open_with_faults(&ledger, &path, u64::MAX, faults.clone())
+                .expect("open");
+            counts(&restored);
+            assert_eq!(restored.entries().len(), owners.len());
+            assert_eq!(restored.stats().rejected_manifests, 0);
+            assert_ne!(faults.manifest_bytes.load(Ordering::SeqCst), 0);
+            assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), 0);
+            let snapshot = restored
+                .open_snapshot(CheckpointId(7))
+                .expect("open")
+                .expect("snapshot");
+            let mut staging = [0u8; 3];
+            let mut copied = 0usize;
+            let read = restored
+                .read_payload(
+                    &snapshot,
+                    false,
+                    &owners[0].components[0].chunks[0],
+                    &mut staging,
+                    &mut |offset, piece| {
+                        assert_eq!(offset as usize, copied);
+                        assert_eq!(
+                            piece,
+                            &bytes[offset as usize..offset as usize + piece.len()]
+                        );
+                        copied += piece.len();
+                        Ok(())
+                    },
+                    None,
+                )
+                .expect("read");
+            assert_eq!(copied, bytes.len());
+            assert_eq!(read.bytes, bytes.len() as u64);
+            assert!(!read.verification_cached);
+        }
+        assert_eq!(ledger.snapshot().total_bytes, 0);
+    }
+    // Startup metadata reuse never attests payload contents: a same-size
+    // change after recovery still fails the first restore checksum.
+    {
+        let store = open(&ledger, &path, u64::MAX);
+        let snapshot = store
+            .open_snapshot(CheckpointId(7))
+            .expect("open")
+            .expect("snapshot");
+        let mut corrupt = bytes;
+        corrupt[0] ^= 1;
+        write(&shared, &corrupt);
+        let mut staging = [0u8; 3];
+        let read = store.read_payload(
+            &snapshot,
+            false,
+            &owners[0].components[0].chunks[0],
+            &mut staging,
+            &mut |_, _| Ok(()),
+            None,
+        );
+        assert!(
+            matches!(read, Err(Error::DiskDependency { private_file: false, file }) if file == id(1))
+        );
+    }
+    assert_eq!(ledger.snapshot().total_bytes, 0);
+}
+
+#[test]
+fn unavailable_owners_do_not_conflict() {
+    // Availability filtering precedes both the canonical-reference checks
+    // and duplicate checkpoint IDs: an unavailable owner's claims cannot
+    // poison a compatible available owner, in any enumeration order.
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    for failure in 0..2 {
+        let (_dir, path) = temp();
+        drop(open(&ledger, &path, u64::MAX));
+        let good = manifest();
+        let mut bad = good.clone();
+        bad.components[0].tail.as_mut().expect("tail").file = id(12);
+        bad.components[1]
+            .private_state
+            .as_mut()
+            .expect("state")
+            .file = id(13);
+        bad.components[0].chunks[0].checksum += 1;
+        if failure == 0 {
+            // Both references are well formed, but only the good owner's
+            // size matches the file: the actual size is cached, not the
+            // outcome of the first reference checked.
+            bad.components[0].descriptor.row_bytes *= 2;
+            bad.components[0].chunks[0].bytes *= 2;
+            bad.components[0].tail.as_mut().expect("tail").bytes *= 2;
+        }
+        payloads(&path, &bad);
+        payloads(&path, &good);
+        if failure == 1 {
+            std::fs::remove_file(path.join("v2/private").join(disk_file_name(id(13))))
+                .expect("remove");
+        }
+        for reverse in [false, true] {
+            put(&path, if reverse { &bad } else { &good }, 100);
+            put(&path, if reverse { &good } else { &bad }, 101);
+            faults.manifest_bytes.store(0, Ordering::SeqCst);
+            faults.payload_bytes.store(0, Ordering::SeqCst);
+            {
+                let store = DiskStore::open_with_faults(&ledger, &path, u64::MAX, faults.clone())
+                    .expect("open");
+                let stats = store.stats();
+                assert_eq!(stats.dependency_references, 6);
+                assert_eq!(stats.distinct_dependency_files, 5);
+                assert_eq!(stats.dependency_stats, 5);
+                assert_eq!(stats.rejected_manifests, 1);
+                let entries = store.entries();
+                assert_eq!(entries.len(), 1);
+                assert_eq!(
+                    encode_manifest(entries[0].manifest()).expect("encode"),
+                    encode_manifest(&good).expect("encode")
+                );
+                assert_ne!(faults.manifest_bytes.load(Ordering::SeqCst), 0);
+                assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), 0);
+            }
+            assert_eq!(ledger.snapshot().total_bytes, 0);
+        }
+    }
+}
+
+#[test]
+fn managed_usage_requires_payload_metadata() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    let chunk = [1u8, 2, 3, 4, 0, 0, 0, 0];
+    let tail = [5u8, 6, 0, 0];
+    let mut state = [0u8; 16];
+    state[..3].copy_from_slice(&[7, 8, 9]);
+    let mut first = manifest();
+    first.components[0].chunks[0].checksum = disk_checksum(&chunk, 0);
+    first.components[0].tail.as_mut().expect("tail").checksum = disk_checksum(&tail, 0);
+    first.components[1]
+        .private_state
+        .as_mut()
+        .expect("state")
+        .checksum = disk_checksum(&state, 0);
+    let initial = [
+        DiskWriteBuffer {
+            private_file: false,
+            file: id(1),
+            bytes: &chunk,
+        },
+        DiskWriteBuffer {
+            private_file: true,
+            file: id(2),
+            bytes: &tail,
+        },
+        DiskWriteBuffer {
+            private_file: true,
+            file: id(3),
+            bytes: &state,
+        },
+    ];
+    let encoded = |m: &DiskManifest| encode_manifest(m).expect("encode").len() as u64;
+    let first_bytes = encoded(&first) + (chunk.len() + tail.len() + state.len()) as u64;
+    {
+        let (_dir, path) = temp();
+        let mut next = first.clone();
+        next.checkpoint = CheckpointId(8);
+        next.components[0].tail.as_mut().expect("tail").file = id(12);
+        next.components[1]
+            .private_state
+            .as_mut()
+            .expect("state")
+            .file = id(13);
+        let additional = [
+            DiskWriteBuffer {
+                private_file: true,
+                file: id(12),
+                bytes: &tail,
+            },
+            DiskWriteBuffer {
+                private_file: true,
+                file: id(13),
+                bytes: &state,
+            },
+        ];
+        // Exactly enough for both manifests and their distinct referenced
+        // files. A manifest-only sum cannot account for unrelated orphan or
+        // temporary storage.
+        let budget = first_bytes + encoded(&next) + (tail.len() + state.len()) as u64;
+        {
+            let store = open(&ledger, &path, budget);
+            store.publish(id(7), &first, &initial).expect("publish");
+            assert_eq!(store.stats().managed_bytes, first_bytes);
+        }
+        const ORPHAN_BYTES: u64 = 64 << 10;
+        const TEMPORARY_BYTES: u64 = 17;
+        let orphan = path.join("v2/chunks").join(disk_file_name(id(90)));
+        let temporary = path.join("v2/tmp").join(disk_file_name(id(91)));
+        write(&orphan, &[]);
+        resize(&orphan, ORPHAN_BYTES);
+        write(&temporary, &[]);
+        resize(&temporary, TEMPORARY_BYTES);
+        faults.manifest_bytes.store(0, Ordering::SeqCst);
+        faults.payload_bytes.store(0, Ordering::SeqCst);
+        {
+            let store =
+                DiskStore::open_with_faults(&ledger, &path, budget, faults.clone()).expect("open");
+            assert_eq!(store.entries().len(), 1);
+            assert_eq!(
+                store.stats().managed_bytes,
+                first_bytes + ORPHAN_BYTES + TEMPORARY_BYTES
+            );
+            assert_eq!(store.stats().dependency_stats, 3);
+            assert_eq!(
+                faults.manifest_bytes.load(Ordering::SeqCst),
+                encoded(&first)
+            );
+            assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), 0);
+            assert!(matches!(
+                store.publish(id(8), &next, &additional),
+                Err(Error::DiskExhausted)
+            ));
+            assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), 0);
+            assert_eq!(store.entries().len(), 1);
+            assert!(
+                store
+                    .open_snapshot(CheckpointId(8))
+                    .expect("open")
+                    .is_none()
+            );
+            store.reclaim_orphans().expect("reclaim");
+            store.wait_for_reclamation().expect("reclaimed");
+            assert!(!orphan.exists() && !temporary.exists());
+            assert_eq!(store.stats().managed_bytes, first_bytes);
+            store.publish(id(8), &next, &additional).expect("publish");
+            assert_eq!(store.stats().managed_bytes, budget);
+            assert_eq!(store.entries().len(), 2);
+        }
+        let reopened = open(&ledger, &path, budget);
+        assert_eq!(reopened.stats().managed_bytes, budget);
+        assert_eq!(reopened.entries().len(), 2);
+        let snapshot = reopened
+            .open_snapshot(next.checkpoint)
+            .expect("open")
+            .expect("snapshot");
+        let read = |private_file: bool, payload: &DiskPayload, expected: &[u8]| {
+            let mut staging = [0u8; 5];
+            let mut copied = 0usize;
+            let result = reopened
+                .read_payload(
+                    &snapshot,
+                    private_file,
+                    payload,
+                    &mut staging,
+                    &mut |offset, bytes| {
+                        assert_eq!(offset as usize, copied);
+                        assert_eq!(
+                            bytes,
+                            &expected[offset as usize..offset as usize + bytes.len()]
+                        );
+                        copied += bytes.len();
+                        Ok(())
+                    },
+                    None,
+                )
+                .expect("read");
+            assert_eq!(copied, expected.len());
+            assert_eq!(result.bytes, expected.len() as u64);
+        };
+        read(false, &next.components[0].chunks[0], &chunk);
+        read(true, &next.components[0].tail.expect("tail"), &tail);
+        read(
+            true,
+            &next.components[1].private_state.expect("state"),
+            &state,
+        );
+    }
+    assert_eq!(ledger.snapshot().total_bytes, 0);
+    {
+        let (_dir, path) = temp();
+        open(&ledger, &path, u64::MAX)
+            .publish(id(7), &first, &initial)
+            .expect("publish");
+        // No namespace change: neither a directory timestamp nor a sum of
+        // manifest sizes attests the managed bytes of an existing payload.
+        const GROWN_BYTES: u64 = 64 << 10;
+        resize(
+            &path.join("v2/chunks").join(disk_file_name(id(1))),
+            GROWN_BYTES,
+        );
+        faults.manifest_bytes.store(0, Ordering::SeqCst);
+        faults.payload_bytes.store(0, Ordering::SeqCst);
+        let recovered =
+            DiskStore::open_with_faults(&ledger, &path, u64::MAX, faults.clone()).expect("open");
+        assert_eq!(
+            recovered.stats().managed_bytes,
+            first_bytes - chunk.len() as u64 + GROWN_BYTES
+        );
+        assert_eq!(recovered.stats().dependency_stats, 3);
+        assert_eq!(recovered.stats().rejected_manifests, 1);
+        assert!(recovered.entries().is_empty());
+        assert!(
+            recovered
+                .open_snapshot(first.checkpoint)
+                .expect("open")
+                .is_none()
+        );
+        assert_eq!(
+            faults.manifest_bytes.load(Ordering::SeqCst),
+            encoded(&first)
+        );
+        assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(ledger.snapshot().total_bytes, 0);
 }
 
 #[test]

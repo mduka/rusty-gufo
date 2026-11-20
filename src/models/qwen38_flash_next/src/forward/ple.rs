@@ -211,14 +211,23 @@ impl Pass<'_> {
         let cols = draft.prefix.cols;
         let prefix = draft.prefix.rows as usize;
         let at_row = row * (prefix + DRAFT_VOCAB_EXTRA_ROWS as usize);
-        let q = self
-            .ctx
-            .quantize(at(&self.s.mixed, row * cols as usize), 1, cols)?;
-        self.ctx.dense_q(
-            &draft.prefix,
-            &q,
-            self.s.logits.slice_mut(at_row..at_row + prefix),
-        )?;
+        let x = at(&self.s.mixed, row * cols as usize);
+        if draft.requantized() {
+            self.ctx.dense(
+                &draft.prefix,
+                x,
+                self.s.logits.slice_mut(at_row..at_row + prefix),
+                1,
+            )?;
+        }
+        let q = self.ctx.quantize(x, 1, cols)?;
+        if !draft.requantized() {
+            self.ctx.dense_q(
+                &draft.prefix,
+                &q,
+                self.s.logits.slice_mut(at_row..at_row + prefix),
+            )?;
+        }
         let end = at_row + prefix + DRAFT_VOCAB_EXTRA_ROWS as usize;
         draft_table_logits(
             &mut self.ctx,

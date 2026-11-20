@@ -2,6 +2,7 @@
 //! and disk tiers together, through the prefix index, retention, the disk
 //! catalog and streamed restore.
 
+mod index_fixture;
 mod stream_fixture;
 
 use std::path::PathBuf;
@@ -17,7 +18,7 @@ use gufo_cache::disk::{
 use gufo_cache::prefix_index::{
     ComponentAvailability, IndexEntryId, PrefixIndex, PrefixQuery, SelectionReason,
 };
-use gufo_cache::retention::{RetentionPolicy, RetentionRequest};
+use gufo_cache::retention::{RetentionPolicy, RetentionPurpose, RetentionRequest};
 use gufo_cache::streaming::{
     PersistenceJob, PersistenceQueue, PersistenceQueueConfig, StreamedStore, TransferTiming,
 };
@@ -78,7 +79,8 @@ impl Tiered {
         let disk =
             Arc::new(DiskStore::open(&ledger, directory.path(), 1 << 24).expect("disk store"));
         let mut index = PrefixIndex::new(&ledger).expect("index");
-        let catalog = DiskCatalog::new(&ledger, disk.clone(), &mut index).expect("catalog");
+        let catalog =
+            DiskCatalog::new(&ledger, disk.clone(), &mut index, u64::MAX).expect("catalog");
         let streams = Arc::new(
             StreamedStore::new(&ledger, disk.clone(), 16, allocate(), lease()).expect("streams"),
         );
@@ -129,36 +131,45 @@ impl Tiered {
     }
 
     fn capture(&mut self) -> Arc<Checkpoint> {
+        self.capture_as(CheckpointPurpose::Prompt)
+    }
+
+    fn capture_as(&mut self, purpose: CheckpointPurpose) -> Arc<Checkpoint> {
         let tokens = self.tokens.clone();
-        let request = CheckpointRequest {
-            tokens: &tokens,
-            input: InputIdentity::plain(tokens.len() as Rows, Vec::new()),
-            positions: self.adapter.positions(&self.slot),
-            purpose: CheckpointPurpose::Prompt,
-            rank: 1,
-        };
-        let (ledger, adapter, slot, stream) =
-            (&self.ledger, &self.adapter, &self.slot, &mut self.stream);
-        self.history
-            .capture(
-                &request,
-                &mut |r: &PayloadRequest| {
-                    let pool = ledger
-                        .reserve(ResourceCategory::BackingFree, r.bytes)?
-                        .convert()?;
-                    let mut assigned = pool.reserve_backing(r.category)?;
-                    let bytes = HostMemory::region(r.bytes);
-                    let mut completion = if r.category == ResourceCategory::PrivateState {
-                        adapter.capture_private(slot, r.component, &bytes, stream)?
-                    } else {
-                        adapter.copy_rows_out(slot, r.component, r.first, r.end, &bytes, stream)?
-                    };
-                    assert!(completion.succeeded_after_wait());
-                    Payload::committed(assigned.convert()?, bytes)
-                },
-                None,
-            )
-            .expect("capture")
+        capture_checkpoint(
+            &self.ledger,
+            &self.adapter,
+            &self.slot,
+            &mut self.stream,
+            &mut self.history,
+            &tokens,
+            purpose,
+        )
+    }
+
+    /// `tokens` of the slot captured by a history of their own, an
+    /// independent conversation.
+    fn capture_cold(
+        &mut self,
+        tokens: &[Token],
+        purpose: CheckpointPurpose,
+    ) -> (ExecutionHistory, Arc<Checkpoint>) {
+        let mut history = ExecutionHistory::cold(
+            &self.ledger,
+            self.adapter.components(),
+            self.adapter.compatibility_identity(),
+        )
+        .expect("history");
+        let checkpoint = capture_checkpoint(
+            &self.ledger,
+            &self.adapter,
+            &self.slot,
+            &mut self.stream,
+            &mut history,
+            tokens,
+            purpose,
+        );
+        (history, checkpoint)
     }
 
     /// Publishes `checkpoint` from host buffers; borrowed rows are copied
@@ -172,6 +183,8 @@ impl Tiered {
         let mut manifest = DiskManifest {
             checkpoint: checkpoint.id(),
             lineage: checkpoint.lineage(),
+            purpose: checkpoint.purpose(),
+            rank: checkpoint.rank(),
             compatibility: self.digest,
             input: checkpoint.input().clone(),
             tokens: checkpoint.tokens().to_vec(),
@@ -320,6 +333,44 @@ impl Tiered {
             .expect("open snapshot")
             .is_some()
     }
+}
+
+fn capture_checkpoint(
+    ledger: &ResourceLedger,
+    adapter: &FakeAdapter,
+    slot: &FakeSlot,
+    stream: &mut FakeStream,
+    history: &mut ExecutionHistory,
+    tokens: &[Token],
+    purpose: CheckpointPurpose,
+) -> Arc<Checkpoint> {
+    let request = CheckpointRequest {
+        tokens,
+        input: InputIdentity::plain(tokens.len() as Rows, Vec::new()),
+        positions: adapter.positions(slot),
+        purpose,
+        rank: 1,
+    };
+    history
+        .capture(
+            &request,
+            &mut |r: &PayloadRequest| {
+                let pool = ledger
+                    .reserve(ResourceCategory::BackingFree, r.bytes)?
+                    .convert()?;
+                let mut assigned = pool.reserve_backing(r.category)?;
+                let bytes = HostMemory::region(r.bytes);
+                let mut completion = if r.category == ResourceCategory::PrivateState {
+                    adapter.capture_private(slot, r.component, &bytes, stream)?
+                } else {
+                    adapter.copy_rows_out(slot, r.component, r.first, r.end, &bytes, stream)?
+                };
+                assert!(completion.succeeded_after_wait());
+                Payload::committed(assigned.convert()?, bytes)
+            },
+            None,
+        )
+        .expect("capture")
 }
 
 fn pinned(description: &DiskDescription) -> bool {
@@ -562,6 +613,299 @@ fn global_lru_and_shared_files() {
     assert!(path.exists());
     assert!(evict_one(&f));
     assert!(!path.exists() && f.disk.stats().managed_bytes == 0);
+}
+
+/// Moves the fixture's index (with its registration) into a retention
+/// policy of `limit` records.
+fn retention(f: &Tiered, limit: usize, log: Option<Arc<index_fixture::Log>>) -> RetentionPolicy {
+    let index = std::mem::replace(&mut *f.index(), PrefixIndex::new(&f.ledger).expect("index"));
+    let sink = log.map(|log| log as Arc<dyn gufo_cache::RetentionEventSink>);
+    RetentionPolicy::new(&f.ledger, index, sink, limit).expect("retention")
+}
+
+#[test]
+fn superseded_disk_turns_leave_before_another_conversation() {
+    let mut f = Tiered::new();
+    // An unrelated conversation is older than every active-run checkpoint.
+    let idle_tokens = vec![99; 8];
+    f.adapter
+        .append(&mut f.slot, &idle_tokens, &idle_tokens)
+        .expect("append");
+    let (_idle_history, idle) = f.capture_cold(&idle_tokens, CheckpointPurpose::Generated);
+    f.publish(&idle, true, None);
+    assert!(f.adapter.invalidate(&mut f.slot));
+    let mut active = Vec::new();
+    for _ in 0..4 {
+        f.append(4, 4);
+        let checkpoint = f.capture_as(CheckpointPurpose::Generated);
+        active.push(checkpoint.id());
+        f.publish(&checkpoint, true, None);
+    }
+    assert!(evict_one(&f));
+    assert!(!f.open(active[0]));
+    assert!(f.open(idle.id()));
+    for &id in &active[1..] {
+        assert!(f.open(id));
+    }
+}
+
+#[test]
+fn prompt_anchor_outlives_covered_and_leaf_generated_frontiers() {
+    let mut f = Tiered::new();
+    f.append(8, 4);
+    let prompt = f.capture_as(CheckpointPurpose::Prompt);
+    f.publish(&prompt, true, None);
+    let mut active = Vec::new();
+    for _ in 0..4 {
+        f.append(4, 4);
+        let checkpoint = f.capture_as(CheckpointPurpose::Generated);
+        active.push(checkpoint.id());
+        f.publish(&checkpoint, true, None);
+    }
+    // Turn 0 has three newer generated descendants: superseded.
+    assert!(evict_one(&f));
+    assert!(!f.open(active[0]));
+    assert!(f.open(prompt.id()));
+    // Turns 1 and 2 are covered intermediates. Turn 2 has a private tail
+    // while turn 1 ends on a chunk boundary, so turn 2 frees more unique
+    // bytes and leaves first.
+    assert!(evict_one(&f));
+    assert!(!f.open(active[2]));
+    assert!(f.open(active[1]) && f.open(active[3]) && f.open(prompt.id()));
+    assert!(evict_one(&f));
+    assert!(!f.open(active[1]));
+    assert!(f.open(active[3]) && f.open(prompt.id()));
+    // Turn 3 is the leaf.
+    assert!(evict_one(&f));
+    assert!(!f.open(active[3]));
+    // The prompt anchor is the shared root and outlives all of them.
+    assert!(f.open(prompt.id()));
+    assert!(evict_one(&f));
+    assert!(!f.open(prompt.id()));
+    assert_eq!(f.catalog().size(), 0);
+}
+
+#[test]
+fn disk_use_history_survives_catalog_restart() {
+    let mut f = Tiered::new();
+    f.append(8, 4);
+    let first = f.capture();
+    f.publish(&first, true, None);
+    f.append(4, 4);
+    let second = f.capture();
+    f.publish(&second, true, None);
+    f.catalog().flush_uses();
+    let before = f.disk.last_use(first.id());
+    f.catalog().touch(first.id()).expect("touch");
+    assert_eq!(f.disk.last_use(first.id()), before);
+    f.catalog().flush_uses();
+    assert!(f.disk.last_use(first.id()) > f.disk.last_use(second.id()));
+    let mut recovered =
+        DiskCatalog::new(&f.ledger, f.disk.clone(), &mut f.index(), u64::MAX).expect("catalog");
+    assert!(recovered.evict_one(&mut f.index()).expect("evict"));
+    assert!(f.open(first.id()) && !f.open(second.id()));
+    assert!(recovered.evict_one(&mut f.index()).expect("evict"));
+    assert_eq!(f.disk.stats().managed_bytes, 0);
+}
+
+#[test]
+fn disk_reuse_expires_after_a_byte_turnover_and_survives_restart() {
+    for turnover in [1u64, 1 << 20] {
+        let mut f = Tiered::new();
+        let (first, second);
+        {
+            let mut catalog = DiskCatalog::new(&f.ledger, f.disk.clone(), &mut f.index(), turnover)
+                .expect("catalog");
+            f.append(8, 4);
+            let a = f.capture();
+            first = a.id();
+            f.publish(&a, false, None);
+            catalog.track(first, &mut f.index()).expect("track");
+            catalog.touch(first).expect("touch");
+            catalog.flush_uses();
+            assert!(f.adapter.invalidate(&mut f.slot));
+            f.tokens.clear();
+            f.drafts.clear();
+            f.append(8, 4);
+            let tokens = f.tokens.clone();
+            let (_other, b) = f.capture_cold(&tokens, CheckpointPurpose::Prompt);
+            second = b.id();
+            f.publish(&b, false, None);
+            catalog.track(second, &mut f.index()).expect("track");
+            catalog.flush_uses();
+            let history = f.disk.use_history(first);
+            assert!(
+                history
+                    .reused_at
+                    .is_some_and(|at| history.admitted_bytes > at)
+            );
+        }
+        let mut recovered =
+            DiskCatalog::new(&f.ledger, f.disk.clone(), &mut f.index(), turnover).expect("catalog");
+        assert!(recovered.evict_one(&mut f.index()).expect("evict"));
+        // A recently reused conversation outlives newer untouched
+        // admissions, but loses that protection after one budget of newly
+        // admitted unique bytes.
+        assert_eq!(f.open(first), turnover > 1);
+        assert_eq!(f.open(second), turnover == 1);
+    }
+}
+
+#[test]
+fn a_used_frontier_is_not_an_optional_victim() {
+    let mut f = Tiered::new();
+    let mut policy = retention(&f, RetentionPolicy::RECORD_LIMIT, None);
+    f.append(8, 8);
+    let first = f.capture_as(CheckpointPurpose::Generated);
+    let tokens = f.tokens.clone();
+    let mut request = RetentionRequest::new(&tokens, f.compatibility(), Vec::new());
+    assert!(policy.admit(&request, &mut || Ok(first.clone())));
+    assert_eq!(policy.rank(first.id()).expect("rank"), 0);
+    policy.touch(first.id()).expect("touch");
+    assert_eq!(policy.rank(first.id()).expect("rank"), 3);
+    request.optional_frontier = true;
+    assert!(!policy.reclaim(&request));
+    f.append(4, 4);
+    let second = f.capture_as(CheckpointPurpose::Generated);
+    let tokens = f.tokens.clone();
+    let mut request = RetentionRequest::new(&tokens, f.compatibility(), Vec::new());
+    request.optional_frontier = true;
+    assert!(policy.admit(&request, &mut || Ok(second.clone())));
+    assert_eq!(policy.rank(second.id()).expect("rank"), 0);
+    assert!(policy.reclaim(&request));
+    assert_eq!(policy.size(), 1);
+    assert_eq!(policy.rank(first.id()).expect("rank"), 3);
+}
+
+#[test]
+fn disk_eviction_needs_no_ledger_headroom() {
+    let mut f = Tiered::new();
+    f.append(8, 4);
+    let checkpoint = f.capture();
+    f.publish(&checkpoint, true, None);
+    let spare = f.ledger.limits().ram_bytes - f.ledger.snapshot().ram_bytes;
+    let _occupied = f
+        .ledger
+        .reserve(ResourceCategory::Metadata, spare)
+        .and_then(|mut r| r.convert())
+        .expect("occupy");
+    assert_eq!(f.ledger.snapshot().ram_bytes, f.ledger.limits().ram_bytes);
+    assert!(evict_one(&f));
+    assert_eq!(f.catalog().size(), 0);
+    assert_eq!(f.disk.stats().managed_bytes, 0);
+}
+
+#[test]
+fn record_pressure_drops_unused_frontier_before_retry() {
+    let mut f = Tiered::new();
+    let mut policy = retention(&f, 3, None);
+    let compatibility = f.compatibility();
+    let mut admit =
+        |f: &mut Tiered, purpose: CheckpointPurpose, retention: RetentionPurpose, stable: Rows| {
+            let checkpoint = f.capture_as(purpose);
+            let tokens = f.tokens.clone();
+            let mut request = RetentionRequest::new(&tokens, compatibility.clone(), Vec::new())
+                .with_purpose(retention);
+            request.stable = stable;
+            assert!(policy.admit(&request, &mut || Ok(checkpoint.clone())));
+            checkpoint
+        };
+    f.append(8, 4);
+    admit(
+        &mut f,
+        CheckpointPurpose::Prompt,
+        RetentionPurpose::Continuation,
+        0,
+    );
+    f.append(4, 4);
+    let retry = admit(
+        &mut f,
+        CheckpointPurpose::Prompt,
+        RetentionPurpose::Retry,
+        8,
+    );
+    f.append(4, 4);
+    admit(
+        &mut f,
+        CheckpointPurpose::Generated,
+        RetentionPurpose::Continuation,
+        8,
+    );
+    f.append(4, 4);
+    admit(
+        &mut f,
+        CheckpointPurpose::Prompt,
+        RetentionPurpose::Retry,
+        8,
+    );
+    assert_eq!(
+        policy
+            .index()
+            .cached_prefix_tokens(&PrefixQuery::new(
+                f.compatibility(),
+                retry.tokens(),
+                Vec::new()
+            ))
+            .expect("cached"),
+        retry.boundary()
+    );
+}
+
+#[test]
+fn durable_checkpoint_evicted_ahead_of_non_durable_under_pressure() {
+    let mut f = Tiered::new();
+    let log = Arc::new(index_fixture::Log::default());
+    let mut retention = retention(&f, RetentionPolicy::RECORD_LIMIT, Some(log.clone()));
+    let compatibility = f.compatibility();
+    // The non-durable first conversation is older.
+    f.append(16, 0);
+    let non_durable_tokens = f.tokens.clone();
+    let non_durable = f.capture();
+    assert!(retention.admit(
+        &RetentionRequest::new(&non_durable_tokens, compatibility.clone(), Vec::new()),
+        &mut || Ok(non_durable.clone())
+    ));
+    let lookup = |retention: &RetentionPolicy, tokens: &[Token]| {
+        retention
+            .index()
+            .lookup(&PrefixQuery::new(compatibility.clone(), tokens, Vec::new()))
+            .expect("lookup")
+            .selected
+            .expect("selected")
+    };
+    let non_durable_entry = lookup(&retention, &non_durable_tokens).entry;
+    assert!(!retention.index().is_durable(non_durable_entry));
+    // An independent second conversation with distinct tokens.
+    assert!(f.adapter.invalidate(&mut f.slot));
+    let durable_tokens: Vec<Token> = (200..216).collect();
+    f.adapter
+        .append(&mut f.slot, &durable_tokens, &[])
+        .expect("append");
+    let (_history, durable) = f.capture_cold(&durable_tokens, CheckpointPurpose::Prompt);
+    assert!(retention.admit(
+        &RetentionRequest::new(&durable_tokens, compatibility.clone(), Vec::new()),
+        &mut || Ok(durable.clone())
+    ));
+    let durable_entry = lookup(&retention, &durable_tokens).entry;
+    let description = f.publish(&durable, true, None);
+    retention
+        .index_mut()
+        .attach_durable(durable_entry, description.clone())
+        .expect("attach");
+    assert!(retention.index().is_durable(durable_entry));
+    // Pure LRU would remove the older non-durable checkpoint first; the
+    // pressure order gives up RAM copies with a durable copy first.
+    let incoming = [999];
+    let reclaim = RetentionRequest::new(&incoming, compatibility.clone(), Vec::new());
+    assert!(retention.reclaim(&reclaim));
+    assert_eq!(log.last().checkpoint, durable.id());
+    // The durable checkpoint left RAM but stays reachable from disk.
+    let after = lookup(&retention, &durable_tokens);
+    assert!(same(&after.durable, &description) && after.checkpoint.is_none());
+    let resident = lookup(&retention, &non_durable_tokens);
+    assert!(resident.entry == non_durable_entry && resident.checkpoint.is_some());
+    assert!(retention.reclaim(&reclaim));
+    assert_eq!(log.last().checkpoint, non_durable.id());
 }
 
 #[test]

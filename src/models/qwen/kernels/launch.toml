@@ -137,9 +137,6 @@ path = "src/models/qwen/hip/kernels/unpack.hip"
 path = "src/models/qwen/hip/attention.hip"
 
 [[source]]
-path = "src/models/qwen/hip/batched_ssm.hip"
-
-[[source]]
 path = "src/models/qwen/kernels/adapters.hip"
 
 # --- Decode (one token) -------------------------------------------------------
@@ -1991,41 +1988,22 @@ probes = [
 ]
 
 [[launcher]]
-name = "vision_softmax"
-cpp = "::gufo::models::qwen::vision::LaunchSoftmax"
+name = "vision_fused_attention"
+cpp = "::gufo::models::qwen::vision::LaunchFusedAttention"
 returns = "void"
-doc = "probabilities[r] (BF16) = softmax(bf16(bf16(scores[r]) / sqrt(72))) over `length` keys."
+doc = "Token-major attention output (BF16) of the 16 heads over all `count` patches from head-major q, k and v (BF16): BF16 WMMA scores, FP32 online softmax and value product."
 params = [
-  { name = "scores", kind = "in", elem = "f32", len = "rows * length" },
-  { name = "probabilities", kind = "out", elem = "bf16", len = "rows * length" },
-  { name = "rows", kind = "scalar", type = "u32" },
-  { name = "length", kind = "scalar", type = "u32" },
+  { name = "q", kind = "in", elem = "bf16", len = "count * 1152" },
+  { name = "k", kind = "in", elem = "bf16", len = "count * 1152" },
+  { name = "v", kind = "in", elem = "bf16", len = "count * 1152" },
+  { name = "output", kind = "out", elem = "bf16", len = "count * 1152" },
+  { name = "count", kind = "scalar", type = "u32" },
 ]
-requires = ["rows >= 1", "length >= 1"]
+requires = ["count >= 1"]
 probes = [
-  { rows = 3, length = 1000 },
-  { rows = 2, length = 2048 },
-  { rows = 1, length = 4096 },
-  { rows = 2, length = 8000 },
-  { rows = 1, length = 9000 },
-]
-
-[[launcher]]
-name = "vision_attention_rows"
-cpp = "::gufo::models::qwen::vision::LaunchAttentionRows"
-returns = "void"
-doc = "Rows begin..begin + rows of the token-major attention output (BF16) from a head-major tile of `rows` tokens."
-params = [
-  { name = "input", kind = "in", elem = "f32", len = "rows * 1152" },
-  { name = "output", kind = "inout", elem = "bf16", len = "count * 1152" },
-  { name = "begin", kind = "scalar", type = "u32" },
-  { name = "rows", kind = "scalar", type = "u32" },
-  { name = "count", kind = "scalar", type = "u32", contract_only = true },
-]
-requires = ["rows >= 1", "begin + rows <= count"]
-probes = [
-  { begin = 0, rows = 4, count = 4 },
-  { begin = 128, rows = 3, count = 131 },
+  { count = 4 },
+  { count = 131 },
+  { count = 4096 },
 ]
 
 [[launcher]]

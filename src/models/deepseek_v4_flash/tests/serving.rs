@@ -39,7 +39,7 @@ use gufo_deepseek_v4_flash::session::{DsparkItem, Session};
 use gufo_serve::backend::{GenerationResult, TextGenerationBackend, TokenPiece};
 use gufo_serve::pool::{TextRunnerDiskCacheOptions, TextRunnerPool};
 use gufo_serve::scheduled_backend::ScheduledBackend;
-use gufo_serve::scheduler::{TextPrefillPolicy, TextSchedulerPolicy};
+use gufo_serve::scheduler::TextSchedulerPolicy;
 
 const RAW_PROMPT: &str = "The capital of France is";
 /// No earlier request of the backend uses it, so the request after the
@@ -53,7 +53,8 @@ struct Options {
     context: u32,
     sessions: usize,
     dspark: bool,
-    prefill: TextPrefillPolicy,
+    /// The scheduler's prompt unit; zero keeps the production one.
+    prefill_unit_tokens: usize,
     disk: Option<std::path::PathBuf>,
     max_draft_tokens: u32,
 }
@@ -64,7 +65,7 @@ impl Options {
             context,
             sessions,
             dspark,
-            prefill: TextPrefillPolicy::default(),
+            prefill_unit_tokens: 0,
             disk: None,
             max_draft_tokens: 7,
         }
@@ -86,12 +87,11 @@ fn backend(options: Options) -> Backend {
         ..TextRunnerDiskCacheOptions::default()
     });
     let pool = TextRunnerPool::new(Arc::new(runner), options.sessions, disk).unwrap();
-    ScheduledBackend::new(
-        Arc::new(pool),
-        options.prefill,
-        TextSchedulerPolicy::default(),
-    )
-    .unwrap()
+    let mut policy = TextSchedulerPolicy::default();
+    if options.prefill_unit_tokens != 0 {
+        policy.prefill_unit_tokens = options.prefill_unit_tokens;
+    }
+    ScheduledBackend::new(Arc::new(pool), policy).unwrap()
 }
 
 fn greedy() -> SamplingConfig {
@@ -794,9 +794,7 @@ fn serve_dspark(references: &[Reference]) {
     }
     {
         let backend = backend(Options {
-            prefill: TextPrefillPolicy {
-                decode_active_tokens: 32,
-            },
+            prefill_unit_tokens: 32,
             ..Options::new(4096, 2, true)
         });
         let mut active = start(&backend, &prompt, 64, &greedy());

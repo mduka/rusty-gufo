@@ -577,6 +577,46 @@ fn configured_transfer_streams() {
     assert!(matches!(leased(Some(0)), Err(Error::InvalidArgument(_))));
 }
 
+/// Session-sized transfers (Gufo #1195): `sessions + 1` native streams
+/// carry `18 * sessions + 1` leases, which the resources log; fewer leases
+/// than streams are refused.
+#[test]
+fn planned_transfer_leases() {
+    use gufo_cache::resources::plan_component_transfers;
+    let plan = plan_component_transfers(4).unwrap();
+    assert_eq!((plan.native_streams, plan.leases), (5, 73));
+    assert!(plan_component_transfers(0).is_err());
+    assert!(plan_component_transfers(usize::MAX / 2).is_err());
+    let ledger = ResourceLedger::new(ResourceLimits::new(1 << 30, 1 << 30, 0, 1 << 30));
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = lines.clone();
+    let mut hooks = ComponentCacheHooks::new(
+        Arc::new(|| 1 << 30),
+        Arc::new(|_| {}),
+        Arc::new(move |line| sink.lock().unwrap().push(line.to_string())),
+    );
+    let plan = plan_component_transfers(2).unwrap();
+    hooks.transfer_streams = plan.native_streams;
+    hooks.transfer_leases = plan.leases;
+    let resources = component_cache_resources(
+        Arc::new(Planned(FakeAdapter::new(4))),
+        &ledger,
+        hooks.clone(),
+    )
+    .unwrap();
+    let streams: Vec<_> = std::iter::from_fn(|| (resources.stream)()).collect();
+    assert_eq!(streams.len(), 37);
+    drop(streams);
+    assert!(lines.lock().unwrap().iter().any(|line| {
+        line.contains("event=transfer_resources native_streams=3 event_leases=37 allocation=eager")
+    }));
+    hooks.transfer_leases = 2;
+    assert!(matches!(
+        component_cache_resources(Arc::new(Planned(FakeAdapter::new(4))), &ledger, hooks),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
 /// Resources on this device commit no backing before readiness; a capture
 /// commits pinned backing, a prefill grows it ahead, and free segments
 /// stay committed until released.

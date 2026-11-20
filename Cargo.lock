@@ -314,6 +314,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gufo-base64"
+version = "0.1.0"
+
+[[package]]
 name = "gufo-cache"
 version = "0.1.0"
 dependencies = [
@@ -337,6 +341,7 @@ version = "0.1.0"
 dependencies = [
  "gufo-cache",
  "gufo-formats",
+ "gufo-png-decode",
  "image-webp",
  "memchr",
  "png",
@@ -418,6 +423,7 @@ version = "0.1.0"
 name = "gufo-gemma4"
 version = "0.1.0"
 dependencies = [
+ "gufo-base64",
  "gufo-cache",
  "gufo-core",
  "gufo-formats",
@@ -456,6 +462,13 @@ version = "0.1.0"
 dependencies = [
  "gufo-hip",
  "gufo-kernel-build",
+]
+
+[[package]]
+name = "gufo-http"
+version = "0.1.0"
+dependencies = [
+ "httparse",
 ]
 
 [[package]]
@@ -528,6 +541,13 @@ version = "0.1.0"
 dependencies = [
  "gufo-hip",
  "gufo-kernel-build",
+]
+
+[[package]]
+name = "gufo-png-decode"
+version = "0.1.0"
+dependencies = [
+ "png",
 ]
 
 [[package]]
@@ -689,9 +709,11 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "gufo-audio-decode",
+ "gufo-base64",
  "gufo-cache",
  "gufo-core",
- "httparse",
+ "gufo-http",
+ "gufo-websocket",
  "rustix",
  "sha1_smol",
  "sha2",
@@ -723,6 +745,10 @@ dependencies = [
 
 [[package]]
 name = "gufo-wav-decode"
+version = "0.1.0"
+
+[[package]]
+name = "gufo-websocket"
 version = "0.1.0"
 
 [[package]]

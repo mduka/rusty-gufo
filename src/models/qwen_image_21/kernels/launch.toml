@@ -388,6 +388,70 @@ probes = [
 ]
 
 [[launcher]]
+name = "fused_attention128_segmented"
+cpp = "LaunchFusedAttention128SegmentedFlat"
+returns = "void"
+doc = "`fused_attention128` over the keys of up to three head-major segments read in order (segment i: `rows_i` rows at a per-head stride of `stride_i` rows); an unused segment has zero rows and may repeat another segment's buffers."
+params = [
+  { name = "queries", kind = "in", elem = "bf16", len = "heads * rows * 128" },
+  { name = "keys0", kind = "in", elem = "bf16", len = "heads * stride0 * 128" },
+  { name = "values0", kind = "in", elem = "bf16", len = "heads * stride0 * 128" },
+  { name = "rows0", kind = "scalar", type = "u32" },
+  { name = "stride0", kind = "scalar", type = "u32" },
+  { name = "keys1", kind = "in", elem = "bf16", len = "heads * stride1 * 128" },
+  { name = "values1", kind = "in", elem = "bf16", len = "heads * stride1 * 128" },
+  { name = "rows1", kind = "scalar", type = "u32" },
+  { name = "stride1", kind = "scalar", type = "u32" },
+  { name = "keys2", kind = "in", elem = "bf16", len = "heads * stride2 * 128" },
+  { name = "values2", kind = "in", elem = "bf16", len = "heads * stride2 * 128" },
+  { name = "rows2", kind = "scalar", type = "u32" },
+  { name = "stride2", kind = "scalar", type = "u32" },
+  { name = "output", kind = "inout", elem = "bf16", len = "rows * heads * 128" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "query_start", kind = "scalar", type = "u32" },
+  { name = "query_count", kind = "scalar", type = "u32" },
+  { name = "limits", kind = "const", cpp_type = "const std::int32_t*", value = "nullptr" },
+]
+requires = ["query_start + query_count <= rows", "rows0 <= stride0", "rows1 <= stride1", "rows2 <= stride2", "rows0 + rows1 + rows2 >= 1", "rows0 + rows1 + rows2 <= 2147483647", "heads * rows * 128 <= 2147483647", "heads * stride0 * 128 <= 2147483647", "heads * stride1 * 128 <= 2147483647", "heads * stride2 * 128 <= 2147483647"]
+probes = [
+  { heads = 2, rows = 200, query_start = 0, query_count = 200, rows0 = 70, stride0 = 96, rows1 = 33, stride1 = 33, rows2 = 0, stride2 = 33 },
+  { heads = 3, rows = 300, query_start = 140, query_count = 160, rows0 = 130, stride0 = 130, rows1 = 7, stride1 = 40, rows2 = 300, stride2 = 300 },
+]
+
+[[launcher]]
+name = "fused_attention128_segmented_masked"
+cpp = "LaunchFusedAttention128SegmentedFlat"
+returns = "void"
+doc = "`fused_attention128_segmented` where query row q sees only keys below `limits[q]`."
+params = [
+  { name = "queries", kind = "in", elem = "bf16", len = "heads * rows * 128" },
+  { name = "keys0", kind = "in", elem = "bf16", len = "heads * stride0 * 128" },
+  { name = "values0", kind = "in", elem = "bf16", len = "heads * stride0 * 128" },
+  { name = "rows0", kind = "scalar", type = "u32" },
+  { name = "stride0", kind = "scalar", type = "u32" },
+  { name = "keys1", kind = "in", elem = "bf16", len = "heads * stride1 * 128" },
+  { name = "values1", kind = "in", elem = "bf16", len = "heads * stride1 * 128" },
+  { name = "rows1", kind = "scalar", type = "u32" },
+  { name = "stride1", kind = "scalar", type = "u32" },
+  { name = "keys2", kind = "in", elem = "bf16", len = "heads * stride2 * 128" },
+  { name = "values2", kind = "in", elem = "bf16", len = "heads * stride2 * 128" },
+  { name = "rows2", kind = "scalar", type = "u32" },
+  { name = "stride2", kind = "scalar", type = "u32" },
+  { name = "output", kind = "inout", elem = "bf16", len = "rows * heads * 128" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "query_start", kind = "scalar", type = "u32" },
+  { name = "query_count", kind = "scalar", type = "u32" },
+  { name = "limits", kind = "indices", signed = true, len = "rows", below = "rows0 + rows1 + rows2 + 1" },
+]
+requires = ["query_start + query_count <= rows", "rows0 <= stride0", "rows1 <= stride1", "rows2 <= stride2", "rows0 + rows1 + rows2 >= 1", "rows0 + rows1 + rows2 <= 2147483647", "heads * rows * 128 <= 2147483647", "heads * stride0 * 128 <= 2147483647", "heads * stride1 * 128 <= 2147483647", "heads * stride2 * 128 <= 2147483647"]
+probes = [
+  { heads = 2, rows = 200, query_start = 0, query_count = 200, rows0 = 70, stride0 = 96, rows1 = 33, stride1 = 33, rows2 = 0, stride2 = 33, limits = 103 },
+  { heads = 1, rows = 260, query_start = 3, query_count = 257, rows0 = 0, stride0 = 8, rows1 = 300, stride1 = 320, rows2 = 5, stride2 = 5, limits = 7 },
+]
+
+[[launcher]]
 name = "softmax"
 cpp = "LaunchSoftmax"
 returns = "void"
@@ -538,6 +602,36 @@ params = [
 ]
 requires = ["count <= 1099511627776"]
 probes = [{ count = 640, dt = -0.05 }]
+
+[[launcher]]
+name = "guidance"
+cpp = "LaunchGuidance"
+returns = "void"
+doc = "True CFG `negative + bf16(scale * bf16(positive - negative))` in BF16."
+params = [
+  { name = "positive", kind = "in", elem = "bf16", len = "count" },
+  { name = "negative", kind = "in", elem = "bf16", len = "count" },
+  { name = "output", kind = "out", elem = "bf16", len = "count" },
+  { name = "count", kind = "scalar", type = "usize" },
+  { name = "scale", kind = "scalar", type = "f32" },
+]
+requires = ["count <= 1099511627776"]
+probes = [{ count = 640, scale = 4.0 }]
+
+[[launcher]]
+name = "noise_mix"
+cpp = "LaunchNoiseMix"
+returns = "void"
+doc = "Image to image start latent `sigma * noise + (1 - sigma) * image` in FP32, stored as BF16."
+params = [
+  { name = "noise", kind = "in", elem = "bf16", len = "count" },
+  { name = "image", kind = "in", elem = "bf16", len = "count" },
+  { name = "output", kind = "out", elem = "bf16", len = "count" },
+  { name = "count", kind = "scalar", type = "usize" },
+  { name = "sigma", kind = "scalar", type = "f32" },
+]
+requires = ["count <= 1099511627776"]
+probes = [{ count = 641, sigma = 0.75 }]
 
 [[launcher]]
 name = "copy_columns"

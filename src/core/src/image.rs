@@ -1,22 +1,20 @@
 //! PNG, JPEG and WebP decoding to packed RGB8 in display orientation
 //! (`src/core/image.cpp`).
 //!
-//! PNG goes through the `png` crate with the transforms of the C++ libpng
-//! path, which follow Pillow's `convert("RGB")`: palettes and low bit depths
-//! expand, 16-bit samples keep their high byte (16-bit grayscale saturates
-//! instead), gray repeats into three channels, alpha is dropped without
-//! compositing, and gamma and ICC metadata are ignored. As in Gufo 0.34.0,
-//! APNG animation chunks are skipped, text and ICC chunks are not read, and
-//! a palette whose length is not a multiple of 3 is refused. The decoded
-//! pixels equal libpng's. JPEG goes through `zune-jpeg` in strict mode; its pixels
-//! may differ from libjpeg-turbo's by a few levels (a different IDCT and
-//! upsampling), so comparisons with the C++ engine use PNG inputs. EXIF
-//! orientation (JPEG APP1, PNG eXIf) applies to both. WebP, lossy or
+//! PNG goes through gufo-png-decode, Gufo 0.35.0's decoder, which follows
+//! Pillow's `convert("RGB")`: palettes and low bit depths expand, 16-bit
+//! samples keep their high byte (16-bit grayscale saturates instead), gray
+//! repeats into three channels, alpha is dropped without compositing, and
+//! gamma and ICC metadata are ignored. APNG animation chunks are skipped,
+//! text and ICC chunks are not read, and a palette whose length is not a
+//! multiple of 3 is refused. JPEG goes through `zune-jpeg` in strict mode;
+//! its pixels may differ from libjpeg-turbo's by a few levels (a different
+//! IDCT and upsampling), so comparisons with the C++ engine use PNG inputs.
+//! EXIF orientation (JPEG APP1, PNG eXIf) applies to both. WebP, lossy or
 //! lossless, goes through `image-webp`; like PNG its alpha is dropped rather
 //! than blended, an animation is refused as libwebp's simple decoder does,
 //! and orientation metadata is ignored, as in C++.
 
-use std::borrow::Cow;
 use std::io::Cursor;
 use std::path::Path;
 
@@ -121,125 +119,20 @@ pub fn read_image_file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Wider or taller PNGs are invalid, even when they fit the pixel limit
-/// (`MAX_DIMENSION` of `src/core/png_decode`).
-const MAX_PNG_DIMENSION: u32 = 1_000_000;
-
-/// Returns the bytes without acTL, fcTL and fdAT chunks. libpng does not know
-/// APNG and skips them as unknown ancillary chunks, while the png crate
-/// validates them even after the default image. Only animated files pay for
-/// the copy. A malformed chunk structure stops the walk and is left for the
-/// decoder to reject (`without_animation` of `src/core/png_decode`).
-fn without_animation(bytes: &[u8]) -> Cow<'_, [u8]> {
-    const SIGNATURE_LEN: usize = 8;
-    let mut kept: Option<Vec<u8>> = None;
-    let mut copied = 0;
-    let mut offset = SIGNATURE_LEN;
-    while let Some(&[l0, l1, l2, l3, t0, t1, t2, t3]) = bytes.get(offset..offset + 8) {
-        let length = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
-        let Some(end) = length
-            .checked_add(12)
-            .and_then(|size| offset.checked_add(size))
-            .filter(|&end| end <= bytes.len())
-        else {
-            break;
-        };
-        match &[t0, t1, t2, t3] {
-            b"acTL" | b"fcTL" | b"fdAT" => {
-                kept.get_or_insert_with(|| Vec::with_capacity(bytes.len()))
-                    .extend_from_slice(&bytes[copied..offset]);
-                copied = end;
-            }
-            b"IEND" => break,
-            _ => {}
-        }
-        offset = end;
-    }
-    match kept {
-        None => Cow::Borrowed(bytes),
-        Some(mut kept) => {
-            kept.extend_from_slice(&bytes[copied..]);
-            Cow::Owned(kept)
-        }
-    }
-}
-
+/// A PNG as RGB8 (`DecodePng`): gufo-png-decode reads the header and the
+/// chunks before the image data, the dimensions are checked, and the rows
+/// decode into the pixel buffer.
 fn decode_png(bytes: &[u8]) -> Result<Image> {
-    use png::{BitDepth, ColorType, Transformations};
-    let invalid = |_| Error::invalid("invalid PNG image");
-    let mut decoder = png::Decoder::new(Cursor::new(without_animation(bytes)));
-    // libpng verifies the zlib Adler-32 as well as the chunk CRCs.
-    decoder.ignore_checksums(false);
-    // Text and ICC profiles do not change the pixels; like libpng, a broken
-    // one does not fail the image.
-    decoder.set_ignore_text_chunk(true);
-    decoder.set_ignore_iccp_chunk(true);
-    // The largest output buffer: RGBA8 after expansion and 16-bit stripping.
-    decoder.set_limits(png::Limits {
-        bytes: MAX_IMAGE_PIXELS * 4 + (16 << 20),
-    });
-    let info = decoder.read_header_info().map_err(invalid)?;
-    let (width, height) = (info.width, info.height);
-    if width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION {
-        return Err(Error::invalid("invalid PNG image"));
-    }
+    let check = |error: gufo_png_decode::Error| match error {
+        gufo_png_decode::Error::Invalid => Error::invalid("invalid PNG image"),
+        gufo_png_decode::Error::Internal => Error::runtime("PNG decoder failed"),
+    };
+    let png = gufo_png_decode::open(bytes).map_err(check)?;
+    let (width, height) = png.size();
     validate_dimensions(u64::from(width), u64::from(height))?;
-    let gray16 = info.color_type == ColorType::Grayscale && info.bit_depth == BitDepth::Sixteen;
-    decoder.set_transformations(if gray16 {
-        Transformations::IDENTITY
-    } else {
-        Transformations::EXPAND | Transformations::STRIP_16
-    });
-    let mut reader = decoder.read_info().map_err(invalid)?;
-    // png 0.18.1 panics while expanding a palette whose length is not a
-    // multiple of 3; libpng rejects it too.
-    if reader.info().color_type == ColorType::Indexed
-        && reader
-            .info()
-            .palette
-            .as_ref()
-            .is_some_and(|palette| !palette.len().is_multiple_of(3))
-    {
-        return Err(Error::invalid("invalid PNG image"));
-    }
-    let size = reader
-        .output_buffer_size()
-        .ok_or_else(|| Error::invalid("invalid PNG image"))?;
-    let mut buffer = vec![0u8; size];
-    let frame = reader.next_frame(&mut buffer).map_err(invalid)?;
-    reader.finish().map_err(invalid)?;
-    let (color, depth) = (frame.color_type, frame.bit_depth);
-    let samples = &buffer[..frame.buffer_size()];
-    let count = width as usize * height as usize;
-    let mut pixels = Vec::with_capacity(count * 3);
-    match (color, depth) {
-        // Pillow's 16-bit grayscale mode saturates the integer sample,
-        // unlike 16-bit RGB's high-byte conversion.
-        (ColorType::Grayscale, BitDepth::Sixteen) => {
-            for sample in samples.as_chunks::<2>().0 {
-                let value = u16::from_be_bytes(*sample).min(255) as u8;
-                pixels.extend_from_slice(&[value; 3]);
-            }
-        }
-        (ColorType::Grayscale, BitDepth::Eight) => {
-            for &value in samples {
-                pixels.extend_from_slice(&[value; 3]);
-            }
-        }
-        (ColorType::GrayscaleAlpha, BitDepth::Eight) => {
-            for sample in samples.as_chunks::<2>().0 {
-                pixels.extend_from_slice(&[sample[0]; 3]);
-            }
-        }
-        (ColorType::Rgb, BitDepth::Eight) => pixels.extend_from_slice(samples),
-        (ColorType::Rgba, BitDepth::Eight) => {
-            for sample in samples.as_chunks::<4>().0 {
-                pixels.extend_from_slice(&sample[..3]);
-            }
-        }
-        _ => return Err(Error::invalid("unsupported PNG pixel layout")),
-    }
-    Image::new(width, height, pixels).map_err(|_| Error::invalid("unsupported PNG pixel layout"))
+    let mut pixels = vec![0; width as usize * height as usize * 3];
+    png.decode_rgb8(&mut pixels).map_err(check)?;
+    Image::new(width, height, pixels)
 }
 
 fn decode_jpeg(bytes: &[u8]) -> Result<Image> {

@@ -16,6 +16,9 @@ pub const HIP_ERROR_NOT_READY: HipError = 600;
 pub const HIP_STREAM_NON_BLOCKING: u32 = 0x1;
 pub const HIP_EVENT_DEFAULT: u32 = 0x0;
 pub const HIP_EVENT_DISABLE_TIMING: u32 = 0x2;
+/// `hipEventReleaseToSystem`: a completed event makes the work before it
+/// visible system-wide (host reads of pinned pages after waiting on it).
+pub const HIP_EVENT_RELEASE_TO_SYSTEM: u32 = 0x8000_0000;
 pub const HIP_HOST_MALLOC_DEFAULT: u32 = 0x0;
 pub const HIP_HOST_MALLOC_MAPPED: u32 = 0x2;
 pub const HIP_MEM_ATTACH_GLOBAL: u32 = 0x1;

@@ -36,16 +36,18 @@ impl<R: TextModelRunner> Worker<R> {
         let mut max_tokens = prefill.max_tokens;
         let mut layer_groups = prefill.layer_groups;
         // While a GPU grant limits the share, realtime servers get the
-        // device between steps. A runner with a scheduling profile keeps the
-        // pass the policy chose and pauses between its layer groups, which
-        // changes no output; others get bounded chunks.
+        // device between steps. A runner whose profile splits passes keeps
+        // the pass the policy chose and pauses between its layer groups,
+        // which changes no output; one whose passes run unsplit stops after
+        // each prompt unit, as for a waiting peer.
         if max_tokens.is_none() && self.incremental_prefill_supported && self.gpu_limited() {
-            if self.policy.options().profile.is_some() {
+            let options = self.policy.options();
+            if options.profile.max_layer_groups > 1 {
                 layer_groups = self
                     .policy
                     .layer_groups(self.publication_estimate.rate(), work.prefill_remaining());
             } else {
-                max_tokens = Some(self.policy.options().decode_active_tokens);
+                max_tokens = Some(options.unit_tokens);
             }
         }
         let budget = match max_tokens {

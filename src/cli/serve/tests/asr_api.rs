@@ -123,6 +123,19 @@ fn send(service: &Arc<AsrService>, body: Vec<u8>) -> HttpResponse {
     )
 }
 
+/// A form of `parts` (Content-Disposition value, content) with boundary
+/// `b`, followed by `ending`.
+fn form(parts: &[(&str, &str)], ending: &str) -> Vec<u8> {
+    let mut body = String::new();
+    for (disposition, content) in parts {
+        body.push_str(&format!(
+            "--b\r\nContent-Disposition: {disposition}\r\n\r\n{content}\r\n"
+        ));
+    }
+    body.push_str(ending);
+    body.into_bytes()
+}
+
 fn has_header(response: &HttpResponse, name: &str, value: &str) -> bool {
     response
         .headers
@@ -378,4 +391,96 @@ fn the_native_runtime_is_created_after_validation_and_admits_per_chunk() {
     };
     assert_eq!(concurrent(true), ["true", "true"]);
     assert_eq!(concurrent(false), ["false", "false"]);
+}
+
+/// Forms are read per RFC 7578 (Gufo #1176): the parser's messages for
+/// malformed bodies, the API's own for the Content-Type, repeated names and
+/// more than 12 fields.
+#[test]
+fn multipart_rfc_7578() {
+    let fake = Fake::default();
+    let service = make_service(&fake);
+    let file = (r#"form-data; name="file"; filename="a.wav""#, "RIFFfake");
+    let content_type = "multipart/form-data; boundary=b";
+    let rejected = |body: Vec<u8>, content_type: &str, code: &str, message: &str| {
+        let response = send_as(&service, body, content_type);
+        let text = body_text(&response);
+        assert_eq!(response.status, 400, "{text}");
+        assert!(text.contains(&format!("\"code\":\"{code}\"")), "{text}");
+        assert!(
+            text.contains(&format!("\"message\":\"{message}\"")),
+            "{text}"
+        );
+    };
+    // Accepted: a quoted `;` in a filename, a case-insensitive media type, a
+    // quoted boundary, an epilogue, a close delimiter without CRLF.
+    for (parts, ending, content_type) in [
+        (
+            vec![(r#"form-data; filename="a;name=x"; name="file""#, "RIFFfake")],
+            "--b--\r\n",
+            content_type,
+        ),
+        (vec![file], "--b--", r#"Multipart/Form-Data; Boundary="b""#),
+        (vec![file], "--b-- \t\r\nepilogue", content_type),
+    ] {
+        let response = send_as(&service, form(&parts, ending), content_type);
+        assert_eq!(response.status, 200, "{}", body_text(&response));
+    }
+    for content_type in [
+        "multipart/form-data",
+        "multipart/mixed; boundary=b",
+        "multipart/form-data; boundary=\"a b \"",
+    ] {
+        rejected(
+            form(&[file], "--b--"),
+            content_type,
+            "invalid_content_type",
+            "Content-Type must be multipart/form-data with a boundary",
+        );
+    }
+    let mut preamble = b"preamble\r\n".to_vec();
+    preamble.extend(form(&[file], "--b--"));
+    rejected(
+        preamble,
+        content_type,
+        "invalid_multipart",
+        "multipart body has no opening boundary",
+    );
+    rejected(
+        form(&[file], "--b--junk"),
+        content_type,
+        "invalid_multipart",
+        "multipart body has no closing boundary",
+    );
+    rejected(
+        b"--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\
+          Content-Disposition: form-data; name=\"file\"\r\n\r\nx\r\n--b--"
+            .to_vec(),
+        content_type,
+        "invalid_multipart",
+        "multipart part needs exactly one Content-Disposition",
+    );
+    rejected(
+        b"--b\r\nContent-Disposition: form-data; name=\"file\"\n\nx\r\n--b--".to_vec(),
+        content_type,
+        "invalid_multipart",
+        "multipart part headers are malformed",
+    );
+    rejected(
+        form(&[file, ("form-data; name=file", "RIFFfake")], "--b--"),
+        content_type,
+        "invalid_multipart",
+        "multipart field is duplicated: file",
+    );
+    let names: Vec<String> = (0..12)
+        .map(|index| format!("form-data; name=x{index}"))
+        .collect();
+    let mut parts: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "v")).collect();
+    parts.push(file);
+    rejected(
+        form(&parts, "--b--"),
+        content_type,
+        "invalid_multipart",
+        "multipart request contains too many fields",
+    );
 }

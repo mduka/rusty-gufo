@@ -20,9 +20,8 @@ use gufo_serve::pool::{
 };
 use gufo_serve::sampling_request::parse_sampling_config;
 use gufo_serve::scheduler::{
-    DEFAULT_DECODE_ACTIVE_PREFILL_TOKENS, DEFAULT_MAX_BUFFERED_OUTPUT_BYTES,
-    DEFAULT_MAX_BUFFERED_OUTPUT_BYTES_TOTAL, DEFAULT_MAX_OUTPUT_BYTES, TextPrefillPolicy,
-    TextSchedulerPolicy,
+    DEFAULT_MAX_BUFFERED_OUTPUT_BYTES, DEFAULT_MAX_BUFFERED_OUTPUT_BYTES_TOTAL,
+    DEFAULT_MAX_OUTPUT_BYTES, TextSchedulerPolicy,
 };
 use gufo_serve::tts_model::decode_wav;
 use gufo_serve::tts_service::TtsVoicePreset;
@@ -178,7 +177,9 @@ pub struct LlmOptions {
     pub ignored_draft_options: Vec<&'static str>,
     /// Gemma 4 only.
     pub gemma4: Gemma4Options,
-    pub prefill: TextPrefillPolicy,
+    /// `--prefill-chunk` was given: deprecated and ignored with a warning,
+    /// as every runner splits prompt passes beside decoders by layers.
+    pub prefill_chunk_supplied: bool,
     pub scheduler: TextSchedulerPolicy,
     /// `--cache-ram-bytes`: zero is automatic, `off` disables the RAM cache;
     /// see `TextRunnerRamCacheOptions`.
@@ -611,7 +612,10 @@ struct LlmCli {
     gemma4: Gemma4Options,
     /// `--image-tokens` before its presence check; see [`Gemma4Options`].
     image_tokens: i64,
+    /// Parsed for the deprecated `--prefill-chunk` only; never used.
     prefill_chunk_tokens: usize,
+    /// Set after parsing.
+    prefill_chunk_supplied: bool,
     max_pending_requests: usize,
     max_pending_requests_per_client: usize,
     request_timeout_ms: u64,
@@ -654,7 +658,8 @@ impl LlmCli {
             min_draft_tokens: 1,
             gemma4: Gemma4Options::default(),
             image_tokens: 0,
-            prefill_chunk_tokens: DEFAULT_DECODE_ACTIVE_PREFILL_TOKENS,
+            prefill_chunk_tokens: 0,
+            prefill_chunk_supplied: false,
             max_pending_requests: 16,
             // `--max-pending` unless supplied, set after parsing.
             max_pending_requests_per_client: 0,
@@ -707,6 +712,7 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
             },
         image_tokens,
         prefill_chunk_tokens,
+        prefill_chunk_supplied: _,
         max_pending_requests,
         max_pending_requests_per_client,
         request_timeout_ms,
@@ -918,7 +924,7 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
             "",
             "--prefill-chunk",
             "N",
-            "Maximum prompt tokens between active decode rounds (default: 512)",
+            "Deprecated and ignored: prompts beside decoders are split by layers",
             "Scheduling",
             prefill_chunk_tokens,
         )
@@ -926,7 +932,8 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
             "",
             "--max-pending",
             "N",
-            "Maximum queued generation requests (default: 16)",
+            "Maximum queued generation requests; 0 rejects when every session is busy \
+             (default: 16)",
             "Scheduling",
             max_pending_requests,
         )
@@ -1303,6 +1310,10 @@ pub fn parse_serve_with(
         "image" => {
             let (mut model, mut names) = (PathBuf::new(), Vec::new());
             let mut loras = ImageLoraOptions::default();
+            // Edits accept up to 20 MiB of reference images; the 8 MiB
+            // default rejected an 8-reference edit with 413. An explicit
+            // --max-request-bytes keeps its value.
+            server.max_request_body_bytes = 32 << 20;
             let (parsed, help_requested) = {
                 let mut parser = image_parser(&mut model, &mut names, &mut loras, &mut server);
                 (parser.parse(&sub_args), parser.is_help_requested())
@@ -1414,7 +1425,7 @@ pub fn parse_serve_with(
         }
         _ => {
             let mut cli = LlmCli::new();
-            let (parsed, help_requested, supplied, per_client_supplied, ignored, image) = {
+            let (parsed, help_requested, supplied, per_client_supplied, ignored, image, chunk) = {
                 let mut parser = llm_parser(&mut cli, &mut server);
                 let parsed = parser.parse(&sub_args);
                 (
@@ -1427,6 +1438,7 @@ pub fn parse_serve_with(
                         .filter(|option| parser.was_supplied(option))
                         .collect::<Vec<_>>(),
                     parser.was_supplied("--image-tokens"),
+                    parser.was_supplied("--prefill-chunk"),
                 )
             };
             cli.sampling_supplied = supplied;
@@ -1437,6 +1449,7 @@ pub fn parse_serve_with(
             cli.min_draft_tokens = defaults.min_draft_tokens;
             cli.draft_policy = defaults.draft_policy;
             cli.ignored_draft_options = ignored;
+            cli.prefill_chunk_supplied = chunk;
             cli.gemma4.image_tokens = image.then_some(cli.image_tokens);
             // The per-client cap defaults to the whole queue; an explicit value stays bounded by it.
             if !per_client_supplied {
@@ -1480,9 +1493,6 @@ fn resolve_llm(mut cli: LlmCli) -> Result<LlmOptions, String> {
     if cli.max_tokens < -1
         || cli.max_tokens == 0
         || cli.max_tokens > i64::from(u32::MAX)
-        || cli.prefill_chunk_tokens == 0
-        || cli.max_pending_requests == 0
-        || cli.max_pending_requests_per_client == 0
         || cli.max_pending_requests_per_client > cli.max_pending_requests
         || cli.max_output_bytes == 0
         || cli.max_buffered_output_bytes == 0
@@ -1554,9 +1564,7 @@ fn resolve_llm(mut cli: LlmCli) -> Result<LlmOptions, String> {
         draft_policy: cli.draft_policy,
         ignored_draft_options: cli.ignored_draft_options,
         gemma4: cli.gemma4,
-        prefill: TextPrefillPolicy {
-            decode_active_tokens: cli.prefill_chunk_tokens,
-        },
+        prefill_chunk_supplied: cli.prefill_chunk_supplied,
         scheduler: TextSchedulerPolicy {
             max_pending_requests: cli.max_pending_requests,
             max_pending_requests_per_client: cli.max_pending_requests_per_client,
@@ -1762,7 +1770,8 @@ mod tests {
     }
 
     /// `--max-pending-per-client` defaults to `--max-pending`, so lowering
-    /// the queue alone is valid; an explicit value stays bounded by it
+    /// the queue alone is valid; an explicit value stays bounded by it. 0
+    /// turns the queue off: work only runs on a free session
     /// (`serve_test.py`).
     #[test]
     fn per_client_queue_cap_defaults_to_the_queue() {
@@ -1789,11 +1798,16 @@ mod tests {
         );
         assert_eq!(caps(&["--max-pending-per-client", "16"]), (16, 16));
         assert_eq!(caps(&["--max-pending-per-client", "3"]), (16, 3));
+        assert_eq!(caps(&["--max-pending", "0"]), (0, 0));
+        assert_eq!(caps(&["--max-pending-per-client", "0"]), (16, 0));
+        assert_eq!(
+            caps(&["--max-pending", "0", "--max-pending-per-client", "0"]),
+            (0, 0)
+        );
         for extra in [
             &["--max-pending", "2", "--max-pending-per-client", "3"][..],
             &["--max-pending-per-client", "17"],
-            &["--max-pending-per-client", "0"],
-            &["--max-pending", "0"],
+            &["--max-pending", "0", "--max-pending-per-client", "1"],
         ] {
             let args: Vec<&str> = ["llm", "--model", "missing.gguf"]
                 .iter()
@@ -2070,7 +2084,7 @@ mod tests {
             options.ignored_draft_options,
             ["--draft-tokens", "--draft-policy"]
         );
-        assert_eq!(options.prefill.decode_active_tokens, 256);
+        assert!(options.prefill_chunk_supplied);
         assert_eq!(options.scheduler.max_pending_requests, 8);
         assert_eq!(options.scheduler.max_pending_requests_per_client, 2);
         assert_eq!(
@@ -2110,7 +2124,7 @@ mod tests {
                 ..TextSchedulerPolicy::default()
             }
         );
-        assert_eq!(options.prefill, TextPrefillPolicy::default());
+        assert!(!options.prefill_chunk_supplied);
         assert_eq!(options.reasoning, ReasoningOptions::default());
         assert_eq!(options.sampling, SamplingConfig::default());
         assert_eq!(options.cache_ram.reserve_bytes, 512 << 20);
@@ -2412,6 +2426,21 @@ mod tests {
                 served_model_names: vec!["pic".into()],
                 loras: ImageLoraOptions::default(),
             }
+        );
+        // Image edits carry up to 20 MiB of references: 32 MiB requests by
+        // default, an explicit limit before or after the modality kept.
+        assert_eq!(request.server.max_request_body_bytes, 32 << 20);
+        for args in [
+            &["--max-request-bytes", "1000", "image", "-m", "img"][..],
+            &["image", "-m", "img", "--max-request-bytes", "1000"],
+        ] {
+            assert_eq!(run_request(args, &[]).server.max_request_body_bytes, 1000);
+        }
+        assert_eq!(
+            run_request(&["tts", "-m", "x"], &[])
+                .server
+                .max_request_body_bytes,
+            8 << 20
         );
         // Every modality takes aliases after the primary ID, each once.
         for modality in ["image", "tts", "asr", "embedding"] {

@@ -102,7 +102,6 @@ pub struct GenerationResult {
     pub max_prefill_layer_groups: usize,
     /// Decode rounds other requests ran between those groups.
     pub prefill_yield_rounds: usize,
-    pub configured_active_prefill_tokens: usize,
     pub queue_depth_at_submit: usize,
     pub client_queue_depth_at_submit: usize,
     pub resident_requests_at_admission: usize,
@@ -168,7 +167,6 @@ impl Default for GenerationResult {
             max_consecutive_active_prefill_chunks: 0,
             max_prefill_layer_groups: 1,
             prefill_yield_rounds: 0,
-            configured_active_prefill_tokens: 0,
             queue_depth_at_submit: 0,
             client_queue_depth_at_submit: 0,
             resident_requests_at_admission: 0,

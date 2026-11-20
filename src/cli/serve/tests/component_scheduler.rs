@@ -18,8 +18,7 @@ use gufo_core::text::{Result, TextPrefillStep, TextRunnerDescriptor, Token};
 use gufo_serve::backend::GenerationResult;
 use gufo_serve::pool::TextRunnerPool;
 use gufo_serve::scheduler::{
-    RequestMetadata, SchedulerRequest, TextGenerationScheduler, TextPrefillPolicy,
-    TextSchedulerPolicy,
+    RequestMetadata, SchedulerRequest, TextGenerationScheduler, TextSchedulerPolicy,
 };
 
 type Scheduler = TextGenerationScheduler<FakeRunner>;
@@ -27,12 +26,8 @@ type Scheduler = TextGenerationScheduler<FakeRunner>;
 fn scheduler(runner: FakeRunner, sessions: usize) -> (Arc<FakeRunner>, Scheduler) {
     let runner = Arc::new(runner);
     let pool = Arc::new(TextRunnerPool::new(runner.clone(), sessions, None).expect("pool"));
-    let scheduler = TextGenerationScheduler::new(
-        pool,
-        TextPrefillPolicy::default(),
-        TextSchedulerPolicy::default(),
-    )
-    .expect("scheduler");
+    let scheduler =
+        TextGenerationScheduler::new(pool, TextSchedulerPolicy::default()).expect("scheduler");
     (runner, scheduler)
 }
 

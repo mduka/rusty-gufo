@@ -26,6 +26,7 @@ memchr.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+gufo-base64.workspace = true
 gufo-serve.workspace = true
 tempfile.workspace = true
 

@@ -12,6 +12,12 @@
 //! - against an FP64 CPU reference of the gated causal attention over the FP16
 //!   cache, on rows at tile edges and the last row of each chunk, with every
 //!   output row written (NaN-filled before the call).
+//!
+//! And the decode attention of verification rows over the FP16 cache in the
+//! 27B shape (upstream `backend_ops_test.cpp`): 2..8 rows share KV tiles in
+//! one block, other counts keep the per-pair kernel; every count must equal
+//! one scalar split-K decode per row bit for bit, on both sides of the
+//! 512-token shared-KV threshold and across partial tiles.
 
 #![cfg(feature = "gpu")]
 #![allow(clippy::unwrap_used)]
@@ -349,4 +355,109 @@ fn every_shape_matches_an_fp64_reference() {
         matches_fp64_reference(&stream, shape, 0, 2048, shape.1 * packed_head_floats(2048));
         matches_fp64_reference(&stream, shape, 2048, 2048, packed_head_floats(4096));
     }
+}
+
+#[test]
+fn verification_rows_match_scalar_decode_rows() {
+    const HEADS: usize = 24;
+    const KV_HEADS: usize = 4;
+    const MAX_CONTEXT: usize = 3072;
+    const LAYER: u32 = 1;
+    const MAX_ROWS: usize = 10;
+    const WIDTH: usize = HEADS * HEAD_DIM;
+    // DecodeAttentionScratchElements: heads x 32 splits x (head_dim + 2).
+    const ROW_SCRATCH: usize = HEADS * 32 * (HEAD_DIM + 2);
+    let stream = Stream::new().unwrap();
+    let cache = 2 * MAX_CONTEXT * KV_HEADS * HEAD_DIM;
+    let host_q: Vec<f32> = (0..MAX_ROWS * WIDTH)
+        .map(|i| 1.5 * (i as f32 * 0.073).sin())
+        .collect();
+    let host_gate: Vec<f32> = (0..MAX_ROWS * WIDTH)
+        .map(|i| (i as f32 * 0.019).cos())
+        .collect();
+    // Large keys on some heads keep the running maximum moving.
+    let host_k: Vec<F16> = (0..cache)
+        .map(|i| {
+            let scale = if (i / HEAD_DIM).is_multiple_of(3) {
+                2.5
+            } else {
+                0.5
+            };
+            F16::from_f32(scale * (i as f32 * 0.011).sin())
+        })
+        .collect();
+    let host_v: Vec<F16> = (0..cache)
+        .map(|i| F16::from_f32((i as f32 * 0.007).cos()))
+        .collect();
+    let q = upload(&stream, &host_q);
+    let gate = upload(&stream, &host_gate);
+    let mut k_cache = upload(&stream, &host_k);
+    let mut v_cache = upload(&stream, &host_v);
+    // The scalar launcher takes the new row's K/V but skips the cache write.
+    let unused_kv = upload(&stream, &vec![0f32; KV_HEADS * HEAD_DIM]);
+    let mut scalar = stream.alloc::<f32>(MAX_ROWS * WIDTH).unwrap();
+    let mut batched = stream.alloc::<f32>(MAX_ROWS * WIDTH).unwrap();
+    let mut scratch = stream.alloc::<f32>(MAX_ROWS * ROW_SCRATCH).unwrap();
+    let mut checked = 0;
+    for start in [100usize, 509, 511, 512, 777, 2047, 3000] {
+        for rows in (1..=MAX_ROWS).filter(|rows| start + rows <= MAX_CONTEXT) {
+            stream.fill_bytes(scalar.as_mut_slice(), 0xFF).unwrap();
+            stream.fill_bytes(batched.as_mut_slice(), 0x7F).unwrap();
+            for row in 0..rows {
+                k::attention_split_k(
+                    &stream,
+                    q.slice(row * WIDTH..(row + 1) * WIDTH),
+                    unused_kv.as_slice(),
+                    unused_kv.as_slice(),
+                    gate.slice(row * WIDTH..(row + 1) * WIDTH),
+                    k_cache.as_mut_slice(),
+                    v_cache.as_mut_slice(),
+                    scalar.slice_mut(row * WIDTH..(row + 1) * WIDTH),
+                    LAYER,
+                    (start + row) as u32,
+                    MAX_CONTEXT as u32,
+                    HEADS as u32,
+                    KV_HEADS as u32,
+                    HEAD_DIM as u32,
+                    scratch.slice_mut(0..ROW_SCRATCH),
+                )
+                .unwrap();
+            }
+            k::causal_decode_attention(
+                &stream,
+                q.slice(0..rows * WIDTH),
+                gate.slice(0..rows * WIDTH),
+                k_cache.as_slice(),
+                v_cache.as_slice(),
+                batched.slice_mut(0..rows * WIDTH),
+                LAYER,
+                start as u32,
+                rows,
+                MAX_CONTEXT as u32,
+                HEADS as u32,
+                KV_HEADS as u32,
+                HEAD_DIM as u32,
+                scratch.as_mut_slice(),
+                MAX_ROWS * ROW_SCRATCH,
+            )
+            .unwrap();
+            let mut expected = vec![0f32; rows * WIDTH];
+            let mut got = vec![0f32; rows * WIDTH];
+            stream
+                .download(scalar.slice(0..rows * WIDTH), &mut expected)
+                .unwrap();
+            stream
+                .download(batched.slice(0..rows * WIDTH), &mut got)
+                .unwrap();
+            assert!(
+                expected
+                    .iter()
+                    .zip(&got)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "verification attention differs from scalar rows at start {start} with {rows} rows"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 7 * MAX_ROWS);
 }

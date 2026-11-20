@@ -1321,7 +1321,7 @@ fn same_job(a: &DiskManifest, b: &DiskManifest) -> bool {
 
 fn extends(next: &DiskManifest, prior: &DiskManifest) -> bool {
     next.compatibility == prior.compatibility
-        && next.input == prior.input
+        && (next.input == prior.input || next.lineage == prior.lineage)
         && prior.tokens.len() < next.tokens.len()
         && next.tokens[..prior.tokens.len()] == prior.tokens[..]
 }
@@ -1332,6 +1332,8 @@ struct QueueState {
     active: Option<Arc<DiskManifest>>,
     stats: PersistenceQueueStats,
     stopped: bool,
+    /// Discard callbacks still running outside the lock.
+    discard_callbacks: usize,
     sequence: u64,
 }
 
@@ -1470,6 +1472,7 @@ impl PersistenceQueue {
                 active: None,
                 stats: PersistenceQueueStats::default(),
                 stopped: false,
+                discard_callbacks: 0,
                 sequence: 0,
             }),
             config,
@@ -1521,6 +1524,34 @@ impl PersistenceQueue {
             {
                 return false;
             }
+            // A generated frontier must not coalesce away the prompt
+            // checkpoint an edit or a retry of this request needs. Two recent
+            // generated frontiers likewise stay before one counts as
+            // redundant.
+            let generated = |m: &DiskManifest| m.purpose == CheckpointPurpose::Generated;
+            if generated(&job.manifest) && !generated(&other.manifest) {
+                return false;
+            }
+            if generated(&other.manifest) {
+                let mut newer = usize::from(generated(&job.manifest));
+                newer += state
+                    .pending
+                    .iter()
+                    .flatten()
+                    .filter(|peer| {
+                        !std::ptr::eq(peer.as_ref(), other.as_ref())
+                            && generated(&peer.manifest)
+                            && extends(&peer.manifest, &other.manifest)
+                    })
+                    .count();
+                newer +=
+                    usize::from(state.active.as_ref().is_some_and(|active| {
+                        generated(active) && extends(active, &other.manifest)
+                    }));
+                if newer < 2 {
+                    return false;
+                }
+            }
             // Keep the first pending boundary until its write starts. A busy
             // writer may belong to another conversation; replacing this
             // anchor would leave only a deep checkpoint after shutdown.
@@ -1535,6 +1566,20 @@ impl PersistenceQueue {
         });
         let redundant = replacement.is_some();
         let max_bytes = self.shared.config.max_pinned_bytes;
+        let generated = job.manifest.purpose == CheckpointPurpose::Generated;
+        // Exact frontiers are optional write-through work: they neither
+        // displace an unrelated conversation's pending prompt anchor when the
+        // queue is full nor take more than half its pinned byte budget.
+        let frontier_budget = max_bytes / 2;
+        let full = state.stats.pending == state.pending.len()
+            || job.pinned_bytes > max_bytes - state.stats.pinned_bytes
+            || (generated
+                && job.pinned_bytes
+                    > frontier_budget - frontier_budget.min(state.stats.pinned_bytes));
+        if !redundant && full && generated {
+            state.stats.skipped += 1;
+            return false;
+        }
         if !redundant
             && (state.stats.pending == state.pending.len()
                 || job.pinned_bytes > max_bytes - state.stats.pinned_bytes)
@@ -1548,10 +1593,18 @@ impl PersistenceQueue {
                 {
                     continue;
                 }
-                let older = replacement
+                // Generated jobs go first, then the oldest.
+                let other_generated = other.manifest.purpose == CheckpointPurpose::Generated;
+                let better = replacement
                     .and_then(|r| state.pending[r].as_ref())
-                    .is_none_or(|current| other.submitted < current.submitted);
-                if older {
+                    .is_none_or(|current| {
+                        let current_generated =
+                            current.manifest.purpose == CheckpointPurpose::Generated;
+                        (other_generated && !current_generated)
+                            || (other_generated == current_generated
+                                && other.submitted < current.submitted)
+                    });
+                if better {
                     replacement = Some(i);
                 }
             }
@@ -1561,6 +1614,13 @@ impl PersistenceQueue {
             .map_or(0, |job| job.pinned_bytes);
         if (state.stats.pending == state.pending.len() && released == 0)
             || job.pinned_bytes > max_bytes - (state.stats.pinned_bytes - released)
+        {
+            state.stats.skipped += 1;
+            return false;
+        }
+        if generated
+            && job.pinned_bytes
+                > frontier_budget - frontier_budget.min(state.stats.pinned_bytes - released)
         {
             state.stats.skipped += 1;
             return false;
@@ -1615,10 +1675,41 @@ impl PersistenceQueue {
         accepted
     }
 
-    /// Waits until no job is pending or active.
+    /// Discards one queued (never active) write and releases its source
+    /// pins. Reports a false completion outside the queue lock before
+    /// returning; counted as superseded work. [`PersistenceQueue::drain`]
+    /// also waits for that callback.
+    pub fn discard_pending(&self, id: CheckpointId) -> bool {
+        let discarded = {
+            let mut state = lock(&self.shared.state);
+            let found = state.pending.iter().position(|job| {
+                job.as_ref()
+                    .is_some_and(|job| job.manifest.checkpoint == id)
+            });
+            let Some(found) = found else {
+                return false;
+            };
+            let job = state.pending[found].take();
+            let pinned = job.as_ref().map_or(0, |job| job.pinned_bytes);
+            state.stats.pinned_bytes -= pinned;
+            state.stats.pending -= 1;
+            state.stats.superseded += 1;
+            state.discard_callbacks += 1;
+            job
+        };
+        drop(discarded);
+        if let Some(completed) = &self.shared.config.completed {
+            completed(id, false);
+        }
+        lock(&self.shared.state).discard_callbacks -= 1;
+        self.shared.wake.notify_all();
+        true
+    }
+
+    /// Waits until no job is pending or active and no discard callback runs.
     pub fn drain(&self) {
         let mut state = lock(&self.shared.state);
-        while state.stats.pending != 0 {
+        while state.stats.pending != 0 || state.discard_callbacks != 0 {
             state = self
                 .shared
                 .wake

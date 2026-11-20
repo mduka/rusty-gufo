@@ -7,7 +7,8 @@
 use gufo_core::json;
 use gufo_core::text::ErrorKind;
 use gufo_qwen_image_21::image::{
-    decode_image, encode_png, flow_sigmas, initial_noise_seed, resize_image, validate_request,
+    decode_image, encode_png, flow_sigmas, initial_noise_seed, resize_image, resolve_guidance,
+    strength_tail, validate_request,
 };
 use gufo_qwen_image_21::weights::read_sampling_config;
 use gufo_qwen_image_21::{Image, Lora, Request, SamplingConfig};
@@ -239,21 +240,21 @@ fn a_missing_checkpoint_reports_the_cpp_error() {
 #[test]
 fn edit_noise_binds_its_references() {
     let image = small();
-    assert_eq!(initial_noise_seed(42, &[]).unwrap(), 42);
-    assert_eq!(initial_noise_seed(0, &[]).unwrap(), 0);
-    let edit = initial_noise_seed(42, std::slice::from_ref(&image)).unwrap();
+    assert_eq!(initial_noise_seed(42, &[], None).unwrap(), 42);
+    assert_eq!(initial_noise_seed(0, &[], None).unwrap(), 0);
+    let edit = initial_noise_seed(42, std::slice::from_ref(&image), None).unwrap();
     // Upstream's independent hashlib SHA-256 golden: little-endian fields
     // and digest.
     assert_eq!(edit, 9_781_428_742_393_689_377);
     assert_eq!(
-        initial_noise_seed(42, std::slice::from_ref(&image)).unwrap(),
+        initial_noise_seed(42, std::slice::from_ref(&image), None).unwrap(),
         edit
     );
     assert_ne!(
-        initial_noise_seed(43, std::slice::from_ref(&image)).unwrap(),
+        initial_noise_seed(43, std::slice::from_ref(&image), None).unwrap(),
         edit
     );
-    let seed = |images: &[Image]| initial_noise_seed(42, images).unwrap();
+    let seed = |images: &[Image]| initial_noise_seed(42, images, None).unwrap();
     let mut changed = image.clone();
     changed.rgba[0] ^= 1;
     assert_ne!(seed(std::slice::from_ref(&changed)), edit);
@@ -271,5 +272,130 @@ fn edit_noise_binds_its_references() {
     assert_ne!(seed(&[reshaped]), edit);
     let roundtrip = decode_image(&encode_png(&image).unwrap()).unwrap();
     assert_eq!(seed(&[roundtrip]), edit);
-    assert!(initial_noise_seed(42, &[Image { width: 0, ..image }]).is_err());
+    // Image to image: the start image binds its own noise stream.
+    let references = [image.clone(), image.clone()];
+    let start = initial_noise_seed(42, &[], Some(&image)).unwrap();
+    assert_ne!(start, 42);
+    assert_ne!(start, edit);
+    assert_ne!(
+        initial_noise_seed(42, &references, Some(&image)).unwrap(),
+        start
+    );
+    assert!(initial_noise_seed(42, &[Image { width: 0, ..image }], None).is_err());
+}
+
+/// Diffusers' img2img strength: the last int-truncated `steps * strength`
+/// steps of the requested schedule, at least one; the fixed Turbo schedule
+/// truncates the same way.
+#[test]
+fn strength_runs_the_tail_of_the_schedule() {
+    let schedule = flow_sigmas(40, 4096).unwrap();
+    assert_eq!(strength_tail(schedule.clone(), 1.0).unwrap(), schedule);
+    let base = SamplingConfig::default();
+    let half = base.denoise_sigmas(40, 0.5, 4096).unwrap();
+    assert_eq!(half.len(), 21);
+    assert_eq!(half[20], 0.0);
+    assert_eq!(half[..], schedule[20..]);
+    assert_eq!(
+        strength_tail(flow_sigmas(20, 1024).unwrap(), 0.6)
+            .unwrap()
+            .len(),
+        13
+    );
+    // 25 * 0.56 is 14.000000000000002 in double; Python's
+    // int(25 - 25 * 0.56) skips 10 steps, so 15 run, as in Diffusers.
+    assert_eq!(
+        strength_tail(flow_sigmas(25, 1024).unwrap(), 0.56)
+            .unwrap()
+            .len(),
+        16
+    );
+    assert_eq!(strength_tail(schedule.clone(), 0.01).unwrap().len(), 2);
+    assert!(strength_tail(schedule, 0.0).is_err());
+    let turbo = SamplingConfig {
+        sample_sigmas: vec![
+            1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568,
+        ],
+    };
+    let full = turbo.sigmas(0, 256).unwrap();
+    let turbo_half = turbo.denoise_sigmas(0, 0.5, 256).unwrap();
+    assert_eq!(turbo_half[..], full[full.len() - 5..]);
+}
+
+/// An omitted scale is unguided, also with a negative prompt, as the
+/// Qwen-Image-2.1 pipeline's `true_cfg_scale` default of 1; the guidance
+/// and strength fields are validated with the C++ messages.
+#[test]
+fn guidance_and_strength_requests_are_validated() {
+    assert_eq!(resolve_guidance(&Request::default()), 1.0);
+    assert_eq!(
+        resolve_guidance(&Request {
+            negative_prompt: "blurry".into(),
+            ..Request::default()
+        }),
+        1.0
+    );
+    assert_eq!(
+        resolve_guidance(&Request {
+            guidance_scale: Some(2.5),
+            ..Request::default()
+        }),
+        2.5
+    );
+    for (invalid, message) in [
+        (
+            Request {
+                guidance_scale: Some(101.0),
+                ..Request::default()
+            },
+            "guidance_scale must be between 0 and 100",
+        ),
+        (
+            Request {
+                guidance_scale: Some(-1.0),
+                ..Request::default()
+            },
+            "guidance_scale must be between 0 and 100",
+        ),
+        (
+            Request {
+                guidance_scale: Some(f32::NAN),
+                ..Request::default()
+            },
+            "guidance_scale must be between 0 and 100",
+        ),
+        (
+            Request {
+                strength: 0.5,
+                ..Request::default()
+            },
+            "strength below 1 requires an input image",
+        ),
+        (
+            Request {
+                strength: 0.0,
+                ..Request::default()
+            },
+            "strength must be between 0.01 and 1",
+        ),
+        (
+            Request {
+                negative_prompt: "x".repeat(65537),
+                ..Request::default()
+            },
+            "negative prompt exceeds 64 KiB",
+        ),
+    ] {
+        let error = validate_request(&invalid).unwrap_err();
+        assert_eq!(
+            (error.kind(), error.message()),
+            (ErrorKind::InvalidArgument, message)
+        );
+    }
+    validate_request(&Request {
+        init_image: Some(small()),
+        strength: 0.5,
+        ..Request::default()
+    })
+    .unwrap();
 }

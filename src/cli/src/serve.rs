@@ -26,13 +26,13 @@ use gufo_serve::gpu_share::GpuShare;
 use gufo_serve::http::HttpServerOptions;
 use gufo_serve::http::server::{HttpServer, HttpServices, LoadingResponder};
 use gufo_serve::image_api::{
-    Image as ServeImage, ImageCodec, ImageLora, ImageLoraInfo, ImageLoraOptions, ImageLoras,
-    ImageMetrics, ImageResult, ImageRunner, ImageService,
+    DeviceLostProbe, Image as ServeImage, ImageCapabilities, ImageCodec, ImageError, ImageLora,
+    ImageLoraInfo, ImageLoraOptions, ImageLoras, ImageMetrics, ImageResult, ImageRunner,
+    ImageService,
 };
 use gufo_serve::logging;
 use gufo_serve::pool::{TextRunnerDiskCacheOptions, TextRunnerPool};
 use gufo_serve::scheduled_backend::ScheduledBackend;
-use gufo_serve::scheduler::TextPrefillPolicy;
 use gufo_serve::tts_model::{
     ConditioningCapabilities, ModelVariant as TtsVariant, SynthesisResult as TtsResult, TtsRunner,
 };
@@ -211,6 +211,15 @@ pub fn run(args: &[String]) -> u8 {
             Err(code) => return code,
         },
         Modality::Llm(mut options) => {
+            // Every text runner declares a scheduling profile and the host
+            // splits prompt passes beside decoders by layers.
+            if options.prefill_chunk_supplied {
+                logging::warn(
+                    "scheduling",
+                    "event=deprecated_option option=--prefill-chunk action=ignored \
+                     reason=layered_prefill",
+                );
+            }
             // Each model sets its draft settings, as Gufo's providers do.
             for option in &options.ignored_draft_options {
                 logging::warn(
@@ -382,21 +391,16 @@ fn load_image(
         name.as_str()
     };
     let mut load_log = ModelLoadLog::new("qwen_image_21", model);
-    // C++ checks the ID before loading the model; the placeholder runner is
-    // never called because construction fails.
-    let service = if name.is_empty() {
-        ImageService::new(
-            name,
-            Box::new(|_, _| Err(Error::logic("Qwen-Image-2.1 is not loaded"))),
-            Arc::new(QwenImageCodec),
-        )
-    } else {
-        image_runner(model).and_then(|(runner, adapters)| {
-            ImageService::new(name, runner, Arc::new(QwenImageCodec))?
-                .with_model_aliases(aliases)
-                .with_loras(loras, Some(adapters))
-        })
-    };
+    let service = image_runner(model).and_then(|(runner, adapters, device_lost)| {
+        ImageService::new(name, runner, Arc::new(QwenImageCodec))?
+            .with_model_aliases(aliases)
+            .with_capabilities(ImageCapabilities {
+                guidance: true,
+                image_to_image: true,
+            })
+            .with_device_lost(device_lost)
+            .with_loras(loras, Some(adapters))
+    });
     match service {
         Ok(service) => {
             let mut loaded = format!("model={name} weights=mapped upload=on_demand");
@@ -414,22 +418,23 @@ fn load_image(
 }
 
 /// Qwen-Image-2.1 on the Rust engine, in the shapes `ImageService` takes:
-/// the generation and the adapter registry of one model.
-fn image_runner(model: &Path) -> Result<(ImageRunner, Arc<dyn ImageLoras>)> {
+/// the generation, the adapter registry and the device-lost state of one
+/// model. The model's memory events of large requests (Gufo's engine logs
+/// them itself) are logged here once the request ends.
+fn image_runner(model: &Path) -> Result<(ImageRunner, Arc<dyn ImageLoras>, DeviceLostProbe)> {
     let model = Arc::new(qwen_image::Model::load(model)?);
     let adapters: Arc<dyn ImageLoras> = Arc::new(QwenImageLoras(Arc::clone(&model)));
+    let lost = Arc::clone(&model);
+    let device_lost: DeviceLostProbe = Box::new(move || lost.device_lost());
     let runner: ImageRunner = Box::new(move |request, cancelled| {
+        let image = |image: &ServeImage| qwen_image::Image {
+            width: image.width,
+            height: image.height,
+            rgba: image.rgba.clone(),
+        };
         let native = qwen_image::Request {
             prompt: request.prompt.clone(),
-            images: request
-                .images
-                .iter()
-                .map(|image| qwen_image::Image {
-                    width: image.width,
-                    height: image.height,
-                    rgba: image.rgba.clone(),
-                })
-                .collect(),
+            images: request.images.iter().map(image).collect(),
             width: request.width,
             height: request.height,
             steps: request.steps,
@@ -442,10 +447,26 @@ fn image_runner(model: &Path) -> Result<(ImageRunner, Arc<dyn ImageLoras>)> {
                     scale: lora.scale,
                 })
                 .collect(),
+            negative_prompt: request.negative_prompt.clone(),
+            guidance_scale: request.guidance_scale,
+            init_image: request.init_image.as_ref().map(image),
+            strength: request.strength,
         };
         let cancelled = cancelled.map(|check| &**check as &dyn Fn() -> bool);
-        let generation = model.generate(&native, cancelled, None)?;
+        let generation = match model.generate(&native, cancelled, None) {
+            Ok(generation) => generation,
+            Err(qwen_image::GenerateError::Failed(error)) => return Err(error.into()),
+            Err(qwen_image::GenerateError::InsufficientMemory { message, events }) => {
+                for event in &events {
+                    logging::info("image", &event.line());
+                }
+                return Err(ImageError::Resource(message));
+            }
+        };
         let metrics = generation.metrics;
+        if let Some(check) = &metrics.memory_check {
+            logging::info("image", &check.line());
+        }
         Ok(ImageResult {
             image: ServeImage {
                 width: generation.image.width,
@@ -460,10 +481,11 @@ fn image_runner(model: &Path) -> Result<(ImageRunner, Arc<dyn ImageLoras>)> {
                 resident_weight_bytes: metrics.resident_weight_bytes,
                 steps: metrics.steps,
                 lora_ms: metrics.lora_ms,
+                guidance_scale: Some(metrics.guidance_scale),
             },
         })
     });
-    Ok((runner, adapters))
+    Ok((runner, adapters, device_lost))
 }
 
 /// The adapter registry of a loaded Qwen-Image-2.1 model.
@@ -794,25 +816,13 @@ fn start_backend<R: TextModelRunner>(
     options: &LlmOptions,
     session_count: usize,
 ) -> Result<ScheduledBackend<R>> {
-    // A runner with a scheduling profile splits prompt passes beside
-    // decoders by layers and gets the fixed 512-token budget for short
-    // prompts, as every model in Gufo v0.34.0, which ignores the option.
-    let mut prefill = options.prefill;
-    if runner.scheduling_profile().is_some() && prefill != TextPrefillPolicy::default() {
-        logging::warn(
-            "scheduling",
-            "event=deprecated_option option=--prefill-chunk action=ignored \
-             reason=layered_prefill",
-        );
-        prefill = TextPrefillPolicy::default();
-    }
     let pool = TextRunnerPool::with_ram_cache(
         Arc::new(runner),
         session_count,
         disk_cache,
         options.cache_ram,
     )?;
-    let backend = ScheduledBackend::new(Arc::new(pool), prefill, options.scheduler.clone())?;
+    let backend = ScheduledBackend::new(Arc::new(pool), options.scheduler.clone())?;
     backend.set_model_ids(options.served_model_names.clone());
     // As `gufo --version` prints it.
     backend.set_served_artifact(
@@ -1412,8 +1422,8 @@ fn log_sampling_defaults(backend: &dyn TextGenerationBackend, options: &LlmOptio
     };
     let thinking = match backend.initial_output_state(&request) {
         InitialOutputState::Reasoning => "on",
-        InitialOutputState::Content => "off",
-        InitialOutputState::Auto => "auto",
+        initial if initial.is_content() => "off",
+        _ => "auto",
     };
     let float = |value: f32| format_general(f64::from(value));
     logging::info(

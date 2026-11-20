@@ -2393,6 +2393,27 @@ fn loading_responder() {
     // A port already in use leaves the responder idle.
     let owner = RunningServer::new(HttpServerOptions::default());
     assert!(!LoadingResponder::start("127.0.0.1", i32::from(owner.server.port())).listening());
+
+    // A second server on a port one already serves fails at bind() and
+    // names the port and the cause.
+    let second = HttpServer::new(
+        "127.0.0.1",
+        i32::from(owner.server.port()),
+        None,
+        HttpServices::default(),
+        HttpServerOptions::default(),
+    )
+    .expect("server");
+    let why = second.start().expect_err("second server");
+    assert!(
+        why.starts_with(&format!(
+            "bind() failed on 127.0.0.1:{} (error 98): ",
+            owner.server.port()
+        )),
+        "{why}"
+    );
+    assert!(why.contains("already in use"), "{why}");
+    expect_status(&owner.send("GET /health HTTP/1.1\r\n\r\n", false), 200);
 }
 
 #[test]

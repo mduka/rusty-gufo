@@ -88,7 +88,13 @@ the C++ build of the same model.
 Transfers of an idle slot are settled copies on the cache's transfer streams,
 without the model lock, as Gufo copies on independent streams. Flash-Next
 orders two kinds on the model's stream under its lock: keys converted back
-to the native rotation (#905) and rows another slot lends. Every capture
+to the native rotation (#905) and rows another slot lends. Its transfer pool
+(Gufo #1195) shares `sessions + 1` FIFO streams between `18 * sessions + 1`
+leases (`plan_component_transfers`, `TransferPool::with_lanes`): a lease's
+completion waits for its own event, never for another lease's later copy on
+the same stream, and a transfer ordered against an execution stream runs on
+that stream, so the shared streams never wait for another stream nor make
+one wait for them. Every capture
 runs in its adapter's capture scope (`Adapter::begin_capture`): the serving
 cache holds the slot and runs nothing on it until the scope ends. Qwen 27B
 and Qwen3.5 MoE synchronize the model's stream (shared by all sessions) and
@@ -223,6 +229,44 @@ the host keeps 4 GiB available and, on hosts that charge registered pages to
 the device heap, while the heap keeps its dispatch reserve (Gufo #903). The
 io_uring long-term pin and the alias copy kernel are not ported.
 
+## Generated frontiers and retention
+
+A request that generated tokens retains its exact executed frontier (prompt
+and generated tokens) as a generated checkpoint when the RAM or disk tier is
+on (Gufo #1183). When no other slot is busy, commit hands the capture to a
+per-slot `cache-frontier` thread that leases the slot again at its live
+frontier; admission waits for it (`frontier_ready`) under the same lock that
+selects a slot, and teardown joins it before draining disk jobs. With another
+lease busy the capture runs on the commit path instead. A generated capture
+needs room for one more capture after it (`can_capture` of twice its
+payloads); otherwise it reclaims or gives up
+(`event=frontier_capture_refused reason=headroom`), leaving the live frontier
+valid. Generated checkpoints restore at unaligned ends, bypass the disk step
+and are written by the disk queue during idle work.
+
+Before its first restore a generated copy has retention priority 0: prompt
+captures reclaim it first, and an optional frontier only replaces another
+unused frontier; queued writes of unused frontiers are discarded before a
+reclaim. Pressure prefers victims with a complete disk copy, keeps the two
+newest covered turns of a reused conversation, and queues one RAM-only
+victim at a time for disk from its retained payload (demotion, never
+waiting). A restored retry keeps priority 3 for one RAM turnover.
+
+## Disk tier
+
+Publication writes payloads into `v2/tmp` and syncs them in batches of 128 on
+up to 32 helper threads while the next batch is written; each file is renamed
+into place only after its own sync (Gufo #1205). Recovery stats each distinct
+dependency file once and rejects owners with a missing, foreign-type or
+wrong-size dependency before the geometry, alias and duplicate-ID checks,
+which only complete owners take part in; an allocation failure aborts
+recovery (Gufo #1196). The startup RAM sizing counts the initialized vectors
+of recovered manifests once inside the budget (`owned_manifest_bytes`,
+`event=ram_admission`, Gufo #1194). Disk eviction is lineage-aware: superseded
+generated history first, then conversations not reused within one disk
+budget of admitted bytes, by descendant recency; use history persists in
+40-byte checksummed records under `v2/uses` (Gufo #1183).
+
 ## Verifying changes
 
 The cache and serving tests use fake adapters and runners and need no GPU or
@@ -275,7 +319,11 @@ Against a live server:
   disk step.
 - `tests/functional/cache_disk_spacing.py`, part of the `cache` suite, checks
   disk checkpoint spacing for a growing conversation, the restore after
-  restart, and that a learned branch boundary is still written.
+  restart, and that a learned branch boundary is still written; publications
+  logged `spacing_exempt=1` (generated, learned, demoted) do not count.
+- `tests/functional/cache_frontier.py` (standalone) interleaves two thinking
+  and tool conversations on one session: each return must reuse its earlier
+  executed frontier, and uncached controls give the same answers.
 - `tests/functional/cache_concurrency.py` (`cache-concurrency`) sends
   identical prompts, shared-system fan-out with short and long tasks, short or
   no shared prefixes, a retained conversation beside a newcomer and a

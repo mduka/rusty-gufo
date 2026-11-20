@@ -70,6 +70,11 @@ residual correction do not. The Rust checks:
   full GPU sort and an independent stable CPU order for vocabularies of
   1,023 to 248,320 tokens, top counts 1 to 64, ties, signed zeros and
   nonfinite logits.
+- Verification attention (`src/models/qwen/kernels/tests/attention.rs`): 1
+  to 10 rows behind 100 to 3,000 cached tokens, on both sides of the
+  512-token shared-KV threshold, equal one scalar split-K decode per row bit
+  for bit; two to eight rows share each KV tile (Gufo #1185), with the ISA of
+  the C++ v0.35.0 build.
 - Verification projections (`src/models/qwen/kernels/tests/small_batch.rs`):
   five-token IQ4_XS and three/four/eight-token Q4_K rows on the 27B gate/up
   and down shapes equal the decode GEMV byte for byte, with no write past
@@ -80,6 +85,12 @@ residual correction do not. The Rust checks:
   cached tokens, with and without DFlash2 taps; the WMMA attention's
   retained rows equal the full call's bytes across packed head groups, and
   skipped rows stay untouched. The DFlash2 step fixtures hold.
+
+The vision encoder's 29 stages, from the patches through its 27 blocks to the
+embedding, equal Gufo v0.35.0's bit for bit, its fused attention (Gufo #1236)
+included (`src/models/qwen35/tests/vision.rs` with `GUFO_VISION_DUMP` naming a
+dump of `src/models/qwen/tests/reference/cpp_vision_dump.cpp`), and the fused
+kernel has the ISA of the C++ v0.35.0 build.
 
 Snapshots keep only the images their context consumed, so a request that
 appends an image restores the earlier checkpoint
@@ -108,3 +119,22 @@ and the dense 0.8B:
   the prompt sent again continues there with the tokens and log
   probabilities of an uncancelled run, as does the kept prompt alone
   (`check_prefill_cancellation`).
+
+In-pass prompt checkpoints, as Gufo 0.35.0's (`PrefillThrough`, Gufo #1224):
+
+- `tests/in_pass.rs`, with AR and DFlash2: a step of 2,558 tokens that ends a
+  pass at 5, 2,048 and 2,553 captures at each boundary, component by
+  component, the bytes of a step that ends there, and its frontier and the
+  greedy tokens after it equal those of the split steps; its five layer
+  groups yield four times across the passes. A restored capture continues in
+  place alike. A later pass cancelled at its start or between its layer
+  groups keeps the passes before it, a cancelled first pass rolls the step
+  back, and a cancelled step keeps the token its frontier published. Claims
+  follow Gufo's rule: a boundary at most one 512-row unit before the end of
+  a step of more than one unit.
+- `src/prefill_groups.rs`: the layer groups' placement over passes of
+  different cost equals Gufo's `prefill_groups_test.cpp`, and the runner's
+  unit is the scheduler's.
+- `src/cli/serve/tests/component_text_cache.rs`: a step whose later pass is
+  cancelled keeps the prompt target it stopped at
+  (`in_pass_prompt_target_survives_a_cancelled_later_pass`).

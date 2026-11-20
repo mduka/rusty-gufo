@@ -13,10 +13,11 @@ use gufo_core::text::{
     CancellationCheck, ChatRequest, ComponentCacheResources, Error, ErrorKind, NoPromptContext,
     Result, Sampler, TextDecodeSelection, TextExecutionPlan, TextModelRunner, TextPrefillStep,
     TextRunnerAdvance, TextRunnerCapabilities, TextRunnerDescriptor, TextRunnerMeasuredResources,
-    TextRunnerResourceClaim, TextRunnerState, Token,
+    TextRunnerResourceClaim, TextRunnerState, TextSchedulingProfile, Token,
 };
 use gufo_serve::component_text_cache::component_cache_json;
 use gufo_serve::pool::{AcquireOptions, TextRunnerPool, parse_ram_cache_option};
+use gufo_serve::sched::PREFILL_UNIT_TOKENS;
 
 use fake_cache::{
     FakeCacheOptions, Frontiers, ObservedAdapter, ObservedSlot, Observer, SlotFields,
@@ -163,6 +164,14 @@ impl TextModelRunner for FakeRunner {
     type State = FakeState;
     type Sampler = FakeSampler;
     type PromptContext = NoPromptContext;
+
+    /// One unsplit pass of the scheduler's prompt unit beside decoders.
+    fn scheduling_profile(&self) -> TextSchedulingProfile {
+        TextSchedulingProfile {
+            pass_tokens: PREFILL_UNIT_TOKENS,
+            ..TextSchedulingProfile::default()
+        }
+    }
 
     fn descriptor(&self) -> TextRunnerDescriptor {
         TextRunnerDescriptor {

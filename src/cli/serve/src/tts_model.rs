@@ -280,59 +280,30 @@ pub fn load_model_config(model_dir: &Path) -> Option<ModelConfig> {
 
 const MAXIMUM_ENCODED_BYTES: usize = 12 << 20;
 
-fn base64_value(c: u8) -> Option<u32> {
-    match c {
-        b'A'..=b'Z' => Some(u32::from(c - b'A')),
-        b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
-        b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
 /// Base64 with an optional `data:audio/wav;base64,` prefix; padding only
-/// at the end.
+/// at the end, and nonzero bits under it accepted (`DecodeBase64` of
+/// `audio_buffer.cpp`).
 fn decode_base64(encoded: &str) -> Result<Vec<u8>, String> {
     let encoded = encoded
         .strip_prefix("data:audio/wav;base64,")
         .unwrap_or(encoded)
         .as_bytes();
     let invalid = || "reference audio base64 is invalid".to_owned();
-    let bad_padding = || "reference audio base64 padding is invalid".to_owned();
     if encoded.is_empty()
         || encoded.len() > MAXIMUM_ENCODED_BYTES
         || !encoded.len().is_multiple_of(4)
     {
         return Err(invalid());
     }
-    let mut output = Vec::with_capacity(encoded.len() / 4 * 3);
-    for (index, quad) in encoded.chunks(4).enumerate() {
-        let mut block: u32 = 0;
-        let mut padding = 0;
-        for (position, &c) in quad.iter().enumerate() {
-            if c == b'=' {
-                if position < 2 || (index + 1) * 4 != encoded.len() {
-                    return Err(bad_padding());
-                }
-                padding += 1;
-                block <<= 6;
-            } else {
-                if padding != 0 {
-                    return Err(bad_padding());
-                }
-                block = (block << 6) | base64_value(c).ok_or_else(invalid)?;
-            }
+    gufo_base64::decode_to_vec(encoded, false, usize::MAX).map_err(|error| match error {
+        gufo_base64::Error::Padding | gufo_base64::Error::AfterPadding => {
+            "reference audio base64 padding is invalid".to_owned()
         }
-        output.push(((block >> 16) & 0xff) as u8);
-        if padding < 2 {
-            output.push(((block >> 8) & 0xff) as u8);
-        }
-        if padding == 0 {
-            output.push((block & 0xff) as u8);
-        }
-    }
-    Ok(output)
+        gufo_base64::Error::Length
+        | gufo_base64::Error::Character
+        | gufo_base64::Error::NonCanonical
+        | gufo_base64::Error::TooLong => invalid(),
+    })
 }
 
 /// The message of a rejected reference WAV (`WavMessage` of

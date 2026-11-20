@@ -530,7 +530,7 @@ pub(crate) fn guard_writes(
     let Some(handle) = state.component.guard.clone() else {
         return Ok(());
     };
-    if state.component.pending() {
+    if state.component.pending() || state.at_boundary() {
         return Err(gufo_core::text::Error::logic(
             "Qwen slot is not ready for execution",
         ));
@@ -928,6 +928,23 @@ impl Adapter for QwenAdapter {
         }
     }
 
+    /// A fixed least-squares fit of the retained gfx1151 depth sweep (Gufo's
+    /// BENCHMARKS.md of this model); the restore rates are shared measured
+    /// hardware controls. Diagnostic only (`event=cost_estimate`).
+    fn cost(&self) -> Option<gufo_cache::CostEstimate> {
+        let (d, e) = if self.dflash.is_some() {
+            (0.001803122153, 0.001717645411)
+        } else {
+            (0.001546656847, 0.001801318560)
+        };
+        Some(gufo_cache::CostEstimate {
+            d,
+            e,
+            ram_bytes_per_second: 96e9,
+            disk_bytes_per_second: 3.3e9,
+        })
+    }
+
     fn components(&self) -> &[ComponentDescriptor] {
         &self.descriptors
     }
@@ -958,6 +975,29 @@ impl Adapter for QwenAdapter {
             .collect()
     }
 
+    /// A pass ending at the boundary leaves every component there.
+    fn prefill_checkpoint_positions(
+        &self,
+        state: &QwenState,
+        boundary: Rows,
+    ) -> Vec<ComponentPosition> {
+        if !self.is_valid(state)
+            || state.component.pending()
+            || state.at_boundary()
+            || boundary <= state.position() as Rows
+            || boundary > Rows::from(self.layout.context())
+        {
+            return Vec::new();
+        }
+        self.descriptors
+            .iter()
+            .map(|d| ComponentPosition {
+                id: d.id,
+                valid_rows: boundary,
+            })
+            .collect()
+    }
+
     fn plan_prefill(&self, _state: &QwenState, first: Rows, end: Rows) -> Vec<Rows> {
         let mut first = first.min(end);
         let mut result = Vec::new();
@@ -973,7 +1013,7 @@ impl Adapter for QwenAdapter {
         state: &mut QwenState,
         positions: &[ComponentPosition],
     ) -> CacheResult<()> {
-        if !self.is_valid(state) || state.component.pending() {
+        if !self.is_valid(state) || state.component.pending() || state.at_boundary() {
             return Err(CacheError::Logic("Qwen slot is not ready for execution"));
         }
         if positions.len() != self.descriptors.len() {
@@ -1514,7 +1554,7 @@ impl Adapter for QwenAdapter {
     }
 
     fn invalidate(&self, state: &mut QwenState) -> bool {
-        if state.component.pending() {
+        if state.component.pending() || state.at_boundary() {
             return false;
         }
         release_rows(state);

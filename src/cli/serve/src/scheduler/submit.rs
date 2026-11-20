@@ -3,19 +3,18 @@
 use super::*;
 
 impl<R: TextModelRunner> TextGenerationScheduler<R> {
-    pub fn new(
-        pool: Arc<TextRunnerPool<R>>,
-        prefill_policy: TextPrefillPolicy,
-        policy: TextSchedulerPolicy,
-    ) -> Result<Self> {
-        if prefill_policy.decode_active_tokens == 0 {
-            return Err(Error::invalid(
-                "active-decode prefill budget must be at least one token",
-            ));
-        }
-        if policy.max_pending_requests == 0
-            || policy.max_pending_requests_per_client == 0
-            || policy.max_pending_requests_per_client > policy.max_pending_requests
+    /// Refuses a runner without a complete scheduling profile and invalid
+    /// limits.
+    pub fn new(pool: Arc<TextRunnerPool<R>>, policy: TextSchedulerPolicy) -> Result<Self> {
+        // Every runner declares a scheduling profile; the policy refuses one
+        // that does not.
+        let capabilities = pool.descriptor().capabilities;
+        let work_policy = Policy::new(PolicyOptions {
+            profile: pool.runner().scheduling_profile(),
+            incremental_prefill: capabilities.incremental_prefill,
+            unit_tokens: policy.prefill_unit_tokens,
+        })?;
+        if policy.max_pending_requests_per_client > policy.max_pending_requests
             || policy.max_output_bytes_per_request == 0
             || policy.max_buffered_output_bytes_per_request == 0
             || policy.max_buffered_output_bytes_total == 0
@@ -36,12 +35,6 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             progress: AtomicU64::new(0),
             loop_working: AtomicBool::new(false),
         });
-        let capabilities = pool.descriptor().capabilities;
-        let work_policy = Policy::new(PolicyOptions {
-            decode_active_tokens: prefill_policy.decode_active_tokens,
-            incremental_prefill: capabilities.incremental_prefill,
-            profile: pool.runner().scheduling_profile(),
-        })?;
         let worker = Worker {
             shared: shared.clone(),
             pool: pool.clone(),
@@ -93,7 +86,6 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
         Ok(Self {
             shared,
             pool,
-            prefill_policy,
             policy,
             output_budget: Arc::new(OutputBudget {
                 limit: output_budget_limit,
@@ -152,11 +144,14 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
                     processing: true,
                     speculative,
                     request_id: request.id,
-                    prompt_tokens: request.prompt_tokens,
+                    prompt_tokens: request.prompt_tokens.load(Ordering::Relaxed),
                     cached_prompt_tokens: request.live_cached_prompt_tokens.load(Ordering::Relaxed),
                     processed_prompt_tokens: request.live_prefill_tokens.load(Ordering::Relaxed),
                     generated_tokens: generated,
-                    remaining_tokens: request.token_limit - generated.min(request.token_limit),
+                    remaining_tokens: {
+                        let limit = request.token_limit.load(Ordering::Relaxed);
+                        limit - generated.min(limit)
+                    },
                 }
             })
             .collect()
@@ -180,32 +175,15 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
     /// state is admitted, so streaming responses fail before their headers.
     pub fn submit(
         &self,
-        mut prompt: Vec<Token>,
+        prompt: Vec<Token>,
         max_tokens: usize,
         sampling: &SamplingConfig,
         is_cancelled: Option<CancellationCheck>,
         publish_token_pieces: bool,
-        mut metadata: RequestMetadata<R::PromptContext>,
+        metadata: RequestMetadata<R::PromptContext>,
     ) -> Result<SchedulerRequest> {
         if prompt.is_empty() {
             return Err(Error::invalid("text scheduler prompt must not be empty"));
-        }
-        // A client replays the previous answer as text, and the next
-        // prompt's tokenization of it need not match the sampled tokens
-        // (#1154). Comparing that text needs exact per-token decoding.
-        if metadata.cache_prompt
-            && metadata.prompt_context.is_none()
-            && self
-                .pool
-                .descriptor()
-                .capabilities
-                .incremental_text_is_exact
-        {
-            self.pool.align_to_live_frontier(
-                &mut prompt,
-                &mut metadata.cache_prefix_tokens,
-                metadata.chat_template,
-            );
         }
         let context = self.pool.descriptor().max_context as usize;
         if prompt.len() >= context {
@@ -270,8 +248,8 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
                 terminal: false,
             }),
             output_condition: Condvar::new(),
-            prompt_tokens: prompt.len(),
-            token_limit,
+            prompt_tokens: AtomicUsize::new(prompt.len()),
+            token_limit: AtomicUsize::new(token_limit),
             live_cached_prompt_tokens: AtomicUsize::new(0),
             live_prefill_tokens: AtomicUsize::new(0),
             live_generated_tokens: AtomicUsize::new(0),
@@ -281,7 +259,6 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             prompt_tokens: prompt.len(),
             client_id: client_id.clone(),
             token_metrics_recorded: true,
-            configured_active_prefill_tokens: self.prefill_policy.decode_active_tokens,
             requested_logical_concurrency: capacity,
             execution_plan: if capacity == 1 {
                 "serial-c1"
@@ -291,6 +268,17 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             .into(),
             ..GenerationResult::default()
         };
+        // A client replays the previous answer as text, and the next
+        // prompt's tokenization of it need not match the sampled tokens
+        // (#1154). Comparing that text needs exact per-token decoding.
+        let align_frontier = (metadata.cache_prompt
+            && metadata.prompt_context.is_none()
+            && self
+                .pool
+                .descriptor()
+                .capabilities
+                .incremental_text_is_exact)
+            .then_some(metadata.chat_template);
         let mut work = Box::new(Work {
             shared: shared.clone(),
             client_id,
@@ -299,6 +287,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             cache_prompt: metadata.cache_prompt,
             cache_persist: metadata.cache_persist,
             cache_prefix_tokens: metadata.cache_prefix_tokens,
+            align_frontier,
             stop_at_eos: metadata.stop_at_eos,
             token_limit,
             sampling: sampling.clone(),
@@ -353,16 +342,20 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
                 .clients
                 .iter()
                 .position(|c| c.client_id == work.client_id);
-            if count >= policy.max_pending_requests {
+            let client_queued = client.map_or(0, |index| queue.clients[index].requests.len());
+            // Queued requests first claim the free sessions; only the rest
+            // wait, so only they count against the pending limits.
+            // `--max-pending 0` thus admits work for a free session and
+            // refuses everything else (Gufo #1206). Lock order: queue, then
+            // sessions, as in `pop_queued`.
+            let free_sessions = lock(&self.shared.sessions)
+                .iter()
+                .filter(|session| session.is_none())
+                .count();
+            if count >= policy.max_pending_requests + free_sessions {
                 Err(("queue_full", count, None))
-            } else if let Some(index) = client.filter(|&index| {
-                queue.clients[index].requests.len() >= policy.max_pending_requests_per_client
-            }) {
-                Err((
-                    "client_quota",
-                    count,
-                    Some(queue.clients[index].requests.len()),
-                ))
+            } else if client_queued >= policy.max_pending_requests_per_client + free_sessions {
+                Err(("client_quota", count, Some(client_queued)))
             } else {
                 let client = client.unwrap_or_else(|| {
                     queue.clients.push_back(PendingClient {
@@ -418,7 +411,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
                 &format!(
                     "event=admitted request={} client_id={client_id} queued={queued} \
                      client_queued={client_queued} prompt_tokens={prompt_tokens} max_tokens={}",
-                    shared.id, shared.token_limit
+                    shared.id, token_limit
                 ),
             );
         }

@@ -162,14 +162,19 @@ the
 and [Qwen3.8 Flash-Next](models/qwen3.8-flash-next/README.md) for the memory
 cost.
 
-Each model chooses its prefill chunk. Beside decoding requests, a model that
-splits prompt passes by layers (Qwen3.8 27B, dense Qwen3.5, Qwen3.8
-Flash-Next, DeepSeek V4 Flash and Nemotron 3.5 Bolt) keeps that
-width and runs a decode round of the other requests between layer groups, so
-they keep decoding while a long prompt prefills; the groups take about 250 ms
-each, from the measured prefill rate. Other models bound prompt work between
-decode rounds to `--prefill-chunk` tokens (512), which the splitting models
-ignore with a warning. A lone request keeps the model's own pass width.
+Each model chooses its prefill chunk and declares a scheduling profile: the
+prompt tokens one pass covers beside decoding requests, how many layer groups
+such a pass may be split into, and how many requests one decode step between
+groups may batch. A model that splits prompt passes by layers (Qwen3.8 27B,
+dense Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash and Nemotron 3.5 Bolt)
+keeps its full pass width and runs a decode round of the other requests
+between layer groups, so they keep decoding while a long prompt prefills; the
+groups take about 250 ms each, from the measured prefill rate, and a prompt
+within 512 tokens runs unsplit. Gemma 4 and Qwen3.6 35B-A3B run unsplit
+passes of 512 tokens beside decoders, as their extensions declare. A prompt
+that one pass finishes goes before longer ones. A lone request keeps the
+model's own pass width; beside a waiting short prompt or a pending capture it
+stops after 512 tokens. `--prefill-chunk` is ignored with a warning.
 `usage.gufo` reports `max_prefill_layer_groups` and `prefill_yield_rounds`
 (the decode rounds other requests ran inside this prompt's passes, whose time
 `prefill_ms` excludes).
@@ -483,7 +488,10 @@ A text server (`gufo serve llm`) answers:
 | `GET` | `/v1/audio/speech/stream` | `gufo serve tts`: the vLLM-Omni incremental-text WebSocket |
 | `GET` | `/v1/audio/voices` | `gufo serve tts`: the voices a request may name |
 | `POST` | `/v1/images/generations`, `/v1/images/edits` | `gufo serve image` (Qwen-Image-2.1) |
-| `GET` | `/sdapi/v1/loras` | `gufo serve image`: the `--lora` adapters, as stable-diffusion.cpp lists them |
+| `POST` | `/sdapi/v1/txt2img`, `/sdapi/v1/img2img` | `gufo serve image`: the [A1111 image API](#a1111-image-api). A text server answers 501 |
+| `GET` | `/sdapi/v1/loras` | `gufo serve image`: the `--lora` adapters, as stable-diffusion.cpp lists them. A text server answers 501 |
+| `GET` | `/sdapi/v1/options`, `/sdapi/v1/sd-models`, `/sdapi/v1/samplers`, `/sdapi/v1/schedulers`, `/sdapi/v1/upscalers`, `/sdapi/v1/latent-upscale-modes`, `/sdapi/v1/progress` | `gufo serve image`: A1111 discovery |
+| `POST` | `/sdapi/v1/options` | `gufo serve image`: accepts the served model as `sd_model_checkpoint` |
 
 As in llama.cpp, vLLM, TEI and Ollama, these routes ignore request fields they
 do not know, so a client that adds one still works. Known fields whose behavior
@@ -498,6 +506,31 @@ routes. An omitted `steps` takes the checkpoint's default (40, Turbo 8). LoRA
 adapters registered with `--lora NAME=PATH` are selected per request with the
 `loras` field, which edit forms carry as JSON text; see
 [LoRA adapters](models/qwen-image-2.1/README.md#lora-adapters).
+
+Flat fields select classifier-free guidance and image to image on both
+routes; edit forms send them as plain form fields, `guidance_scale` and
+`strength` as JSON numbers:
+
+| Field | Behavior |
+| --- | --- |
+| `negative_prompt` | Text the result moves away from, at most 64 KiB. Used only with a `guidance_scale` above 1 |
+| `guidance_scale` | 0 to 100; omitted is the model default (1, unguided, for Qwen-Image-2.1 and Turbo). Above 1, every step runs the prompt and the negative prompt (empty when omitted) |
+| `strength` | 0.01 to 1, default 1: the share of the `steps` schedule that denoises the start image (the last `steps × strength` steps). Below 1 requires a start image |
+| `image` | Generations only: the start image, as base64 or a base64 data URL; URLs are not fetched |
+
+Below full strength, the first image of an edit is the start image and
+further images stay references. With `size` `auto`, a start image keeps its
+own size on the 32-pixel grid, also at full strength. A model without
+guidance or image to image refuses a non-empty `negative_prompt`, a
+`guidance_scale` above 1 or a `strength` below 1 with 400. A request that
+does not fit into the free GPU memory answers 503 `insufficient_gpu_memory`
+and the server keeps serving; fewer or smaller reference images may fit. A
+lost GPU context fails health and readiness with 503 `device_lost` and runs
+the shutdown described under [Lifecycle and limits](#lifecycle-and-limits).
+Each image logs an `event=generated` line with the mode (`generate`, `edit`,
+`txt2img`, `img2img`), seed, size, reference count and steps, then
+`init_image=WxH strength=S` with a start image and `guidance_scale=` (the
+requested scale, else the one the model applied), then the phase timings.
 
 Qwen3-TTS serving is enabled with a dedicated model process. All three 12Hz
 1.7B variants are supported; the variant is detected from the checkpoint's
@@ -659,6 +692,87 @@ and `max_tokens` have no effect and `--context` is unused. Realtime
 sessions with the language unset or English and without a prompt are
 transcribed live, text every 0.56 s while audio arrives; the others after
 the commit, as in Gufo.
+
+### A1111 image API
+
+`gufo serve image` also speaks the AUTOMATIC1111 Stable Diffusion WebUI API
+(`/sdapi/v1/*`) in the dialect of stable-diffusion.cpp's server, so A1111
+clients such as Open WebUI (image engine "Automatic1111"), SillyTavern
+("Stable Diffusion WebUI") and llama-swap setups written for sd.cpp work
+unchanged. It has its own schema, responses and errors and shares only the
+image service and its generation loop with the OpenAI routes. Neither API
+reads the other's fields: `cfg_scale` or `lora` on `/v1/images/*`, and
+`guidance_scale`, `loras`, `n` or `size` on `/sdapi/v1/*`, are unknown
+fields and ignored.
+
+`txt2img` and `img2img` take JSON. Defaults are the model's, not A1111's
+processing defaults; `null` counts as omitted.
+
+| Field | Behavior |
+| --- | --- |
+| `prompt` | Required; empty answers `400 {"error": "prompt required"}`. `<lora:...>` tags stay literal text |
+| `negative_prompt` | Default `""`; forwarded |
+| `cfg_scale` | Forwarded as given (A1111 clients send 7), 0 to 100. Omitted uses the model default (1, unguided, for Qwen-Image-2.1 and Turbo, so a negative prompt alone has no effect) |
+| `steps` | 2 to 100; omitted uses the checkpoint default (40; Turbo accepts only 8) |
+| `seed` | Integer; negative or omitted is random. Batch images use consecutive seeds |
+| `width`, `height` | Positive; multiples of 32, at most 4096 per side and 4 megapixels. `txt2img` default 1024 × 1024 |
+| `batch_size` | Image count, 1 to 10 (default 1). `n_iter` is ignored |
+| `lora` | Adapter list; see below |
+| `init_images` | `img2img` only, required: the first entry, as base64 or a base64 data URL; URLs are not fetched |
+| `denoising_strength` | `img2img` only: clamped to 0.01–1; omitted or negative is 0.75, as in sd.cpp and A1111. Ignored by `txt2img` |
+| `mask` | `img2img`: refused with 400 (no inpainting) |
+| `sampler_name`, `scheduler`, `clip_skip`, `enable_hr`, `hr_*`, `alwayson_scripts`, other fields | Ignored |
+
+Without `width` and `height`, `img2img` uses the init image's size on the
+32-pixel grid, scaled down to the size limits; one given side keeps its aspect
+ratio. As in stable-diffusion.cpp, `steps` is the schedule length and
+`denoising_strength` selects how much of it runs (the last `steps × strength`
+steps), without A1111's step-count rewrite.
+
+The response is `{"images": [base64 PNG, ...], "parameters": <request echo>,
+"info": "<JSON string>"}`. `info` follows sd.cpp's `prepare_info_field`:
+`prompt`, `negative_prompt`, `seed`, `cfg_scale`, `width`, `height`, `steps`,
+`sampler_name` (`Euler`), `version` (`gufo`), `denoising_strength` for
+`img2img`, and the per-image arrays `infotexts` (A1111 parameter text),
+`all_prompts`, `all_negative_prompts`, `all_seeds` and `generation_info`
+(`seed`, `steps_run`, `loras`, `total_ms`). An omitted `cfg_scale` reports the
+scale the model applied, or `null` if the model does not report it; an
+omitted `steps` is `null` below full strength, where the schedule length is
+not visible to the server.
+
+`lora` follows sd.cpp: `[{"path": ..., "multiplier": 1, "is_high_noise":
+false}]`, where `path` is a `path` from `GET /sdapi/v1/loras`. An array
+(including `[]`) replaces the `--lora-default` set; omitted or a non-array
+value keeps it. Non-object entries are skipped; repeated paths sum their
+multipliers. An unknown path answers `400 {"error": "invalid lora path:
+..."}` and a missing one `lora.path required`. `is_high_noise` entries select
+the second stage of two-stage models; single-stage Qwen-Image validates and
+skips them. The usual bounds apply: at most 16 adapters and summed
+multipliers at most 10 in magnitude.
+
+Errors are `{"error": message}`: 400 for invalid requests, 405 for the wrong
+method (also `POST /sdapi/v1/loras`), 404 for other `/sdapi/v1/` paths, 503
+when the request does not fit into free GPU memory and 500 for generation
+failures.
+
+Discovery answers what A1111 clients read before generating:
+`GET /sdapi/v1/options` returns `{"samples_format": "png",
+"sd_model_checkpoint": <served model>}`; `POST` accepts the served model or an
+alias as `sd_model_checkpoint` (400 otherwise), ignores other settings and
+answers `null`. `sd-models` lists the served model (`title`, `model_name`,
+`filename`, with `hash`, `sha256` and `config` null). `samplers`, `schedulers`
+and `upscalers` list the single choice each (`Euler`, `default`, `None`) and
+`latent-upscale-modes` is empty. `progress` reports no step progress or
+preview: `state.job_count` counts generations running or waiting, so clients
+that wait for an idle server do not wait forever.
+
+Deliberate differences from stable-diffusion.cpp: no `sd_cpp_extra_args`,
+`<lora:...>` tags, `mask`, `extra_images`, highres fix, ADetailer, previews or
+interrupt; samplers, schedulers and `clip_skip` are ignored; an omitted
+`cfg_scale` is the model's default instead of sd.cpp's engine-wide 7; URL init
+images are never fetched (A1111's `api_enable_requests` setting has no
+equivalent); `img2img` requires `init_images`; wrong field types answer 400
+instead of 500; batch and adapter bounds are the OpenAI route's.
 
 ## Embeddings
 

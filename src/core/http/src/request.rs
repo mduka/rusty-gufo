@@ -1,103 +1,109 @@
-//! A client's HTTP/1.x request head (RFC 9112, parsed by httparse) and the
-//! body length it declares (upstream `src/core/http/src/request.rs`).
+//! What a client's HTTP/1.x request says about itself: its head (RFC 9112,
+//! parsed by httparse), how long its body is, its query parameters and the
+//! token lists in its header fields.
 
 /// A complete request head.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Head<'a> {
+pub struct Head<'a> {
     /// Bytes up to and including the empty line that ends the head.
-    pub(super) len: usize,
-    pub(super) method: &'a str,
+    pub len: usize,
+    pub method: &'a str,
     /// The target before its first `?`.
-    pub(super) path: &'a str,
+    pub path: &'a str,
     /// The target after its first `?`, without it.
-    pub(super) query: &'a str,
-    pub(super) http11: bool,
-    pub(super) headers: Vec<httparse::Header<'a>>,
+    pub query: &'a str,
+    pub http11: bool,
+    pub headers: Vec<httparse::Header<'a>>,
     /// The body length from Content-Length, 0 without one; `None` when the
     /// framing is invalid: a Transfer-Encoding field (chunked bodies are not
     /// implemented), or Content-Length values that are not decimal digits,
     /// overflow or disagree.
-    pub(super) content_length: Option<u64>,
+    pub content_length: Option<u64>,
     /// An `Expect: 100-continue` field.
-    pub(super) expect_continue: bool,
+    pub expect_continue: bool,
 }
 
 /// The most header fields a head may have, as in cpp-httplib (llama-server).
-pub(super) const MAXIMUM_FIELDS: usize = 100;
+pub const MAXIMUM_FIELDS: usize = 100;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum HeadParse<'a> {
+pub enum Parsed<'a> {
     /// No empty line has ended the head yet.
     Partial,
     /// Not an origin-form HTTP/1.0 or HTTP/1.1 request head.
     Malformed,
-    /// More than [`MAXIMUM_FIELDS`] lines after the request line.
+    /// More than `MAXIMUM_FIELDS` lines after the request line.
     TooManyFields,
+    /// The field slots could not be allocated.
+    NoMemory,
     Complete(Head<'a>),
 }
 
-/// The offset of the empty line that ends a head in `buffer`, searching from
-/// `from`: CRLF CRLF, or a bare LF on either line.
-pub(super) fn head_end(buffer: &[u8], from: usize) -> Option<usize> {
-    buffer[from.min(buffer.len())..]
-        .windows(2)
-        .position(|pair| pair == b"\n\n" || pair == b"\n\r")
-        .map(|at| from + at)
-}
-
 /// Parses the head at the start of `buffer` once an empty line has ended
-/// it. Bytes before `known_partial` were already parsed as `Partial`; the
-/// head can only end in the bytes after them, so a buffer filled a little at
-/// a time is searched once and parsed once, not once per read.
-pub(super) fn parse_head(buffer: &[u8], known_partial: usize) -> HeadParse<'_> {
+/// it. Bytes before `known_partial` were already parsed as `Partial`; the head
+/// can only end in the bytes after them, so a buffer filled a little at a time
+/// is searched once and parsed once, not once per read.
+pub fn parse_head(buffer: &[u8], known_partial: usize) -> Parsed<'_> {
     // RFC 9112 2.2: one empty line before the request line is ignored. A
     // second one is rejected, so that empty lines cannot end every read.
     let start = match buffer {
-        [] | [b'\r'] => return HeadParse::Partial,
+        [] | [b'\r'] => return Parsed::Partial,
         [b'\r', b'\n', ..] => 2,
         [b'\n', ..] => 1,
         _ => 0,
     };
     if matches!(buffer.get(start), Some(b'\r' | b'\n')) {
-        return HeadParse::Malformed;
+        return Parsed::Malformed;
     }
-    if head_end(buffer, known_partial.saturating_sub(3)).is_none() {
-        return HeadParse::Partial;
+    // An empty line ends the head: CRLF CRLF, or a bare LF on either line.
+    let ends = |from: usize| {
+        buffer[from.min(buffer.len())..]
+            .windows(2)
+            .position(|pair| pair == b"\n\n" || pair == b"\n\r")
+            .map(|at| from + at)
+    };
+    if ends(known_partial.saturating_sub(3)).is_none() {
+        return Parsed::Partial;
     }
     // A slot per line of the head: every line after the request line is a
-    // field or makes the head malformed, so too many are rejected before
-    // anything is allocated.
-    let Some(end) = head_end(buffer, start) else {
-        return HeadParse::Partial;
+    // field or makes the head malformed. Too many are rejected before any
+    // allocation, and a failing allocation is reported, not aborted on.
+    let Some(end) = ends(start) else {
+        return Parsed::Partial;
     };
     let lines = buffer[start..=end]
         .iter()
         .filter(|&&byte| byte == b'\n')
         .count();
     if lines > MAXIMUM_FIELDS + 1 {
-        return HeadParse::TooManyFields;
+        return Parsed::TooManyFields;
     }
-    let mut slots = vec![httparse::EMPTY_HEADER; lines];
+    let mut slots = Vec::new();
+    if slots.try_reserve_exact(lines).is_err() {
+        return Parsed::NoMemory;
+    }
+    slots.resize(lines, httparse::EMPTY_HEADER);
     let mut request = httparse::Request::new(&mut slots);
     let len = match request.parse(buffer) {
         Ok(httparse::Status::Complete(len)) => len,
-        Ok(httparse::Status::Partial) => return HeadParse::Partial,
-        Err(_) => return HeadParse::Malformed,
+        Ok(httparse::Status::Partial) => return Parsed::Partial,
+        Err(_) => return Parsed::Malformed,
     };
     let (Some(method), Some(target), Some(version)) =
         (request.method, request.path, request.version)
     else {
-        return HeadParse::Malformed;
+        return Parsed::Malformed;
     };
-    // Origin form only: the server has no proxy or `OPTIONS *` behavior.
+    // Origin form only: the server has no proxy or OPTIONS * behavior.
     if !target.starts_with('/') {
-        return HeadParse::Malformed;
+        return Parsed::Malformed;
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    // The slots become the field list, without a second allocation.
     let fields = request.headers.len();
     let mut headers = slots;
     headers.truncate(fields);
-    HeadParse::Complete(Head {
+    Parsed::Complete(Head {
         len,
         method,
         path,
@@ -138,13 +144,94 @@ fn content_length(headers: &[httparse::Header<'_>]) -> Option<u64> {
     Some(length.unwrap_or(0))
 }
 
+/// `+` as a space and `%XX` as a byte; a `%` without two hex digits stays.
+/// `None` when the memory for it cannot be allocated.
+pub fn url_decode(text: &[u8]) -> Option<Vec<u8>> {
+    let hex = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
+    let mut out = Vec::new();
+    out.try_reserve_exact(text.len()).ok()?;
+    let mut index = 0;
+    while index < text.len() {
+        match text[index] {
+            b'+' => out.push(b' '),
+            b'%' if index + 2 < text.len() => match (hex(text[index + 1]), hex(text[index + 2])) {
+                (Some(high), Some(low)) => {
+                    out.push(high << 4 | low);
+                    index += 2;
+                }
+                _ => out.push(b'%'),
+            },
+            byte => out.push(byte),
+        }
+        index += 1;
+    }
+    Some(out)
+}
+
+/// What `query_param` found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// The decoded value: empty for a name without `=`.
+    Found(Vec<u8>),
+    Missing,
+    /// The memory for decoding could not be allocated.
+    NoMemory,
+}
+
+/// The first `&`-separated parameter whose decoded name is `key`. An empty
+/// query and the empty end after a final `&` hold no parameter; an empty
+/// parameter between two `&` has an empty name.
+pub fn query_param(query: &[u8], key: &[u8]) -> Lookup {
+    let mut remaining = query;
+    while !remaining.is_empty() {
+        let (parameter, rest) = match remaining.iter().position(|&byte| byte == b'&') {
+            Some(end) => (&remaining[..end], &remaining[end + 1..]),
+            None => (remaining, &[][..]),
+        };
+        let (name, value) = match parameter.iter().position(|&byte| byte == b'=') {
+            Some(equals) => (&parameter[..equals], &parameter[equals + 1..]),
+            None => (parameter, &[][..]),
+        };
+        let Some(name) = url_decode(name) else {
+            return Lookup::NoMemory;
+        };
+        if name == key {
+            return url_decode(value).map_or(Lookup::NoMemory, Lookup::Found);
+        }
+        remaining = rest;
+    }
+    Lookup::Missing
+}
+
+/// Whether the comma-separated `value` lists `token` (lowercase), ignoring
+/// ASCII case and the spaces and tabs around each item.
+pub fn has_token(value: &[u8], token: &[u8]) -> bool {
+    let blank = |byte: &u8| *byte == b' ' || *byte == b'\t';
+    value.split(|&byte| byte == b',').any(|item| {
+        let start = item
+            .iter()
+            .position(|byte| !blank(byte))
+            .unwrap_or(item.len());
+        let end = item
+            .iter()
+            .rposition(|byte| !blank(byte))
+            .map_or(start, |end| end + 1);
+        let item = &item[start..end];
+        item.len() == token.len()
+            && item
+                .iter()
+                .zip(token)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn head(text: &[u8]) -> Head<'_> {
         match parse_head(text, 0) {
-            HeadParse::Complete(head) => head,
+            Parsed::Complete(head) => head,
             other => panic!("{:?}: {other:?}", String::from_utf8_lossy(text)),
         }
     }
@@ -204,28 +291,28 @@ mod tests {
         ] {
             assert_eq!(
                 parse_head(text, 0),
-                HeadParse::Malformed,
+                Parsed::Malformed,
                 "{:?}",
                 String::from_utf8_lossy(text)
             );
         }
         let text = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
         for len in 0..text.len() {
-            assert_eq!(parse_head(&text[..len], 0), HeadParse::Partial, "{len}");
+            assert_eq!(parse_head(&text[..len], 0), Parsed::Partial, "{len}");
         }
         // A head is parsed only once it has ended, and bytes known to be
         // partial are not searched again.
         assert_eq!(
             parse_head(b"GET\t/ HTTP/1.1\r\nHost: a\r\n", 0),
-            HeadParse::Partial
+            Parsed::Partial
         );
         assert_eq!(
             parse_head(b"GET / HTTP/1.1\r\nHost: a\r\n", 10),
-            HeadParse::Partial
+            Parsed::Partial
         );
         assert!(matches!(
             parse_head(text, text.len() - 2),
-            HeadParse::Complete(_)
+            Parsed::Complete(_)
         ));
     }
 
@@ -252,10 +339,33 @@ mod tests {
         );
         for line_end in ["\r\n", "\n"] {
             let text = with_fields(MAXIMUM_FIELDS + 1, line_end);
-            assert_eq!(parse_head(text.as_bytes(), 0), HeadParse::TooManyFields);
+            assert_eq!(parse_head(text.as_bytes(), 0), Parsed::TooManyFields);
         }
         // A line that is no field still counts.
         let text = with_fields(MAXIMUM_FIELDS, "\r\n").replacen("\r\n\r\n", "\r\n x\r\n\r\n", 1);
-        assert_eq!(parse_head(text.as_bytes(), 0), HeadParse::TooManyFields);
+        assert_eq!(parse_head(text.as_bytes(), 0), Parsed::TooManyFields);
+    }
+
+    #[test]
+    fn query_parameters_and_tokens() {
+        assert_eq!(
+            url_decode(b"a+b%41%4a%zz%4").as_deref(),
+            Some(&b"a bAJ%zz%4"[..])
+        );
+        let found = |value: &[u8]| Lookup::Found(value.to_vec());
+        assert_eq!(query_param(b"model=x%20y&b", b"model"), found(b"x y"));
+        assert_eq!(query_param(b"a&model", b"model"), found(b""));
+        assert_eq!(query_param(b"m%6fdel=1", b"model"), found(b"1"));
+        assert_eq!(query_param(b"x=1", b"model"), Lookup::Missing);
+        // As in 0.33.0: no parameter in an empty query or after a final `&`,
+        // an empty one between two `&`, and an empty name before `=`.
+        assert_eq!(query_param(b"", b""), Lookup::Missing);
+        assert_eq!(query_param(b"a&", b""), Lookup::Missing);
+        assert_eq!(query_param(b"a&&b", b""), found(b""));
+        assert_eq!(query_param(b"=x", b""), found(b"x"));
+        assert!(has_token(b"keep-alive, Upgrade", b"upgrade"));
+        assert!(has_token(b" \tWebSocket\t ", b"websocket"));
+        assert!(!has_token(b"websockets", b"websocket"));
+        assert!(!has_token(b"\x0bwebsocket", b"websocket"));
     }
 }

@@ -24,8 +24,7 @@ use crate::backend::{
 use crate::logging;
 use crate::pool::TextRunnerPool;
 use crate::scheduler::{
-    RequestMetadata, SchedulerRequest, TextGenerationScheduler, TextPrefillPolicy,
-    TextSchedulerPolicy,
+    RequestMetadata, SchedulerRequest, TextGenerationScheduler, TextSchedulerPolicy,
 };
 
 #[derive(Clone)]
@@ -338,15 +337,10 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
     /// [`Self::set_model_ids`].
     pub fn new(
         pool: Arc<TextRunnerPool<R>>,
-        prefill_policy: TextPrefillPolicy,
         scheduler_policy: TextSchedulerPolicy,
     ) -> Result<Self> {
         let model_id = pool.runner().descriptor().model_id;
-        let scheduler = Arc::new(TextGenerationScheduler::new(
-            pool,
-            prefill_policy,
-            scheduler_policy,
-        )?);
+        let scheduler = Arc::new(TextGenerationScheduler::new(pool, scheduler_policy)?);
         let constraints = ConstraintBindings {
             vocabulary: prepare_structured_output(&**scheduler.runner()),
             bindings: Vec::new(),

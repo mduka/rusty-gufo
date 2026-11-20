@@ -2,63 +2,23 @@
 //! with a fake runner and codec; the tokenizer, PNG round trip, Lanczos
 //! resize and flow schedule cases test the model and stay with it.
 
+mod image_fixture;
+
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use gufo_core::text::{Error, Result};
 use gufo_serve::http::HttpRequest;
 use gufo_serve::image_api::{
-    Image, ImageCodec, ImageLora, ImageLoraInfo, ImageLoraOptions, ImageLoras, ImageRequest,
-    ImageResult, ImageService, handle_image_api_request, handle_image_loras_request,
+    Image, ImageCapabilities, ImageCodec, ImageError, ImageLora, ImageLoraInfo, ImageLoraOptions,
+    ImageLoras, ImageRequest, ImageResult, ImageService, handle_image_api_request,
 };
-
-/// `FAKEIMG`, width and height (u32 little-endian), then RGBA.
-struct FakeCodec;
-
-const MAGIC: &[u8] = b"FAKEIMG";
-
-impl ImageCodec for FakeCodec {
-    fn decode(&self, bytes: &[u8]) -> Result<Image> {
-        let header = MAGIC.len() + 8;
-        if bytes.len() < header || !bytes.starts_with(MAGIC) {
-            return Err(Error::invalid("cannot decode PNG image"));
-        }
-        let word = |offset: usize| {
-            let mut b = [0; 4];
-            b.copy_from_slice(&bytes[offset..offset + 4]);
-            u32::from_le_bytes(b)
-        };
-        let (width, height) = (word(MAGIC.len()), word(MAGIC.len() + 4));
-        let rgba = bytes[header..].to_vec();
-        if rgba.len() != width as usize * height as usize * 4 {
-            return Err(Error::invalid("invalid PNG image data"));
-        }
-        Ok(Image {
-            width: width as i32,
-            height: height as i32,
-            rgba,
-        })
-    }
-
-    fn encode_png(&self, image: &Image) -> Result<Vec<u8>> {
-        let mut bytes = MAGIC.to_vec();
-        bytes.extend_from_slice(&(image.width as u32).to_le_bytes());
-        bytes.extend_from_slice(&(image.height as u32).to_le_bytes());
-        bytes.extend_from_slice(&image.rgba);
-        Ok(bytes)
-    }
-}
-
-fn image() -> Image {
-    Image {
-        width: 2,
-        height: 2,
-        rgba: vec![
-            255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 127, 63, 21, 255,
-        ],
-    }
-}
+use gufo_serve::logging;
+use gufo_serve::sdapi::handle_image_loras_request;
+use image_fixture::{
+    FakeCodec, edit_body, edit_request, encoded, form, image, json_request, openai_message,
+};
 
 #[test]
 fn image_service_contracts() {
@@ -167,7 +127,7 @@ fn methods_and_failures() {
     let service = Arc::new(
         ImageService::new(
             "image-test",
-            Box::new(|_, _| Err(Error::runtime("device lost"))),
+            Box::new(|_, _| Err(Error::runtime("device lost").into())),
             Arc::new(FakeCodec),
         )
         .expect("service"),
@@ -197,7 +157,7 @@ fn methods_and_failures() {
     assert!(
         ImageService::new(
             "",
-            Box::new(|_, _| Err(Error::runtime("x"))),
+            Box::new(|_, _| Err(Error::runtime("x").into())),
             Arc::new(FakeCodec)
         )
         .is_err()
@@ -236,29 +196,6 @@ fn background_error_uses_gufo_wording() {
     );
 }
 
-/// A multipart edit body with `images` (FakeCodec) and form `fields`.
-fn edit_body(images: &[Image], fields: &[(&str, &str)]) -> Vec<u8> {
-    let mut body = Vec::new();
-    for image in images {
-        body.extend_from_slice(
-            b"--boundary\r\nContent-Disposition: form-data; name=\"image[]\"; \
-              filename=\"reference.png\"\r\nContent-Type: image/png\r\n\r\n",
-        );
-        body.extend_from_slice(&FakeCodec.encode_png(image).expect("encode"));
-        body.extend_from_slice(b"\r\n");
-    }
-    for (name, value) in fields {
-        body.extend_from_slice(
-            format!(
-                "--boundary\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
-            )
-            .as_bytes(),
-        );
-    }
-    body.extend_from_slice(b"--boundary--\r\n");
-    body
-}
-
 /// Turbo (Gufo #784): omitted steps reach the runner as 0, which owns the
 /// checkpoint default and refuses other counts, for generation and edits.
 #[test]
@@ -274,7 +211,8 @@ fn turbo_steps_are_resolved_by_the_runner() {
                 if steps != 8 {
                     return Err(Error::invalid(
                         "Qwen-Image-2.1-Turbo requires its fixed eight-step schedule",
-                    ));
+                    )
+                    .into());
                 }
                 captured.lock().unwrap().push(ImageRequest {
                     steps,
@@ -575,8 +513,13 @@ fn lora_selection_and_listing() {
     // Without a model nothing is merged.
     assert!(style.find("active_scale").expect("scale").is_null());
     assert!(ink.find("active_scale").expect("scale").is_null());
+    // Gufo #1214: stable-diffusion.cpp's error shape and 405.
     http.method = "POST".into();
-    assert_eq!(handle_image_loras_request(&http, &service).status, 400);
+    let refused = handle_image_loras_request(&http, &service);
+    assert_eq!(refused.status, 405);
+    let body = gufo_core::json::parse(&refused.body).expect("JSON");
+    assert_eq!(body.len(), 1);
+    assert_eq!(body.member_str("error", ""), "/sdapi/v1/loras requires GET");
 }
 
 /// A model registers every startup adapter (its errors stop the service),
@@ -688,4 +631,434 @@ fn lora_registration_and_shared_file_names() {
             "{options:?}"
         );
     }
+}
+
+/// Edit forms are read per RFC 7578 (Gufo #1176): `image[]` repeats, the
+/// media type ignores case, and the API's own messages cover the
+/// Content-Type, the boundary and more than 32 fields.
+#[test]
+fn edit_forms_follow_rfc_7578() {
+    let service = Arc::new(
+        ImageService::new(
+            "image-test",
+            Box::new(|_, _| {
+                Ok(ImageResult {
+                    image: image(),
+                    ..ImageResult::default()
+                })
+            }),
+            Arc::new(FakeCodec),
+        )
+        .expect("service"),
+    );
+    let edit = |content_type: &str, body: Vec<u8>| {
+        let http = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/images/edits".into(),
+            headers: vec![("Content-Type".into(), content_type.into())],
+            body,
+            ..HttpRequest::default()
+        };
+        let response = handle_image_api_request(&http, &service).expect("handler");
+        (
+            response.status,
+            String::from_utf8_lossy(&response.body).into_owned(),
+        )
+    };
+    let fields = [
+        ("model", "image-test"),
+        ("prompt", "edit"),
+        ("size", "256x256"),
+    ];
+    let body = edit_body(&[image(), image()], &fields);
+    let (status, text) = edit("Multipart/Form-Data; boundary=\"boundary\"", body.clone());
+    assert_eq!(status, 200, "{text}");
+    let names: Vec<String> = (0..32).map(|index| format!("x{index}")).collect();
+    let many: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "v")).collect();
+    let form = "multipart/form-data; boundary=boundary";
+    for (content_type, body, message) in [
+        (
+            "application/json",
+            body.clone(),
+            "image edits require multipart/form-data",
+        ),
+        (
+            "multipart/form-data",
+            body.clone(),
+            "invalid multipart boundary",
+        ),
+        (
+            form,
+            [b"preamble\r\n".as_slice(), &body].concat(),
+            "multipart body has no opening boundary",
+        ),
+        (
+            form,
+            edit_body(&[image()], &many),
+            "too many multipart fields",
+        ),
+    ] {
+        let (status, text) = edit(content_type, body);
+        assert_eq!(status, 400, "{content_type}: {text}");
+        assert!(text.contains(message), "{content_type}: {text}");
+    }
+}
+
+/// A service whose runner records each request; `capabilities` as given.
+fn recording(
+    capabilities: ImageCapabilities,
+) -> (Arc<ImageService>, Arc<Mutex<Option<ImageRequest>>>) {
+    let captured: Arc<Mutex<Option<ImageRequest>>> = Arc::default();
+    let seen = Arc::clone(&captured);
+    let service = ImageService::new(
+        "image-test",
+        Box::new(move |request, _| {
+            *seen.lock().expect("requests") = Some(request.clone());
+            Ok(ImageResult {
+                image: image(),
+                ..ImageResult::default()
+            })
+        }),
+        Arc::new(FakeCodec),
+    )
+    .expect("service")
+    .with_capabilities(capabilities);
+    (Arc::new(service), captured)
+}
+
+const ALL: ImageCapabilities = ImageCapabilities {
+    guidance: true,
+    image_to_image: true,
+};
+
+/// Gufo #1212's flat request fields of `model_test.cpp`: the same names on
+/// JSON generations and multipart edits, as SDK `extra_body` sends them.
+#[test]
+fn flat_fields_and_start_images() {
+    let (guided, captured) = recording(ALL);
+    let take = || captured.lock().unwrap().take().expect("a generation");
+    let generate = |body: &str| {
+        handle_image_api_request(
+            &json_request("POST", "/v1/images/generations", body),
+            &guided,
+        )
+        .expect("handler")
+    };
+    // Defaults stay the unguided full-strength generation.
+    assert_eq!(
+        generate(r#"{"prompt":"a red cube","size":"256x256","seed":1}"#).status,
+        200
+    );
+    let request = take();
+    assert!(
+        request.guidance_scale.is_none()
+            && request.negative_prompt.is_empty()
+            && request.strength == 1.0
+            && request.init_image.is_none()
+    );
+    // Unknown members stay ignored, including the earlier nested form.
+    assert_eq!(
+        generate(
+            r#"{"prompt":"a red cube","size":"256x256","negative_prompt":"blurry","guidance_scale":2.5,"cfg_scale":7,"gufo":{"guidance":9}}"#
+        )
+        .status,
+        200
+    );
+    let request = take();
+    assert!(request.guidance_scale == Some(2.5) && request.negative_prompt == "blurry");
+    assert_eq!(
+        generate(r#"{"prompt":"a red cube","negative_prompt":"blurry"}"#).status,
+        200
+    );
+    let request = take();
+    assert!(request.guidance_scale.is_none() && request.negative_prompt == "blurry");
+    // A base64 start image on generations; size auto keeps its canvas.
+    let encoded = encoded(&image());
+    for source in [encoded.clone(), format!("data:image/png;base64,{encoded}")] {
+        let response = generate(&format!(
+            r#"{{"prompt":"a red cube","strength":0.5,"image":"{source}"}}"#
+        ));
+        assert_eq!(response.status, 200, "{source}");
+        let request = take();
+        assert!(
+            request.strength == 0.5
+                && request.init_image.as_ref().map(|i| &i.rgba) == Some(&image().rgba)
+                && request.images.is_empty()
+        );
+        // A 2x2 start image rounds to the smallest 32-pixel canvas.
+        assert!(request.width == 32 && request.height == 32);
+    }
+    // At full strength the start image still sets the canvas.
+    assert_eq!(
+        generate(&format!(
+            r#"{{"prompt":"a","image":"{}"}}"#,
+            image_fixture::encoded(&image_fixture::sized(100, 60))
+        ))
+        .status,
+        200
+    );
+    let request = take();
+    assert!(request.width == 96 && request.height == 64 && request.init_image.is_some());
+    for (body, message) in [
+        (
+            r#"{"prompt":"a","guidance_scale":"2"}"#,
+            "guidance_scale must be a number from 0 to 100",
+        ),
+        (
+            r#"{"prompt":"a","guidance_scale":-1}"#,
+            "guidance_scale must be a number from 0 to 100",
+        ),
+        (
+            r#"{"prompt":"a","guidance_scale":101}"#,
+            "guidance_scale must be a number from 0 to 100",
+        ),
+        (
+            r#"{"prompt":"a","negative_prompt":3}"#,
+            "negative_prompt must be a string",
+        ),
+        (
+            r#"{"prompt":"a","strength":0.5}"#,
+            "strength below 1 requires an input image",
+        ),
+        (
+            r#"{"prompt":"a","strength":0}"#,
+            "strength must be a number from 0.01 to 1",
+        ),
+        (
+            r#"{"prompt":"a","strength":0.5,"image":"https://example.com/x.png"}"#,
+            "image must be base64 or a data URL",
+        ),
+        (
+            r#"{"prompt":"a","strength":0.5,"image":"not base64"}"#,
+            "image must be base64 or a data URL",
+        ),
+        (
+            r#"{"prompt":"a","image":7}"#,
+            "image must be base64 or a data URL",
+        ),
+    ] {
+        let response = generate(body);
+        assert_eq!(response.status, 400, "{body}");
+        assert_eq!(openai_message(&response.body), message, "{body}");
+    }
+    assert!(captured.lock().unwrap().is_none());
+
+    // Multipart: with strength below 1 the first uploaded image is the
+    // start image; scalar fields arrive as plain form fields.
+    let edit = |images: usize, fields: &[(&str, &str)]| {
+        handle_image_api_request(
+            &edit_request(form("image", &vec![image(); images], fields)),
+            &guided,
+        )
+        .expect("handler")
+    };
+    let response = edit(
+        1,
+        &[
+            ("prompt", "a red cube"),
+            ("size", "256x256"),
+            ("strength", "0.5"),
+            ("guidance_scale", "3"),
+            ("negative_prompt", "blurry"),
+            ("style", "vivid"),
+        ],
+    );
+    assert_eq!(response.status, 200);
+    let request = take();
+    assert!(
+        request.strength == 0.5
+            && request.init_image.is_some()
+            && request.images.is_empty()
+            && request.guidance_scale == Some(3.0)
+            && request.negative_prompt == "blurry"
+            && request.width == 256
+    );
+    // At full strength the image stays a reference.
+    let response = edit(
+        1,
+        &[
+            ("prompt", "a red cube"),
+            ("size", "256x256"),
+            ("strength", "1"),
+        ],
+    );
+    assert_eq!(response.status, 200);
+    let request = take();
+    assert!(request.images.len() == 1 && request.init_image.is_none());
+    // Start image and references together: below full strength the first
+    // image starts the denoise, the others stay references, and size auto
+    // keeps the start image's canvas.
+    let response = edit(
+        3,
+        &[
+            ("prompt", "a"),
+            ("strength", "0.6"),
+            ("negative_prompt", "blurry"),
+        ],
+    );
+    assert_eq!(response.status, 200);
+    let request = take();
+    assert!(
+        request.strength == 0.6
+            && request.init_image.is_some()
+            && request.images.len() == 2
+            && request.width == 32
+            && request.height == 32
+            && request.negative_prompt == "blurry"
+    );
+    assert_eq!(edit(0, &[("prompt", "a"), ("strength", "0.5")]).status, 400);
+    assert_eq!(
+        edit(1, &[("prompt", "a"), ("guidance_scale", "x")]).status,
+        400
+    );
+    assert!(captured.lock().unwrap().is_none());
+}
+
+/// A runner without the capabilities refuses the fields instead of
+/// dropping them (Gufo `ImageService::Validate`); one that runs out of
+/// device memory answers 503.
+#[test]
+fn capability_refusals_and_resource_errors() {
+    let (plain, captured) = recording(ImageCapabilities::default());
+    let response = handle_image_api_request(
+        &edit_request(edit_body(
+            &[image()],
+            &[("prompt", "a"), ("strength", "0.5")],
+        )),
+        &plain,
+    )
+    .expect("handler");
+    assert_eq!(response.status, 400);
+    assert_eq!(
+        openai_message(&response.body),
+        "model image-test does not support image to image (strength)"
+    );
+    for body in [
+        r#"{"prompt":"a","negative_prompt":"blurry"}"#,
+        r#"{"prompt":"a","guidance_scale":2}"#,
+    ] {
+        let response = handle_image_api_request(
+            &json_request("POST", "/v1/images/generations", body),
+            &plain,
+        )
+        .expect("handler");
+        assert_eq!(response.status, 400, "{body}");
+        assert_eq!(
+            openai_message(&response.body),
+            "model image-test does not support negative_prompt or guidance_scale"
+        );
+    }
+    assert!(captured.lock().unwrap().is_none());
+    let unguided = json_request(
+        "POST",
+        "/v1/images/generations",
+        r#"{"prompt":"a","guidance_scale":1,"size":"256x256"}"#,
+    );
+    assert_eq!(
+        handle_image_api_request(&unguided, &plain)
+            .expect("handler")
+            .status,
+        200
+    );
+    // Without image to image a start image still sets the canvas.
+    let canvas = json_request(
+        "POST",
+        "/v1/images/generations",
+        &format!(r#"{{"prompt":"a","image":"{}"}}"#, encoded(&image())),
+    );
+    assert_eq!(
+        handle_image_api_request(&canvas, &plain)
+            .expect("handler")
+            .status,
+        200
+    );
+    assert_eq!(plain.capabilities(), ImageCapabilities::default());
+
+    let exhausted = ImageService::new(
+        "image-test",
+        Box::new(|_, _| Err(ImageError::Resource("out of GPU memory".into()))),
+        Arc::new(FakeCodec),
+    )
+    .expect("service")
+    .with_capabilities(ALL);
+    let refused = handle_image_api_request(&unguided, &exhausted).expect("handler");
+    assert!(refused.status == 503 && refused.reason == "Service Unavailable");
+    let body = gufo_core::json::parse(&refused.body).expect("JSON");
+    let error = body.find("error").expect("error");
+    assert_eq!(error.member_str("message", ""), "out of GPU memory");
+    assert_eq!(error.member_str("code", ""), "insufficient_gpu_memory");
+    assert_eq!(error.member_str("type", ""), "server_error");
+}
+
+/// The `event=generated` line names the start image, its strength and the
+/// guidance scale: the request's, else the one the runner applied.
+#[test]
+fn generated_log_names_start_image_and_guidance() {
+    let reported = Arc::new(AtomicBool::new(true));
+    let reports = Arc::clone(&reported);
+    let service = ImageService::new(
+        "image-test",
+        Box::new(move |request, _| {
+            let mut result = ImageResult {
+                image: image(),
+                ..ImageResult::default()
+            };
+            result.metrics.steps = 40;
+            if reports.load(Ordering::SeqCst) {
+                result.metrics.guidance_scale = Some(request.guidance_scale.unwrap_or(1.0));
+            }
+            Ok(result)
+        }),
+        Arc::new(FakeCodec),
+    )
+    .expect("service")
+    .with_capabilities(ALL);
+    let log = |body: &str| {
+        let (response, lines) = logging::capture_at(logging::LogLevel::Info, || {
+            handle_image_api_request(
+                &json_request("POST", "/v1/images/generations", body),
+                &service,
+            )
+            .expect("handler")
+        });
+        assert_eq!(response.status, 200, "{body}");
+        lines
+    };
+    let lines = log(&format!(
+        r#"{{"prompt":"a","seed":7,"strength":0.5,"guidance_scale":2.5,"image":"{}"}}"#,
+        encoded(&image())
+    ));
+    assert!(
+        lines.contains(
+            "request=r1 event=generated mode=generate seed=7 size=32x32 references=0 \
+             steps=40 init_image=2x2 strength=0.5 guidance_scale=2.5 prompt_ms=0"
+        ),
+        "{lines}"
+    );
+    let lines = log(r#"{"prompt":"a","seed":7,"size":"256x256"}"#);
+    assert!(
+        lines.contains("references=0 steps=40 guidance_scale=1 prompt_ms=0"),
+        "{lines}"
+    );
+    reported.store(false, Ordering::SeqCst);
+    let lines = log(r#"{"prompt":"a","seed":7,"size":"256x256"}"#);
+    assert!(lines.contains("steps=40 prompt_ms=0"), "{lines}");
+}
+
+/// `ImageRunner::DeviceLost` reaches the service.
+#[test]
+fn device_lost_comes_from_the_runner() {
+    let lost = Arc::new(AtomicBool::new(false));
+    let probe = Arc::clone(&lost);
+    let service = ImageService::new(
+        "image-test",
+        Box::new(|_, _| Ok(ImageResult::default())),
+        Arc::new(FakeCodec),
+    )
+    .expect("service");
+    assert!(!service.device_lost());
+    let service = service.with_device_lost(Box::new(move || probe.load(Ordering::SeqCst)));
+    assert!(!service.device_lost());
+    lost.store(true, Ordering::SeqCst);
+    assert!(service.device_lost());
 }

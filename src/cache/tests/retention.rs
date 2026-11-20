@@ -322,6 +322,60 @@ fn ranks_and_sources() {
 }
 
 #[test]
+fn reused_exact_retry_outlives_an_unrelated_cold_retry() {
+    let mut f = Fixture::new(128);
+    f.add(&[1, 2, 3]);
+    let retry = f.add_with(&[1, 2, 3, 4], Retry, 3, CheckpointId::default(), true, &[]);
+    assert_eq!(f.rank(retry), 0);
+    f.policy.touch(retry).expect("touch");
+    assert_eq!(f.rank(retry), 3);
+    let other = [9, 10, 11];
+    assert!(!f.policy.reclaim(&request(&other, Retry)));
+    assert_eq!(f.cached(&[1, 2, 3, 4]), 4);
+}
+
+#[test]
+fn reused_exact_retry_yields_to_its_own_continuation() {
+    // Reuse protection does not pin a retry against the history it
+    // started: a continuation extending the exact prompt still replaces it
+    // first.
+    let mut f = Fixture::new(128);
+    f.add(&[1, 2, 3]);
+    let retry = f.add_with(&[1, 2, 3, 4], Retry, 3, CheckpointId::default(), true, &[]);
+    f.policy.touch(retry).expect("touch");
+    assert_eq!(f.rank(retry), 3);
+    let longer = [1, 2, 3, 4, 5];
+    assert!(f.policy.reclaim(&request(&longer, Continuation)));
+    assert_eq!(f.log.last().action, RetentionAction::Removed);
+    assert_eq!(f.log.last().checkpoint, retry);
+    assert_eq!(f.cached(&[1, 2, 3, 4]), 3);
+}
+
+#[test]
+fn shared_grid_before_the_actual_divergence_is_a_fork() {
+    let mut f = Fixture::new(128);
+    let root = vec![7; 8];
+    let grid = f.add_as(&root, History);
+    let mut left = root.clone();
+    left.extend([8; 8]);
+    let mut right = left.clone();
+    left.push(9);
+    right.push(10);
+    let a = f.add(&left);
+    let b = f.add(&right);
+    assert_eq!(f.rank(grid), 3);
+    // A normal retry cannot remove the only common fallback for compaction.
+    let mut retry = request(&left, Retry);
+    retry.reused = true;
+    retry.reused_tokens = root.len() as Rows;
+    retry.source = grid;
+    assert!(!f.policy.reclaim(&retry));
+    f.policy.remove(a).expect("remove");
+    assert_eq!(f.rank(grid), 1);
+    f.policy.remove(b).expect("remove");
+}
+
+#[test]
 fn long_prefix_relations_after_replacement() {
     let mut f = Fixture::new(4);
     let prefix = vec![7; 131072];
@@ -494,8 +548,19 @@ impl PressureFixture {
     /// Each conversation executes separately, so no two share chunks.
     /// Admission reclaims through the byte-pressure order when full.
     fn add(&mut self, tokens: &[Token], purpose: RetentionPurpose, reused: bool) -> CheckpointId {
+        self.add_turn(tokens, purpose, reused, 0)
+    }
+
+    fn add_turn(
+        &mut self,
+        tokens: &[Token],
+        purpose: RetentionPurpose,
+        reused: bool,
+        turn: u64,
+    ) -> CheckpointId {
         let mut r = request(tokens, purpose);
         r.reused = reused;
+        r.turn = turn;
         let ledger = self.ledger.clone();
         assert!(self.policy.admit(&r, &mut || try_index_checkpoint(
             &ledger,
@@ -884,6 +949,142 @@ fn forked_parent_outlives_its_children() {
     parent.push(7);
     assert_eq!(f.cached(&parent), 12);
     assert_eq!(f.reclaim(), fork);
+}
+
+#[test]
+fn reused_retry_protection_expires_after_one_turnover() {
+    // A restored exact retry stays protected for one RAM-budget turnover of
+    // newly admitted bytes, then becomes a disposable retry copy again.
+    const RAM: usize = 64 * 1024;
+    let mut f = PressureFixture::new(RAM);
+    f.add_plain(&[1, 2, 3]);
+    let exact = [1, 2, 3, 4];
+    let mut r = request(&exact, Retry);
+    r.stable = 3;
+    let ledger = f.ledger.clone();
+    assert!(f.policy.admit(&r, &mut || try_index_checkpoint(
+        &ledger,
+        &exact,
+        &[1],
+        &[],
+        &PRESSURE_COMPONENTS,
+        None
+    )));
+    let retry = f.log.last().checkpoint;
+    assert_eq!(f.policy.rank(retry).expect("rank"), 0);
+    f.policy.touch(retry).expect("touch");
+    let mut next = 100;
+    let mut admitted = 0;
+    const REQUEST: usize = 4096 + 16 * 64;
+    // Retiring each newer conversation keeps the ledger below its limit, so
+    // only the byte clock, not pressure eviction, ages the protection.
+    while admitted + REQUEST < RAM {
+        assert_eq!(f.policy.rank(retry).expect("rank"), 3);
+        let id = f.add_plain(&conversation(next, 16));
+        f.policy.remove(id).expect("remove");
+        next += 1;
+        admitted += REQUEST;
+    }
+    while admitted < 2 * RAM {
+        let id = f.add_plain(&conversation(next, 16));
+        f.policy.remove(id).expect("remove");
+        next += 1;
+        admitted += REQUEST;
+    }
+    assert_eq!(f.policy.rank(retry).expect("rank"), 0);
+    assert_eq!(f.cached(&exact), 4);
+}
+
+#[test]
+fn recent_covered_turns_survive_older_history() {
+    let mut f = PressureFixture::new(1 << 30);
+    let whole = conversation(1, 32);
+    let add = |f: &mut PressureFixture, n: usize, turn: u64| {
+        f.add_turn(&whole[..n], Continuation, true, turn)
+    };
+    let old = add(&mut f, 8, 1);
+    // Three captures within one turn do not expire the preceding edit
+    // fallback.
+    let previous = add(&mut f, 12, 2);
+    add(&mut f, 16, 3);
+    add(&mut f, 20, 3);
+    add(&mut f, 24, 3);
+    assert_ne!(f.reclaim(), previous);
+    // Another completed turn supersedes turn 1, before the two recent turns.
+    add(&mut f, 28, 4);
+    assert_eq!(f.reclaim(), old);
+    let mut edit = whole.clone();
+    edit[13] += 1;
+    assert_eq!(f.cached(&edit), 12);
+}
+
+#[test]
+fn pressure_demotion_respects_disk_opt_out() {
+    let mut f = PressureFixture::new(1 << 30);
+    let tokens = conversation(1, 16);
+    let mut r = request(&tokens, Continuation);
+    r.persistable = false;
+    let ledger = f.ledger.clone();
+    assert!(f.policy.admit(&r, &mut || try_index_checkpoint(
+        &ledger,
+        &tokens,
+        &[1],
+        &[],
+        &PRESSURE_COMPONENTS,
+        None
+    )));
+    let opted_out = f.log.last().checkpoint;
+    let allowed = f.add_plain(&conversation(2, 16));
+    let demoted: Arc<std::sync::Mutex<Option<Arc<Checkpoint>>>> = Arc::default();
+    let sink = demoted.clone();
+    f.policy.set_demotion(Some(Box::new(move |checkpoint| {
+        *sink.lock().expect("demotion") = Some(checkpoint);
+    })));
+    assert_eq!(f.reclaim(), opted_out);
+    assert!(demoted.lock().expect("demotion").is_none());
+    assert_eq!(f.reclaim(), allowed);
+    assert_eq!(
+        demoted
+            .lock()
+            .expect("demotion")
+            .as_ref()
+            .map(|checkpoint| checkpoint.id()),
+        Some(allowed)
+    );
+    assert_eq!(f.cached(&conversation(2, 16)), 0);
+    f.policy.set_demotion(None);
+    demoted.lock().expect("demotion").take();
+}
+
+#[test]
+fn cost_intervals() {
+    let cost = gufo_cache::CostEstimate {
+        d: 0.001,
+        e: 0.002,
+        ram_bytes_per_second: 96e9,
+        disk_bytes_per_second: 3.3e9,
+    };
+    let first = cost.prefill_seconds(0, 50_000).expect("first");
+    let second = cost.prefill_seconds(50_000, 100_000).expect("second");
+    assert!((first - 75.0).abs() < 1e-12);
+    assert!((second - 125.0).abs() < 1e-12);
+    assert_eq!(
+        cost.prefill_seconds(0, 100_000).expect("whole"),
+        first + second
+    );
+    assert_eq!(cost.prefill_seconds(100_000, 100_000).expect("empty"), 0.0);
+    assert_eq!(
+        cost.restore_seconds(3_300_000_000, true).expect("disk"),
+        1.0
+    );
+    assert_eq!(
+        cost.restore_seconds(96_000_000_000, false).expect("ram"),
+        1.0
+    );
+    assert!(matches!(
+        cost.prefill_seconds(9, 8),
+        Err(Error::InvalidArgument(_))
+    ));
 }
 
 #[test]

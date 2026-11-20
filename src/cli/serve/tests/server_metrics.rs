@@ -223,6 +223,14 @@ fn metrics_during_cache_admission() {
             entered.try_acquire_for(TEST_TIMEOUT),
             "continuation admission captures its live checkpoint"
         );
+        // The capture may be the first request's idle frontier task, entered
+        // before the scheduler pops this request; admission then waits for it.
+        let admitted_deadline = Instant::now() + TEST_TIMEOUT;
+        while metrics::snapshot().requests_processing != before.requests_processing + 1
+            && Instant::now() < admitted_deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let preparing = metrics::snapshot();
         assert!(
             preparing.requests_processing == before.requests_processing + 1

@@ -247,6 +247,15 @@ __global__ void Elementwise(const B* x, const B* other, B* y, std::size_t n,
   // FP32 dt does not promote the BF16 tensor), then adds to the FP32 sample.
   if (op == 6)
     value = a + Round(scalar * float(other[i]));
+  // True CFG in BF16 tensor arithmetic: negative + scale * (positive -
+  // negative), each operation rounded as in the Diffusers pipeline.
+  if (op == 7) {
+    const float negative = float(other[i]);
+    value = negative + Round(scalar * Round(a - negative));
+  }
+  // Image to image start: sigma * noise + (1 - sigma) * image in FP32.
+  if (op == 8)
+    value = scalar * a + (1.0F - scalar) * float(other[i]);
   y[i] = Bf16(value);
 }
 
@@ -697,6 +706,20 @@ void LaunchEuler(const void* sample, const void* velocity, void* output,
   Elementwise<<<Blocks(count), 256, 0, stream>>>(
       static_cast<const B*>(sample), static_cast<const B*>(velocity),
       static_cast<B*>(output), count, 6, dt);
+}
+
+void LaunchGuidance(const void* positive, const void* negative, void* output,
+                    std::size_t count, float scale, hipStream_t stream) {
+  Elementwise<<<Blocks(count), 256, 0, stream>>>(
+      static_cast<const B*>(positive), static_cast<const B*>(negative),
+      static_cast<B*>(output), count, 7, scale);
+}
+
+void LaunchNoiseMix(const void* noise, const void* image, void* output,
+                    std::size_t count, float sigma, hipStream_t stream) {
+  Elementwise<<<Blocks(count), 256, 0, stream>>>(
+      static_cast<const B*>(noise), static_cast<const B*>(image),
+      static_cast<B*>(output), count, 8, sigma);
 }
 
 void LaunchPrepareModulation(const void* input, void* output,

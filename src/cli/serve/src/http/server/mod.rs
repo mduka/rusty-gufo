@@ -45,7 +45,7 @@ use crate::generation_metrics::{
     generation_log_details, generation_timings, prefill_tokens_per_second, prompt_progress_json,
     server_timing,
 };
-use crate::image_api::{ImageService, handle_image_api_request, handle_image_loras_request};
+use crate::image_api::{ImageService, handle_image_api_request};
 use crate::image_url::ImageReadBudget;
 use crate::logging::{self, LogLevel};
 use crate::logprobs::{
@@ -61,6 +61,7 @@ use crate::openai_chat::{
     parse_response_tool_controls, sse,
 };
 use crate::sampling_request::{parse_sampling_config, read_integer};
+use crate::sdapi;
 use crate::stop_sequences::{StopSequenceFormat, parse_stop_sequences};
 use crate::tts_service::TtsService;
 use crate::util::{random_id, unix_time};
@@ -79,13 +80,12 @@ macro_rules! try_response {
 
 mod completions;
 mod connection;
-mod head;
 mod llama;
 mod requests;
 
 use completions::*;
 pub use connection::*;
-use head::{HeadParse, MAXIMUM_FIELDS, head_end, parse_head};
+use gufo_http::request::{MAXIMUM_FIELDS, Parsed as HeadParse, parse_head};
 use llama::*;
 use requests::*;
 
@@ -350,9 +350,9 @@ struct Shared {
 }
 
 /// The backend's permanent failure (a lost device, a failed scheduler) or
-/// the embedding service's lost device, if any; the first observation runs
-/// the hook. Health, readiness and generation answer 503 with its code from
-/// then on.
+/// the embedding or image service's lost device, if any; the first
+/// observation runs the hook. Health, readiness and generation answer 503
+/// with its code from then on.
 fn fatal_failure(shared: &Shared) -> Option<GenerationErrorCode> {
     let code = shared
         .backend
@@ -360,8 +360,8 @@ fn fatal_failure(shared: &Shared) -> Option<GenerationErrorCode> {
         .and_then(|b| b.fatal_failure())
         .or_else(|| {
             let embeddings = shared.services.embeddings.as_ref();
-            embeddings
-                .is_some_and(|e| e.device_lost())
+            let images = shared.services.images.as_ref();
+            (embeddings.is_some_and(|e| e.device_lost()) || images.is_some_and(|i| i.device_lost()))
                 .then_some(GenerationErrorCode::DeviceLost)
         })?;
     if !shared.fatal_failure_reported.swap(true, Ordering::AcqRel)
@@ -544,8 +544,19 @@ impl HttpServer {
                 "host must be an IPv4 or IPv6 address and port must be between 0 and 65535".into(),
             );
         };
-        let listener = bind_listener(&address).map_err(|step| match step {
-            "bind()" => format!("bind() failed on {}:{}", self.host, self.requested_port),
+        let listener = bind_listener(&address).map_err(|error| match error.step {
+            "bind()" => {
+                let mut message = format!(
+                    "bind() failed on {}:{} (error {})",
+                    self.host,
+                    self.requested_port,
+                    error.errno.raw_os_error()
+                );
+                if error.errno == rustix::io::Errno::ADDRINUSE {
+                    message += ": the port is already in use, another server (gufo?) listens on it";
+                }
+                message
+            }
             step => format!("{step} failed"),
         })?;
         let bound = listener
@@ -818,10 +829,12 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
             )),
         };
     }
-    if path == "/sdapi/v1/loras"
-        && let Some(images) = &services.images
+    // An image server answers every A1111 route; a text server keeps the
+    // 501 stubs of the route table.
+    if let Some(images) = &services.images
+        && sdapi::is_sdapi_path(path)
     {
-        return Ok(handle_image_loras_request(request, images));
+        return Ok(sdapi::handle_sdapi_request(request, images));
     }
     if path == "/v1/audio/speech/stream" {
         return match services.tts.as_ref().filter(|t| t.ready()) {
@@ -918,22 +931,38 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
 }
 
 /// A listening socket on `address` (backlog 16), or the step that failed.
-fn bind_listener(address: &SocketAddr) -> std::result::Result<TcpListener, &'static str> {
+/// The step of `bind_listener` that failed, and why; displayed as the step.
+struct ListenError {
+    step: &'static str,
+    errno: rustix::io::Errno,
+}
+
+impl std::fmt::Display for ListenError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.step)
+    }
+}
+
+fn bind_listener(address: &SocketAddr) -> std::result::Result<TcpListener, ListenError> {
     use rustix::net::{AddressFamily, SocketType};
+    let failed = |step| move |errno| ListenError { step, errno };
     let family = if address.is_ipv6() {
         AddressFamily::INET6
     } else {
         AddressFamily::INET
     };
-    let socket = rustix::net::socket(family, SocketType::STREAM, None).map_err(|_| "socket()")?;
+    let socket =
+        rustix::net::socket(family, SocketType::STREAM, None).map_err(failed("socket()"))?;
+    // A restart binds through TIME_WAIT; a port another socket listens on
+    // still fails at bind() on Linux (Gufo binds exclusively on Windows).
     let _ = rustix::net::sockopt::set_socket_reuseaddr(&socket, true);
     // `::` serves IPv4 clients too. Set it explicitly: the kernel default
     // follows net.ipv6.bindv6only, which differs between hosts.
     if address.is_ipv6() {
         rustix::net::sockopt::set_ipv6_v6only(&socket, false)
-            .map_err(|_| "setsockopt(IPV6_V6ONLY)")?;
+            .map_err(failed("setsockopt(IPV6_V6ONLY)"))?;
     }
-    rustix::net::bind(&socket, address).map_err(|_| "bind()")?;
-    rustix::net::listen(&socket, LISTEN_BACKLOG).map_err(|_| "listen()")?;
+    rustix::net::bind(&socket, address).map_err(failed("bind()"))?;
+    rustix::net::listen(&socket, LISTEN_BACKLOG).map_err(failed("listen()"))?;
     Ok(TcpListener::from(socket))
 }

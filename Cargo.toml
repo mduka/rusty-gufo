@@ -7,8 +7,12 @@ members = [
   "src/cli/serve",
   "src/core",
   "src/core/audio_decode",
+  "src/core/base64",
+  "src/core/http",
+  "src/core/png_decode",
   "src/core/resample",
   "src/core/wav_decode",
+  "src/core/websocket",
   "src/eval",
   "src/ffmpeg",
   "src/formats",
@@ -64,6 +68,15 @@ gufo-audio-decode = { path = "src/core/audio_decode" }
 gufo-resample = { path = "src/core/resample" }
 # Gufo 0.34.0's strict WAV reader, verbatim, behind gufo-audio-decode.
 gufo-wav-decode = { path = "src/core/wav_decode" }
+# Gufo 0.35.0's base64 codec, verbatim: audio, image and embedding payloads
+# and the WebSocket handshake.
+gufo-base64 = { path = "src/core/base64" }
+# Gufo 0.35.0's request heads, query parameters and header tokens, verbatim.
+gufo-http = { path = "src/core/http" }
+# Gufo 0.35.0's PNG decoder, verbatim: chat and image-edit inputs.
+gufo-png-decode = { path = "src/core/png_decode" }
+# Gufo 0.35.0's WebSocket frame reader, verbatim.
+gufo-websocket = { path = "src/core/websocket" }
 gufo-deepseek-v4-flash-kernels = { path = "src/models/deepseek_v4_flash/kernels" }
 gufo-eval = { path = "src/eval" }
 gufo-ffmpeg = { path = "src/ffmpeg" }
@@ -81,15 +94,17 @@ libc = "0.2"
 # Substring search for the tokenizer's added tokens (`std::string_view::find`
 # in C++); already in the build through serde_json.
 memchr = "2.8.3"
-# PNG decoding of chat images (libpng in C++).
-png = "0.18"
+# PNG decoding of chat images (gufo-png-decode, as Gufo 0.35.0). Pinned as
+# upstream pins it: its palette guard is written against png 0.18.1.
+png = "=0.18.1"
 # Safe POSIX calls: effective UID, file modes, MSG_PEEK, uname, page size.
 rustix = { version = "1", features = ["event", "fs", "net", "param", "process", "system"] }
 # Safe wrappers of the x86 intrinsics a build enables by target feature:
 # PCLMUL folding of the disk cache's CRC-64 (x86-64-v3 plus `+pclmulqdq`).
 safe_arch = "1.2"
-# Request heads per RFC 9112 in the server (Gufo 0.34.0 parses with it too).
-httparse = "1.10.1"
+# Request heads per RFC 9112 in gufo-http (Gufo 0.35.0 parses with it too),
+# pinned as upstream pins it.
+httparse = "=1.10.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # SHA-1 of the WebSocket handshake (OpenSSL in C++).

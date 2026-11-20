@@ -32,6 +32,12 @@ path = "src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp"
 flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-command-line-argument"]
 defines = ["QFN_ROCM_BUILD=1"]
 
+# The draft head quantizer keeps ggml's IEEE single-precision rounding.
+[[source]]
+path = "src/models/qwen38_flash_next/kernels/rocm/draft_head.hip.cpp"
+flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-command-line-argument", "-fno-fast-math", "-ffp-contract=off"]
+defines = ["QFN_ROCM_BUILD=1"]
+
 [[source]]
 path = "src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip"
 flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-command-line-argument", "-mwavefrontsize64"]
@@ -2134,6 +2140,20 @@ params = [
   { name = "vocab", kind = "scalar", type = "u32", contract_only = true },
 ]
 probes = [{ n = 1024, vocab = 248320 }, { n = 3, vocab = 10 }]
+
+[[launcher]]
+name = "quantize_q8_0_to_q4k"
+cpp = "QuantizeQ8_0ToQ4K"
+returns = "void"
+doc = "GGML Q4_K bytes of `rows` Q8_0 rows of `cols` values, with ggml's quantize_row_q4_K_ref arithmetic on the dequantized values: the MTP draft head's Q4_K prefix copy. One thread per 32-value sub-block."
+params = [
+  { name = "q8", kind = "in", elem = "bytes", len = "rows * (cols / 32) * 34" },
+  { name = "q4k", kind = "out", elem = "bytes", len = "rows * (cols / 256) * 144" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "cols", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "cols >= 256", "cols % 256 == 0"]
+probes = [{ rows = 3, cols = 2560 }, { rows = 1, cols = 256 }]
 
 [[launcher]]
 name = "gather_draft_logits"

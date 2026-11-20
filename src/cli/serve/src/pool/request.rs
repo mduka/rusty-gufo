@@ -127,8 +127,9 @@ impl<R: TextModelRunner> PoolRequest<R> {
         self.prefill_layered(max_input_tokens, 1, &mut || {})
     }
 
-    /// [`prefill`](Self::prefill) for a runner with a scheduling profile:
-    /// the pass may split into at most `layer_groups` layer groups, and
+    /// [`prefill`](Self::prefill) for a runner whose scheduling profile
+    /// allows layer groups: the pass may split into at most `layer_groups`
+    /// layer groups, and
     /// `yield_round` runs between them (`Prefill(budget, layer_groups,
     /// yield)`). The runner has returned when it runs, so it may step other
     /// requests; it must not touch this one.

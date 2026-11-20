@@ -271,6 +271,31 @@ impl text::TextRunnerState for FlashNextState {
 }
 
 impl FlashNextRunner {
+    /// The HIP cache backing of the Flash-Next adapter; with `transfers`,
+    /// its native streams and leases (`CreateCacheResources`).
+    fn cache_resources(
+        &self,
+        ledger: &gufo_cache::ResourceLedger,
+        transfers: Option<gufo_cache::resources::ComponentTransferPlan>,
+    ) -> Result<text::ComponentCacheResources<FlashNextState>> {
+        let adapter = FlashNextAdapter::new(
+            self.exec.clone(),
+            self.use_mtp,
+            self.max_context,
+            self.component_identity.clone(),
+        )
+        .map_err(Error::invalid)?;
+        let adapter: Arc<dyn gufo_cache::Adapter<Slot = FlashNextState>> = Arc::new(adapter);
+        let mut hooks = text::component_cache_hooks();
+        if let Some(plan) = transfers {
+            hooks.transfer_streams = plan.native_streams;
+            hooks.transfer_leases = plan.leases;
+        }
+        Ok(gufo_hip::cache_backing::component_cache_resources(
+            adapter, ledger, hooks,
+        )?)
+    }
+
     /// The committed tokens of an engine step with their log probabilities
     /// (`ResolveStepTokens`).
     fn step_selections(&self, decoded: &mut DecodeResult) -> Vec<TextDecodeSelection> {
@@ -868,12 +893,12 @@ impl TextModelRunner for FlashNextRunner {
     /// let other requests decode in between: a stopped pass parks the rows
     /// of the shared scratch it carries (`TextSchedulingProfile` of the C++
     /// runner).
-    fn scheduling_profile(&self) -> Option<TextSchedulingProfile> {
-        Some(TextSchedulingProfile {
+    fn scheduling_profile(&self) -> TextSchedulingProfile {
+        TextSchedulingProfile {
             pass_tokens: self.prefill_capacity,
             max_layer_groups: MAX_PREFILL_LAYER_GROUPS,
             max_yield_decode_width: MAX_BATCH_WIDTH,
-        })
+        }
     }
 
     fn begin_prefill(
@@ -1128,18 +1153,21 @@ impl TextModelRunner for FlashNextRunner {
         ram_bytes: usize,
     ) -> Result<text::ComponentCacheResources<FlashNextState>> {
         let _ = ram_bytes;
-        let adapter = FlashNextAdapter::new(
-            self.exec.clone(),
-            self.use_mtp,
-            self.max_context,
-            self.component_identity.clone(),
-        )
-        .map_err(Error::invalid)?;
-        let adapter: Arc<dyn gufo_cache::Adapter<Slot = FlashNextState>> = Arc::new(adapter);
-        let hooks = text::component_cache_hooks();
-        Ok(gufo_hip::cache_backing::component_cache_resources(
-            adapter, ledger, hooks,
-        )?)
+        self.cache_resources(ledger, None)
+    }
+
+    /// `CreateComponentCacheResourcesForSessions`: `sessions + 1` native
+    /// transfer streams shared by `18 * sessions + 1` leases
+    /// ([`plan_component_transfers`](gufo_cache::resources::plan_component_transfers)).
+    fn create_cache_resources_for_sessions(
+        &self,
+        ledger: &gufo_cache::ResourceLedger,
+        ram_bytes: usize,
+        sessions: usize,
+    ) -> Result<text::ComponentCacheResources<FlashNextState>> {
+        let _ = ram_bytes;
+        let plan = gufo_cache::resources::plan_component_transfers(sessions)?;
+        self.cache_resources(ledger, Some(plan))
     }
 
     /// `ReconcileComponentState`: the restored position.

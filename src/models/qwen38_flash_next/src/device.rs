@@ -222,9 +222,9 @@ pub struct DeviceModel {
     pub draft: Option<DraftHead>,
 }
 
-/// The leading output rows the MTP draft head scores in place, and the
-/// special tokens above them that start every session's draft table
-/// (see [`gufo_qwen::draft_vocab`]).
+/// The leading output rows the MTP draft head scores (a Q4_K copy of a
+/// Q8_0 head, else those rows in place), and the special tokens above them
+/// that start every session's draft table (see [`gufo_qwen::draft_vocab`]).
 pub struct DraftHead {
     pub prefix: Matrix,
     pub specials: Vec<i32>,
@@ -232,18 +232,33 @@ pub struct DraftHead {
     pub row_bytes: usize,
 }
 
+impl DraftHead {
+    /// Whether the prefix is a requantized copy rather than the head's own
+    /// rows.
+    pub fn requantized(&self) -> bool {
+        self.prefix.format() == GgmlType::Q4K
+    }
+}
+
 impl DeviceModel {
-    /// Lets drafts score output rows `[0, prefix_rows)` in place plus a
-    /// per-session table that starts with `specials` (`SetDraftVocab`).
-    /// Draft proposals only steer speculation: the target still verifies
-    /// every token, so greedy text is unchanged; sampled text can differ,
-    /// since a smaller head changes acceptance and so the later draws.
-    pub fn set_draft_vocab(&mut self, prefix_rows: u32, specials: Vec<i32>) -> Result<(), String> {
+    /// Lets drafts score output rows `[0, prefix_rows)` plus a per-session
+    /// table that starts with `specials` (`SetDraftVocab`). The rows of a
+    /// Q8_0 head are requantized to Q4_K once, here, on `stream`; the table
+    /// keeps the head's format. Draft proposals only steer speculation: the
+    /// target still verifies every token, so greedy text is unchanged;
+    /// sampled text can differ, since a smaller head changes acceptance and
+    /// so the later draws.
+    pub fn set_draft_vocab(
+        &mut self,
+        stream: &Stream,
+        prefix_rows: u32,
+        specials: Vec<i32>,
+    ) -> Result<(), String> {
         let row_bytes = self
             .output
             .row_bytes()
             .ok_or("draft vocabulary needs a row-addressable output head")?;
-        let prefix = self
+        let mut prefix = self
             .output
             .first_rows(prefix_rows)
             .filter(|_| prefix_rows > 0)
@@ -253,6 +268,38 @@ impl DeviceModel {
             .any(|&id| id < prefix_rows as i32 || id as u32 >= self.output.rows)
         {
             return Err("draft special tokens must lie above the prefix".into());
+        }
+        if self.output.format() == GgmlType::Q8_0 && self.output.cols.is_multiple_of(256) {
+            // Drafts read a Q4_K copy of the Q8_0 prefix: the head is the
+            // larger part of each draft step's weight traffic, and its
+            // proposals are verified, so this changes acceptance only. Each
+            // row of the copy is the same at any batch width.
+            let rows = prefix_rows as usize;
+            let cols = self.output.cols;
+            let bytes = rows * (cols as usize / 256) * 144;
+            let mut q4k = stream
+                .alloc_persistent::<u8>(bytes + TAIL)
+                .map_err(|e| format!("device allocation failed for the Q4_K draft head: {e}"))?;
+            let failed = |e: String| format!("Q4_K draft head quantization failed: {e}");
+            k::quantize_q8_0_to_q4k(
+                stream,
+                prefix.weights.bytes().slice(0..rows * row_bytes),
+                q4k.slice_mut(0..bytes),
+                rows,
+                cols,
+            )
+            .map_err(|e| failed(e.to_string()))?;
+            stream
+                .fill_bytes(q4k.slice_mut(bytes..bytes + TAIL), 0)
+                .map_err(|e| failed(e.to_string()))?;
+            let tensor = q4k.freeze(stream).map_err(|e| failed(e.to_string()))?;
+            self.resident_bytes += bytes + TAIL;
+            prefix = Matrix::quant(
+                QuantTensor::new(tensor, GgmlType::Q4K),
+                u64::from(prefix_rows),
+                u64::from(cols),
+                1,
+            );
         }
         self.draft = Some(DraftHead {
             prefix,

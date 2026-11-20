@@ -22,7 +22,19 @@ control bytes in UTF-8, HTTP/1.0 or HTTP/1.1, and header fields without control
 bytes. A bare LF ends a line, and one empty line before the request line is
 ignored. Other heads, `Transfer-Encoding` (chunked bodies are not implemented),
 and `Content-Length` values that are not decimal digits or disagree get 400;
-more than 100 header fields, llama-server's limit too, get 431. Chat
+more than 100 header fields, llama-server's limit too, get 431. Multipart
+form bodies, which the ASR, image-edit and video APIs take, are parsed by
+gufo-http as RFC 7578 defines them: a `boundary` of 1 to 70 RFC 2046
+characters, the last one not a space; parameters as RFC 9110 writes them
+(quoted strings with escapes, case-insensitive names, each at most once, at
+most 16 per header field), tolerating spaces around `=` and parameters
+without a value; exactly one `form-data` `Content-Disposition` with a `name`
+per part; part header lines ending in CRLF, at most 16 KiB and 16 fields per
+part; the first boundary at the start of the body, a delimiter only where
+optional spaces and tabs and CRLF follow it (or `--` followed by padding and
+CRLF or EOF for the close delimiter). An epilogue after the final CRLF is
+ignored. Each API sets its field limit (ASR 12, video 16, image 32) and
+whether names must be unique (ASR and video). Chat
 Completions and Responses support Server-Sent Events; socket closure
 propagates cancellation to the scheduler. JSON parsing rejects duplicate keys,
 invalid numbers and nesting beyond 128 containers.
@@ -73,15 +85,21 @@ not implement model kernels.
 
 One thread runs every work unit; `sched::Policy`
 ([`src/cli/serve/src/sched`](../../src/cli/serve/src/sched/policy.rs), Gufo's
-`src/sched`) decides which. Due decoders go before more prefill; a prompt
-beside decoders, or with a short prompt or a capture waiting, runs in passes
-of the decode-active budget (512 tokens). A runner with a
-`TextSchedulingProfile` (`TextModelRunner::scheduling_profile`; Qwen3.8 27B,
-dense Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash and Nemotron 3.5 Bolt;
-not Gemma 4 and Qwen3.6 35B-A3B) instead keeps its pass width beside decoders and
-splits each pass into layer groups, as many as the measured prefill rate
+`src/sched`) decides which, from the runner's `TextSchedulingProfile`
+(`TextModelRunner::scheduling_profile`, required; `Policy::new` refuses a
+profile with a zero field, so the scheduler does not start). Due decoders go
+before more prefill. Beside decoders a prompt keeps the profile's pass width
+and splits each pass into layer groups, as many as the measured prefill rate
 needs for groups of about 250 ms, at most the profile's maximum and one per
-512 tokens. A prompt that one pass finishes goes first.
+prompt unit (`PREFILL_UNIT_TOKENS`, 512); a prompt within one unit runs
+unsplit, and a prompt that one pass finishes goes first. Qwen3.8 27B, dense
+Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash and Nemotron 3.5 Bolt split
+their passes; Gemma 4 and Qwen3.6 35B-A3B declare one group of 512 tokens. A
+lone prompt runs whole, and stops after each unit while a short prompt or a
+capture waits. A runner without `incremental_prefill` prefills every prompt
+whole, in one unsplit pass. Under a GPU-share grant (`--arbiter`), a lone
+prompt of a splitting runner pauses between its layer groups, and one of an
+unsplit profile stops after each unit.
 
 Between two groups the pass returns: `TextModelRunner::begin_prefill` and
 `resume_prefill` give `TextPrefillProgress::Paused`, the runner holds the rest
@@ -117,7 +135,7 @@ rows a request gathered (`ngram_rows`, `TextModelRunner::ngram_rows`).
 Under a GPU-share grant ([arbiter](../ARBITER.md)) the scheduler pauses after
 every work unit; a prompt alone then still takes its full pass, split into
 layer groups with a pause between them, so no output changes. Runners
-without a profile get bounded chunks instead.
+whose profile has one layer group stop after each 512-token unit instead.
 
 ## Internal request model
 
@@ -126,6 +144,45 @@ Text endpoints use `ChatRequest` and `SamplingConfig` at the
 Chat messages retain roles, reasoning, tool calls and image content until the
 model's tokenizer and template turn them into model input. The scheduler owns
 request limits, cancellation, cache accounting and completion state.
+
+## Image serving
+
+`gufo serve image` has two API layers over one service, as Gufo's
+`image_service`, `image_api` and `sdapi`. The
+[image service](../../src/cli/serve/src/image_service.rs) holds the request
+type, the host bounds every API applies (`validate_image_request`), the
+capability checks (`ImageService::validate`), the adapter registry, the
+generation gate and the generation loop (`generate_images`: opaque
+compositing, PNG encoding, the seed advancing by one per image and the
+`event=generated` log line with its mode). The
+[OpenAI layer](../../src/cli/serve/src/image_api.rs) parses
+`/v1/images/generations` and multipart `/v1/images/edits`; the
+[A1111 layer](../../src/cli/serve/src/sdapi.rs) parses `/sdapi/v1/*` in
+stable-diffusion.cpp's dialect. The layers share no payload code and never
+translate fields between the two schemas. The HTTP server sends every
+`/sdapi/v1/` path of an image server to the A1111 layer; a text server keeps
+its 501 stubs.
+
+The model is injected as a generation callback (`ImageRunner`), an adapter
+registry and a PNG/JPEG codec. `ImageCapabilities` has Gufo's `guidance` and
+`image_to_image` flags only (every runner here takes edits and transparent
+backgrounds); a service built without them refuses a non-empty negative
+prompt, a scale above 1 and a strength below 1 with Gufo's 400 messages.
+Runner failures are an `ImageError`: `Failed` maps by its kind (invalid
+argument 400, else 500), `Resource` is Gufo's `ImageResourceError` (the
+request does not fit into the free device memory) and answers 503
+`insufficient_gpu_memory` on the OpenAI routes and `{"error": ...}` with 503
+on the A1111 routes. The runner's lost-device probe feeds the server's fatal
+failure check like the embedding service's, so health and readiness answer
+503 `device_lost` and the shutdown hook runs once. The service counts the
+generations that wait for or hold the model for `/sdapi/v1/progress`.
+
+Formatting follows the C++ streams: the `event=generated` timings,
+`strength=` and the A1111 `Steps:` text are `std::ostream` doubles (six
+significant digits); `guidance_scale=`, `CFG scale:` and `Denoising
+strength:` are `std::to_chars` shortest text, and scales listed as JSON
+numbers are the double that shortest float text spells (0.8, not
+0.800000011920929). `info` is a JSON string whose members keep Gufo's order.
 
 ## Focused checks
 
@@ -141,6 +198,10 @@ request limits, cancellation, cache accounting and completion state.
   and `-v` change the emitted log rather than only parsing.
 - `cargo test -p gufo-serve --test openai_chat`: chat parsing, streaming,
   images, tools and sampling controls.
+- `cargo test -p gufo-serve --test image_api --test sdapi`: the OpenAI and
+  A1111 image APIs with a recording runner and a fake codec (Gufo's
+  `model_test.cpp` HTTP cases and `sdapi_test.cpp`), image-server routing and
+  the lost-device report.
 - `cargo test -p gufo-serve --lib sched` and `--test scheduler`: the
   work-unit policy (Gufo's `policy_test.cpp`) and the scheduler with a fake
   runner, layer-split passes included.

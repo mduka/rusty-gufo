@@ -108,11 +108,14 @@ impl<'a> StreamingTextFilter<'a> {
             hidden: String::new(),
             state: match initial {
                 InitialOutputState::Reasoning => FilterState::Thinking,
-                InitialOutputState::Content => FilterState::Content,
+                InitialOutputState::Content | InitialOutputState::ContentAfterReasoning => {
+                    FilterState::Content
+                }
                 InitialOutputState::Auto => FilterState::Initial,
             },
             tool_mode: false,
-            trim_reasoning_separator: false,
+            // The prompt closed reasoning: the model writes the separator.
+            trim_reasoning_separator: initial == InitialOutputState::ContentAfterReasoning,
             qwen: syntax.qwen,
             raw_content: structured || tool_only,
             tool_only,

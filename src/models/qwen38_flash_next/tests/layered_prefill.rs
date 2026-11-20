@@ -83,7 +83,7 @@ fn check(name: &str, runner: &Arc<FlashNextRunner>, test: &LayeredPrefillCase) -
 /// every round, then one decoder with 8 and 3 groups, without and with the
 /// cache's planned prompt checkpoints.
 fn conformance(mode: &str, runner: &Arc<FlashNextRunner>) {
-    let profile = runner.scheduling_profile().unwrap();
+    let profile = runner.scheduling_profile();
     assert_eq!(
         (
             profile.pass_tokens,

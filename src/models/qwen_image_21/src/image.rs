@@ -61,6 +61,16 @@ pub struct Request {
     pub seed: u64,
     /// Applied in order; scale 0 entries are ignored.
     pub loras: Vec<Lora>,
+    /// Classifier-free guidance: text the result should move away from, and
+    /// the scale in [0, 100]. `None` selects the default ([`resolve_guidance`]);
+    /// a scale of at most 1 keeps a single unguided pass.
+    pub negative_prompt: String,
+    pub guidance_scale: Option<f32>,
+    /// Image to image: the start image and the share of the schedule that
+    /// denoises it, in [0.01, 1], as Diffusers' img2img `strength` (the last
+    /// `steps * strength` steps run). 1 starts from pure noise.
+    pub init_image: Option<Image>,
+    pub strength: f64,
 }
 
 impl Default for Request {
@@ -73,6 +83,10 @@ impl Default for Request {
             steps: 0,
             seed: 0,
             loras: Vec::new(),
+            negative_prompt: String::new(),
+            guidance_scale: None,
+            init_image: None,
+            strength: 1.0,
         }
     }
 }
@@ -80,15 +94,30 @@ impl Default for Request {
 /// The seed of a request's initial noise (`InitialNoiseSeed`). An edit's
 /// noise is bound to its ordered, resized RGBA references, so editing a
 /// generated image at its own size and seed never replays the noise that
-/// made it, and editing an edit draws anew; generation keeps its seed.
-pub fn initial_noise_seed(seed: u64, images: &[Image]) -> Result<u64> {
-    use sha2::{Digest, Sha256};
+/// made it, and editing an edit draws anew; generation keeps its seed. Image
+/// to image additionally binds the start image (already resized to the
+/// output size), so its noise never replays the noise that generated it.
+pub fn initial_noise_seed(seed: u64, images: &[Image], init_image: Option<&Image>) -> Result<u64> {
+    // The C++ domains are NUL-terminated byte arrays, hashed whole.
+    if let Some(init_image) = init_image {
+        return hash_seed(
+            b"Qwen-Image-2.1 img2img noise v1\0",
+            initial_noise_seed(seed, images, None)?,
+            std::slice::from_ref(init_image),
+        );
+    }
     if images.is_empty() {
         return Ok(seed);
     }
+    hash_seed(b"Qwen-Image-2.1 edit noise v1\0", seed, images)
+}
+
+/// `HashSeed`: the low 8 bytes of SHA-256 over the domain, the seed, the
+/// image count and each image's size and RGBA.
+fn hash_seed(domain: &[u8], seed: u64, images: &[Image]) -> Result<u64> {
+    use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    // The C++ domain is a NUL-terminated byte array, hashed whole.
-    hash.update(b"Qwen-Image-2.1 edit noise v1\0");
+    hash.update(domain);
     hash.update(seed.to_le_bytes());
     hash.update((images.len() as u64).to_le_bytes());
     for image in images {
@@ -155,7 +184,34 @@ pub fn validate_request(request: &Request) -> Result<()> {
             "reference images exceed 32 megapixels combined",
         ));
     }
-    validate_loras(&request.loras)
+    validate_loras(&request.loras)?;
+    if request.negative_prompt.len() > 64 << 10 {
+        return Err(Error::invalid("negative prompt exceeds 64 KiB"));
+    }
+    if request
+        .guidance_scale
+        .is_some_and(|scale| !(0.0..=100.0).contains(&scale))
+    {
+        return Err(Error::invalid("guidance_scale must be between 0 and 100"));
+    }
+    if !(0.01..=1.0).contains(&request.strength) {
+        return Err(Error::invalid("strength must be between 0.01 and 1"));
+    }
+    if request.strength < 1.0 && request.init_image.is_none() {
+        return Err(Error::invalid("strength below 1 requires an input image"));
+    }
+    if let Some(image) = &request.init_image {
+        check_image(image)?;
+    }
+    Ok(())
+}
+
+/// `ResolveGuidance`: true CFG (`negative + scale * (positive - negative)`,
+/// Diffusers `true_cfg_scale`) runs above 1. An omitted scale is 1
+/// (unguided), as the Qwen-Image-2.1 pipeline's default: a negative prompt
+/// alone has no effect.
+pub fn resolve_guidance(request: &Request) -> f32 {
+    request.guidance_scale.unwrap_or(1.0)
 }
 
 /// The adapter selection of `ValidateRequest`: at most 16 distinct,
@@ -199,6 +255,20 @@ pub fn flow_sigmas(steps: i32, image_tokens: i32) -> Result<Vec<f32>> {
         *sigma = 1.0 - (1.0 - *sigma) / scale;
     }
     sigmas[steps] = 0.0;
+    Ok(sigmas)
+}
+
+/// `StrengthTail`: image to image as Diffusers' img2img `strength`, the tail
+/// of a full schedule that runs its last `steps * strength` steps (at least
+/// one). Strength 1 returns the schedule unchanged.
+pub fn strength_tail(mut sigmas: Vec<f32>, strength: f64) -> Result<Vec<f32>> {
+    if !(strength > 0.0 && strength <= 1.0) || sigmas.is_empty() {
+        return Err(Error::invalid("invalid image denoise strength"));
+    }
+    // Diffusers' get_timesteps, in the same double arithmetic.
+    let steps = (sigmas.len() - 1) as f64;
+    let start = (steps - (steps * strength).min(steps)).max(0.0) as usize;
+    sigmas.drain(..start);
     Ok(sigmas)
 }
 
@@ -247,6 +317,17 @@ impl SamplingConfig {
         let mut result = self.sample_sigmas.clone();
         result.push(0.0);
         Ok(result)
+    }
+
+    /// `DenoiseSigmas`: [`Self::sigmas`] truncated by [`strength_tail`], for
+    /// both the flow and the fixed Turbo schedule.
+    pub fn denoise_sigmas(
+        &self,
+        requested: i32,
+        strength: f64,
+        image_tokens: i32,
+    ) -> Result<Vec<f32>> {
+        strength_tail(self.sigmas(requested, image_tokens)?, strength)
     }
 }
 

@@ -12,7 +12,7 @@ use gufo_qwen38_flash_next_kernels as k;
 
 use crate::config::Config;
 use crate::device::{DeviceModel, Matrix};
-use crate::state::{Stage, VEC_BATCH};
+use crate::state::{DRAFT_HEAD_ROWS, Stage, VEC_BATCH};
 
 /// Wide dense Q8_0 projections take the F16 WMMA GEMM when its 256-row
 /// tiles fill the device and the K sweep keeps the F16 rows cache-resident
@@ -380,6 +380,31 @@ impl Ctx<'_> {
         n: u32,
     ) -> Result<()> {
         let (m, kk) = (rows(w), cols(w));
+        if w.format() == GgmlType::Q4K {
+            // The draft head (`DeviceModel::set_draft_vocab`) as one routed
+            // expert: every row's logits are the same at any batch width.
+            if n > DRAFT_HEAD_ROWS || w.experts != 1 {
+                return Err("Q4_K draft head projection failed".into());
+            }
+            let scratch_bytes = self.stage.mmq.len();
+            return launched(
+                k::mmq_moe_vec(
+                    self.stream,
+                    w.view(),
+                    x.range(0..n as usize * kk),
+                    self.stage.draft_head_ids.slice(0..n as usize),
+                    out.range(0..n as usize * m),
+                    w.rows,
+                    w.cols,
+                    n,
+                    1,
+                    1,
+                    self.stage.mmq.as_mut_slice(),
+                    scratch_bytes,
+                ),
+                "Q4_K draft head projection failed",
+            );
+        }
         if w.format() == GgmlType::Q8_0 {
             if !self.matrix_rows(n) {
                 let q = self.quantize(x, n, w.cols)?;

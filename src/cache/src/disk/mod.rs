@@ -77,9 +77,25 @@ impl DiskAvailability {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiskStartupStats {
     pub manifest_bytes_read: u64,
+    /// Actual dependency `stat` calls; the directory scans stat every file
+    /// independently.
     pub dependency_stats: u64,
     pub rejected_manifests: u64,
     pub managed_bytes: u64,
+    /// Decoded references versus distinct (namespace, file ID) observations
+    /// during recovery.
+    pub dependency_references: u64,
+    pub distinct_dependency_files: u64,
+}
+
+/// Advisory use history of one checkpoint (`v2/uses`): its last use, the
+/// admitted unique bytes at that use and, once reused, the admitted bytes at
+/// the reuse.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiskUseHistory {
+    pub last_used: u64,
+    pub admitted_bytes: u64,
+    pub reused_at: Option<u64>,
 }
 
 /// Host-buffer publication: the caller keeps the immutable buffers admitted

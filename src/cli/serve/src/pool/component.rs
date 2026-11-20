@@ -341,6 +341,11 @@ impl<R: TextModelRunner> ComponentRequest<R> {
                 }
             }
         }
+        // A runner without prefix reuse captures nothing: an earlier snapshot
+        // target would only end the first prefill pass there.
+        if !request.capabilities.prefix_reuse {
+            count = request.prompt.len();
+        }
         request.snapshot_tokens = request.prompt[..count].to_vec();
         // A live continuation can already be beyond the desired snapshot
         // point: keep its existing immutable checkpoint; never snapshot
@@ -353,6 +358,12 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         }
         request.ngram_baseline = request.runner.ngram_rows(lease.state()?);
         let mut checkpoints = lease.planned_captures(cache_prefix_tokens);
+        // A runner without prefix reuse keeps no captures: planned
+        // checkpoints would only split prefill passes (and run the tail as
+        // decode steps).
+        if !request.capabilities.prefix_reuse {
+            checkpoints.clear();
+        }
         if request.alignment > 1 || request.context.is_some() {
             for position in &mut checkpoints {
                 *position = request.aligned(*position)?;
@@ -1029,7 +1040,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
                     lookahead_end = lookahead_end.min(point);
                 }
             }
-            if snapshot_position > frontier {
+            if snapshot_position > frontier && self.capabilities.prefix_reuse {
                 lookahead_end = lookahead_end.min(snapshot_position);
             }
         }
@@ -1107,7 +1118,8 @@ impl<R: TextModelRunner> ComponentRequest<R> {
                 // Checkpoints captured after it in the step reserved for
                 // themselves. Publication admits under the lease's
                 // reservation, so restore this target's continuation purpose
-                // first.
+                // first. A step whose later pass was cancelled may stop at
+                // the target itself; its capture stays valid.
                 let reserved = capture.snapshot.is_some()
                     && lease.try_reserve_snapshot(
                         capture.bytes,
@@ -1117,7 +1129,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
                         &prompt[..capture.position],
                     );
                 let retained =
-                    reserved && *prefill_offset > capture.position && payload == capture.bytes;
+                    reserved && *prefill_offset >= capture.position && payload == capture.bytes;
                 if !retained && !capture.refused {
                     lease.skip_snapshot(
                         if reserved {
@@ -1209,7 +1221,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         if stop < offset + max_input_tokens {
             max_input_tokens = stop - offset;
         }
-        if !in_pass_prompt && offset < snapshot_position {
+        if !in_pass_prompt && offset < snapshot_position && self.capabilities.prefix_reuse {
             max_input_tokens = max_input_tokens.min(snapshot_position - offset);
         }
         let remaining = self.prompt.len() - offset;

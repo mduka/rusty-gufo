@@ -14,9 +14,10 @@
 //!   [`Memory::read`] and [`Memory::write`], which refuse a range a device
 //!   transfer is using, so no Rust reference ever aliases memory a DMA
 //!   engine writes.
-//! * [`TransferPool`]: stream and event pairs created up front (Gufo #1108);
-//!   a [`TransferStream`] lease accepts one transfer and its completion.
-//!   Failed pairs are quarantined.
+//! * [`TransferPool`]: streams and events created up front (Gufo #1108); a
+//!   [`TransferStream`] lease accepts one transfer and its completion. A
+//!   pool may share fewer FIFO streams between its leases, each fenced by
+//!   its own event (Gufo #1195). Failed leases and streams are quarantined.
 //! * Copies: a copy from or into memory of an execution stream (`home`)
 //!   starts after the work queued on `home` so far, and `home` waits for it
 //!   before running anything queued later, like a [`Fork`](crate::Fork).
@@ -622,37 +623,53 @@ impl Memory for DeviceRows {
     }
 }
 
-/// One stream with its completion event and the events that order it after
-/// and before an execution stream.
-struct Pair {
+/// A native transfer stream. In a shared pool several leases queue on it
+/// in FIFO order; a failure on it quarantines every lease mapped to it.
+struct Lane {
     stream: sys::HipStream,
+    failed: AtomicBool,
+}
+
+/// One lease's events: its completion fence and, in an exclusive pool, the
+/// events that order its stream after and before an execution stream (null
+/// in a shared pool, whose ordered transfers run on their execution stream).
+struct Events {
     done: sys::HipEvent,
     fork: sys::HipEvent,
     join: sys::HipEvent,
 }
 
 struct PoolState {
-    pairs: Vec<Pair>,
-    /// Per pair: leased, quarantined.
+    lanes: Vec<Lane>,
+    events: Vec<Events>,
+    /// Fewer lanes than leases: leases share lanes and fence with events.
+    shared: bool,
+    /// A lease failed since creation (Gufo `degraded`).
+    degraded: AtomicBool,
+    /// Per lease: leased, quarantined.
     status: Mutex<Vec<(bool, bool)>>,
 }
 
 // SAFETY: HIP stream and event handles may be used from any thread; the
-// leases order each pair's use.
+// leases order each event's use and the lanes are FIFO queues.
 unsafe impl Send for PoolState {}
-// SAFETY: as above; `status` is behind a mutex.
+// SAFETY: as above; `status` is behind a mutex, the flags are atomic.
 unsafe impl Sync for PoolState {}
 
 impl Drop for PoolState {
     fn drop(&mut self) {
-        for pair in &self.pairs {
-            // SAFETY: handles created by `TransferPool::new`, destroyed once
-            // after their last lease drained.
-            unsafe {
-                let _ = sys::hipStreamSynchronize(pair.stream);
-                let _ = sys::hipStreamDestroy(pair.stream);
-                for event in [pair.done, pair.fork, pair.join] {
-                    let _ = sys::hipEventDestroy(event);
+        // SAFETY: handles created by `TransferPool::with_lanes` (null when
+        // not created), destroyed once after their last lease drained.
+        unsafe {
+            for lane in &self.lanes {
+                let _ = sys::hipStreamSynchronize(lane.stream);
+                let _ = sys::hipStreamDestroy(lane.stream);
+            }
+            for events in &self.events {
+                for event in [events.done, events.fork, events.join] {
+                    if !event.is_null() {
+                        let _ = sys::hipEventDestroy(event);
+                    }
                 }
             }
         }
@@ -660,55 +677,75 @@ impl Drop for PoolState {
 }
 
 /// Nonblocking transfer streams with their events, created up front. A
-/// lease accepts one transfer; a pair returns to the pool once both its
-/// stream and its completion are released. Failed pairs are quarantined.
+/// lease accepts one transfer; it returns to the pool once both its stream
+/// and its completion are released. Failed leases are quarantined.
 #[derive(Clone)]
 pub struct TransferPool {
     state: Arc<PoolState>,
 }
 
 impl TransferPool {
+    /// `capacity` leases, each with an exclusive stream.
     pub fn new(capacity: usize) -> Result<Self, HipError> {
-        if capacity == 0 {
-            return Err(HipError::refused(
-                "transfer pool requires a nonzero capacity",
-            ));
+        Self::with_lanes(capacity, capacity)
+    }
+
+    /// `capacity` leases over `native_streams` FIFO streams created up
+    /// front (Gufo #1195): lease `i` queues on stream `i % native_streams`.
+    /// With fewer streams than leases, a lease's waits stop at its own
+    /// event (with system-scope release), never at another lease's later
+    /// work on the same stream, and its ordered transfers run on their
+    /// execution stream (see [`TransferStream::download`]), so a stream
+    /// carries only copies that wait for nothing but earlier copies on it.
+    /// A failure on a stream quarantines every lease mapped to it. Equal
+    /// counts keep exclusive streams, as [`new`](Self::new).
+    pub fn with_lanes(capacity: usize, native_streams: usize) -> Result<Self, HipError> {
+        if capacity == 0 || native_streams == 0 || native_streams > capacity {
+            return Err(HipError::refused("invalid transfer pool resource counts"));
         }
         crate::stream::require_build_runtime()?;
+        let shared = native_streams < capacity;
         let mut state = PoolState {
-            pairs: Vec::with_capacity(capacity),
+            lanes: Vec::with_capacity(native_streams),
+            events: Vec::with_capacity(capacity),
+            shared,
+            degraded: AtomicBool::new(false),
             status: Mutex::new(vec![(false, false); capacity]),
         };
-        for _ in 0..capacity {
-            let mut stream = std::ptr::null_mut();
-            // SAFETY: valid out-pointer.
-            let status =
-                unsafe { sys::hipStreamCreateWithFlags(&mut stream, sys::HIP_STREAM_NON_BLOCKING) };
-            check(status, "hipStreamCreateWithFlags")?;
-            let mut events = [std::ptr::null_mut(); 3];
-            let mut created = Ok(());
-            for event in &mut events {
+        let flags = if shared {
+            sys::HIP_EVENT_DISABLE_TIMING | sys::HIP_EVENT_RELEASE_TO_SYSTEM
+        } else {
+            sys::HIP_EVENT_DISABLE_TIMING
+        };
+        // A partial failure is cleaned up by `state`'s drop.
+        for i in 0..capacity {
+            if i < native_streams {
+                let mut stream = std::ptr::null_mut();
                 // SAFETY: valid out-pointer.
-                let status =
-                    unsafe { sys::hipEventCreateWithFlags(event, sys::HIP_EVENT_DISABLE_TIMING) };
-                created = created.and(check(status, "hipEventCreateWithFlags"));
+                let status = unsafe {
+                    sys::hipStreamCreateWithFlags(&mut stream, sys::HIP_STREAM_NON_BLOCKING)
+                };
+                check(status, "hipStreamCreateWithFlags")?;
+                state.lanes.push(Lane {
+                    stream,
+                    failed: AtomicBool::new(false),
+                });
             }
-            if let Err(error) = created {
-                // SAFETY: the handles just created, destroyed once.
-                unsafe {
-                    let _ = sys::hipStreamDestroy(stream);
-                    for event in events.into_iter().filter(|event| !event.is_null()) {
-                        let _ = sys::hipEventDestroy(event);
-                    }
-                }
-                return Err(error);
-            }
-            state.pairs.push(Pair {
-                stream,
-                done: events[0],
-                fork: events[1],
-                join: events[2],
+            state.events.push(Events {
+                done: std::ptr::null_mut(),
+                fork: std::ptr::null_mut(),
+                join: std::ptr::null_mut(),
             });
+            let events = state.events.last_mut().expect("pushed");
+            let wanted = if shared { 1 } else { 3 };
+            for event in [&mut events.done, &mut events.fork, &mut events.join]
+                .into_iter()
+                .take(wanted)
+            {
+                // SAFETY: valid out-pointer.
+                let status = unsafe { sys::hipEventCreateWithFlags(event, flags) };
+                check(status, "hipEventCreateWithFlags")?;
+            }
         }
         Ok(Self {
             state: Arc::new(state),
@@ -716,22 +753,41 @@ impl TransferPool {
     }
 
     pub fn capacity(&self) -> usize {
-        self.state.pairs.len()
+        self.state.events.len()
     }
 
-    /// A free, healthy pair; `None` when every pair is leased or
-    /// quarantined. Creates no HIP object.
+    /// The native streams the leases queue on.
+    pub fn native_streams(&self) -> usize {
+        self.state.lanes.len()
+    }
+
+    /// A free, healthy lease; `None` when every lease is taken or
+    /// quarantined. A shared pool exhausted after any quarantine returns a
+    /// stream that refuses every transfer instead, so its consumers fail
+    /// rather than wait for lost capacity. Creates no HIP object.
     pub fn try_acquire(&self) -> Option<TransferStream> {
         let mut status = lock(&self.state.status);
-        let index = status.iter().position(|&(busy, failed)| !busy && !failed)?;
-        status[index].0 = true;
+        let lanes = self.state.lanes.len();
+        let index = status.iter().enumerate().position(|(i, &(busy, failed))| {
+            !busy && !failed && !self.state.lanes[i % lanes].failed.load(Ordering::Acquire)
+        });
+        let lost = match index {
+            Some(index) => {
+                status[index].0 = true;
+                false
+            }
+            None if self.state.shared && self.state.degraded.load(Ordering::Acquire) => true,
+            None => return None,
+        };
         Some(TransferStream {
             snapshot: true,
             kernel_copies: 0,
             lease: Arc::new(Lease {
                 state: self.state.clone(),
-                index,
-                failed: AtomicBool::new(false),
+                index: index.unwrap_or(0),
+                failed: AtomicBool::new(lost),
+                lost,
+                fence: Mutex::new(Fence::default()),
             }),
             sealed: false,
             keep: Vec::new(),
@@ -750,25 +806,119 @@ impl TransferPool {
     }
 }
 
+/// A shared-pool lease's fence on its lane: whether it queued work there,
+/// and the state of its completion event recorded behind that work.
+#[derive(Default)]
+struct Fence {
+    lane_used: bool,
+    recorded: bool,
+    settled: bool,
+    record_failed: bool,
+}
+
 struct Lease {
     state: Arc<PoolState>,
     index: usize,
     failed: AtomicBool,
+    /// Capacity lost to quarantine: no lease behind this stream.
+    lost: bool,
+    /// Serializes drains of the stream and the completion (Gufo's
+    /// `drain_mutex`); never held while the pool's status is locked.
+    fence: Mutex<Fence>,
 }
 
 impl Lease {
-    fn pair(&self) -> &Pair {
-        &self.state.pairs[self.index]
+    fn lane(&self) -> &Lane {
+        &self.state.lanes[self.index % self.state.lanes.len()]
     }
 
-    /// Settles all submitted work; reports any failure so far.
-    fn drain(&self) -> TransferResult {
-        // SAFETY: a live stream handle of this lease.
-        let status = unsafe { sys::hipStreamSynchronize(self.pair().stream) };
-        if check(status, "hipStreamSynchronize").is_err() {
-            self.failed.store(true, Ordering::Release);
+    fn events(&self) -> &Events {
+        &self.state.events[self.index]
+    }
+
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire) || self.lane().failed.load(Ordering::Acquire)
+    }
+
+    /// Fails the lease and, when `lane` (its work may sit on its lane rather
+    /// than on a bound execution stream), quarantines the lane.
+    fn fail(&self, lane: bool) {
+        self.failed.store(true, Ordering::Release);
+        self.state.degraded.store(true, Ordering::Release);
+        if lane {
+            self.lane().failed.store(true, Ordering::Release);
         }
-        if self.failed.load(Ordering::Acquire) {
+    }
+
+    /// Work is about to be queued on the lane: a later drain must cover it.
+    fn queue_on_lane(&self) {
+        let mut fence = lock(&self.fence);
+        fence.lane_used = true;
+        fence.recorded = false;
+        fence.settled = false;
+    }
+
+    /// The completion event was recorded on the lane (`recorded`), or the
+    /// record failed.
+    fn recorded_on_lane(&self, recorded: bool) {
+        let mut fence = lock(&self.fence);
+        fence.lane_used = true;
+        fence.recorded = recorded;
+        fence.record_failed = !recorded;
+        fence.settled = false;
+    }
+
+    /// Settles all work this lease queued on its lane; reports any failure
+    /// so far. An exclusive lease synchronizes its stream; a shared one
+    /// waits for its own event, recorded behind its work, so it never waits
+    /// for another lease's later work on the lane.
+    fn drain(&self) -> TransferResult {
+        if self.lost {
+            return TransferResult::Failed;
+        }
+        let mut fence = lock(&self.fence);
+        if !self.state.shared {
+            // SAFETY: a live stream handle of this lease.
+            let status = unsafe { sys::hipStreamSynchronize(self.lane().stream) };
+            if check(status, "hipStreamSynchronize").is_err() {
+                self.fail(true);
+            }
+        } else if fence.lane_used {
+            let done = self.events().done;
+            if !fence.recorded && !fence.record_failed {
+                // SAFETY: live handles; this lease's event is recorded by
+                // this lease only, never while an earlier record is in
+                // flight.
+                let status = unsafe { sys::hipEventRecord(done, self.lane().stream) };
+                if check(status, "hipEventRecord").is_ok() {
+                    fence.recorded = true;
+                    fence.settled = false;
+                } else {
+                    fence.record_failed = true;
+                    self.fail(true);
+                }
+            }
+            if fence.recorded && !fence.settled {
+                // SAFETY: a live event handle of this lease.
+                let status = unsafe { sys::hipEventSynchronize(done) };
+                if check(status, "hipEventSynchronize").is_ok() {
+                    fence.settled = true;
+                } else {
+                    self.fail(true);
+                }
+            }
+            if !fence.settled {
+                // An event error is no proof that the copies stopped:
+                // quarantine, then drain the lane before any memory goes.
+                self.fail(true);
+                // SAFETY: a live stream handle of this lease's lane.
+                let status = unsafe { sys::hipStreamSynchronize(self.lane().stream) };
+                if check(status, "hipStreamSynchronize").is_ok() {
+                    fence.settled = true;
+                }
+            }
+        }
+        if self.failed() {
             TransferResult::Failed
         } else {
             TransferResult::Succeeded
@@ -779,7 +929,9 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let _ = self.drain();
-        lock(&self.state.status)[self.index] = (false, self.failed.load(Ordering::Acquire));
+        if !self.lost {
+            lock(&self.state.status)[self.index] = (false, self.failed.load(Ordering::Acquire));
+        }
     }
 }
 
@@ -797,15 +949,19 @@ struct Signal {
 impl Signal {
     /// Settles the transfer: its completion event, and when that fails,
     /// every stream its copies may still run on (a bound transfer's home
-    /// too), so nothing uses the kept memory afterwards.
+    /// too), so nothing uses the kept memory afterwards. A shared lease's
+    /// completion on its lane is its drain fence.
     fn settle(&self) -> TransferResult {
-        // SAFETY: a live event handle of this lease.
-        let status = unsafe { sys::hipEventSynchronize(self.lease.pair().done) };
-        if check(status, "hipEventSynchronize").is_err() {
-            self.lease.failed.store(true, Ordering::Release);
-            if let Some(home) = &self.home {
-                // SAFETY: a live stream, kept by `home`.
-                let _ = unsafe { sys::hipStreamSynchronize(home.raw) };
+        let on_lane = self.home.is_none();
+        if !self.lease.state.shared || !on_lane {
+            // SAFETY: a live event handle of this lease.
+            let status = unsafe { sys::hipEventSynchronize(self.lease.events().done) };
+            if check(status, "hipEventSynchronize").is_err() {
+                self.lease.fail(on_lane);
+                if let Some(home) = &self.home {
+                    // SAFETY: a live stream, kept by `home`.
+                    let _ = unsafe { sys::hipStreamSynchronize(home.raw) };
+                }
             }
         }
         self.lease.drain()
@@ -815,9 +971,9 @@ impl Signal {
 impl CompletionSignal for Signal {
     fn ready(&self) -> bool {
         // SAFETY: a live event handle of this lease.
-        let status = unsafe { sys::hipEventQuery(self.lease.pair().done) };
+        let status = unsafe { sys::hipEventQuery(self.lease.events().done) };
         if status != sys::HIP_SUCCESS && status != sys::HIP_ERROR_NOT_READY {
-            self.lease.failed.store(true, Ordering::Release);
+            self.lease.fail(self.home.is_none());
         }
         // A query error is no proof that the transfer stopped.
         status == sys::HIP_SUCCESS
@@ -912,11 +1068,16 @@ fn device_rows(region: &Region) -> Option<Arc<DeviceRows>> {
 }
 
 impl TransferStream {
-    /// Where the copies go: the bound home stream, else the lease's own.
+    /// Where the copies go: the bound home stream, else the lease's lane.
+    /// Called right before a submission: work on the lane is drained by the
+    /// lease's fence.
     fn raw(&self) -> sys::HipStream {
         match &self.home {
             Some(home) => home.raw,
-            None => self.lease.pair().stream,
+            None => {
+                self.lease.queue_on_lane();
+                self.lease.lane().stream
+            }
         }
     }
 
@@ -926,7 +1087,7 @@ impl TransferStream {
             // SAFETY: a live stream, kept by `home`.
             let status = unsafe { sys::hipStreamSynchronize(home.raw) };
             if check(status, "hipStreamSynchronize").is_err() {
-                self.lease.failed.store(true, Ordering::Release);
+                self.lease.fail(false);
             }
         }
         self.lease.drain()
@@ -948,7 +1109,12 @@ impl TransferStream {
     }
 
     fn open(&self) -> Result<(), HipError> {
-        if self.sealed || self.lease.failed.load(Ordering::Acquire) {
+        if self.lease.lost {
+            return Err(HipError::refused(
+                "transfer pool capacity lost to quarantine",
+            ));
+        }
+        if self.sealed || self.lease.failed() {
             return Err(HipError::refused("transfer stream is sealed or failed"));
         }
         Ok(())
@@ -956,17 +1122,29 @@ impl TransferStream {
 
     /// Fails the lease after a submission error: drain and report.
     fn fail(&self, error: HipError) -> HipError {
-        self.lease.failed.store(true, Ordering::Release);
+        self.lease.fail(self.home.is_none());
         let _ = self.drain();
         error
     }
 
     /// Orders this stream after the work queued on `home` so far; a bound
-    /// transfer queues on `home` itself.
+    /// transfer queues on `home` itself. In a shared pool every ordered
+    /// transfer is bound: a FIFO lane that waited for an execution stream
+    /// would hold back other leases' copies queued behind it, and an
+    /// execution stream that waited for the lane would wait for every copy
+    /// queued before it. Bound, the copies keep the same order against
+    /// `home` (after its earlier work, before its later work) and the lanes
+    /// carry only copies that wait for nothing but earlier copies.
     fn follow(&mut self, home: &Stream) -> Result<(), HipError> {
         home.ensure_healthy()?;
         if home.is_recording() {
             return Err(HipError::capture_violation("cache transfer"));
+        }
+        if self.lease.state.shared && !self.bound {
+            if lock(&self.lease.fence).lane_used {
+                return Err(HipError::refused("transfer stream was already used"));
+            }
+            self.bound = true;
         }
         if self.bound {
             if self
@@ -979,12 +1157,13 @@ impl TransferStream {
             self.home = Some(home.inner().clone());
             return Ok(());
         }
-        let pair = self.lease.pair();
+        // An exclusive pool: the lease's own stream waits for `home`.
+        let (fork, stream) = (self.lease.events().fork, self.raw());
         // SAFETY: live handles; `home` is not capturing.
-        let status = unsafe { sys::hipEventRecord(pair.fork, home.as_raw()) };
+        let status = unsafe { sys::hipEventRecord(fork, home.as_raw()) };
         home.observe(check(status, "hipEventRecord"))?;
         // SAFETY: live handles.
-        let status = unsafe { sys::hipStreamWaitEvent(pair.stream, pair.fork, 0) };
+        let status = unsafe { sys::hipStreamWaitEvent(stream, fork, 0) };
         check(status, "hipStreamWaitEvent").map_err(|error| self.fail(error))
     }
 
@@ -993,12 +1172,12 @@ impl TransferStream {
         if self.bound {
             return Ok(());
         }
-        let pair = self.lease.pair();
+        let (join, stream) = (self.lease.events().join, self.raw());
         // SAFETY: live handles.
-        let status = unsafe { sys::hipEventRecord(pair.join, pair.stream) };
+        let status = unsafe { sys::hipEventRecord(join, stream) };
         check(status, "hipEventRecord").map_err(|error| self.fail(error))?;
         // SAFETY: live handles; `home` was checked not to capture.
-        let status = unsafe { sys::hipStreamWaitEvent(home.as_raw(), pair.join, 0) };
+        let status = unsafe { sys::hipStreamWaitEvent(home.as_raw(), join, 0) };
         home.observe(check(status, "hipStreamWaitEvent"))
             .map_err(|error| self.fail(error))
     }
@@ -1101,11 +1280,19 @@ impl TransferStream {
     /// Seals the lease: the completion of everything submitted on it.
     pub fn complete(&mut self) -> Result<Completion, HipError> {
         self.open()?;
-        let pair = self.lease.pair();
+        let (done, stream) = (self.lease.events().done, self.raw());
         // SAFETY: live handles.
-        let status = unsafe { sys::hipEventRecord(pair.done, self.raw()) };
+        let status = check(
+            unsafe { sys::hipEventRecord(done, stream) },
+            "hipEventRecord",
+        );
         self.sealed = true;
-        check(status, "hipEventRecord").map_err(|error| self.fail(error))?;
+        if self.home.is_none() {
+            // A shared lease's completion is its fence; a failed record is
+            // never repeated, as part of it may have been submitted.
+            self.lease.recorded_on_lane(status.is_ok());
+        }
+        status.map_err(|error| self.fail(error))?;
         // The completion's event follows every copy on the home stream; the
         // completion drains that stream only when the event fails.
         Ok(Completion::new(Box::new(Signal {
@@ -1380,19 +1567,26 @@ pub fn copy_observed_rows() -> CopyRows {
 }
 
 /// The component-cache resources of `adapter` on this device: pinned pages
-/// committed on demand, `hooks.transfer_streams` transfer streams, pinned
-/// staging and the observed-row copy.
+/// committed on demand, `hooks.transfer_streams` transfer streams carrying
+/// `hooks.leases()` leases, pinned staging and the observed-row copy.
 pub fn component_cache_resources<A: Adapter + ?Sized>(
     adapter: Arc<A>,
     ledger: &ResourceLedger,
     hooks: ComponentCacheHooks,
 ) -> gufo_cache::Result<ComponentCacheResources<A>> {
-    if hooks.transfer_streams == 0 {
+    if hooks.transfer_streams == 0 || hooks.leases() < hooks.transfer_streams {
         return Err(gufo_cache::Error::InvalidArgument(
-            "component cache needs at least one transfer stream",
+            "component cache needs transfer streams and at least as many leases",
         ));
     }
-    let pool = TransferPool::new(hooks.transfer_streams).map_err(cache_error)?;
+    let pool =
+        TransferPool::with_lanes(hooks.leases(), hooks.transfer_streams).map_err(cache_error)?;
+    (hooks.info)(&format!(
+        "schema=component-cache-v1 event=transfer_resources native_streams={} \
+         event_leases={} allocation=eager",
+        pool.native_streams(),
+        pool.capacity()
+    ));
     let backing = BackingProvider {
         pages: Arc::new(PinnedPageProvider { pin: true }),
         streams: pool.lease(),
@@ -2030,6 +2224,94 @@ mod tests {
             Ok(())
         });
         drop(graph);
+    }
+
+    /// A shared pool maps lease `i` to lane `i % lanes` (Gufo #1195). A
+    /// lease's completion waits for its own fence, not for later work of
+    /// another lease on the same lane, and its ordered transfers run on
+    /// their home stream without touching the lane.
+    #[test]
+    fn shared_lanes_fence_each_lease() {
+        assert!(TransferPool::with_lanes(2, 3).is_err());
+        assert!(TransferPool::with_lanes(2, 0).is_err());
+        let pool = TransferPool::with_lanes(4, 2).expect("pool");
+        assert_eq!((pool.capacity(), pool.native_streams()), (4, 2));
+        let home = Stream::new().expect("stream");
+        let mut device = home.alloc::<u8>(8192).expect("device");
+        home.fill_bytes(device.as_mut_slice(), 5).expect("fill");
+        home.synchronize().expect("settle");
+        let region = Region::new(PinnedPages::commit(8192, true).expect("pages"));
+        let mut first = pool.try_acquire().expect("first");
+        let other = pool.try_acquire().expect("second");
+        let mut third = pool.try_acquire().expect("third");
+        assert_eq!(first.lease.index % 2, third.lease.index % 2);
+        assert!(std::ptr::eq(first.lease.lane(), third.lease.lane()));
+        let mut done = first
+            .download_settled(&[(device.as_slice(), region.clone())])
+            .expect("download");
+        // Long work of another lease queued on the same lane behind it.
+        let mut busy = home.alloc::<u8>(256 << 20).expect("busy");
+        let stream = third.raw();
+        let (address, bytes) = (busy.as_mut_slice().as_mut_ptr(), busy.len());
+        for _ in 0..16 {
+            // SAFETY: a live allocation of `bytes` bytes, kept until the
+            // lane drains below.
+            let status = unsafe { sys::hipMemsetAsync(address.cast(), 1, bytes, stream) };
+            check(status, "hipMemsetAsync").expect("memset");
+        }
+        let behind = third.complete().expect("complete");
+        assert_eq!(done.wait(), TransferResult::Succeeded);
+        assert!(!behind.ready(), "the fence waited for the later work");
+        assert!(region.to_vec().expect("read").iter().all(|&b| b == 5));
+        drop((behind, third));
+        drop(busy);
+        // An ordered transfer of a shared lease runs on its home stream.
+        let mut fourth = pool.try_acquire().expect("fourth");
+        let mut done = fourth
+            .download(device.as_slice(), &home, &region)
+            .expect("download");
+        assert!(!lock(&fourth.lease.fence).lane_used);
+        assert_eq!(done.wait(), TransferResult::Succeeded);
+        drop((done, fourth, first, other));
+    }
+
+    /// A failure on a shared lane quarantines every lease on it; a shared
+    /// pool exhausted after a quarantine hands out a stream that refuses
+    /// every transfer instead of `None`, so consumers stop waiting. An
+    /// exclusive pool still reports `None`.
+    #[test]
+    fn shared_lane_failures_quarantine_the_lane() {
+        let pool = TransferPool::with_lanes(4, 2).expect("pool");
+        let mut failed = pool.try_acquire().expect("lease");
+        let lane = failed.lease.index % 2;
+        fault::inject("hipEventRecord", 1);
+        assert!(failed.complete().is_err());
+        assert_eq!(
+            gufo_cache::Stream::synchronize(&mut failed),
+            TransferResult::Failed
+        );
+        drop(failed);
+        let healthy: Vec<_> = (0..2)
+            .map(|_| pool.try_acquire().expect("healthy lease"))
+            .collect();
+        assert!(healthy.iter().all(|stream| stream.lease.index % 2 != lane));
+        let mut lost = pool.try_acquire().expect("a refusing stream");
+        let Err(error) = lost.complete() else {
+            panic!("a lost lease completed");
+        };
+        assert!(error.to_string().contains("lost to quarantine"), "{error}");
+        assert_eq!(
+            gufo_cache::Stream::synchronize(&mut lost),
+            TransferResult::Failed
+        );
+        drop((lost, healthy));
+        assert!(pool.try_acquire().is_some());
+        let exclusive = TransferPool::new(1).expect("pool");
+        let mut failed = exclusive.try_acquire().expect("lease");
+        fault::inject("hipEventRecord", 1);
+        assert!(failed.complete().is_err());
+        drop(failed);
+        assert!(exclusive.try_acquire().is_none());
     }
 
     /// A bound transfer's copies run on its home stream: when its

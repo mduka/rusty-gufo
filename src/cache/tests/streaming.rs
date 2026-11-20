@@ -1272,6 +1272,174 @@ fn newest_pending_frontier_survives() {
 }
 
 #[test]
+fn generated_jobs_yield_to_prompt_anchors() {
+    for depth in [2usize, 3] {
+        let dir = directory();
+        let ledger = ledger(1 << 22, 1 << 21, 16, 8192);
+        let disk = disk(&ledger, dir.path());
+        let streams = streams(&ledger, &disk, 16);
+        let mut active = Fixture::with(&ledger, 1, 120, 40);
+        let anchor = Fixture::with(&ledger, 2, 30, 40);
+        let mut generated = Fixture::with(&ledger, 3, 60, 48);
+        let latest = Fixture::with(&ledger, 4, 90, 56);
+        active.manifest.compatibility[1] = 1;
+        generated.manifest.purpose = CheckpointPurpose::Generated;
+        let idle = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let queue = {
+            let (idle, started) = (idle.clone(), started.clone());
+            queue(
+                &ledger,
+                &streams,
+                depth,
+                8192,
+                move || {
+                    started.store(true, Ordering::Relaxed);
+                    idle.load(Ordering::Relaxed)
+                },
+                Some(Duration::from_secs(3600)),
+            )
+        };
+        assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
+        wait_started(&started);
+        assert!(queue.try_submit(job(&ledger, 1001, &anchor.manifest, anchor.sources())));
+        let accepted =
+            queue.try_submit(job(&ledger, 1002, &generated.manifest, generated.sources()));
+        assert_eq!(accepted, depth == 3);
+        if depth == 3 {
+            assert!(queue.try_submit(job(&ledger, 1003, &latest.manifest, latest.sources())));
+        }
+        idle.store(true, Ordering::Relaxed);
+        queue.drain();
+        assert!(open(&disk, CheckpointId(1)).is_some());
+        assert!(open(&disk, CheckpointId(2)).is_some());
+        assert!(open(&disk, CheckpointId(3)).is_none());
+        assert_eq!(open(&disk, CheckpointId(4)).is_some(), depth == 3);
+    }
+}
+
+#[test]
+fn coalescing_keeps_frontier_headroom() {
+    let dir = directory();
+    let ledger = ledger(1 << 22, 1 << 21, 16, 8192);
+    let disk = disk(&ledger, dir.path());
+    let streams = streams(&ledger, &disk, 16);
+    let mut active = Fixture::with(&ledger, 1, 100, 40);
+    let anchor = Fixture::with(&ledger, 2, 200, 32);
+    let mut prior = Fixture::with(&ledger, 3, 300, 48);
+    let mut next = Fixture::with(&ledger, 4, 400, 56);
+    let mut latest = Fixture::with(&ledger, 5, 500, 64);
+    active.manifest.compatibility[1] = 1;
+    for fixture in [&mut prior, &mut next, &mut latest] {
+        fixture.manifest.purpose = CheckpointPurpose::Generated;
+    }
+    let idle = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let queue = {
+        let (idle, started) = (idle.clone(), started.clone());
+        queue(
+            &ledger,
+            &streams,
+            4,
+            3000,
+            move || {
+                started.store(true, Ordering::Relaxed);
+                idle.load(Ordering::Relaxed)
+            },
+            Some(Duration::from_secs(3600)),
+        )
+    };
+    assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
+    wait_started(&started);
+    assert!(queue.try_submit(job(&ledger, 1001, &anchor.manifest, anchor.sources())));
+    assert!(queue.try_submit(job(&ledger, 1002, &prior.manifest, prior.sources())));
+    assert!(queue.try_submit(job(&ledger, 1003, &next.manifest, next.sources())));
+    let before = queue.stats().pinned_bytes;
+    assert!(before <= 1500);
+    // Replacing the older generated job would stay below the byte bound but
+    // cross the half-budget headroom generated writes must also obey.
+    assert!(!queue.try_submit(job(&ledger, 1004, &latest.manifest, latest.sources())));
+    assert_eq!(queue.stats().pinned_bytes, before);
+    assert_eq!(queue.stats().superseded, 0);
+    idle.store(true, Ordering::Relaxed);
+    queue.drain();
+    for (checkpoint, present) in [(2, true), (3, true), (4, true), (5, false)] {
+        assert_eq!(open(&disk, CheckpointId(checkpoint)).is_some(), present);
+    }
+}
+
+#[test]
+fn discard_pending_releases_pins_and_drain_waits_for_its_callback() {
+    let dir = directory();
+    let ledger = ledger(1 << 22, 1 << 21, 16, 8192);
+    let disk = disk(&ledger, dir.path());
+    let streams = streams(&ledger, &disk, 16);
+    let active = Fixture::with(&ledger, 1, 100, 40);
+    let pending = Fixture::with(&ledger, 2, 200, 40);
+    let idle = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let mut config = {
+        let (idle, started) = (idle.clone(), started.clone());
+        PersistenceQueueConfig::new(
+            2,
+            8192,
+            Arc::new(move || {
+                started.store(true, Ordering::Relaxed);
+                idle.load(Ordering::Relaxed)
+            }),
+        )
+    };
+    config.yield_limit = Duration::from_secs(3600);
+    config.completed = {
+        let (entered, release) = (entered.clone(), release.clone());
+        Some(Arc::new(
+            move |checkpoint: CheckpointId, succeeded: bool| {
+                if checkpoint == CheckpointId(2) {
+                    assert!(!succeeded);
+                    entered.wait();
+                    release.wait();
+                }
+            },
+        ))
+    };
+    let queue = PersistenceQueue::new(&ledger, streams.clone(), config).expect("queue");
+    assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
+    wait_started(&started);
+    assert!(!queue.discard_pending(CheckpointId(1)));
+    assert!(queue.try_submit(job(&ledger, 1001, &pending.manifest, pending.sources())));
+    let drained = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let discarded = scope.spawn(|| queue.discard_pending(CheckpointId(2)));
+        entered.wait();
+        idle.store(true, Ordering::Relaxed);
+        let drain = scope.spawn(|| {
+            queue.drain();
+            drained.store(true, Ordering::SeqCst);
+        });
+        let settle = Instant::now() + Duration::from_secs(2);
+        while queue.stats().pending != 0 && Instant::now() < settle {
+            std::thread::yield_now();
+        }
+        assert_eq!(queue.stats().pending, 0);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !drained.load(Ordering::SeqCst),
+            "drain ended before the discard callback"
+        );
+        release.wait();
+        assert!(discarded.join().expect("discard"));
+        drain.join().expect("drain");
+    });
+    assert_eq!(queue.stats().superseded, 1);
+    assert_eq!(queue.stats().pinned_bytes, 0);
+    assert!(!queue.discard_pending(CheckpointId(2)));
+    assert!(open(&disk, CheckpointId(1)).is_some());
+    assert!(open(&disk, CheckpointId(2)).is_none());
+}
+
+#[test]
 fn first_pending_anchor_survives_coalescing() {
     let dir = directory();
     let ledger = ledger(1 << 22, 1 << 21, 16, 8192);
@@ -1431,7 +1599,9 @@ fn failed_submission() {
         None,
     );
     assert!(failed.is_err() && disk.entries().is_empty());
-    assert!(costs.filesystem_ns != 0 && costs.fsync_ns != 0 && costs.bytes == 32);
+    // Payloads sync in batches, so a failure while writing the first batch
+    // records write costs before any sync.
+    assert!(costs.filesystem_ns != 0 && costs.bytes == 32);
     assert_eq!(ledger.snapshot().persistence_pinned_bytes, 0);
     disk.reclaim_orphans().expect("reclaim");
     disk.wait_for_reclamation().expect("reclamation");

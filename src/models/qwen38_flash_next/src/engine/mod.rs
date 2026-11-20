@@ -368,7 +368,6 @@ impl Model {
             }
             None => DeviceModel::upload(&stream, &tensors, &mapped, None)?,
         };
-        drop(stream);
         let mut device = device;
         let mut draft_specials = None;
         if mtp.is_some() && device.output.rows > DRAFT_VOCAB_PREFIX {
@@ -382,10 +381,11 @@ impl Model {
             // A vocabulary with more special tokens than table rows drafts
             // over the full head.
             if specials.len() < DRAFT_VOCAB_EXTRA_ROWS as usize {
-                device.set_draft_vocab(DRAFT_VOCAB_PREFIX, specials.clone())?;
+                device.set_draft_vocab(&stream, DRAFT_VOCAB_PREFIX, specials.clone())?;
                 draft_specials = Some(specials);
             }
         }
+        drop(stream);
         let max_batch = (PREFILL_CHUNK_TOKENS + PREFILL_TAIL_TOKENS).min(options.max_context);
         let max_logit_rows = if mtp.is_some() {
             max_batch.min(options.max_draft_tokens + 1)

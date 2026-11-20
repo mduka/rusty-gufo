@@ -1,8 +1,9 @@
 //! The conformance check of runners that split prompt passes by layers
 //! (`tests/support/layered_prefill_conformance.{hpp,cpp}`). Every runner
-//! with a [scheduling profile](gufo_core::text::TextSchedulingProfile) must
-//! pass it on real weights, for each loaded mode the profile covers. Runners
-//! that keep a cancelled prompt's completed steps
+//! whose [scheduling profile](gufo_core::text::TextSchedulingProfile) allows
+//! more than one layer group must pass it on real weights, for each loaded
+//! mode the profile covers. Runners that keep a cancelled prompt's completed
+//! steps
 //! (`partial_prefill_retention`) also pass [`check_prefill_cancellation`].
 
 use std::sync::Arc;
@@ -227,12 +228,10 @@ pub fn check_layered_prefill<R: TextModelRunner>(
     runner: &Arc<R>,
     test: &LayeredPrefillCase,
 ) -> Vec<String> {
-    let Some(profile) = runner
-        .scheduling_profile()
-        .filter(|profile| profile.max_layer_groups >= 2)
-    else {
+    let profile = runner.scheduling_profile();
+    if profile.max_layer_groups < 2 {
         return vec!["the runner's scheduling profile does not split passes".into()];
-    };
+    }
     if test.prompt.len() <= profile.pass_tokens {
         return vec!["the prompt must span more than one pass".into()];
     }
@@ -413,12 +412,10 @@ pub fn check_prefill_cancellation<R: TextModelRunner>(
     runner: &Arc<R>,
     test: &PrefillCancellationCase,
 ) -> Vec<String> {
-    let Some(profile) = runner
-        .scheduling_profile()
-        .filter(|profile| profile.max_layer_groups >= 2)
-    else {
+    let profile = runner.scheduling_profile();
+    if profile.max_layer_groups < 2 {
         return vec!["the runner's scheduling profile does not split passes".into()];
-    };
+    }
     if test.prompt.len() <= 2 * profile.pass_tokens {
         return vec!["the prompt must span more than two passes".into()];
     }

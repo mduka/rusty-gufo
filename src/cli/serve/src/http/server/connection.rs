@@ -133,7 +133,7 @@ pub(super) fn serve_loading(listener: &TcpListener, stopped: &AtomicBool) {
         };
         let head_deadline = Instant::now() + REQUEST_WAIT;
         let mut head = Vec::new();
-        while head_end(&head, 0).is_none()
+        while !head_ended(&head)
             && head.len() < 8192
             && receive_until(&mut client, stopped, head_deadline, Some(&mut head))
         {}
@@ -142,6 +142,14 @@ pub(super) fn serve_loading(listener: &TcpListener, stopped: &AtomicBool) {
         let drain_deadline = Instant::now() + REQUEST_WAIT;
         while receive_until(&mut client, stopped, drain_deadline, None) {}
     }
+}
+
+/// Whether an empty line ends a request head in `buffer`: CRLF CRLF, or a
+/// bare LF on either line, as `gufo_http::request::parse_head` finds it.
+fn head_ended(buffer: &[u8]) -> bool {
+    buffer
+        .windows(2)
+        .any(|pair| pair == b"\n\n" || pair == b"\n\r")
 }
 
 /// A numeric listen address (upstream `ParseListenAddress`), so the
@@ -213,6 +221,8 @@ pub(super) enum Parsed {
     /// More than [`MAXIMUM_FIELDS`] header fields (431, as llama-server).
     TooManyFields,
     TooLarge,
+    /// The header field slots could not be allocated (500, as C++).
+    NoMemory,
 }
 
 /// Reads and parses one request into `request`: the head per RFC 9112 by
@@ -238,6 +248,7 @@ pub(super) fn read_request(
             HeadParse::Partial => known_partial = buffer.len(),
             HeadParse::Malformed => return Parsed::Malformed,
             HeadParse::TooManyFields => return Parsed::TooManyFields,
+            HeadParse::NoMemory => return Parsed::NoMemory,
             HeadParse::Complete(head) => {
                 request.method = head.method.to_owned();
                 request.path = head.path.to_owned();
@@ -415,6 +426,7 @@ pub(super) fn serve_connection(shared: &Shared, mut stream: TcpStream, response_
             "invalid_request_error",
             "request_header_fields_too_large",
         )),
+        Parsed::NoMemory => Err(Error::runtime("Rust HTTP request parser failed internally")),
         Parsed::Complete if request.method == "OPTIONS" => {
             Ok(HttpResponse::new(204, "No Content", Vec::new()))
         }

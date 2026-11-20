@@ -21,8 +21,9 @@ use gufo_core::text::{
     ChatRequest, ComponentCacheResources, ContinuationInputPrefix, Error, PromptContext, Result,
     Sampler, TextDecodeSelection, TextExecutionPlan, TextModelRunner, TextPrefillPass,
     TextPrefillProgress, TextPrefillStep, TextRunnerCapabilities, TextRunnerDescriptor,
-    TextRunnerNgramRows, TextRunnerResourceClaim, Token,
+    TextRunnerNgramRows, TextRunnerResourceClaim, TextSchedulingProfile, Token,
 };
+use gufo_serve::sched::PREFILL_UNIT_TOKENS;
 
 pub use crate::fake_cache::{FakeCacheOptions, make_fake_cache_resources};
 
@@ -122,6 +123,15 @@ pub trait Hooks: Send + Sync {
         None
     }
 
+    /// Replaces the continuation of a step after a boundary.
+    fn resume_prefill(
+        &self,
+        _runner: &FakeRunner,
+        _state: &mut FakeSlot,
+    ) -> Option<Result<TextPrefillProgress>> {
+        None
+    }
+
     fn prefill_checkpoint_bytes(
         &self,
         _prompt: &[Token],
@@ -214,6 +224,8 @@ pub struct FakeRunner {
     /// The in-pass step stopped at a boundary.
     pub paused: Mutex<Option<ThroughPass>>,
     pub private_blocks: usize,
+    /// The resources' `can_capture` checks the free blocks.
+    pub check_capacity: bool,
     /// Nonzero: the adapter adds a ring-backed window component, and the
     /// next token also depends on the window rows.
     pub window_rows: Rows,
@@ -241,6 +253,7 @@ impl Default for FakeRunner {
             steps: Mutex::new(Vec::new()),
             paused: Mutex::new(None),
             private_blocks: 128,
+            check_capacity: false,
             window_rows: 0,
             ring_rows: 0,
             private_state: true,
@@ -342,6 +355,14 @@ impl TextModelRunner for FakeRunner {
     type State = FakeSlot;
     type Sampler = FakeSampler;
     type PromptContext = FakeContext;
+
+    /// One unsplit pass of the scheduler's prompt unit beside decoders.
+    fn scheduling_profile(&self) -> TextSchedulingProfile {
+        TextSchedulingProfile {
+            pass_tokens: PREFILL_UNIT_TOKENS,
+            ..TextSchedulingProfile::default()
+        }
+    }
 
     fn descriptor(&self) -> TextRunnerDescriptor {
         let base = TextRunnerDescriptor {
@@ -486,6 +507,9 @@ impl TextModelRunner for FakeRunner {
     }
 
     fn resume_prefill(&self, state: &mut FakeSlot) -> Result<TextPrefillProgress> {
+        if let Some(progress) = self.hooks.resume_prefill(self, state) {
+            return progress;
+        }
         self.through_progress(state)
     }
 
@@ -547,6 +571,7 @@ impl TextModelRunner for FakeRunner {
                 row_backing_bytes: self.row_backing_bytes,
                 defer_idle: Some(self.defer_idle.clone()),
                 captures: Some(self.captures.clone()),
+                check_capacity: self.check_capacity,
                 ..FakeCacheOptions::default()
             },
         )?;

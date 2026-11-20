@@ -7,15 +7,17 @@
 // (`image.rgba`). The Rust parity test
 // records its fixture from this directory.
 //
-// Build against a Gufo v0.28.1 checkout configured with
-// `cmake --preset gpu-test` (BUILD_TESTING=ON) and built:
-//   R=/opt/rocm/core-10.1 S=<sources> B=<build>
+// Build against a built Gufo v0.35.0 tree (its release preset, with the
+// qwen_image_21 extension):
+//   R=/opt/rocm/core-10.1 S=<sources> B=$S/build/release
+//   X=$B/extensions/build/qwen_image_21/build
 //   $R/llvm/bin/clang++ -std=c++20 -O2 -DENGINE_ENABLE_HIP=1 \
-//     -D__HIP_PLATFORM_AMD__ -I$S -isystem $R/include \
+//     -D__HIP_PLATFORM_AMD__ -I$S -I$S/include -isystem $R/include \
 //     --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 cpp_reference.cpp \
-//     -o cpp_reference $B/src/models/qwen_image_21/libgufo_qwen_image_21.a \
-//     $B/libgufo_core.a -L$R/lib -Wl,-rpath,$R/lib -lhipblaslt -lhipblas \
-//     -lamdhip64 -licuuc -licui18n -lpng -ljpeg -lcurl -lpthread
+//     -o cpp_reference -Wl,--start-group $X/libgufo_qwen_image_21.a \
+//     $X/libgufo_qwen_image_21_hip.a $B/libgufo_core.a ... -Wl,--end-group \
+//     -L$R/lib -Wl,-rpath,$R/lib -lhipblaslt -lhipblas -lamdhip64 ...
+//   (the other libraries as for the local C++ v0.35.0 dump tools)
 //   ./cpp_reference MODEL CASES OUTDIR
 //   ./cpp_reference decode OUTDIR FILE...   (tests/decode.rs)
 #include <cstdint>
@@ -59,6 +61,13 @@ image::Image Pattern(int width, int height, int pattern) {
 }
 
 bool Coarse(std::string_view name) {
+  if (name == "init.latent" || name.ends_with(".guided"))
+    return true;
+  for (const std::string_view prefix : {"negative.", "init."})
+    if (name.starts_with(prefix)) {
+      name.remove_prefix(prefix.size());
+      break;
+    }
   return name == "noise" || name == "sigmas" || name == "text.embedding" ||
          name == "text.output" || name == "vision.embedding" ||
          name == "vision.output" || name == "vae.encoded" ||
@@ -125,11 +134,19 @@ int main(int argc, char** argv) {
       request.height = static_cast<int>(item.member_double("height"));
       request.steps = static_cast<int>(item.member_double("steps"));
       request.seed = static_cast<std::uint64_t>(item.member_double("seed"));
+      const auto pattern = [](const json::Value& image) {
+        return Pattern(static_cast<int>(image.member_double("width")),
+                       static_cast<int>(image.member_double("height")),
+                       static_cast<int>(image.member_double("pattern")));
+      };
       for (const auto& reference : item.find("images")->items())
-        request.images.push_back(
-            Pattern(static_cast<int>(reference.member_double("width")),
-                    static_cast<int>(reference.member_double("height")),
-                    static_cast<int>(reference.member_double("pattern"))));
+        request.images.push_back(pattern(reference));
+      request.negative_prompt = item.member_str("negative_prompt");
+      if (const auto* scale = item.find("guidance_scale"))
+        request.guidance_scale = static_cast<float>(scale->as_double());
+      if (const auto* init = item.find("init_image"))
+        request.init_image = pattern(*init);
+      request.strength = item.member_double("strength", 1);
       const bool all = item.member_str("observe") == "all";
       std::ofstream shapes(directory / "tensors.txt");
       // Tensors observed again (one vision tower per reference image) get

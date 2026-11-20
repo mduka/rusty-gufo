@@ -1,0 +1,11 @@
+[package]
+name = "gufo-websocket"
+version = "0.1.0"
+description = "The frames a WebSocket client sends, read per RFC 6455 (Gufo 0.35.0's src/core/websocket: frames.rs verbatim)"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

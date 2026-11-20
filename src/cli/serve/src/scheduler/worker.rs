@@ -505,7 +505,16 @@ impl<R: TextModelRunner> Worker<R> {
                 work.decode_due = true;
                 decoding.push_back(work);
             } else if let Some(prefilling) = prefilling.as_deref_mut() {
-                prefilling.push_back(work);
+                // A ready capture has already waited through its peer's
+                // turn. Keep older waiters' order, but resume before the
+                // last peer repeats.
+                let at = match prefilling.back() {
+                    Some(last) if last.shared.id == self.last_prefill_request_id => {
+                        prefilling.len() - 1
+                    }
+                    _ => prefilling.len(),
+                };
+                prefilling.insert(at, work);
             }
         }
     }

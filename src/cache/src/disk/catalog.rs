@@ -1,21 +1,28 @@
-//! One global LRU catalog per disk store (`src/cache/disk_catalog.{hpp,cpp}`),
-//! including identities not currently loaded.
+//! One lineage-aware catalog per disk store
+//! (`src/cache/disk_catalog.{hpp,cpp}`), including identities not currently
+//! loaded.
 //!
 //! Construct at quiescence after startup discovery; track every successful
 //! new publication before exposing it through lookup. Operations are caller
 //! serialized and take the [`PrefixIndex`] they update. `touch` records a
 //! successful use; startup ties and untouched publications order by
-//! checkpoint ID.
+//! checkpoint ID. Eviction takes superseded generated history first, then
+//! conversations not reused within one turnover of the disk budget, least
+//! recently used first (recency includes descendants), keeping leaves, then
+//! shared forks; ties free the most unique payload. Use history persists
+//! through the store's advisory records.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::checkpoint::CheckpointId;
+use crate::checkpoint::{CheckpointId, CheckpointPurpose};
 use crate::error::{Error, Result};
 use crate::ledger::{ResourceCategory, ResourceCharge, ResourceLedger};
 use crate::prefix_index::PrefixIndex;
 
-use super::{DiskDescription, DiskFileId, DiskManifest, DiskRetireResult, DiskStore};
+use super::{
+    DiskDescription, DiskFileId, DiskManifest, DiskRetireResult, DiskStore, DiskUseHistory,
+};
 
 type Key = (bool, DiskFileId);
 
@@ -40,8 +47,22 @@ fn dependencies(
 struct Record {
     description: Arc<DiskDescription>,
     used: u64,
+    /// The admitted bytes at the last reuse.
+    reused_at: Option<u64>,
     invalid: bool,
+    /// The use history changed since it was last written.
+    use_dirty: bool,
+    /// Kept with the record, so eviction needs no candidate table.
+    eviction_order: [u64; 5],
     _metadata: ResourceCharge,
+}
+
+/// `a` is a strict prefix of `b` in one conversation.
+fn below(a: &DiskManifest, b: &DiskManifest) -> bool {
+    a.compatibility == b.compatibility
+        && (a.input == b.input || a.lineage == b.lineage)
+        && a.tokens.len() < b.tokens.len()
+        && b.tokens[..a.tokens.len()] == a.tokens[..]
 }
 
 struct Bucket {
@@ -56,6 +77,9 @@ pub struct DiskCatalog {
     lru: BTreeMap<(u64, u64), u64>,
     reverse: BTreeMap<Key, Bucket>,
     clock: u64,
+    /// Unique payload bytes tracked so far: the reuse clock.
+    admitted_bytes: u64,
+    turnover_bytes: u64,
     _metadata: ResourceCharge,
 }
 
@@ -64,12 +88,14 @@ fn charge(ledger: &ResourceLedger, size: usize) -> Result<ResourceCharge> {
 }
 
 impl DiskCatalog {
-    /// Tracks every durable entry the store discovered at startup, at the
-    /// oldest use.
+    /// Tracks every durable entry the store discovered at startup with its
+    /// recorded use history. A reuse counts as recent for `turnover_bytes`
+    /// of admitted unique payload (C++ default: `u64::MAX`).
     pub fn new(
         ledger: &ResourceLedger,
         store: Arc<DiskStore>,
         index: &mut PrefixIndex,
+        turnover_bytes: u64,
     ) -> Result<Self> {
         let metadata = charge(ledger, std::mem::size_of::<Self>())?;
         let mut catalog = Self {
@@ -79,6 +105,8 @@ impl DiskCatalog {
             lru: BTreeMap::new(),
             reverse: BTreeMap::new(),
             clock: 0,
+            admitted_bytes: 0,
+            turnover_bytes,
             _metadata: metadata,
         };
         let discovered: Vec<CheckpointId> = catalog
@@ -92,6 +120,109 @@ impl DiskCatalog {
             catalog.track_at(id, index, true)?;
         }
         Ok(catalog)
+    }
+
+    /// Persists dirty advisory use history; may do filesystem I/O. For
+    /// quiescent maintenance and shutdown: `track` and `touch` only update
+    /// the history in memory.
+    pub fn flush_uses(&mut self) {
+        let admitted_bytes = self.admitted_bytes;
+        for (&id, record) in &mut self.records {
+            if record.use_dirty
+                && self.store.try_record_use_history(
+                    CheckpointId(id),
+                    &DiskUseHistory {
+                        last_used: record.used,
+                        admitted_bytes,
+                        reused_at: record.reused_at,
+                    },
+                )
+            {
+                record.use_dirty = false;
+            }
+        }
+    }
+
+    /// Payload bytes only `manifest` references among the tracked records.
+    fn unique_bytes(&self, manifest: &DiskManifest) -> u64 {
+        let mut bytes = 0;
+        for component in &manifest.components {
+            let payloads = component.chunks.iter().map(|p| (false, p)).chain(
+                [&component.tail, &component.private_state]
+                    .into_iter()
+                    .flatten()
+                    .map(|p| (true, p)),
+            );
+            for (private, payload) in payloads {
+                if self
+                    .reverse
+                    .get(&(private, payload.file))
+                    .is_some_and(|bucket| bucket.checkpoints.len() == 1)
+                {
+                    bytes += payload.bytes;
+                }
+            }
+        }
+        bytes
+    }
+
+    fn order(&self, record: &Record) -> [u64; 5] {
+        let manifest = record.description.manifest();
+        let fresh =
+            |at: Option<u64>| at.is_some_and(|at| self.admitted_bytes - at < self.turnover_bytes);
+        let mut recency = record.used;
+        let mut reused = fresh(record.reused_at);
+        let (mut covered, mut rooted) = (false, false);
+        let mut fork = manifest.purpose == CheckpointPurpose::Learned;
+        let mut next = None;
+        let mut newer = 0;
+        for peer in self.records.values() {
+            if peer.invalid {
+                continue;
+            }
+            let peer_manifest = peer.description.manifest();
+            if below(peer_manifest, manifest) {
+                rooted = true;
+            }
+            if !below(manifest, peer_manifest) {
+                continue;
+            }
+            covered = true;
+            recency = recency.max(peer.used);
+            reused |= fresh(peer.reused_at);
+            let token = peer_manifest.tokens[manifest.tokens.len()];
+            fork |= next.is_some_and(|next| next != token);
+            next = Some(token);
+            newer += usize::from(
+                peer_manifest.lineage == manifest.lineage
+                    && peer_manifest.purpose == CheckpointPurpose::Generated,
+            );
+        }
+        let superseded = manifest.purpose == CheckpointPurpose::Generated && !fork && newer >= 3;
+        let shared = fork || (covered && !rooted);
+        // Superseded intermediates leave before any conversation's last
+        // frontier. Within a conversation its leaves stay, then learned or
+        // shared forks. When recency and role tie, the retirement that frees
+        // more unique payload goes first; shared chunks never count twice.
+        [
+            if superseded {
+                0
+            } else if reused {
+                2
+            } else {
+                1
+            },
+            if superseded { 0 } else { recency },
+            if shared {
+                2
+            } else if covered {
+                0
+            } else {
+                1
+            },
+            u64::MAX - self.unique_bytes(manifest),
+            manifest.checkpoint.0,
+        ]
     }
 
     fn tick(&mut self) -> Result<u64> {
@@ -181,7 +312,18 @@ impl DiskCatalog {
             index.remove_durable(&old, corrupt);
             self.erase(id.0);
         }
-        let used = if loading { 0 } else { self.tick()? };
+        let history = if loading {
+            self.store.use_history(id)
+        } else {
+            DiskUseHistory::default()
+        };
+        let used = if loading {
+            history.last_used
+        } else {
+            self.tick()?
+        };
+        self.admitted_bytes = self.admitted_bytes.max(history.admitted_bytes);
+        self.clock = self.clock.max(used);
         let metadata = charge(
             &self.ledger,
             std::mem::size_of::<(u64, Record)>() + std::mem::size_of::<((u64, u64), u64)>() + 128,
@@ -192,13 +334,33 @@ impl DiskCatalog {
             Record {
                 description,
                 used,
+                reused_at: history.reused_at,
                 invalid: false,
+                use_dirty: false,
+                eviction_order: [0; 5],
                 _metadata: metadata,
             },
         );
         self.lru.insert((used, id.0), id.0);
         let added = dependencies(&manifest, |private, file| {
             self.add_dependency((private, file), id.0)
+        })
+        .and_then(|()| {
+            if loading {
+                return Ok(());
+            }
+            let bytes = self.unique_bytes(&manifest);
+            self.admitted_bytes = self
+                .admitted_bytes
+                .checked_add(bytes)
+                .ok_or(Error::Overflow("disk admission clock exhausted"))?;
+            // Every surviving record carries the newest byte clock at flush;
+            // otherwise retiring the newest admission could revive old reuse
+            // on a clean restart.
+            for record in self.records.values_mut() {
+                record.use_dirty = true;
+            }
+            Ok(())
         });
         if let Err(error) = added {
             self.erase(id.0);
@@ -227,22 +389,45 @@ impl DiskCatalog {
         let used = self.tick()?;
         self.lru.remove(&(old, id.0));
         self.lru.insert((used, id.0), id.0);
+        let admitted_bytes = self.admitted_bytes;
         if let Some(record) = self.records.get_mut(&id.0) {
             record.used = used;
+            record.reused_at = Some(admitted_bytes);
+            record.use_dirty = true;
         }
         Ok(())
     }
 
-    /// Evicts the oldest unpinned entry. A busy writer ends the attempt at
-    /// once; capacity is credited only after the store's durable retirement
-    /// succeeds.
+    /// Evicts an unpinned entry, superseded history before conversation
+    /// frontiers. A busy writer ends the attempt at once; capacity is
+    /// credited only after the store's durable retirement succeeds.
     pub fn evict_one(&mut self, index: &mut PrefixIndex) -> Result<bool> {
         self.reconcile(index);
-        let order: Vec<u64> = self.lru.values().copied().collect();
-        for id in order {
-            let Some(record) = self.records.get(&id) else {
-                continue;
+        let orders: Vec<(u64, [u64; 5])> = self
+            .records
+            .iter()
+            .map(|(&id, record)| (id, self.order(record)))
+            .collect();
+        for (id, order) in orders {
+            if let Some(record) = self.records.get_mut(&id) {
+                record.eviction_order = order;
+            }
+        }
+        loop {
+            let Some(id) = self
+                .records
+                .iter()
+                .filter(|(_, record)| record.eviction_order[0] != u64::MAX)
+                .min_by_key(|(_, record)| record.eviction_order)
+                .map(|(&id, _)| id)
+            else {
+                return Ok(false);
             };
+            let Some(record) = self.records.get_mut(&id) else {
+                return Ok(false);
+            };
+            // Marks a reader-pinned candidate as tried.
+            record.eviction_order = [u64::MAX; 5];
             let description = record.description.clone();
             let result = self
                 .store
@@ -259,7 +444,6 @@ impl DiskCatalog {
                 }
             }
         }
-        Ok(false)
     }
 
     /// Reverse dependency quarantine, immediate and without waiting for the
@@ -327,5 +511,11 @@ impl DiskCatalog {
 
     pub fn size(&self) -> usize {
         self.records.len()
+    }
+}
+
+impl Drop for DiskCatalog {
+    fn drop(&mut self) {
+        self.flush_uses();
     }
 }

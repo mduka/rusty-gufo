@@ -2,17 +2,26 @@
 // engine (docs/development/TESTING.md): per image the decoded
 // RGB8 pixels, the resized grid and the encoder's stages, raw little-endian.
 //
-// Build against a Gufo v0.28.1 checkout ($UPSTREAM), built as in
-// docs/development/PARITY.md ("The C++ reference"):
+// Build against a built Gufo v0.35.0 tree ($UPSTREAM, release preset with
+// ROCm 10.1, as in docs/development/PARITY.md, "The C++ reference"), linking
+// the Qwen vision, text, kernels and config libraries and the core libraries
+// of its `gufo` target:
 //   R=/opt/rocm/core-10.1 O=$UPSTREAM B=$O/build/release
 //   $R/llvm/bin/clang++ -std=c++20 -O2 -DENGINE_ENABLE_HIP=1 \
-//     -D__HIP_PLATFORM_AMD__ -I$O -isystem $R/include \
+//     -D__HIP_PLATFORM_AMD__ -I$O -I$O/include -isystem $R/include \
 //     --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 cpp_vision_dump.cpp \
-//     -o cpp_vision_dump $B/libgufo_core.a -L$R/lib -Wl,-rpath,$R/lib \
-//     -lhipblaslt -lhipblas -lamdhip64 -licuuc -lpng -ljpeg -lcurl -lcrypto \
-//     -lpthread
+//     -o cpp_vision_dump -Wl,--start-group $B/src/families/qwen/*/lib*.a \
+//     $B/libgufo_core.a $B/libgufo_cache_hip.a $B/src/cache/libgufo_cache.a \
+//     $B/src/ext/libgufo_ext_runtime.a $B/src/ext/libgufo_logging.a \
+//     $B/src/sched/libgufo_sched.a $B/libgufo_hip_host.a \
+//     $B/src/core/platform/libgufo_platform.a \
+//     $B/src/core/rust/cargo/relwithdebinfo/libgufo_rust.a -Wl,--end-group \
+//     -L$R/lib -Wl,-rpath,$R/lib -lhipblaslt -lhipblas -lrocblas -lamdhip64 \
+//     -licuuc -licui18n -lcrypto -lpng -lz -ljpeg -lwebp -lcurl -lgomp \
+//     -lpthread -ldl -lm
 //   ./cpp_vision_dump MMPROJ WIDTH OUTDIR IMAGE...
-// WIDTH is the projector width (5120 for the 27B, 2560 for Flash-Next). For
+// WIDTH is the projector width (5120 for the 27B, 2560 for Flash-Next; 2048
+// for Qwen3.6 35B-A3B needs the encoder's width gate opened). For
 // image i it writes i.rgb and i.resized ("W H\n" + RGB8), i.<stage>.f32 for
 // every encoder stage (patch, layer0..layer26, embedding), identity.txt and
 // sidecar.txt (the sidecar path and width), and images.txt (the inputs).
@@ -29,8 +38,8 @@
 #include <vector>
 
 #include "src/core/image.hpp"
-#include "src/models/qwen/vision/encoder.hpp"
-#include "src/models/qwen/vision/prompt.hpp"
+#include "src/families/qwen/vision/encoder.hpp"
+#include "src/families/qwen/vision/prompt.hpp"
 
 namespace {
 void WriteImage(const std::filesystem::path& path,

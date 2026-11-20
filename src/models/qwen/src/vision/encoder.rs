@@ -3,8 +3,8 @@
 //! 2x2 merger into the language model's width. The element-wise kernels are
 //! shared with the C++ encoder; projections run through hipBLASLt with the
 //! C++ plan choice (`HipblasLtGemm::RunBf16`), else hipBLAS, and attention
-//! through strided batched hipBLAS GEMMs over query tiles, so embeddings
-//! equal the C++ ones bit for bit.
+//! through one fused WMMA kernel per layer, so embeddings equal the C++ ones
+//! bit for bit.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,7 +14,7 @@ use gufo_core::GgmlType;
 use gufo_core::gguf::{Gguf, Value};
 use gufo_core::image::Image;
 use gufo_core::text::{Error, Result};
-use gufo_hip::blas::{AlgoPolicy, Blas, BlasLt, Heuristic, Layout, MatmulShape, Op, Strides};
+use gufo_hip::blas::{AlgoPolicy, Blas, BlasLt, Heuristic, Layout, MatmulShape, Op};
 use gufo_hip::{
     Bf16, DeviceSlice, DeviceSliceMut, DeviceTensor, Launch, LaunchError, MappedFile, Placement,
     Stream, WeightLoader,
@@ -26,7 +26,6 @@ use super::MAX_ENCODER_PIXELS;
 
 const HIDDEN: usize = 1152;
 const HEADS: usize = 16;
-const HEAD_DIM: usize = 72;
 const FFN: usize = 4304;
 const MERGE_HIDDEN: usize = HIDDEN * 4;
 const PATCH_DIM: usize = 3 * 2 * 16 * 16;
@@ -57,7 +56,7 @@ pub fn projection_width(architecture: &str, embedding_length: u32) -> Option<u32
     }
 }
 
-/// A request-scoped cancellation check, polled between layers and tiles.
+/// A request-scoped cancellation check, polled between layers.
 pub type CancellationCheck<'a> = &'a dyn Fn() -> bool;
 
 /// Receives a stage's hidden state (`patch`, `layer0` to `layer26`,
@@ -622,13 +621,6 @@ impl Device {
         let mut normalized = alloc16(count * FFN.max(PATCH_DIM))?;
         let mut qkv = alloc16(3 * count * HIDDEN)?;
         let mut attention = alloc16(count * HIDDEN)?;
-        // Smaller attention tiles reduce scratch traffic for the 4096-patch
-        // shape while keeping its BLAS reductions; ragged tails need their
-        // own GEMM shapes to keep the rounding.
-        let tile = count.min(if count == 4096 { 64 } else { 128 });
-        let mut scores = alloc(HEADS * tile * count)?;
-        let mut probabilities = alloc16(HEADS * tile * count)?;
-        let mut output_tile = alloc(tile * HIDDEN)?;
         stream
             .upload(&image.pixels, pixels.as_mut_slice())
             .map_err(device_error)?;
@@ -720,74 +712,15 @@ impl Device {
                 .map_err(launch)?;
             }
             let plane = count * HIDDEN;
-            let mut begin = 0;
-            while begin < count {
-                check()?;
-                let rows = tile.min(count - begin);
-                let q = qkv.slice(0..plane);
-                let key = qkv.slice(plane..2 * plane);
-                let value = qkv.slice(2 * plane..3 * plane);
-                blas.gemm_strided_batched(
-                    stream,
-                    Op::T,
-                    Op::N,
-                    count,
-                    rows,
-                    HEAD_DIM,
-                    key,
-                    HEAD_DIM,
-                    q.range(begin * HEAD_DIM..plane),
-                    HEAD_DIM,
-                    scores.as_mut_slice(),
-                    count,
-                    Strides {
-                        count: HEADS,
-                        a: count * HEAD_DIM,
-                        b: count * HEAD_DIM,
-                        c: rows * count,
-                    },
-                )
-                .map_err(launch)?;
-                k::vision_softmax(
-                    stream,
-                    scores.as_slice(),
-                    probabilities.as_mut_slice(),
-                    (HEADS * rows) as u32,
-                    count32,
-                )
-                .map_err(launch)?;
-                blas.gemm_strided_batched(
-                    stream,
-                    Op::N,
-                    Op::N,
-                    HEAD_DIM,
-                    rows,
-                    count,
-                    value,
-                    HEAD_DIM,
-                    probabilities.as_slice(),
-                    count,
-                    output_tile.as_mut_slice(),
-                    HEAD_DIM,
-                    Strides {
-                        count: HEADS,
-                        a: count * HEAD_DIM,
-                        b: rows * count,
-                        c: rows * HEAD_DIM,
-                    },
-                )
-                .map_err(launch)?;
-                k::vision_attention_rows(
-                    stream,
-                    output_tile.as_slice(),
-                    attention.as_mut_slice(),
-                    begin as u32,
-                    rows as u32,
-                    count32,
-                )
-                .map_err(launch)?;
-                begin += rows;
-            }
+            k::vision_fused_attention(
+                stream,
+                qkv.slice(0..plane),
+                qkv.slice(plane..2 * plane),
+                qkv.slice(2 * plane..3 * plane),
+                attention.as_mut_slice(),
+                count32,
+            )
+            .map_err(launch)?;
             project(
                 lt,
                 blas,

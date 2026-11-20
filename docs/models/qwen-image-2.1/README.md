@@ -1,14 +1,17 @@
 # Qwen-Image-2.1
 
 Speed: [performance](../../PERFORMANCE.md#qwen-image-21) · Quality:
-[Gufo's quality report](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen-image-2.1/QUALITY.md),
+[Gufo's quality report](https://github.com/gufo-org/gufo/blob/v0.35.0/docs/internal/models/qwen-image-2.1/QUALITY.md),
 which applies because the images are Gufo's ([verification](#verification)).
 
 Native HIP image generation and editing on AMD Strix Halo (`gfx1151`). Loads
 BF16 safetensors directly; Python is not needed for inference. The checkpoint
 contains a diffusion transformer, Qwen3-VL prompt encoder and RGBA VAE. The
-same engine runs the eight-step [Turbo checkpoint](#qwen-image-21-turbo)
-and merges [LoRA adapters](#lora-adapters) per request.
+same engine runs the eight-step [Turbo checkpoint](#qwen-image-21-turbo),
+merges [LoRA adapters](#lora-adapters) per request, and runs true
+classifier-free guidance and image to image. Besides the OpenAI Images API it
+serves the [A1111 API](../../SERVER.md#a1111-image-api) that Open WebUI and
+SillyTavern speak.
 
 Weights use the **non-commercial Qwen Research License**, separate from rusty-gufo's
 license. See the [pinned sources and model contract](../../../src/models/qwen_image_21/UPSTREAM.md).
@@ -53,18 +56,34 @@ jq -r '.data[0].b64_json' response.json | base64 --decode > output.png
 | `size` | Default `auto`: 1024² generation; reference aspect ratio for edits. Explicit sides must be multiples of 32, at most 4096 per side and 4 megapixels total. |
 | `seed`, `steps` | Seeded replay within the same build and request configuration. The default is the checkpoint's: 40 steps (range 2–100; fewer steps change quality), Turbo 8 (only 8). |
 | `n` | 1–10 outputs with independent seeds; requests execute serially on the GPU. |
-| References | Up to 10 PNG/JPEG/WebP uploads, 20 MiB encoded and 32 megapixels combined; the HTTP body limit also applies. |
+| References | Up to 10 PNG/JPEG/WebP uploads, 20 MiB encoded and 32 megapixels combined; the HTTP body limit (32 MiB for `serve image`) also applies. |
 | `background` | `auto`, `transparent`, or `opaque` (composite over white). |
+| `negative_prompt` | Text the image should move away from, used when `guidance_scale` is above 1. |
+| `guidance_scale` | 0 to 100, default 1 (off). Above 1 turns on true classifier-free guidance; each step runs twice, so it takes about twice as long. Without `negative_prompt`, the negative side is an empty prompt. |
+| `strength` | 0.01 to 1 (the default). Below 1, as Diffusers' image to image, only the last `steps` × `strength` steps run, from the noised start image. With `size` `auto`, the output keeps the start image's size, rounded to multiples of 32. |
+| `image` | Start image of a JSON generation: base64 PNG or JPEG, or a `data:` URL. URLs are not fetched. |
 
-Edit noise combines `seed` with the resized reference pixels. The same edit
-replays exactly, including after restarting the server, while editing an image
-with its generation seed does not reuse its original noise.
+Edit noise combines `seed` with the resized reference pixels, image to image
+noise also with the resized start image. The same edit replays exactly,
+including after restarting the server, while editing an image with its
+generation seed does not reuse its original noise.
+
+Each condition row (text token, or a quarter of a reference image token)
+keeps its keys and values for every step. A request with more condition rows
+than one megapixel reference brings (about 6,144) releases the text encoder
+until the next request, fills those caches before the first step in chunks,
+and is refused with HTTP 503 `insufficient_gpu_memory` when the free GPU
+memory cannot hold them; fewer or smaller references fit. The next request
+then loads the text encoder again (16 GB).
 
 The official repository recommends 2048²; rusty-gufo follows the pinned Diffusers
 1024² default. Set `size` explicitly for larger output. Output is PNG/base64;
 URL output, separate masks, streaming and `input_fidelity` are unsupported.
-OpenAI SDK clients use the local `/v1` base URL; `seed` and `steps` are
-extensions supplied through `extra_body`.
+OpenAI SDK clients use the local `/v1` base URL; `seed`, `steps`,
+`negative_prompt`, `guidance_scale` and `strength` are extensions supplied
+through `extra_body` (both endpoints). Below full `strength`, an edit's first
+image is the start image and further images stay references. Unknown fields
+are ignored.
 
 For llama-swap, add this model and send the same requests to the proxy:
 
@@ -76,7 +95,8 @@ models:
       --served-model-name Qwen-Image-2.1 --port ${PORT}
 ```
 
-For larger uploads, raise `--max-request-bytes` and the proxy's body limit.
+For larger uploads, raise `--max-request-bytes` (32 MiB by default for
+`serve image`) and the proxy's body limit.
 `/health`, `/ready` and `/v1/models` are available.
 
 ## Qwen-Image-2.1-Turbo
@@ -131,6 +151,8 @@ entry names a registered adapter (never a path) and an optional `scale`
 each name once. Seeded replay needs the same seed and the same `loras` list
 in the same order.
 
+The A1111 routes select adapters by their listed `path` in a `lora` array
+(`[{"path": ..., "multiplier": ...}]`, stable-diffusion.cpp's form).
 `GET /sdapi/v1/loras` lists the registered adapters in registration order, in
 the Automatic1111 and stable-diffusion.cpp shape plus the scales in use:
 
@@ -181,10 +203,12 @@ memory are the base model's, and without `--lora` generation is unchanged.
 ## Verification
 
 Every observed tensor and the image of the parity cases match fixtures
-recorded from Gufo's C++ engine bit for bit, as does the PNG decoding of the
-image inputs. Against Gufo 0.34.0's C++ server, Turbo generations and edits
-and generations and edits with the published DoRA adapter
-`e-n-v-y/Qwen-Image-2.1-Fix` give the same pixels for the same seeds, and
+recorded from Gufo's C++ engine bit for bit, guided, image to image and
+multi-reference requests included, as does the PNG decoding of the image
+inputs. Against Gufo 0.35.0's C++ server, Turbo generations and edits,
+guided and image to image requests, A1111 requests, and generations and edits
+with the published DoRA adapter `e-n-v-y/Qwen-Image-2.1-Fix` give the same
+pixels for the same seeds, and
 merged LoRA weights equal the C++ engine's bit for bit on synthetic adapters
 that cover every merge path. The checks are listed in
 [Qwen-Image-2.1 checks](../../development/models/qwen-image-2.1/CHECKS.md).

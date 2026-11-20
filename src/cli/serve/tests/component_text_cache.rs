@@ -617,9 +617,36 @@ fn completed_cancelled_prompt_gets_a_retry_snapshot() {
     replay.invalidate();
 }
 
+/// Fails the next transfer once the test's own thread takes a transfer
+/// stream, after optional idle frontier work settled.
+struct ForegroundFailure(Arc<std::sync::atomic::AtomicBool>);
+
+impl Hooks for ForegroundFailure {
+    fn resources(
+        &self,
+        runner: &FakeRunner,
+        resources: &mut component_fixture::FakeResources,
+        _ledger: &gufo_cache::ResourceLedger,
+        _ram: usize,
+    ) -> gufo_core::text::Result<()> {
+        let armed = self.0.clone();
+        let adapter = runner.adapter();
+        let foreground = std::thread::current().id();
+        let stream = resources.stream.clone();
+        resources.stream = Arc::new(move || {
+            if std::thread::current().id() == foreground && armed.swap(false, Ordering::SeqCst) {
+                adapter.fail_next_transfer();
+            }
+            stream()
+        });
+        Ok(())
+    }
+}
+
 #[test]
 fn reuse_and_branches() {
-    let runner = Arc::new(FakeRunner::default());
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let runner = Arc::new(FakeRunner::with_hooks(ForegroundFailure(armed.clone())));
     let pool = pool(&runner, 2);
     let prompt = iota(40, 10);
     let mut initial = request(&pool, &prompt, options(true, 0));
@@ -635,8 +662,10 @@ fn reuse_and_branches() {
     assert_eq!(generate(&mut peer), token);
     peer.commit().expect("commit");
     retry.commit().expect("commit");
-    runner.adapter().fail_next_transfer();
+    // Inject at the foreground restore, after optional idle frontier work.
+    armed.store(true, Ordering::SeqCst);
     let mut failed_restore = request(&pool, &prompt, options(true, 0));
+    armed.store(false, Ordering::SeqCst);
     assert!(!failed_restore.cache_hit());
     prefill(&mut failed_restore);
     assert_eq!(generate(&mut failed_restore), token);
@@ -948,18 +977,18 @@ fn generated_frontier_forks_before_mutation() {
     right.push(6);
     let mut first = request(&pool, &left, options(true, 0));
     let mut second = request(&pool, &right, options(true, 0));
-    // The live frontier serves one fork. No checkpoint covers the generated
-    // token, so the peer restores the prompt and prefills that token again.
+    // One fork continues live; its peer restores the exact generated
+    // frontier.
     assert!(
         first.cached_prompt_tokens() == root.len() && first.cache_restore_bytes() == 0,
         "the first fork continues the live generated frontier"
     );
     assert!(
-        second.cached_prompt_tokens() == root.len() - 1 && second.cache_restore_bytes() > 0,
-        "the peer restores the retained prompt"
+        second.cached_prompt_tokens() == root.len() && second.cache_restore_bytes() > 0,
+        "the peer restores the retained generated frontier"
     );
     assert_eq!(first.prefill(64).expect("prefill").consumed_tokens, 1);
-    assert_eq!(second.prefill(64).expect("prefill").consumed_tokens, 2);
+    assert_eq!(second.prefill(64).expect("prefill").consumed_tokens, 1);
     first.invalidate();
     second.invalidate();
     let mut branch = request(&pool, &[1, 2, 3, 4, 7], options(true, 0));
@@ -969,6 +998,271 @@ fn generated_frontier_forks_before_mutation() {
         "freezing a generated frontier preserves the prompt branch"
     );
     branch.invalidate();
+}
+
+/// Captures `prompt` as an exact retry checkpoint, appends `output` and
+/// commits the frontier of both.
+fn commit_with_output(
+    runner: &FakeRunner,
+    lease: &mut ComponentLease<FakeRunner>,
+    prompt: &[Token],
+    output: &[Token],
+) -> Vec<Token> {
+    append(runner, lease, prompt);
+    capture_with(lease, prompt, SnapshotPurpose::Retry);
+    append(runner, lease, output);
+    let frontier = [prompt, output].concat();
+    lease
+        .commit(Vec::new(), None, frontier.clone())
+        .expect("commit");
+    frontier
+}
+
+#[test]
+fn generated_frontier_keeps_the_current_retry_under_pressure() {
+    let runner = Arc::new(FakeRunner {
+        private_blocks: 1,
+        ..FakeRunner::default()
+    });
+    let cache = cache(&runner, 1);
+    let prompt = [1, 2, 3, 4];
+    let output = [50, 51, 52, 53];
+    let mut lease = acquire(&cache, &prompt, true);
+    append(&runner, &mut lease, &prompt);
+    let expected = hash(&runner, &lease);
+    capture_with(&mut lease, &prompt, SnapshotPurpose::Retry);
+    append(&runner, &mut lease, &output);
+    let frontier = [&prompt[..], &output[..]].concat();
+    lease
+        .commit(Vec::new(), None, frontier.clone())
+        .expect("commit");
+    acquire(&cache, &[90], true).invalidate();
+    let mut retry = acquire(&cache, &prompt, true);
+    assert_eq!(retry.cached_tokens(), prompt.len());
+    assert_eq!(hash(&runner, &retry), expected);
+    // Reusing the exact checkpoint does not publish a new prompt snapshot;
+    // it still needs the same protection when this retry finishes.
+    append(&runner, &mut retry, &output);
+    retry
+        .commit(Vec::new(), None, frontier.clone())
+        .expect("commit");
+    acquire(&cache, &[91], true).invalidate();
+    let mut repeated = acquire(&cache, &prompt, true);
+    assert_eq!(repeated.cached_tokens(), prompt.len());
+    repeated.invalidate();
+}
+
+#[test]
+fn optional_frontiers_leave_the_next_prompt_a_complete_capture() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    for disk_on in [false, true] {
+        let runner = Arc::new(FakeRunner {
+            private_blocks: 2,
+            check_capacity: true,
+            ..FakeRunner::default()
+        });
+        let disk = disk_on.then(|| disk_options(temp.path(), 0, 0));
+        {
+            let cache =
+                ComponentTextCache::new(runner.clone(), 1, 1 << 22, disk.as_ref(), false, 0, true)
+                    .expect("cache");
+            let prompt = [1, 2, 3, 4];
+            let mut first = acquire(&cache, &prompt, true);
+            commit_with_output(&runner, &mut first, &prompt, &[5, 6, 7, 8]);
+            let other = [90, 91, 92, 93];
+            let mut peer = acquire(&cache, &other, true);
+            append(&runner, &mut peer, &other);
+            capture_with(&mut peer, &other, SnapshotPurpose::Retry);
+            peer.invalidate();
+            // The optional copy did not take the last private-state block and
+            // force the next unrelated prompt to evict the earlier retry.
+            let mut retry = acquire(&cache, &prompt, true);
+            assert_eq!(retry.cached_tokens(), prompt.len(), "disk {disk_on}");
+            retry.invalidate();
+            cache.flush_disk();
+        }
+        if disk_on {
+            let ledger = gufo_cache::ResourceLedger::new(gufo_cache::ResourceLimits::new(
+                1 << 24,
+                1 << 24,
+                1 << 20,
+                1 << 20,
+            ));
+            let store = gufo_cache::disk::DiskStore::open(&ledger, temp.path(), 1 << 20)
+                .expect("disk store");
+            for entry in store.entries() {
+                assert_ne!(
+                    entry.manifest().purpose,
+                    gufo_cache::CheckpointPurpose::Generated
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn prompt_capture_reclaims_unused_generated_state_first() {
+    let runner = Arc::new(FakeRunner {
+        private_blocks: 2,
+        ..FakeRunner::default()
+    });
+    let cache = cache(&runner, 1);
+    let prompt = [1, 2, 3, 4];
+    let mut first = acquire(&cache, &prompt, true);
+    commit_with_output(&runner, &mut first, &prompt, &[50, 51, 52, 53]);
+    let other = [90, 91, 92, 93];
+    let mut peer = acquire(&cache, &other, true);
+    append(&runner, &mut peer, &other);
+    capture_with(&mut peer, &other, SnapshotPurpose::Retry);
+    peer.invalidate();
+    let mut retry = acquire(&cache, &prompt, true);
+    assert_eq!(retry.cached_tokens(), prompt.len());
+    retry.invalidate();
+}
+
+/// Blocks the first allocation another thread makes until released, or
+/// refuses it.
+struct FrontierGate {
+    entered: std::sync::mpsc::SyncSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    refuse: bool,
+    seen: std::sync::atomic::AtomicBool,
+}
+
+struct FrontierGateHooks(Arc<FrontierGate>);
+
+impl Hooks for FrontierGateHooks {
+    fn resources(
+        &self,
+        _runner: &FakeRunner,
+        resources: &mut FakeResources,
+        _ledger: &ResourceLedger,
+        _ram: usize,
+    ) -> gufo_core::text::Result<()> {
+        let gate = self.0.clone();
+        let allocate = resources.allocate.clone();
+        let foreground = std::thread::current().id();
+        resources.allocate = Arc::new(move |request| {
+            if std::thread::current().id() != foreground && !gate.seen.swap(true, Ordering::SeqCst)
+            {
+                if gate.refuse {
+                    return Err(gufo_cache::Error::Exhausted);
+                }
+                let _ = gate.entered.send(());
+                let _ = lock(&gate.release).recv();
+            }
+            allocate(request)
+        });
+        Ok(())
+    }
+}
+
+#[test]
+fn idle_frontier_capture_returns_before_copy_and_admission_waits() {
+    let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release, release_rx) = std::sync::mpsc::sync_channel(1);
+    let gate = Arc::new(FrontierGate {
+        entered,
+        release: Mutex::new(release_rx),
+        refuse: false,
+        seen: std::sync::atomic::AtomicBool::new(false),
+    });
+    let runner = Arc::new(FakeRunner::with_hooks(FrontierGateHooks(gate)));
+    let cache = cache(&runner, 1);
+    let prompt = [1, 2, 3];
+    let frontier = [1, 2, 3, 4, 5];
+    let mut lease = acquire(&cache, &prompt, true);
+    append(&runner, &mut lease, &frontier);
+    lease
+        .commit(Vec::new(), None, frontier.to_vec())
+        .expect("commit");
+    // Commit returned although its idle task cannot copy the slot yet.
+    entered_rx.recv().expect("frontier task started");
+    std::thread::scope(|scope| {
+        let next = scope.spawn(|| acquire(&cache, &[9], true));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!next.is_finished(), "admission waits for the frontier task");
+        release.send(()).expect("release");
+        next.join().expect("admission").invalidate();
+    });
+    let mut replay = acquire(&cache, &frontier, true);
+    assert_eq!(replay.cached_tokens(), frontier.len());
+    replay.invalidate();
+}
+
+#[test]
+fn idle_frontier_setup_refusal_keeps_the_completed_live_execution() {
+    let (entered, _entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (_release, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let gate = Arc::new(FrontierGate {
+        entered,
+        release: Mutex::new(release_rx),
+        refuse: true,
+        seen: std::sync::atomic::AtomicBool::new(false),
+    });
+    let runner = Arc::new(FakeRunner::with_hooks(FrontierGateHooks(gate)));
+    let cache = cache(&runner, 1);
+    let prompt = [1, 2, 3];
+    let frontier = [1, 2, 3, 4];
+    let mut lease = acquire(&cache, &prompt, true);
+    append(&runner, &mut lease, &frontier);
+    let expected = hash(&runner, &lease);
+    lease
+        .commit(Vec::new(), None, frontier.to_vec())
+        .expect("commit");
+    let mut next = acquire(&cache, &frontier, true);
+    assert_eq!(next.cached_tokens(), frontier.len());
+    assert_eq!(next.restored_snapshot_bytes(), 0);
+    assert_eq!(hash(&runner, &next), expected);
+    next.invalidate();
+}
+
+#[test]
+fn generated_frontier_survives_reassignment_and_restart() {
+    for disk_on in [false, true] {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let disk = disk_on.then(|| disk_options(temp.path(), 0, 2048));
+        let runner = Arc::new(FakeRunner {
+            alignment: 4,
+            ..FakeRunner::default()
+        });
+        let prompt = [1, 2, 3, 4];
+        let frontier = [1, 2, 3, 4, 50, 51, 52];
+        let continuation = [&frontier[..], &[60]].concat();
+        let expected;
+        {
+            let cache =
+                ComponentTextCache::new(runner.clone(), 1, 1 << 22, disk.as_ref(), false, 0, true)
+                    .expect("cache");
+            let mut lease = acquire(&cache, &prompt, true);
+            append(&runner, &mut lease, &prompt);
+            capture_with(&mut lease, &prompt, SnapshotPurpose::Continuation);
+            append(&runner, &mut lease, &frontier[prompt.len()..]);
+            expected = hash(&runner, &lease);
+            lease
+                .commit(Vec::new(), None, frontier.to_vec())
+                .expect("commit");
+            drop(lease);
+            // With one slot this destroys the live frontier. Its retained
+            // copy still includes the output, below the disk step.
+            acquire(&cache, &[90, 91], true).invalidate();
+            let mut resumed = acquire(&cache, &continuation, true);
+            assert_eq!(resumed.cached_tokens(), frontier.len(), "disk {disk_on}");
+            assert_eq!(hash(&runner, &resumed), expected);
+            resumed.invalidate();
+            cache.flush_disk();
+        }
+        if disk_on {
+            let cache =
+                ComponentTextCache::new(runner.clone(), 1, 1 << 22, disk.as_ref(), false, 0, true)
+                    .expect("cache");
+            let mut resumed = acquire(&cache, &continuation, true);
+            assert!(resumed.restored_from_disk());
+            assert_eq!(resumed.cached_tokens(), frontier.len());
+            assert_eq!(hash(&runner, &resumed), expected);
+            resumed.invalidate();
+        }
+    }
 }
 
 fn capture_with(
@@ -1363,14 +1657,16 @@ fn managed_bytes(directory: &std::path::Path) -> u64 {
 }
 
 /// One complete request through a fresh pool on `disk`, committed.
-fn persist_prompt(disk: &TextRunnerDiskCacheOptions, prompt: &[Token]) {
+/// Persists `prompt` with one generated token; the executed frontier.
+fn persist_prompt(disk: &TextRunnerDiskCacheOptions, prompt: &[Token]) -> Vec<Token> {
     let runner = Arc::new(FakeRunner::default());
     let pool = disk_pool(&runner, 1, disk);
     let mut request = request(&pool, prompt, options(true, 0));
     prefill(&mut request);
-    generate(&mut request);
+    let token = generate(&mut request);
     assert!(request.commit().expect("commit").disk_queued_bytes > 0);
     pool.flush_disk();
+    [prompt, &[token]].concat()
 }
 
 #[test]
@@ -1381,12 +1677,11 @@ fn disk_budget_evicts_an_unpinned_conversation() {
     let first = iota(9, 10);
     let mut second = first.clone();
     second[0] = 999;
-    for prompt in [&first, &second] {
-        persist_prompt(&disk, prompt);
-    }
+    persist_prompt(&disk, &first);
+    let second_frontier = persist_prompt(&disk, &second);
     let runner = Arc::new(FakeRunner::default());
     let pool = disk_pool(&runner, 1, &disk);
-    let mut retained = request(&pool, &second, options(true, 0));
+    let mut retained = request(&pool, &second_frontier, options(true, 0));
     assert!(retained.cache_disk_hit());
     retained.invalidate();
     let mut evicted = request(&pool, &first, options(true, 0));
@@ -1489,7 +1784,7 @@ fn lowered_disk_budget_evicts_oldest_at_startup() {
     }
     // Restarting below the retained bytes keeps the budget's meaning: the
     // oldest conversation leaves at startup instead of failing to start.
-    disk.capacity_bytes = managed_bytes(temp.path()) as usize - 1;
+    disk.capacity_bytes = managed_bytes(temp.path()) as usize / 2;
     let runner = Arc::new(FakeRunner::default());
     let pool = disk_pool(&runner, 1, &disk);
     assert!(managed_bytes(temp.path()) <= disk.capacity_bytes as u64);
@@ -1692,6 +1987,108 @@ fn pinned_slot_bytes_count_once() {
         TextRunnerPool::with_ram_cache(runner, 2, Some(disk), ram_cache(8 << 20)).expect("pool");
     assert_eq!(state.limit.load(Ordering::Relaxed), 3 << 20);
     assert_eq!(state.committed.load(Ordering::Relaxed), 2 << 20);
+}
+
+/// Recovered manifest vectors are owned before the host recheck and belong
+/// inside the total RAM budget: only their initialized bytes reduce its
+/// remaining obligation (`RecoveredManifestStorageCountsOnce`).
+#[test]
+fn recovered_manifest_storage_counts_once() {
+    const BUDGET: usize = 4 << 20;
+    const STAGING: usize = gufo_cache::streaming::DEFAULT_DISK_STAGING_BYTES;
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let disk = disk_options(temp.path(), 0, 1);
+    let prompt = iota(40, 100);
+    let stored = || {
+        let ledger = gufo_cache::ResourceLedger::new(gufo_cache::ResourceLimits::new(
+            8 << 20,
+            8 << 20,
+            0,
+            8 << 20,
+        ));
+        gufo_cache::disk::DiskStore::open(&ledger, temp.path(), disk.capacity_bytes as u64)
+            .expect("disk store")
+            .owned_manifest_bytes()
+            .expect("owned manifest bytes")
+    };
+    let mut expected = 0;
+    for populated in [false, true] {
+        if populated {
+            let runner = Arc::new(FakeRunner::default());
+            let cache = disk_cache(&runner, &disk);
+            let mut lease = acquire(&cache, &prompt, true);
+            append(&runner, &mut lease, &prompt);
+            expected = hash(&runner, &lease);
+            capture_with(&mut lease, &prompt, SnapshotPurpose::Continuation);
+            assert!(lease.metrics().disk_queued_bytes > 0);
+            lease.invalidate();
+            cache.flush_disk();
+        }
+        let recovered = stored();
+        assert_eq!(recovered != 0, populated);
+        for shortfall in [0usize, 1] {
+            // The post-slot observation already excludes the manifest bytes;
+            // future staging remains a separate obligation.
+            let state = Arc::new(BudgetState {
+                claim: Some((
+                    BUDGET - recovered / 2,
+                    BUDGET + STAGING - recovered - shortfall,
+                )),
+                ..BudgetState::default()
+            });
+            let runner = Arc::new(FakeRunner::with_hooks(BudgetHooks(state.clone())));
+            let logs = capture_logs(|| {
+                let cache = ComponentTextCache::new(
+                    runner.clone(),
+                    2,
+                    BUDGET,
+                    Some(&disk),
+                    false,
+                    2 * BUDGET,
+                    true,
+                )
+                .expect("cache");
+                // An exact fit of the remaining allocations, staging
+                // included; one missing byte trims the grant by one.
+                let granted = BUDGET - shortfall;
+                assert_eq!(cache.ram_budget(), granted);
+                assert_eq!(state.committed.load(Ordering::Relaxed), granted);
+                assert_eq!(state.limit.load(Ordering::Relaxed), granted);
+                let lease = acquire(&cache, &prompt, true);
+                assert_eq!(lease.restored_from_disk(), populated);
+                if populated {
+                    assert_eq!(lease.cached_tokens(), prompt.len());
+                    assert_eq!(hash(&runner, &lease), expected);
+                }
+            });
+            let granted = BUDGET - shortfall;
+            for field in [
+                format!(" capacity_bytes={granted}"),
+                format!(" owned_manifest_bytes={recovered}"),
+                format!(" staging_capacity_bytes={STAGING}"),
+                format!(" additional_bytes={}", granted - recovered + STAGING),
+                format!(" automatic_bytes={BUDGET}"),
+            ] {
+                assert!(logs.contains(&field), "{field} missing: {logs}");
+            }
+            assert!(logs.contains("event=ram_admission"), "{logs}");
+        }
+        // Too little headroom refuses the load, releases the directory and
+        // keeps the valid persisted entry.
+        let state = Arc::new(BudgetState {
+            claim: Some((0, 0)),
+            ..BudgetState::default()
+        });
+        let runner = Arc::new(FakeRunner::with_hooks(BudgetHooks(state.clone())));
+        let Err(error) =
+            ComponentTextCache::new(runner, 2, BUDGET, Some(&disk), false, 2 * BUDGET, true)
+        else {
+            panic!("a host without headroom accepted the cache");
+        };
+        assert!(error.to_string().contains("host reserve"), "{error}");
+        assert_eq!(state.committed.load(Ordering::Relaxed), 0);
+        assert_eq!(stored(), recovered);
+    }
 }
 
 #[test]
@@ -2542,6 +2939,115 @@ fn retokenized_answer_continues_the_live_frontier() {
             .commit(Vec::new(), None, frontier.to_vec())
             .expect("commit");
     };
+    let acquire_stable = |cache: &ComponentTextCache<FakeRunner>, prompt: &[Token], stable| {
+        cache
+            .acquire(prompt, None, None, true, stable, true, true)
+            .expect("acquire")
+            .expect("not cancelled")
+    };
+    let retry_checkpoint = |lease: &mut ComponentLease<FakeRunner>, tokens: &[Token]| {
+        let bytes = lease.capture_bytes().expect("capture bytes");
+        assert!(lease.try_reserve_snapshot(
+            bytes,
+            tokens.len(),
+            false,
+            SnapshotPurpose::Retry,
+            tokens
+        ));
+        let snapshot = lease.capture().expect("capture");
+        assert!(lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false) != 0);
+    };
+    {
+        // A retained generated frontier aligns a prompt after its slot was
+        // reassigned (byte-identical text only).
+        let cache = cache(&runner, 1);
+        let frontier = [1, 2, 20, 21, 50];
+        commit(&cache, &frontier, 2);
+        acquire(&cache, &[90, 91], true).invalidate();
+        let mut prompt = vec![1, 2, 22, 50, 6];
+        let mut stable = 0;
+        assert!(cache.align_to_live_frontier(&mut prompt, &mut stable, 4096, false));
+        assert_eq!(prompt, [1, 2, 20, 21, 50, 6]);
+        let mut resumed = acquire(&cache, &prompt, true);
+        assert_eq!(resumed.cached_tokens(), frontier.len());
+        resumed.invalidate();
+        let mut edited = vec![1, 2, 22, 34, 50, 6];
+        assert!(!cache.align_to_live_frontier(&mut edited, &mut stable, 4096, false));
+    }
+    {
+        // An unchanged retry after the interrupted turn's continuation: the
+        // prompt's own tokens begin the newer frontier. Rewriting it to the
+        // interrupted frontier's tokens would change the identical request's
+        // sampled output.
+        let cache =
+            ComponentTextCache::new(runner.clone(), 2, 0, None, false, 0, false).expect("cache");
+        commit(&cache, &[1, 2, 20, 21, 50], 2);
+        commit(&cache, &[1, 2, 22, 50, 6, 7], 5);
+        let mut retry = vec![1, 2, 22, 50, 6];
+        let mut stable = 0;
+        assert!(!cache.align_to_live_frontier(&mut retry, &mut stable, 4096, false));
+        assert!(retry == [1, 2, 22, 50, 6] && stable == 0);
+    }
+    {
+        // An unchanged retry of an aligned prompt: the live frontier now ends
+        // after the retried reply, and a checkpoint retains the aligned
+        // prompt. A fresh tokenization would diverge from it.
+        let cache = cache(&runner, 1);
+        let aligned = [1, 2, 20, 21, 50, 6];
+        let mut lease = acquire_stable(&cache, &aligned, 5);
+        lease.prepare_prefill(aligned.len());
+        append(&runner, &mut lease, &aligned);
+        retry_checkpoint(&mut lease, &aligned);
+        append(&runner, &mut lease, &[7]);
+        lease
+            .commit(Vec::new(), None, [&aligned[..], &[7]].concat())
+            .expect("commit");
+        // The stable boundary before the user turn moves with the rewrite.
+        let mut retry = vec![1, 2, 22, 50, 6];
+        let mut stable = 4;
+        assert!(cache.align_to_live_frontier(&mut retry, &mut stable, 4096, true));
+        assert!(retry == aligned && stable == 5);
+        let mut again = acquire_stable(&cache, &retry, stable);
+        assert!(again.cache_hit());
+        again.invalidate();
+        // "sk\u{fd}" ends at the same text as the frontier's "sk" "\u{fd}".
+        let mut retry = vec![1, 2, 22, 50, 6];
+        let mut stable = 3;
+        assert!(cache.align_to_live_frontier(&mut retry, &mut stable, 4096, true));
+        assert!(retry == aligned && stable == 4);
+        // Without that checkpoint a prompt ending inside the frontier stays.
+        let mut shorter = vec![1, 2, 22, 50];
+        let mut stable = 0;
+        assert!(!cache.align_to_live_frontier(&mut shorter, &mut stable, 4096, true));
+        assert_eq!(shorter, [1, 2, 22, 50]);
+    }
+    {
+        // The aligned prompt restored whitespace the template trimmed from a
+        // reply's end. Its unchanged retry trims it again and aligns too.
+        let cache = cache(&runner, 1);
+        commit(&cache, &[1, 40, 42, 50], 1);
+        let mut prompt = vec![1, 40, 50, 6];
+        let mut stable = 0;
+        assert!(cache.align_to_live_frontier(&mut prompt, &mut stable, 4096, true));
+        let aligned = [1, 40, 42, 50, 6];
+        assert_eq!(prompt, aligned);
+        let mut lease = acquire(&cache, &prompt, true);
+        lease.prepare_prefill(prompt.len());
+        append(&runner, &mut lease, &[6]);
+        retry_checkpoint(&mut lease, &aligned);
+        append(&runner, &mut lease, &[7]);
+        lease
+            .commit(Vec::new(), None, vec![1, 40, 42, 50, 6, 7])
+            .expect("commit");
+        // The stable boundary after the trimmed edge maps across it.
+        let mut retry = vec![1, 40, 50, 6];
+        let mut stable = 3;
+        assert!(cache.align_to_live_frontier(&mut retry, &mut stable, 4096, true));
+        assert!(retry == aligned && stable == 4);
+        let mut again = acquire(&cache, &retry, true);
+        assert!(again.cache_hit() && again.cached_tokens() == aligned.len());
+        again.invalidate();
+    }
     // The prompt the cache gives `prompt` after `frontier`, or none.
     let align = |frontier: &[Token], prompt: &[Token], reply: usize, trimmed: bool| {
         let cache = off(&runner);
@@ -3707,6 +4213,119 @@ fn interrupted_prefill_retains_only_its_entry_frontier() {
             "invalid interrupted state must never become a cache hit"
         );
         resumed.invalidate();
+    }
+}
+
+/// Cancels the second step, or an in-pass step after its first boundary,
+/// once (the C++ test's `CancelAfterTarget`).
+struct CancelAfterTarget {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    armed: std::sync::atomic::AtomicBool,
+    /// The tokens an armed in-pass step consumed up to its first boundary.
+    head: Mutex<Option<usize>>,
+}
+
+impl Hooks for CancelAfterTarget {
+    fn descriptor(
+        &self,
+        _runner: &FakeRunner,
+        mut base: gufo_core::text::TextRunnerDescriptor,
+    ) -> gufo_core::text::TextRunnerDescriptor {
+        base.capabilities.partial_prefill_retention = true;
+        base.capabilities.prefill_rollback = true;
+        base
+    }
+
+    fn begin_prefill(
+        &self,
+        runner: &FakeRunner,
+        state: &mut FakeSlot,
+        pass: &TextPrefillPass<'_>,
+    ) -> Option<gufo_core::text::Result<TextPrefillProgress>> {
+        if !self.armed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Some(&boundary) = pass.boundaries.first() else {
+            if pass.offset == 0 {
+                return None;
+            }
+            self.armed.store(false, Ordering::Relaxed);
+            self.cancelled.store(true, Ordering::Relaxed);
+            return Some(Ok(TextPrefillProgress::Interrupted));
+        };
+        let head = &pass.prompt[pass.offset..boundary];
+        if let Err(error) = runner.adapter().append(state, head, head) {
+            return Some(Err(error.into()));
+        }
+        *lock(&self.head) = Some(boundary - pass.offset);
+        Some(Ok(TextPrefillProgress::Boundary(0)))
+    }
+
+    /// The pass after the boundary is cancelled; the one before it stays.
+    fn resume_prefill(
+        &self,
+        _runner: &FakeRunner,
+        _state: &mut FakeSlot,
+    ) -> Option<gufo_core::text::Result<TextPrefillProgress>> {
+        let consumed_tokens = lock(&self.head).take()?;
+        self.armed.store(false, Ordering::Relaxed);
+        self.cancelled.store(true, Ordering::Relaxed);
+        Some(Ok(TextPrefillProgress::Done(TextPrefillStep {
+            consumed_tokens,
+            decode_ready: false,
+        })))
+    }
+}
+
+#[test]
+fn in_pass_prompt_target_survives_a_cancelled_later_pass() {
+    // A runner whose later pass is cancelled returns the passes before it,
+    // as their separate steps would have (Qwen27). A step that then stops
+    // at an in-pass prompt target keeps that capture, as a step ending
+    // there does. Without in-pass checkpoints the step ends at the target
+    // instead.
+    let prompt = iota(40, 10);
+    let mut branch = prompt.clone();
+    *branch.last_mut().unwrap() = 999;
+    let mut unrelated = prompt.clone();
+    unrelated[0] = 777;
+    for in_pass in [false, true] {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = Arc::new(FakeRunner {
+            in_pass,
+            ..FakeRunner::with_hooks(CancelAfterTarget {
+                cancelled: cancelled.clone(),
+                armed: std::sync::atomic::AtomicBool::new(true),
+                head: Mutex::new(None),
+            })
+        });
+        let pool = pool(&runner, 1);
+        {
+            let mut options = options(true, 35);
+            let check = cancelled.clone();
+            options.is_cancelled = Some(Arc::new(move || check.load(Ordering::Relaxed)));
+            let mut request = request(&pool, &prompt, options);
+            assert_eq!(
+                request.prefill(64).expect("prefill").consumed_tokens,
+                35,
+                "the step keeps the passes before the cancelled one"
+            );
+            let error = request.prefill(64).expect_err("cancelled");
+            assert_eq!(error.message(), "generation cancelled");
+            request.cancel();
+        }
+        cancelled.store(false, Ordering::Relaxed);
+        // Replace the execution slot so only immutable checkpoints can serve.
+        let mut replacement = request(&pool, &unrelated, options(true, 0));
+        prefill(&mut replacement);
+        replacement.commit().expect("commit");
+        let mut resend = request(&pool, &branch, options(true, 35));
+        assert_eq!(
+            resend.cached_prompt_tokens(),
+            35,
+            "in_pass {in_pass}: a cancelled step keeps the prompt target it stopped at"
+        );
+        resend.invalidate();
     }
 }
 

@@ -247,7 +247,13 @@ pub(super) fn parse_generation(
             }
         }
     } else {
-        set_parsed_text(&mut parsed, content, raw, track_text);
+        // After reasoning the prompt closed, the model writes the separator.
+        let text = if initial_output_state == InitialOutputState::ContentAfterReasoning {
+            after_reasoning_separator(content, qwen)
+        } else {
+            content
+        };
+        set_parsed_text(&mut parsed, text, raw, track_text);
     }
 
     let recognize_tools = !tools.is_empty() && choice != ToolChoice::None;
@@ -456,6 +462,9 @@ pub(super) fn parse_structured_generation(
             };
             raw = after_reasoning_separator(&raw[end + reasoning.end.len()..], qwen);
         }
+    } else if initial == InitialOutputState::ContentAfterReasoning {
+        // After reasoning the prompt closed, the model writes the separator.
+        raw = after_reasoning_separator(raw, qwen);
     }
     // A required call's opener may begin with whitespace (DeepSeek's
     // "\n\n<｜DSML｜tool_calls>"): a reply cut right after it holds that

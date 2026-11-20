@@ -1,5 +1,5 @@
 {
-  "comment": "Parity cases of the Rust Qwen-Image-2.1 engine against the C++ engine (tests/parity.rs, tests/reference/cpp_reference.cpp). Reference images are synthetic: pattern p at (x, y) is R = (x * (3 + p) + 5 * y) & 255, G = (x * y + 17 * p) & 255, B = ((x ^ y) * 7 + 31 * p) & 255, A = 255 for even p and ((x + 2 * y) * 3) & 255 for odd p. Observe `all` keeps every tensor of the C++ observer, `coarse` the stage outputs and latents.",
+  "comment": "Parity cases of the Rust Qwen-Image-2.1 engine against the C++ engine (tests/parity.rs, tests/reference/cpp_reference.cpp). Reference images are synthetic: pattern p at (x, y) is R = (x * (3 + p) + 5 * y) & 255, G = (x * y + 17 * p) & 255, B = ((x ^ y) * 7 + 31 * p) & 255, A = 255 for even p and ((x + 2 * y) * 3) & 255 for odd p. Observe `all` keeps every tensor of the C++ observer, `coarse` the stage outputs and latents, also of the negative pass (`negative.`) and the start image (`init.`). `negative_prompt`, `guidance_scale`, `strength` and `init_image` (a pattern) are optional request fields; `two` and `guided-two` exceed 6144 condition rows and take the chunked prefill.",
   "tokenizer": [
     "A red cube on a white table.",
     "  café  déjà vu",
@@ -25,6 +25,12 @@
     { "name": "edit", "prompt": "Change the cube to blue.", "width": 256, "height": 256, "steps": 2, "seed": 42, "images": [{ "width": 640, "height": 480, "pattern": 0 }], "observe": "coarse" },
     { "name": "two", "prompt": "Put the second object next to the first.", "width": 256, "height": 384, "steps": 2, "seed": 3, "images": [{ "width": 300, "height": 500, "pattern": 1 }, { "width": 96, "height": 64, "pattern": 2 }], "observe": "coarse" },
     { "name": "square", "prompt": "A detailed city map with tiny labels.", "width": 1024, "height": 1024, "steps": 2, "seed": 1, "images": [], "observe": "coarse" },
-    { "name": "portrait", "prompt": "A tall glass of water.", "width": 512, "height": 768, "steps": 2, "seed": 5, "images": [], "observe": "coarse" }
+    { "name": "portrait", "prompt": "A tall glass of water.", "width": 512, "height": 768, "steps": 2, "seed": 5, "images": [], "observe": "coarse" },
+    { "name": "guided", "prompt": "A red cube on a white table.", "negative_prompt": "blurry, low quality", "guidance_scale": 4, "width": 256, "height": 256, "steps": 2, "seed": 42, "images": [], "observe": "all" },
+    { "name": "guided-empty", "prompt": "A lighthouse at dusk.", "guidance_scale": 2.5, "width": 256, "height": 256, "steps": 2, "seed": 9, "images": [], "observe": "coarse" },
+    { "name": "img2img", "prompt": "A watercolor painting.", "width": 256, "height": 256, "steps": 4, "strength": 0.56, "seed": 11, "images": [], "init_image": { "width": 300, "height": 200, "pattern": 3 }, "observe": "coarse" },
+    { "name": "guided-edit", "prompt": "Change the cube to blue.", "negative_prompt": "red", "guidance_scale": 3, "width": 256, "height": 256, "steps": 2, "seed": 42, "images": [{ "width": 640, "height": 480, "pattern": 0 }], "observe": "coarse" },
+    { "name": "guided-two", "prompt": "Put the second object next to the first.", "negative_prompt": "dark", "guidance_scale": 4, "width": 256, "height": 384, "steps": 2, "seed": 3, "images": [{ "width": 300, "height": 500, "pattern": 1 }, { "width": 96, "height": 64, "pattern": 2 }], "observe": "coarse" },
+    { "name": "img2img-edit", "prompt": "Blend the reference into the start image.", "width": 256, "height": 256, "steps": 4, "strength": 0.75, "seed": 5, "images": [{ "width": 96, "height": 64, "pattern": 2 }], "init_image": { "width": 256, "height": 256, "pattern": 4 }, "observe": "coarse" }
   ]
 }

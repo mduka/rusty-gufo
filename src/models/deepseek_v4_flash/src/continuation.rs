@@ -872,6 +872,23 @@ impl Adapter for DeepSeekAdapter {
         }
     }
 
+    /// A fixed least-squares fit of the retained gfx1151 depth sweep (Gufo's
+    /// BENCHMARKS.md of this model); the restore rates are shared measured
+    /// hardware controls. Diagnostic only (`event=cost_estimate`).
+    fn cost(&self) -> Option<gufo_cache::CostEstimate> {
+        let (d, e) = if self.speculative {
+            (0.002291861115, 0.000866333072)
+        } else {
+            (0.002276678925, 0.000892284196)
+        };
+        Some(gufo_cache::CostEstimate {
+            d,
+            e,
+            ram_bytes_per_second: 96e9,
+            disk_bytes_per_second: 3.3e9,
+        })
+    }
+
     fn components(&self) -> &[ComponentDescriptor] {
         &self.descriptors
     }

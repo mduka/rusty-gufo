@@ -1459,6 +1459,23 @@ impl Adapter for FlashNextAdapter {
         }
     }
 
+    /// A fixed least-squares fit of the retained gfx1151 depth sweep (Gufo's
+    /// BENCHMARKS.md of this model); the restore rates are shared measured
+    /// hardware controls. Diagnostic only (`event=cost_estimate`).
+    fn cost(&self) -> Option<gufo_cache::CostEstimate> {
+        let (d, e) = if self.mode == SessionMode::Speculative {
+            (0.000591766466, 0.000067029640)
+        } else {
+            (0.000573457239, 0.000058015348)
+        };
+        Some(gufo_cache::CostEstimate {
+            d,
+            e,
+            ram_bytes_per_second: 96e9,
+            disk_bytes_per_second: 3.3e9,
+        })
+    }
+
     fn components(&self) -> &[ComponentDescriptor] {
         &self.descriptors
     }

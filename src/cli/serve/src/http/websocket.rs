@@ -1,6 +1,7 @@
 //! RFC 6455 server connections (`src/cli/serve/websocket.cpp`): one reader
-//! thread parses frames and answers ping and close while the handler
-//! consumes a bounded queue of complete text messages.
+//! thread reads frames through gufo-websocket's `Reader` and answers ping
+//! and close while the handler consumes a bounded queue of complete text
+//! messages.
 
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
@@ -10,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use gufo_core::utf8::Utf8Decoder;
+use gufo_websocket::{Event, Reader};
 use sha1_smol::Sha1;
 
 use super::{HttpRequest, HttpResponse, WebSocketHandler};
@@ -20,17 +21,10 @@ const MAXIMUM_MESSAGE: usize = 4 << 20;
 const MAXIMUM_QUEUE: usize = 8 << 20;
 const MAXIMUM_QUEUED_MESSAGES: usize = 128;
 
-fn valid_utf8(bytes: &[u8]) -> bool {
-    Utf8Decoder::default().push(bytes, true).as_bytes() == bytes
-}
-
-/// Whether the comma-separated header `value` contains `token`
-/// (case-insensitive).
+/// Whether the comma-separated header `value` lists `token` (lowercase),
+/// ignoring ASCII case and the blanks around each item.
 fn has_token(value: &str, token: &str) -> bool {
-    value
-        .to_ascii_lowercase()
-        .split(',')
-        .any(|item| item.trim_matches([' ', '\t']) == token)
+    gufo_http::request::has_token(value.as_bytes(), token.as_bytes())
 }
 
 pub fn is_websocket_upgrade(request: &HttpRequest) -> bool {
@@ -295,124 +289,51 @@ impl FrameReader {
         filled == data.len()
     }
 
+    /// Reads frames through `gufo_websocket::Reader` until the connection
+    /// ends: messages go to the queue, pings get pongs, a close frame is
+    /// echoed and a protocol violation closes with its code.
     fn run(&mut self) {
-        let mut message: Vec<u8> = Vec::new();
-        let mut fragmented = false;
+        let mut reader = Reader::new(MAXIMUM_MESSAGE);
         while !self.shared.closed.load(Ordering::SeqCst) {
-            let mut header = [0u8; 2];
-            if !self.read(&mut header) {
-                break;
-            }
-            let last = header[0] & 128 != 0;
-            let opcode = header[0] & 15;
-            let control = opcode >= 8;
-            if header[0] & 112 != 0
-                || header[1] & 128 == 0
-                || !matches!(opcode, 0 | 1 | 8 | 9 | 10)
-                || (control && !last)
-            {
-                self.shared.close(1002);
-                return;
-            }
-            let mut length = u64::from(header[1] & 127);
-            if length >= 126 {
-                if control {
-                    self.shared.close(1002);
+            let event = reader.next(&mut |buffer| self.read(buffer));
+            match event {
+                Event::End => break,
+                Event::Error(code) => {
+                    self.shared.close(code);
                     return;
                 }
-                let count = if length == 126 { 2 } else { 8 };
-                let mut extended = [0u8; 8];
-                if !self.read(&mut extended[..count]) {
-                    break;
-                }
-                length = extended[..count]
-                    .iter()
-                    .fold(0, |acc, &b| (acc << 8) | u64::from(b));
-                if (count == 8 && extended[0] & 128 != 0)
-                    || (count == 2 && length < 126)
-                    || (count == 8 && length <= 65535)
-                {
-                    self.shared.close(1002);
-                    return;
-                }
-            }
-            if length > MAXIMUM_MESSAGE as u64
-                || (!control && length > (MAXIMUM_MESSAGE - message.len()) as u64)
-            {
-                self.shared.close(1009);
-                return;
-            }
-            let mut mask = [0u8; 4];
-            if !self.read(&mut mask) {
-                break;
-            }
-            let mut payload = vec![0u8; length as usize];
-            if !self.read(&mut payload) {
-                break;
-            }
-            for (i, byte) in payload.iter_mut().enumerate() {
-                *byte ^= mask[i % 4];
-            }
-            match opcode {
-                8 => {
-                    if payload.len() == 1 {
-                        self.shared.close(1002);
-                        return;
-                    }
-                    if payload.len() >= 2 {
-                        let code = u32::from(u16::from_be_bytes([payload[0], payload[1]]));
-                        if !(1000..5000).contains(&code)
-                            || matches!(code, 1004 | 1005 | 1006 | 1015)
-                            || (1016..3000).contains(&code)
-                        {
-                            self.shared.close(1002);
-                            return;
-                        }
-                        if !valid_utf8(&payload[2..]) {
-                            self.shared.close(1007);
-                            return;
-                        }
-                    }
+                Event::Close(payload) => {
                     if self.shared.mark_closed() {
-                        self.shared.send(8, &payload);
+                        self.shared.send(8, payload);
                     }
                     break;
                 }
-                9 => {
-                    if !self.shared.send(10, &payload) {
+                Event::Ping(payload) => {
+                    if !self.shared.send(10, payload) {
                         break;
                     }
-                    continue;
                 }
-                10 => continue,
-                _ => {}
-            }
-            if (opcode == 0) != fragmented {
-                self.shared.close(1002);
-                return;
-            }
-            message.extend_from_slice(&payload);
-            fragmented = !last;
-            if !last {
-                continue;
-            }
-            let Ok(text) = String::from_utf8(std::mem::take(&mut message)) else {
-                self.shared.close(1007);
-                return;
-            };
-            {
-                let mut queue = self.shared.queue();
-                if queue.messages.len() >= MAXIMUM_QUEUED_MESSAGES
-                    || text.len() > MAXIMUM_QUEUE - queue.bytes
-                {
-                    drop(queue);
-                    self.shared.close(1009);
-                    return;
+                Event::Message(message) => {
+                    // The reader hands out only UTF-8 messages.
+                    let Ok(text) = std::str::from_utf8(message) else {
+                        self.shared.close(gufo_websocket::INVALID_DATA);
+                        return;
+                    };
+                    {
+                        let mut queue = self.shared.queue();
+                        if queue.messages.len() >= MAXIMUM_QUEUED_MESSAGES
+                            || text.len() > MAXIMUM_QUEUE - queue.bytes
+                        {
+                            drop(queue);
+                            self.shared.close(gufo_websocket::TOO_BIG);
+                            return;
+                        }
+                        queue.bytes += text.len();
+                        queue.messages.push_back(text.to_owned());
+                    }
+                    self.shared.ready.notify_one();
                 }
-                queue.bytes += text.len();
-                queue.messages.push_back(text);
             }
-            self.shared.ready.notify_one();
         }
     }
 }

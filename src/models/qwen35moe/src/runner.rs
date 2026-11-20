@@ -35,7 +35,8 @@ use gufo_core::text::{
     TextDecodeStep, TextExecutionPlan, TextExecutionPlanKind, TextModelRunner, TextPrefillPass,
     TextPrefillProgress, TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance,
     TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerMeasuredResources,
-    TextRunnerResourceClaim, Token, default_decode_batch, default_decode_step,
+    TextRunnerResourceClaim, TextSchedulingProfile, Token, default_decode_batch,
+    default_decode_step,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus, Stream};
 
@@ -1796,6 +1797,17 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
         std::iter::once(TextExecutionPlan::SERIAL)
             .chain((2..=self.maximum_decode_batch_width()).map(TextExecutionPlan::batched))
             .collect()
+    }
+
+    /// Beside decoders, prompts keep the 512-token passes Gufo gave runners
+    /// without a profile, unsplit, with one decoder per step between passes:
+    /// the extension's runner declares no profile and no prefill yield, and
+    /// nothing checks that a yield's decode shares no buffer with the pass.
+    fn scheduling_profile(&self) -> TextSchedulingProfile {
+        TextSchedulingProfile {
+            pass_tokens: 512,
+            ..TextSchedulingProfile::default()
+        }
     }
 
     fn tokenize(&self, text: &str) -> Result<Vec<Token>> {

@@ -25,7 +25,7 @@ use gufo_qwen38_flash_next::runner::{FlashNextRunner, MtpOptions, RunnerOptions}
 use gufo_serve::backend::{GenerationResult, TextGenerationBackend};
 use gufo_serve::pool::TextRunnerPool;
 use gufo_serve::scheduled_backend::ScheduledBackend;
-use gufo_serve::scheduler::{TextPrefillPolicy, TextSchedulerPolicy};
+use gufo_serve::scheduler::TextSchedulerPolicy;
 
 const SESSIONS: usize = 2;
 
@@ -44,12 +44,7 @@ fn backend(mtp: bool) -> ScheduledBackend<FlashNextRunner> {
     })
     .unwrap();
     let pool = TextRunnerPool::new(Arc::new(runner), SESSIONS, None).unwrap();
-    ScheduledBackend::new(
-        Arc::new(pool),
-        TextPrefillPolicy::default(),
-        TextSchedulerPolicy::default(),
-    )
-    .unwrap()
+    ScheduledBackend::new(Arc::new(pool), TextSchedulerPolicy::default()).unwrap()
 }
 
 fn complete(

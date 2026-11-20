@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 
 use gufo_cache::adapter::{BackingClass, MutationGuard, SlotGuard};
-use gufo_cache::resources::{CaptureBuffer, CaptureStorage, CopyRows};
+use gufo_cache::resources::{CanCapture, CaptureBuffer, CaptureStorage, CopyRows};
 use gufo_cache::testing::{DRAFT, FakeAdapter, FakeSlot, FakeStream, TARGET};
 use gufo_cache::{
     Adapter, AssignedBacking, Capabilities, Completion, ComponentDescriptor, ComponentId,
@@ -42,6 +42,8 @@ pub struct FakeCacheOptions {
     /// stream while this is set.
     pub defer_idle: Option<Arc<AtomicBool>>,
     pub captures: Option<Arc<AtomicUsize>>,
+    /// `can_capture` tells whether free blocks hold every request.
+    pub check_capacity: bool,
 }
 
 impl Default for FakeCacheOptions {
@@ -52,6 +54,7 @@ impl Default for FakeCacheOptions {
             total_row_bytes: 2048 * 16,
             defer_idle: None,
             captures: None,
+            check_capacity: false,
         }
     }
 }
@@ -133,6 +136,25 @@ pub fn make_fake_cache_resources<A: Adapter>(
     let defer_idle = options.defer_idle.clone();
     let captures = options.captures.clone();
     let allocate_blocks = blocks.clone();
+    let capacity_blocks = blocks.clone();
+    let can_capture: Option<CanCapture> = options.check_capacity.then(|| {
+        Arc::new(move |requests: &[PayloadRequest]| {
+            let mut assigned = vec![false; capacity_blocks.len()];
+            requests.iter().all(|request| {
+                let found = capacity_blocks.iter().enumerate().position(|(i, block)| {
+                    !assigned[i]
+                        && request.bytes <= block.region.len()
+                        && (request.category == ResourceCategory::PrivateState)
+                            == block.private_state
+                        && block
+                            .pool
+                            .info()
+                            .is_ok_and(|info| info.category == ResourceCategory::BackingFree)
+                });
+                found.inspect(|&i| assigned[i] = true).is_some()
+            })
+        }) as CanCapture
+    });
     let copy_observed_rows: CopyRows =
         Arc::new(
             |source: &Region, destination: &Region, stream: &mut dyn Stream| {
@@ -195,7 +217,7 @@ pub fn make_fake_cache_resources<A: Adapter>(
         prepare_prefill: None,
         reserve_backing: None,
         backing_activity: None,
-        can_capture: None,
+        can_capture,
         commit_backing: None,
         pinned_bytes: None,
         copy_observed_rows: Some(copy_observed_rows),

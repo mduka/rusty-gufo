@@ -177,7 +177,7 @@ fn dflash2_layered_passes_keep_every_output() {
 fn dense_qwen35_layered_passes_keep_every_output() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let runner = runner(&dense(), None);
-    let profile = runner.scheduling_profile().unwrap();
+    let profile = runner.scheduling_profile();
     assert_eq!((profile.pass_tokens, profile.max_layer_groups), (4096, 16));
     let test = LayeredPrefillCase {
         prompt: tokens(&runner, &ledger(600)),

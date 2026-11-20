@@ -60,6 +60,9 @@ const DISK_ONLY_BACKING_BYTES: usize = 512 << 20;
 /// A frontier this far beyond every checkpoint of its prompt is the only
 /// copy of that work.
 const UNCOVERED_TOKENS: usize = 4096;
+/// The refusal of a generated-frontier capture without room for one more
+/// capture after it (`FrontierHeadroomRefused`).
+const FRONTIER_HEADROOM: &str = "frontier capture headroom";
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -302,6 +305,34 @@ fn published(candidate: &PrefixCandidate) -> bool {
     })
 }
 
+/// Generated, learned and grid checkpoints do not consume the disk spacing
+/// allowance of the prompt boundaries (`SpacedCheckpoint`).
+fn spaced_checkpoint(candidate: &PrefixCandidate) -> bool {
+    let unspaced = |purpose: CheckpointPurpose| {
+        matches!(
+            purpose,
+            CheckpointPurpose::Generated | CheckpointPurpose::Learned | CheckpointPurpose::Grid
+        )
+    };
+    !candidate
+        .checkpoint
+        .as_ref()
+        .is_some_and(|c| unspaced(c.purpose()))
+        && !candidate
+            .durable
+            .as_ref()
+            .is_some_and(|d| unspaced(d.manifest().purpose))
+}
+
+/// Generated and learned captures never set the spacing of a later prompt
+/// capture.
+fn spacing_source(purpose: CheckpointPurpose) -> bool {
+    !matches!(
+        purpose,
+        CheckpointPurpose::Generated | CheckpointPurpose::Learned
+    )
+}
+
 fn same_branch(a: &Option<Arc<u8>>, b: &Option<Arc<u8>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -453,6 +484,10 @@ struct Entry {
     /// Acquisition order; cold assignment replaces the oldest frontier.
     used: u64,
     busy: bool,
+    /// A generated-frontier capture of this slot runs after its commit;
+    /// admission waits for it (`frontier_ready`).
+    frontier_active: bool,
+    frontier_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Everything the cache's mutex protects.
@@ -465,6 +500,16 @@ struct State {
     /// callbacks release their serving handles.
     pending: Vec<Option<Arc<Checkpoint>>>,
     pending_durable: Vec<Option<Arc<DurableCapture>>>,
+}
+
+/// At most one pressure demotion may hold its payload beyond logical
+/// removal; a full queue or this occupied slot drops further victims at
+/// once. Retention fills it under the state lock (lock order: state, then
+/// this).
+#[derive(Default)]
+struct DemotionSlot {
+    checkpoint: Option<Arc<Checkpoint>>,
+    id: CheckpointId,
 }
 
 impl State {
@@ -483,6 +528,9 @@ struct Shared<R: TextModelRunner> {
     queue: Option<PersistenceQueue>,
     streaming: Option<Arc<StreamedStore>>,
     state: Arc<Mutex<State>>,
+    /// Signalled under `state` when a slot's frontier capture ends.
+    frontier_ready: std::sync::Condvar,
+    demotion: Arc<Mutex<DemotionSlot>>,
     slots: Vec<LeasedSlot<DynAdapter<R>>>,
     /// Durable descriptions in the index keep using the store's
     /// publication pins until index and retention teardown finished.
@@ -503,6 +551,10 @@ struct Shared<R: TextModelRunner> {
 
 impl<R: TextModelRunner> Drop for Shared<R> {
     fn drop(&mut self) {
+        // Frontier captures end before disk jobs drain.
+        self.join_frontier_workers();
+        lock(&self.state).retention.set_demotion(None);
+        self.drain_demotion();
         // Settle immutable-source readers before slots, resources and index
         // unwind.
         if let Some(queue) = &self.queue {
@@ -515,6 +567,22 @@ impl<R: TextModelRunner> Drop for Shared<R> {
 }
 
 impl<R: TextModelRunner> Shared<R> {
+    /// Joins every slot's frontier capture thread. The last of them may drop
+    /// this state on its own thread, which must not join itself.
+    fn join_frontier_workers(&self) {
+        let workers: Vec<_> = lock(&self.state)
+            .entries
+            .iter_mut()
+            .filter_map(|entry| entry.frontier_worker.take())
+            .collect();
+        let current = std::thread::current().id();
+        for worker in workers {
+            if worker.thread().id() != current {
+                let _ = worker.join();
+            }
+        }
+    }
+
     fn adapter(&self) -> &Arc<DynAdapter<R>> {
         &self.resources.adapter
     }
@@ -546,6 +614,63 @@ impl<R: TextModelRunner> Shared<R> {
         file
     }
 
+    /// Discards queued disk writes of generated copies nobody restored yet
+    /// (`DiscardUnusedFrontierWrites`): selected under the state lock,
+    /// discarded outside it. Active writes are left alone; foreground work
+    /// never waits for disk I/O.
+    fn discard_unused_frontier_writes(&self) {
+        let Some(queue) = &self.queue else {
+            return;
+        };
+        for i in 0..2 * PERSISTENCE_DEPTH {
+            let id = {
+                let state = lock(&self.state);
+                state.pending[i]
+                    .as_ref()
+                    .map(|c| c.id())
+                    .filter(|&id| state.retention.is_unused_frontier(id))
+            };
+            if let Some(id) = id {
+                queue.discard_pending(id);
+            }
+        }
+        for i in 0..2 * PERSISTENCE_DEPTH {
+            let id = lock(&self.state).pending_durable[i]
+                .as_ref()
+                .filter(|c| c.manifest.purpose == CheckpointPurpose::Generated)
+                .map(|c| c.manifest.checkpoint);
+            if let Some(id) = id {
+                queue.discard_pending(id);
+            }
+        }
+    }
+
+    /// Queues the pending pressure demotion for disk (`DrainDemotion`);
+    /// optional, never waits.
+    fn drain_demotion(&self) {
+        let Some(checkpoint) = lock(&self.demotion).checkpoint.take() else {
+            return;
+        };
+        let queued = self
+            .persist_checkpoint(&checkpoint, true)
+            .is_ok_and(|bytes| bytes != 0);
+        if !queued {
+            let mut slot = lock(&self.demotion);
+            if slot.id == checkpoint.id() {
+                slot.id = CheckpointId::default();
+            }
+        }
+    }
+
+    /// Reclaims one record for a capture outside the index lock, after
+    /// discarding unused frontier writes; queues a demotion it left.
+    fn reclaim(&self, retain: &RetentionRequest<'_>) -> bool {
+        self.discard_unused_frontier_writes();
+        let reclaimed = lock(&self.state).retention.reclaim(retain);
+        self.drain_demotion();
+        reclaimed
+    }
+
     /// The deepest published or pending boundary below `tokens` lies within
     /// the minimum disk step (`WithinDiskStep`).
     fn within_disk_step(&self, tokens: &[Token], input: &gufo_cache::Identity) -> bool {
@@ -556,7 +681,7 @@ impl<R: TextModelRunner> Shared<R> {
             .unwrap_or_default();
         let mut prior = 0;
         for candidate in &found.candidates {
-            if published(candidate) {
+            if published(candidate) && spaced_checkpoint(candidate) {
                 prior = prior.max(candidate.boundary as usize);
             }
         }
@@ -566,12 +691,16 @@ impl<R: TextModelRunner> Shared<R> {
                 && tokens.starts_with(prefix)
         };
         for checkpoint in state.pending.iter().flatten() {
-            if compatible(checkpoint.tokens(), checkpoint.input()) {
+            if compatible(checkpoint.tokens(), checkpoint.input())
+                && spacing_source(checkpoint.purpose())
+            {
                 prior = prior.max(checkpoint.boundary() as usize);
             }
         }
         for capture in state.pending_durable.iter().flatten() {
-            if compatible(&capture.manifest.tokens, &capture.manifest.input) {
+            if compatible(&capture.manifest.tokens, &capture.manifest.input)
+                && spacing_source(capture.manifest.purpose)
+            {
                 prior = prior.max(capture.manifest.tokens.len());
             }
         }
@@ -579,7 +708,12 @@ impl<R: TextModelRunner> Shared<R> {
     }
 
     /// Queues a resident checkpoint for disk (`Persist`); the bytes queued.
-    fn persist_checkpoint(&self, checkpoint: &Arc<Checkpoint>) -> CacheResult<usize> {
+    /// A pressure demotion (`demoting`) skips the spacing check.
+    fn persist_checkpoint(
+        &self,
+        checkpoint: &Arc<Checkpoint>,
+        demoting: bool,
+    ) -> CacheResult<usize> {
         // Grid captures support RAM edits during prefill. Persist semantic
         // prompt and learned boundaries: an early grid must not consume the
         // spacing allowance of the first complete turn.
@@ -589,7 +723,7 @@ impl<R: TextModelRunner> Shared<R> {
         if checkpoint.purpose() == CheckpointPurpose::Grid {
             return Ok(0);
         }
-        if checkpoint.purpose() != CheckpointPurpose::Learned {
+        if !demoting && spacing_source(checkpoint.purpose()) {
             let state = lock(&self.state);
             let compatible_prefix = |tokens: &[Token], input: &[u8]| {
                 input == checkpoint.input().as_slice()
@@ -601,17 +735,21 @@ impl<R: TextModelRunner> Shared<R> {
                 .lookup(&self.query(checkpoint.tokens(), checkpoint.input().clone()))?;
             let mut prior = 0;
             for candidate in &found.candidates {
-                if published(candidate) {
+                if published(candidate) && spaced_checkpoint(candidate) {
                     prior = prior.max(candidate.boundary as usize);
                 }
             }
             for queued in state.pending.iter().flatten() {
-                if compatible_prefix(queued.tokens(), queued.input()) {
+                if compatible_prefix(queued.tokens(), queued.input())
+                    && spacing_source(queued.purpose())
+                {
                     prior = prior.max(queued.boundary() as usize);
                 }
             }
             for queued in state.pending_durable.iter().flatten() {
-                if compatible_prefix(&queued.manifest.tokens, &queued.manifest.input) {
+                if compatible_prefix(&queued.manifest.tokens, &queued.manifest.input)
+                    && spacing_source(queued.manifest.purpose)
+                {
                     prior = prior.max(queued.manifest.tokens.len());
                 }
             }
@@ -747,7 +885,7 @@ impl<R: TextModelRunner> Shared<R> {
             return Ok(0);
         }
         if self.within_disk_step(&capture.manifest.tokens, &capture.manifest.input)
-            && capture.manifest.purpose != CheckpointPurpose::Learned
+            && spacing_source(capture.manifest.purpose)
         {
             return Ok(0);
         }
@@ -783,12 +921,22 @@ impl<R: TextModelRunner> Shared<R> {
 /// publication and attach it to the resident checkpoint or index it.
 fn persistence_completed(
     state: &Mutex<State>,
+    demotion: &Mutex<DemotionSlot>,
     identity: &gufo_cache::Identity,
+    disk_step: usize,
     id: CheckpointId,
     success: bool,
 ) {
     let mut guard = lock(state);
     let state = &mut *guard;
+    let was_demoted = {
+        let mut demotion = lock(demotion);
+        let was = id == demotion.id;
+        if was {
+            demotion.id = CheckpointId::default();
+        }
+        was
+    };
     for checkpoint in &mut state.pending {
         if checkpoint.as_ref().is_some_and(|c| c.id() == id) {
             *checkpoint = None;
@@ -853,12 +1001,25 @@ fn persistence_completed(
     if !attached {
         let _ = index.insert_durable(identity, description.clone(), 0);
     }
+    let prior = found
+        .candidates
+        .iter()
+        .filter(|c| (c.boundary as usize) < tokens.len() && published(c) && spaced_checkpoint(c))
+        .map(|c| c.boundary as usize)
+        .max()
+        .unwrap_or(0);
+    let purpose = description.manifest().purpose;
+    let spacing_exempt =
+        !spacing_source(purpose) || (was_demoted && prior != 0 && tokens.len() - prior < disk_step);
     logging::info(
         "cache",
         &format!(
-            "{SCHEMA} event=published tokens={} checkpoint_id={} payload_bytes={}",
+            "{SCHEMA} event=published tokens={} checkpoint_id={} purpose={} spacing_exempt={} \
+             payload_bytes={}",
             tokens.len(),
             id.0,
+            purpose as u32,
+            u8::from(spacing_exempt),
             payload_bytes(description.manifest())
         ),
     );
@@ -876,6 +1037,15 @@ fn random_nonce() -> Result<[u8; 16]> {
 /// Serving state of the component cache for one runner.
 pub struct ComponentTextCache<R: TextModelRunner> {
     shared: Arc<Shared<R>>,
+}
+
+impl<R: TextModelRunner> Drop for ComponentTextCache<R> {
+    /// A frontier task holds the cache state until it ends: wait for it, so
+    /// the state (its disk directory included) goes with this handle once no
+    /// lease holds it either, as Gufo's teardown joins the task.
+    fn drop(&mut self) {
+        self.shared.join_frontier_workers();
+    }
 }
 
 impl<R: TextModelRunner> ComponentTextCache<R> {
@@ -920,7 +1090,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             Arc::new(|line: &str| logging::info("cache", line)),
             Arc::new(|line: &str| logging::warn("cache", line)),
         );
-        let mut resources = runner.create_cache_resources(&ledger, ram)?;
+        let mut resources = runner.create_cache_resources_for_sessions(&ledger, ram, count)?;
         let identity = resources.adapter.compatibility_identity();
         let index = PrefixIndex::new(&ledger)?;
         let mut retention = RetentionPolicy::new(
@@ -974,6 +1144,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             pending: (0..2 * PERSISTENCE_DEPTH).map(|_| None).collect(),
             pending_durable: (0..2 * PERSISTENCE_DEPTH).map(|_| None).collect(),
         }));
+        let demotion = Arc::new(Mutex::new(DemotionSlot::default()));
         let mut slots = Vec::with_capacity(count);
         for i in 0..count {
             let preservation = (resources.stream)()
@@ -995,18 +1166,28 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         let mut automatic_bytes = 0;
         let mut max_bytes = 0;
         let mut slot_pinned_bytes = 0;
+        let mut owned_manifest_bytes = 0;
         let mut pinned = 0;
         let mut limit = 0;
         if ram_enabled && resources.commit_backing.is_some() {
             let claim = runner.resource_claim();
-            // The claim measures the host after the slots allocated, so bytes
-            // they pinned are missing from it: add them back, in full to the
-            // ceiling and half to the automatic budget. The ledger charges
-            // them on top of the cache's own budget.
+            // The claim measures the host after the slots and disk recovery
+            // allocated. Pinned slots sit above the cache budget; recovered
+            // manifest vectors are already inside it. Compare only the
+            // budget's remaining obligations with the remaining host
+            // headroom: add both back, in full to the ceiling and half to
+            // the automatic budget. Neither ledger reservations nor its
+            // converted estimates establish materialized storage.
             pinned = resources.pinned_bytes.as_ref().map_or(0, |pinned| pinned());
+            owned_manifest_bytes = match &store {
+                Some(store) => store.owned_manifest_bytes()?,
+                None => 0,
+            };
             let measured = claim.retained_snapshot_capacity_bytes.unwrap_or(0);
-            let automatic = measured + pinned / 2;
-            let ceiling = claim.retained_snapshot_ceiling_bytes.unwrap_or(measured) + pinned;
+            let owned = pinned.saturating_add(owned_manifest_bytes);
+            let automatic = measured.saturating_add(owned / 2);
+            let host_ceiling = claim.retained_snapshot_ceiling_bytes.unwrap_or(measured);
+            let ceiling = host_ceiling.saturating_add(owned);
             automatic_bytes = TextRunnerRamCacheOptions::AUTOMATIC_MAX_BYTES.min(automatic);
             // Staging is pinned host memory too, so the host keeps its
             // reserve only if both fit under the ceiling.
@@ -1017,9 +1198,25 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             if automatic_ram {
                 ram = ram.min(automatic);
             }
-            limit = (ram + pinned).min(max_bytes).min(ledger.limits().ram_bytes);
+            limit = ram
+                .saturating_add(pinned)
+                .min(max_bytes)
+                .min(ledger.limits().ram_bytes);
             let charged = ledger.snapshot().ram_bytes;
             let granted = ram.min(limit.saturating_sub(pinned));
+            logging::info(
+                "cache",
+                &format!(
+                    "{SCHEMA} event=ram_admission requested_bytes={requested} \
+                     host_ceiling_bytes={host_ceiling} \
+                     owned_manifest_bytes={owned_manifest_bytes} slot_pinned_bytes={pinned} \
+                     staging_capacity_bytes={staging} ledger_ram_bytes={charged} \
+                     proposed_grant_bytes={granted} additional_bytes={}",
+                    granted
+                        .saturating_sub(owned_manifest_bytes)
+                        .saturating_add(staging)
+                ),
+            );
             // When the slots leave no RAM for the cache above the host
             // reserve, refuse the load with the remedies (#1053). An explicit
             // budget below the other charges is the operator's setting.
@@ -1079,7 +1276,14 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             {
                 let mut guard = lock(&state);
                 let st = &mut *guard;
-                let catalog = DiskCatalog::new(&ledger, store.clone(), st.retention.index_mut())?;
+                // A reuse stays recent for one disk budget of admitted
+                // bytes.
+                let catalog = DiskCatalog::new(
+                    &ledger,
+                    store.clone(),
+                    st.retention.index_mut(),
+                    options.capacity_bytes as u64,
+                )?;
                 for durable in store.entries() {
                     let manifest = durable.manifest();
                     ExecutionHistory::observe_durable_id(manifest.checkpoint)?;
@@ -1145,8 +1349,17 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 ram.max(1),
                 Arc::new(move || lock(&idle_state).idle()),
             );
+            let completed_step = options.min_checkpoint_step_tokens;
+            let completed_demotion = demotion.clone();
             config.completed = Some(Arc::new(move |id, success| {
-                persistence_completed(&completed_state, &completed_identity, id, success);
+                persistence_completed(
+                    &completed_state,
+                    &completed_demotion,
+                    &completed_identity,
+                    completed_step,
+                    id,
+                    success,
+                );
             }));
             config.reclaim = Some(Arc::new(move |manifest: &DiskManifest| {
                 // A checkpoint larger than the entire disk budget cannot be
@@ -1176,6 +1389,22 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 config,
             )?);
             streaming = Some(stream_store);
+            if ram_enabled {
+                // Pressure may queue one RAM-only victim for disk from its
+                // retained payload; grid checkpoints stay in RAM.
+                let slot = demotion.clone();
+                lock(&state).retention.set_demotion(Some(Box::new(
+                    move |checkpoint: Arc<Checkpoint>| {
+                        let mut slot = lock(&slot);
+                        if slot.id == CheckpointId::default()
+                            && checkpoint.purpose() != CheckpointPurpose::Grid
+                        {
+                            slot.id = checkpoint.id();
+                            slot.checkpoint = Some(checkpoint);
+                        }
+                    },
+                )));
+            }
         }
         logging::info(
             "cache",
@@ -1183,7 +1412,8 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 "{SCHEMA} event=configured sessions={count} snapshot_entries=128 \
                  capacity_bytes={budget} staging_capacity_bytes={} automatic_bytes={automatic_bytes} \
                  max_bytes={max_bytes} disk_capacity_bytes={disk_capacity} \
-                 slot_pinned_bytes={slot_pinned_bytes} ram_cache={} disk_backing_bytes={disk_backing}",
+                 slot_pinned_bytes={slot_pinned_bytes} owned_manifest_bytes={owned_manifest_bytes} \
+                 ram_cache={} disk_backing_bytes={disk_backing}",
                 ledger.limits().staging_bytes,
                 if ram_enabled { "on" } else { "off" },
             ),
@@ -1193,6 +1423,8 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 queue,
                 streaming,
                 state,
+                frontier_ready: std::sync::Condvar::new(),
+                demotion,
                 slots,
                 _disk: store,
                 resources,
@@ -1228,8 +1460,17 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         }
         let shared = &self.shared;
         let input = inputs(prompt.len(), context.as_deref())?;
-        let (found, index, mut live, reply_starts, reply_ends, common, history) =
-            self.select_entry(prompt, &input, reuse, stable)?;
+        let Some((found, index, mut live, reply_starts, reply_ends, common, history)) =
+            self.select_entry(prompt, &input, reuse, stable, &is_cancelled)?
+        else {
+            return Ok(None);
+        };
+        // The slot's last frontier capture has ended (admission waited for
+        // it); reap its thread before taking the slot.
+        let worker = lock(&shared.state).entries[index].frontier_worker.take();
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
         let slot = match shared.slots[index].acquire(live, &StopToken::none()) {
             Ok(slot) => slot,
             Err(error) => {
@@ -1263,6 +1504,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             active: true,
             preserve_source: false,
             persist,
+            generated_frontier: false,
             source: CheckpointId::default(),
             edit_boundaries: Vec::with_capacity(RetentionPolicy::RECORD_LIMIT),
             _edit_metadata: ResourceCharge::default(),
@@ -1298,17 +1540,30 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         input: &CacheInput,
         reuse: bool,
         stable: usize,
-    ) -> Result<(
-        PrefixLookup,
-        usize,
-        Option<BorrowedLocation>,
-        Vec<usize>,
-        Vec<usize>,
-        usize,
-        Option<ExecutionHistory>,
-    )> {
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<
+        Option<(
+            PrefixLookup,
+            usize,
+            Option<BorrowedLocation>,
+            Vec<usize>,
+            Vec<usize>,
+            usize,
+            Option<ExecutionHistory>,
+        )>,
+    > {
         let shared = &self.shared;
-        let mut guard = lock(&shared.state);
+        // A frontier capture after a commit runs alone on the device;
+        // admission waits for it, then selects under the same lock.
+        let mut guard = shared
+            .frontier_ready
+            .wait_while(lock(&shared.state), |st| {
+                st.entries.iter().any(|entry| entry.frontier_active)
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancelled() {
+            return Ok(None);
+        }
         let st = &mut *guard;
         if let Some(catalog) = st.catalog.as_mut() {
             catalog.reconcile(st.retention.index_mut());
@@ -1466,7 +1721,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             (Vec::new(), Vec::new())
         };
         let history = entry.history.take();
-        Ok((
+        Ok(Some((
             found,
             index,
             live,
@@ -1474,7 +1729,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             reply_ends,
             common,
             history,
-        ))
+        )))
     }
 
     /// A disk job writing a prefix of the prompt much deeper than any
@@ -1511,7 +1766,9 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             let tokens = &capture.manifest.tokens;
             // Acquire skips an unaligned checkpoint below the prompt end.
             if tokens.len() > prompt.len()
-                || (!tokens.len().is_multiple_of(alignment) && tokens.len() < prompt.len())
+                || (capture.manifest.purpose != CheckpointPurpose::Generated
+                    && !tokens.len().is_multiple_of(alignment)
+                    && tokens.len() < prompt.len())
                 || capture.manifest.input != at(&input, tokens.len())
                 || !prompt.starts_with(tokens)
             {
@@ -1580,30 +1837,116 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     ) -> bool {
         let shared = &self.shared;
         let state = lock(&shared.state);
-        let empty_input = at(&CacheInput::plain(0, Vec::new()), 0);
-        let mut selected: Option<&Vec<Token>> = None;
-        let mut seam = 0;
+        let mut selected: Vec<Token> = Vec::new();
+        let (mut seam, mut exact_depth, mut aligned_stable) = (0, 0, 0);
+        // The prompt's own tokens already begin a frontier, as an unchanged
+        // retry does. Rewriting it to an older frontier's tokens would only
+        // change what the identical request samples.
+        let mut covered = false;
         // Tokens for the rest of a prompt token the frontier ends inside.
         let mut rest = Vec::new();
+        let original: &[Token] = prompt;
+        let original_stable = *stable;
+        let mut consider = |frontier: &[Token], edges: TrimEdges<'_>| {
+            let (prompt, stable) = (original, original_stable);
+            let common = frontier
+                .iter()
+                .zip(prompt.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if common == prompt.len() {
+                covered = true;
+                return;
+            }
+            if common == frontier.len() {
+                exact_depth = exact_depth.max(frontier.len());
+                return;
+            }
+            if common == 0
+                || (!selected.is_empty() && frontier.len() <= selected.len())
+                || frontier.len() <= exact_depth
+            {
+                return;
+            }
+            let Some(end) = frontier_text_end(frontier, prompt, common, &*shared.runner, edges)
+            else {
+                return;
+            };
+            let mut frontier = frontier;
+            let mut mapped = 0;
+            if end.frontier < frontier.len() {
+                // A prompt ending inside the frontier gains only from a
+                // checkpoint exactly at that end: an unchanged retry of an
+                // aligned prompt, whose fresh tokenization would otherwise
+                // diverge from the retained one.
+                frontier = &frontier[..end.frontier];
+                let query = shared.query(frontier, at(&CacheInput::plain(0, Vec::new()), 0));
+                if state.index().cached_prefix_tokens(&query).unwrap_or(0) != frontier.len() as Rows
+                {
+                    return;
+                }
+                // The whole prompt is rewritten, so its stable boundary moves
+                // to the frontier token boundary ending the same text, if
+                // there is one.
+                mapped = stable;
+                if stable > common {
+                    let at = frontier_text_end(
+                        frontier,
+                        &prompt[..stable],
+                        common,
+                        &*shared.runner,
+                        edges,
+                    );
+                    match at {
+                        Some(at) if at.partial.is_empty() && at.prompt == stable => {
+                            mapped = at.frontier;
+                        }
+                        _ => return,
+                    }
+                }
+                if (!selected.is_empty() && frontier.len() <= selected.len())
+                    || frontier.len() <= exact_depth
+                {
+                    return;
+                }
+            } else if stable != 0 && stable < end.prompt {
+                return;
+            } else if stable != 0 {
+                mapped = stable - end.prompt + frontier.len();
+            }
+            let mut tail = Vec::new();
+            if !end.partial.is_empty() {
+                // A fragment that does not tokenize back to its own bytes (a
+                // split UTF-8 sequence, say) cannot follow the frontier.
+                let Ok(text) = std::str::from_utf8(&end.partial) else {
+                    return;
+                };
+                let Ok(tokens) = shared.runner.tokenize(text) else {
+                    return;
+                };
+                if tokens.is_empty()
+                    || shared.runner.decode(&tokens).ok().as_deref() != Some(&end.partial[..])
+                {
+                    return;
+                }
+                tail = tokens;
+            }
+            if frontier.len() + tail.len() + (prompt.len() - end.prompt) >= max_tokens {
+                return;
+            }
+            selected = frontier.to_vec();
+            seam = end.prompt;
+            aligned_stable = if stable != 0 { mapped + tail.len() } else { 0 };
+            rest = tail;
+        };
         for entry in &state.entries {
             let frontier = &entry.live_tokens;
             // Positions of image inputs would move with the rewrite.
             if entry.live.is_none()
                 || entry.busy
                 || frontier.is_empty()
-                || entry.live_input != empty_input
+                || !entry.live_input.is_empty()
             {
-                continue;
-            }
-            let common = frontier
-                .iter()
-                .zip(prompt.iter())
-                .take_while(|(a, b)| a == b)
-                .count();
-            if common == frontier.len() {
-                return false;
-            }
-            if common == 0 || selected.is_some_and(|s| frontier.len() <= s.len()) {
                 continue;
             }
             let edges = if trimmed {
@@ -1617,40 +1960,25 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                     ends: &[],
                 }
             };
-            let Some(end) = frontier_text_end(frontier, prompt, common, &*shared.runner, edges)
-            else {
-                continue;
-            };
-            if *stable != 0 && *stable < end.prompt {
-                continue;
-            }
-            let mut tail = Vec::new();
-            if !end.partial.is_empty() {
-                // A fragment that does not tokenize back to its own bytes (a
-                // split UTF-8 sequence, say) cannot follow the frontier.
-                let Ok(text) = std::str::from_utf8(&end.partial) else {
-                    continue;
-                };
-                let Ok(tokens) = shared.runner.tokenize(text) else {
-                    continue;
-                };
-                if tokens.is_empty()
-                    || shared.runner.decode(&tokens).ok().as_deref() != Some(&end.partial[..])
-                {
-                    continue;
-                }
-                tail = tokens;
-            }
-            if frontier.len() + tail.len() + (prompt.len() - end.prompt) >= max_tokens {
-                continue;
-            }
-            selected = Some(frontier);
-            seam = end.prompt;
-            rest = tail;
+            consider(frontier, edges);
         }
-        let Some(selected) = selected else {
+        // Retained checkpoints have no template whitespace-edge metadata:
+        // only byte-identical text is rewritten after a cold assignment or a
+        // restart.
+        state
+            .index()
+            .visit_generated(&shared.identity, &mut |frontier| {
+                consider(
+                    frontier,
+                    TrimEdges {
+                        starts: &[],
+                        ends: &[],
+                    },
+                );
+            });
+        if covered || selected.is_empty() || exact_depth >= selected.len() {
             return false;
-        };
+        }
         if logging::enabled(LogLevel::Debug) {
             logging::debug(
                 "cache",
@@ -1663,11 +1991,9 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 ),
             );
         }
-        if *stable != 0 {
-            *stable = *stable - seam + selected.len() + rest.len();
-        }
+        *stable = aligned_stable;
         let mut aligned = Vec::with_capacity(selected.len() + rest.len() + prompt.len() - seam);
-        aligned.extend_from_slice(selected);
+        aligned.extend_from_slice(&selected);
         aligned.extend_from_slice(&rest);
         aligned.extend_from_slice(&prompt[seam..]);
         *prompt = aligned;
@@ -1773,6 +2099,11 @@ struct FrontierEnd {
     /// Bytes of the last of them past the frontier's end, when it ends
     /// inside one, as a reply cut off by the token limit can.
     partial: Vec<u8>,
+    /// Frontier tokens whose text the prompt covers: all of them, or fewer
+    /// when the whole prompt is byte-identical text ending at a frontier
+    /// token boundary (an unchanged retry of a prompt that was itself
+    /// aligned).
+    frontier: usize,
 }
 
 /// Where a chat template may have trimmed whitespace from a reply in the
@@ -1785,10 +2116,12 @@ struct TrimEdges<'a> {
 }
 
 /// Where the text of all of `frontier` ends in `prompt`, or `None` when the
-/// texts differ first. Only tokens past an ID mismatch are decoded; equal IDs
-/// at a shared boundary are skipped as they are. Frontier whitespace the
-/// prompt lacks matches only at the edges of a reply, where the frontier
-/// ends or both continue with the same token.
+/// texts differ first. A prompt whose whole text exactly equals a longer
+/// prefix of the frontier, ending at one of its token boundaries, covers that
+/// prefix. Only tokens past an ID mismatch are decoded; equal IDs at a shared
+/// boundary are skipped as they are. Frontier whitespace the prompt lacks
+/// matches only at the edges of a reply, where the frontier ends or both
+/// continue with the same token.
 fn frontier_text_end<R: TextModelRunner>(
     frontier: &[Token],
     prompt: &[Token],
@@ -1801,22 +2134,35 @@ fn frontier_text_end<R: TextModelRunner>(
     // Bytes one side has consumed past the other's last token boundary.
     let mut ahead: Vec<u8> = Vec::new();
     let mut frontier_ahead = false;
+    // Whitespace was just dropped at a reply edge. A prompt ending there
+    // would gain whitespace it never had, unless later text follows the edge.
+    let mut trimmed = false;
     loop {
         if ahead.is_empty() {
             if f == frontier.len() {
                 return Some(FrontierEnd {
                     prompt: p,
                     partial: Vec::new(),
+                    frontier: f,
                 });
             }
             if p == prompt.len() {
-                return None;
+                if trimmed || f == common {
+                    return None;
+                }
+                return Some(FrontierEnd {
+                    prompt: p,
+                    partial: Vec::new(),
+                    frontier: f,
+                });
             }
             if frontier[f] == prompt[p] {
                 f += 1;
                 p += 1;
+                trimmed = false;
                 continue;
             }
+            trimmed = false;
             ahead = piece(frontier[f]);
             f += 1;
             frontier_ahead = true;
@@ -1836,6 +2182,7 @@ fn frontier_text_end<R: TextModelRunner>(
             return Some(FrontierEnd {
                 prompt: p,
                 partial: ahead,
+                frontier: f,
             });
         }
         let next = piece(lagging[*at]);
@@ -1862,6 +2209,7 @@ fn frontier_text_end<R: TextModelRunner>(
             if !edges.ends.contains(&f) && (!whole || !edges.starts.contains(&first)) {
                 return None;
             }
+            trimmed = true;
             ahead.clear();
             continue;
         }
@@ -1871,6 +2219,105 @@ fn frontier_text_end<R: TextModelRunner>(
             ahead = next[n..].to_vec();
             frontier_ahead = !frontier_ahead;
         }
+    }
+}
+
+/// Clears a slot's frontier barrier and wakes admission unless a frontier
+/// task took it over.
+struct FrontierBarrier<'a, R: TextModelRunner> {
+    shared: &'a Shared<R>,
+    index: usize,
+    armed: bool,
+}
+
+impl<R: TextModelRunner> Drop for FrontierBarrier<'_, R> {
+    fn drop(&mut self) {
+        if self.armed {
+            lock(&self.shared.state).entries[self.index].frontier_active = false;
+            self.shared.frontier_ready.notify_all();
+        }
+    }
+}
+
+/// The generated-frontier capture of a committed slot, on its own thread
+/// while no other slot is busy: it leases the slot again at its live
+/// frontier, captures prompt and generated tokens as a generated
+/// checkpoint, publishes it and keeps the frontier live.
+struct FrontierTask<R: TextModelRunner> {
+    shared: Arc<Shared<R>>,
+    index: usize,
+    location: BorrowedLocation,
+    input: CacheInput,
+    prompt: Vec<Token>,
+    stable: usize,
+    cached: usize,
+    source: CheckpointId,
+    persist: bool,
+    live: Vec<Token>,
+}
+
+impl<R: TextModelRunner> FrontierTask<R> {
+    fn run(self) {
+        let shared = self.shared.clone();
+        // Clears the barrier however the capture ends, a panic included:
+        // admission must never wait for a task that is gone.
+        let _barrier = FrontierBarrier {
+            shared: &shared,
+            index: self.index,
+            armed: true,
+        };
+        if let Err(error) = self.capture() {
+            logging::info(
+                "cache",
+                &format!("event=frontier_capture_refused reason={error}"),
+            );
+        }
+    }
+
+    fn capture(self) -> Result<()> {
+        let shared = &self.shared;
+        let slot = shared.slots[self.index].acquire(Some(self.location), &StopToken::none())?;
+        // The lease owns the slot's history while it holds the slot; no
+        // admission runs until the barrier clears.
+        let history = lock(&shared.state).entries[self.index].history.take();
+        let mut task = ComponentLease {
+            shared: shared.clone(),
+            index: self.index,
+            slot: Some(slot),
+            history,
+            input: self.input,
+            prompt: self.prompt,
+            cached: self.cached,
+            restored: 0,
+            stable: self.stable,
+            capture_boundary: self.live.len(),
+            restore_time: 0.0,
+            disk_hit: false,
+            // Dropping the task never invalidates the entry.
+            active: false,
+            preserve_source: false,
+            persist: self.persist,
+            generated_frontier: true,
+            source: self.source,
+            edit_boundaries: Vec::new(),
+            _edit_metadata: ResourceCharge::default(),
+            purpose: SnapshotPurpose::Continuation,
+            capture_tokens: self.live.clone(),
+            reply_starts: Vec::new(),
+            reply_ends: Vec::new(),
+            lookup_result: ContinuationLookup::default(),
+            metrics: ComponentCacheMetrics::default(),
+        };
+        let captured = task
+            .capture()
+            .map(|frontier| task.publish_snapshot(self.live, Arc::new(frontier), false));
+        let history = task.history.take();
+        let slot = task.slot.take();
+        lock(&shared.state).entries[self.index].history = history;
+        if let Some(slot) = slot {
+            slot.commit()?;
+        }
+        captured.map(|_| ())
     }
 }
 
@@ -1895,6 +2342,9 @@ pub struct ComponentLease<R: TextModelRunner> {
     preserve_source: bool,
     /// False keeps every checkpoint this lease captures in RAM only.
     persist: bool,
+    /// Captures the executed frontier (prompt and generated tokens) after
+    /// its commit, as a generated checkpoint.
+    generated_frontier: bool,
     source: CheckpointId,
     edit_boundaries: Vec<CheckpointId>,
     _edit_metadata: ResourceCharge,
@@ -1948,6 +2398,15 @@ struct DurableCopy<A: Adapter + ?Sized> {
 }
 
 impl<R: TextModelRunner> ComponentLease<R> {
+    /// Marks a retention request with this request's serving turn, its
+    /// disk opt-out and whether it is an optional generated copy
+    /// (`Lease::Impl::Retain`).
+    fn serving_turn(&self, request: &mut RetentionRequest<'_>) {
+        request.turn = lock(&self.shared.state).entries[self.index].used;
+        request.persistable = self.persist;
+        request.optional_frontier = self.generated_frontier;
+    }
+
     fn slot_lease(&self) -> CacheResult<&SlotLease<DynAdapter<R>>> {
         self.slot
             .as_ref()
@@ -2077,9 +2536,18 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 break;
             }
             let boundary = candidate.boundary as usize;
+            // A generated frontier restores at its own, unaligned end.
+            let generated = candidate
+                .checkpoint
+                .as_ref()
+                .is_some_and(|c| c.purpose() == CheckpointPurpose::Generated)
+                || candidate
+                    .durable
+                    .as_ref()
+                    .is_some_and(|d| d.manifest().purpose == CheckpointPurpose::Generated);
             if candidate.live.is_some()
                 || !whole_inputs(boundary)
-                || (!boundary.is_multiple_of(alignment) && boundary < prompt_tokens)
+                || (!generated && !boundary.is_multiple_of(alignment) && boundary < prompt_tokens)
             {
                 continue;
             }
@@ -2192,6 +2660,19 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 self.cached, self.restored, self.restore_time
             ),
         );
+        if let Some(estimate) = shared.adapter().cost() {
+            logging::info(
+                "cache",
+                &format!(
+                    "{SCHEMA} event=cost_estimate from={} to={} prefill_ms={:.6} restore_ms={:.6}",
+                    self.cached,
+                    prompt_tokens,
+                    1000.0
+                        * estimate.prefill_seconds(self.cached as Rows, prompt_tokens as Rows)?,
+                    1000.0 * estimate.restore_seconds(self.restored, self.disk_hit)?
+                ),
+            );
+        }
         Ok(())
     }
 
@@ -2555,7 +3036,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             };
         }
         let capture_tokens = self.capture_tokens.clone();
-        let retain = retention_request(
+        let mut retain = retention_request(
             &shared.identity,
             &self.input,
             self.prompt.len(),
@@ -2568,8 +3049,11 @@ impl<R: TextModelRunner> ComponentLease<R> {
             &self.edit_boundaries,
             self.cached,
         );
-        let reclaim = || lock(&shared.state).retention.reclaim(&retain);
+        self.serving_turn(&mut retain);
+        let reclaim = || shared.reclaim(&retain);
+        let generated = self.generated_frontier;
         let purpose = match self.purpose {
+            _ if self.generated_frontier => CheckpointPurpose::Generated,
             SnapshotPurpose::History => CheckpointPurpose::Grid,
             SnapshotPurpose::BranchPoint => CheckpointPurpose::Learned,
             _ => CheckpointPurpose::Prompt,
@@ -2639,6 +3123,23 @@ impl<R: TextModelRunner> ComponentLease<R> {
                         payloads[b].bytes.cmp(&payloads[a].bytes).then(a.cmp(&b))
                     });
                     loop {
+                        // A generated frontier is optional: it needs room
+                        // for one more capture after it.
+                        if generated && let Some(can_capture) = &shared.resources.can_capture {
+                            let _metadata = shared.ledger.reserve(
+                                ResourceCategory::Metadata,
+                                2 * payloads.len().max(1) * std::mem::size_of::<PayloadRequest>(),
+                            )?;
+                            let mut with_headroom = Vec::with_capacity(2 * payloads.len());
+                            with_headroom.extend_from_slice(payloads);
+                            with_headroom.extend_from_slice(payloads);
+                            if !can_capture(&with_headroom) {
+                                if reclaim() {
+                                    continue;
+                                }
+                                return Err(gufo_cache::Error::Runtime(FRONTIER_HEADROOM.into()));
+                            }
+                        }
                         let allocated = (|| -> CacheResult<()> {
                             if let Some(can_capture) = &shared.resources.can_capture
                                 && !can_capture(payloads)
@@ -2762,6 +3263,17 @@ impl<R: TextModelRunner> ComponentLease<R> {
                         break;
                     }
                 }
+                Err(gufo_cache::Error::Runtime(message)) if message == FRONTIER_HEADROOM => {
+                    // Do not bypass the foreground reserve through optional
+                    // disk staging. The live frontier stays usable until its
+                    // slot is reassigned.
+                    logging::info("cache", "event=frontier_capture_refused reason=headroom");
+                    return Ok(ComponentSnapshot {
+                        checkpoint: None,
+                        durable: None,
+                        bytes: 0,
+                    });
+                }
                 Err(error) => {
                     Self::failed(&error);
                     return Err(error);
@@ -2815,8 +3327,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
         };
         let adapter = shared.adapter().clone();
         let capture_tokens = self.capture_tokens.clone();
-        let capture_input = at(&self.input, capture_tokens.len());
-        if self.purpose != SnapshotPurpose::BranchPoint
+        let capture_input = at(&self.input, capture_tokens.len().min(self.prompt.len()));
+        if !self.generated_frontier
+            && self.purpose != SnapshotPurpose::BranchPoint
             && shared.within_disk_step(&capture_tokens, &capture_input)
         {
             return Ok(None);
@@ -2885,7 +3398,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
             input: capture_input.clone(),
             tokens: capture_tokens.clone(),
             components: Vec::with_capacity(descriptors.len()),
-            purpose: if self.purpose == SnapshotPurpose::BranchPoint {
+            purpose: if self.generated_frontier {
+                CheckpointPurpose::Generated
+            } else if self.purpose == SnapshotPurpose::BranchPoint {
                 CheckpointPurpose::Learned
             } else {
                 CheckpointPurpose::Prompt
@@ -3016,7 +3531,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         if self.source.0 != 0 {
             protected.push(self.source);
         }
-        let retain = retention_request(
+        let mut retain = retention_request(
             &shared.identity,
             &self.input,
             self.prompt.len(),
@@ -3029,6 +3544,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             &protected,
             self.cached,
         );
+        self.serving_turn(&mut retain);
         while !copies.is_empty() {
             let allocated = (|| -> CacheResult<()> {
                 if let Some(can_capture) = &shared.resources.can_capture
@@ -3047,7 +3563,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                     for copy in &mut copies {
                         copy.buffer = None;
                     }
-                    if !lock(&shared.state).retention.reclaim(&retain) {
+                    if !shared.reclaim(&retain) {
                         return Err(error);
                     }
                 }
@@ -3145,7 +3661,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             Ok(bytes) => bytes,
             Err(_) => snapshot.bytes,
         };
-        let retain = retention_request(
+        let mut retain = retention_request(
             &shared.identity,
             &self.input,
             self.prompt.len(),
@@ -3158,9 +3674,11 @@ impl<R: TextModelRunner> ComponentLease<R> {
             &self.edit_boundaries,
             self.cached,
         );
+        self.serving_turn(&mut retain);
         let admitted = lock(&shared.state)
             .retention
             .admit(&retain, &mut || Ok(checkpoint.clone()));
+        shared.drain_demotion();
         if !admitted {
             return 0;
         }
@@ -3175,7 +3693,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             return snapshot.bytes;
         }
         let started = Instant::now();
-        match shared.persist_checkpoint(checkpoint) {
+        match shared.persist_checkpoint(checkpoint, false) {
             Ok(bytes) => self.metrics.disk_queued_bytes += bytes,
             Err(error) => logging::info(
                 "cache",
@@ -3203,6 +3721,48 @@ impl<R: TextModelRunner> ComponentLease<R> {
             return Ok(bytes);
         }
         let shared = self.shared.clone();
+        // The optional frontier capture runs after the commit when the
+        // device is idle. Concurrent foreground leases keep the exclusive
+        // capture path here; an idle task must never race their execution
+        // or a new slot admission.
+        let capture_frontier = live_tokens.len() > self.prompt.len()
+            && (shared.ram_enabled || (self.persist && shared.queue.is_some()));
+        // Clears admission's barrier even if the bookkeeping below fails
+        // before the task starts.
+        let mut barrier = FrontierBarrier {
+            shared: &shared,
+            index: self.index,
+            armed: false,
+        };
+        let mut async_frontier = false;
+        if capture_frontier {
+            let mut state = lock(&shared.state);
+            async_frontier = state
+                .entries
+                .iter()
+                .enumerate()
+                .all(|(i, e)| i == self.index || (!e.busy && !e.frontier_active));
+            if async_frontier {
+                state.entries[self.index].frontier_active = true;
+                barrier.armed = true;
+            }
+        }
+        if capture_frontier && !async_frontier {
+            self.generated_frontier = true;
+            self.capture_tokens = live_tokens.clone();
+            self.capture_boundary = live_tokens.len();
+            self.purpose = SnapshotPurpose::Continuation;
+            self.preserve_source = false;
+            match self.capture() {
+                Ok(frontier) => {
+                    let _ = self.publish_snapshot(live_tokens.clone(), Arc::new(frontier), false);
+                }
+                Err(error) => logging::info(
+                    "cache",
+                    &format!("event=frontier_capture_refused reason={error}"),
+                ),
+            }
+        }
         let mut slot = self
             .slot
             .take()
@@ -3240,15 +3800,40 @@ impl<R: TextModelRunner> ComponentLease<R> {
         entry.busy = false;
         self.active = false;
         match inserted {
-            Ok(id) => {
-                entry.live = Some(id);
-                Ok(bytes)
-            }
+            Ok(id) => entry.live = Some(id),
             Err(error) => {
                 entry.live_tokens.clear();
-                Err(error.into())
+                return Err(error.into());
             }
         }
+        if async_frontier {
+            // Every input of the task is independent of this request; the
+            // handle is published under the lock before completion can wake
+            // admission.
+            let task = FrontierTask {
+                shared: shared.clone(),
+                index: self.index,
+                location,
+                input: self.input.clone(),
+                prompt: self.prompt.clone(),
+                stable: self.stable,
+                cached: self.cached,
+                source: self.source,
+                persist: self.persist,
+                live: entry.live_tokens.clone(),
+            };
+            let spawned = std::thread::Builder::new()
+                .name("cache-frontier".into())
+                .spawn(move || task.run());
+            if let Ok(worker) = spawned {
+                state.entries[self.index].frontier_worker = Some(worker);
+                barrier.armed = false;
+            }
+            // Otherwise the barrier releases admission; the live frontier
+            // stays reusable.
+        }
+        drop(guard);
+        Ok(bytes)
     }
 
     /// Ends the lease without a live frontier: the slot is invalidated and

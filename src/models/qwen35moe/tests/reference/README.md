@@ -14,11 +14,13 @@ in this directory. Cargo builds none of it.
 | `q35moe_probe.cmake` | Its test target in the extension's build, excluded from `all` |
 | `q35moe-probe-hook.patch` | Hooks the target into the extension: an optional `include` of `tests/q35moe_probe.cmake` in `extension.cmake` and a `q35moe_probe` test target in `extension.json` |
 | `vision-gate.patch` | Admits the projection width 2048 in the extension's three vision gates (`drivers.cpp` `LoadQwenVision`, `runner.cpp` `CreateQwenTextRunner`, `vision/encoder.hip`); without it the extension refuses images for this model. Gates only: no arithmetic or weight-format change, and the text modes give the same bits with and without it |
+| `fused-vision-attention.patch` | Gufo v0.35.0's fused vision encoder attention (Gufo #1236) in the extension's vendored encoder (`vision/encoder.hip`, after `vision-gate.patch`), as rusty-gufo's shared encoder runs it. Only image embeddings change; the image fixtures come from a probe with it |
 | `record_fixtures.py` | Runs the probe twice per target, compares the runs and writes the fixtures |
 
 The probe, its CMake snippet and the script are this project's code (MIT OR
-Apache-2.0), written against the extension's headers. The two patches are
-small diffs of the extension's files, which stay under its
+Apache-2.0), written against the extension's headers. The patches are
+small diffs of the extension's files (the third one Gufo's change to the
+file the extension vendors), which stay under its
 [MIT license](../../../../../licenses/qwen35moe-extension.txt).
 
 ## Build
@@ -31,7 +33,8 @@ git -C $UPSTREAM checkout 0fb50ce436044a9687c78635e7afbc2bb65fc6f4
 git -C $EXTENSION checkout 4882b7a6954fe472218d0d120ee3665076fe71fa
 mkdir -p $EXTENSION/tests
 cp q35moe_probe.cpp q35moe_probe.cmake $EXTENSION/tests/
-git -C $EXTENSION apply $PWD/q35moe-probe-hook.patch $PWD/vision-gate.patch
+git -C $EXTENSION apply $PWD/q35moe-probe-hook.patch $PWD/vision-gate.patch \
+  $PWD/fused-vision-attention.patch
 R=$ROCM_PATH G=$(dirname "$(cc -print-libgcc-file-name)")
 cd $UPSTREAM
 HIP_PATH=$R cmake --preset gpu-test -B build/q35moe-gpu -DROCM_PATH=$R \
@@ -126,4 +129,6 @@ reference set. The tests require `repeat_identical`, `kv_cache` `f16` and
 `rocm_libraries` `/opt/rocm/core-10.1/lib` (the script resolves symbolic
 links). The checked-in fixtures name the probe that recorded them,
 `399bd42e09d0edc0`; the copy here differs from it only in its header comment
-and clang-format layout, so a new recording names another hash.
+and clang-format layout, so a new recording names another hash. The `vision`
+files come from a probe with `fused-vision-attention.patch`; no other mode
+runs the encoder, so the others hold for a probe with or without it.

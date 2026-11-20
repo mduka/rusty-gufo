@@ -142,14 +142,60 @@ pub struct ComponentCacheHooks {
     pub host_ceiling: Arc<dyn Fn() -> usize + Send + Sync>,
     pub warn: Arc<dyn Fn(&str) + Send + Sync>,
     pub info: Arc<dyn Fn(&str) + Send + Sync>,
-    /// Transfer streams created up front for captures, restores and idle
-    /// spill (Gufo #1108). Each serving slot holds one for preservation.
-    /// Must be nonzero.
+    /// Native transfer streams created up front for captures, restores and
+    /// idle spill (Gufo #1108). With `transfer_leases` zero each lease owns
+    /// an exclusive stream; with more leases than streams, independently
+    /// fenced leases share FIFO streams ([`plan_component_transfers`] sizes
+    /// both from the serving slots). Must be nonzero.
     pub transfer_streams: usize,
+    /// Logical stream leases created up front; zero means
+    /// `transfer_streams`. They must cover each slot's preservation lease,
+    /// its foreground batches, idle work and disk staging. Sharing streams
+    /// never waits for another lease and creates nothing on acquisition.
+    pub transfer_leases: usize,
+}
+
+/// Native transfer streams and leases for a component cache of
+/// `sessions` slots (`PlanComponentTransfers`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComponentTransferPlan {
+    pub native_streams: usize,
+    pub leases: usize,
+}
+
+/// Each exclusively leased slot runs one capture, restore or reassignment
+/// batch (at most 16 transfers) and keeps one preservation lease; allow one
+/// submitted idle piece per slot and one serialized disk-staging transfer.
+/// The streams match the slot producers plus disk; transfers queue on a
+/// shared stream, and the leases bound outstanding completions.
+pub fn plan_component_transfers(sessions: usize) -> Result<ComponentTransferPlan> {
+    if sessions == 0 {
+        return Err(Error::InvalidArgument(
+            "cache transfer plan requires sessions",
+        ));
+    }
+    let leases = sessions
+        .checked_mul(18)
+        .and_then(|leases| leases.checked_add(1))
+        .ok_or(Error::Overflow("cache transfer plan overflows"))?;
+    Ok(ComponentTransferPlan {
+        native_streams: sessions + 1,
+        leases,
+    })
 }
 
 impl ComponentCacheHooks {
     pub const DEFAULT_TRANSFER_STREAMS: usize = 64;
+
+    /// The leases these hooks ask for (`transfer_leases`, else one per
+    /// stream).
+    pub fn leases(&self) -> usize {
+        if self.transfer_leases == 0 {
+            self.transfer_streams
+        } else {
+            self.transfer_leases
+        }
+    }
 
     pub fn new(
         host_ceiling: Arc<dyn Fn() -> usize + Send + Sync>,
@@ -161,6 +207,7 @@ impl ComponentCacheHooks {
             warn,
             info,
             transfer_streams: Self::DEFAULT_TRANSFER_STREAMS,
+            transfer_leases: 0,
         }
     }
 }

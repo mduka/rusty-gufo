@@ -18,8 +18,8 @@ use gufo_serve::gpu_share::GpuShare;
 use gufo_serve::logging::{self, LogLevel};
 use gufo_serve::pool::TextRunnerPool;
 use gufo_serve::scheduler::{
-    RequestMetadata, SchedulerRequest, TextGenerationScheduler, TextPrefillPolicy,
-    TextRequestPhase, TextSchedulerPolicy,
+    RequestMetadata, SchedulerRequest, TextGenerationScheduler, TextRequestPhase,
+    TextSchedulerPolicy,
 };
 
 use common::Semaphore;
@@ -122,6 +122,41 @@ fn multi_token_decode_publishes_draft_metrics_and_disables_prefix_reuse() {
     assert!(
         !second.cache_hit,
         "runner-disabled prefix reuse cannot retain speculative state"
+    );
+}
+
+/// A runner without prefix reuse captures nothing, so neither the snapshot
+/// target at the stable prefix nor a planned checkpoint splits its prompt.
+#[test]
+fn runner_without_prefix_reuse_prefills_in_one_pass() {
+    let control = FakeControl::new(Config {
+        prefix_reuse: false,
+        max_context: 4096,
+        ..Config::default()
+    });
+    let scheduler = scheduler(&control, 1);
+    let mut prompt = vec![5; 3000];
+    prompt[1..].fill(50);
+    let mut request = scheduler
+        .submit(
+            prompt,
+            2,
+            &SamplingConfig::default(),
+            None,
+            false,
+            RequestMetadata {
+                cache_prefix_tokens: 2048,
+                ..RequestMetadata::default()
+            },
+        )
+        .expect("submit");
+    let result = wait(&mut request);
+    assert_eq!(result.tokens, expected_tokens(5, 2));
+    assert!(
+        result.prefill_chunks == 1 && result.max_prefill_chunk_tokens == 3000,
+        "the prompt prefills in one pass: {} chunks, at most {} tokens",
+        result.prefill_chunks,
+        result.max_prefill_chunk_tokens
     );
 }
 
@@ -550,7 +585,7 @@ fn pending_limits_reject_before_state_admission() {
     let scheduler = make_scheduler(
         &control,
         1,
-        TextPrefillPolicy::default(),
+        0,
         TextSchedulerPolicy {
             max_pending_requests: 1,
             max_pending_requests_per_client: 1,
@@ -582,12 +617,52 @@ fn pending_limits_reject_before_state_admission() {
 }
 
 #[test]
+fn zero_pending_limits_admit_only_free_sessions() {
+    let control = FakeControl::with_gate(Config::default(), |g| g.block_advance_label = Some(1));
+    let scheduler = make_scheduler(
+        &control,
+        2,
+        0,
+        TextSchedulerPolicy {
+            max_pending_requests: 0,
+            max_pending_requests_per_client: 0,
+            ..TextSchedulerPolicy::default()
+        },
+    );
+    let mut active = submit_for(&scheduler, &[1], 4, "client").expect("submit");
+    control.wait_for_advance(1);
+    // The second session is free, so the client's next request runs there
+    // even though neither limit allows anything to wait.
+    let mut second = submit_for(&scheduler, &[2], 1, "client").expect("submit");
+    let rejected = submit_for(&scheduler, &[3], 1, "third-client")
+        .err()
+        .and_then(|e| generation_code(&e));
+    assert_eq!(
+        rejected,
+        Some(GenerationErrorCode::QueueFull),
+        "a zero pending limit rejects once every session is taken"
+    );
+    control.release_advance();
+    assert!(
+        wait(&mut active).tokens == expected_tokens(1, 4)
+            && wait(&mut second).tokens == expected_tokens(2, 1),
+        "a zero pending limit still admits work for free sessions"
+    );
+    let mut freed = submit_for(&scheduler, &[4], 1, "third-client").expect("submit");
+    assert_eq!(
+        wait(&mut freed).tokens,
+        expected_tokens(4, 1),
+        "freed sessions admit new work again"
+    );
+}
+
+#[test]
 fn pending_clients_are_round_robin_and_individually_bounded() {
     let control = FakeControl::with_gate(Config::default(), |g| g.block_advance_label = Some(1));
     let scheduler = make_scheduler(
         &control,
         1,
-        TextPrefillPolicy::default(),
+        0,
         TextSchedulerPolicy {
             max_pending_requests: 4,
             max_pending_requests_per_client: 2,
@@ -666,7 +741,7 @@ fn slow_consumer_output_is_bounded_and_reclaimed() {
     let scheduler = make_scheduler(
         &control,
         1,
-        TextPrefillPolicy::default(),
+        0,
         TextSchedulerPolicy {
             max_buffered_output_bytes_per_request: 4,
             max_buffered_output_bytes_total: 4,
@@ -741,7 +816,7 @@ fn generated_output_limit_applies_without_streaming() {
     let scheduler = make_scheduler(
         &control,
         1,
-        TextPrefillPolicy::default(),
+        0,
         TextSchedulerPolicy {
             max_output_bytes_per_request: 4,
             ..TextSchedulerPolicy::default()
@@ -1245,7 +1320,7 @@ fn progress_logging_is_opt_in_and_bounded() {
             let scheduler = make_scheduler(
                 &control,
                 1,
-                TextPrefillPolicy::default(),
+                0,
                 TextSchedulerPolicy {
                     log_progress: enabled,
                     ..TextSchedulerPolicy::default()
@@ -1437,7 +1512,7 @@ fn token_logprobs() {
                 ..TextSchedulerPolicy::default()
             }
         };
-        let scheduler = make_scheduler(&control, 1, TextPrefillPolicy::default(), policy);
+        let scheduler = make_scheduler(&control, 1, 0, policy);
         let sampling = SamplingConfig {
             logprobs: Some(0),
             ..SamplingConfig::default()
@@ -1498,11 +1573,15 @@ fn first_token_precedes_snapshot_and_preserves_budget() {
     for multi in [false, true] {
         let captured = Arc::new(Semaphore::default());
         let release = Arc::new(Semaphore::default());
+        let captures = Arc::new(AtomicUsize::new(0));
         let callback = {
-            let (captured, release) = (captured.clone(), release.clone());
+            let (captured, release, captures) =
+                (captured.clone(), release.clone(), captures.clone());
             Arc::new(move || {
-                captured.release();
-                release.acquire();
+                if captures.fetch_add(1, Ordering::SeqCst) == 0 {
+                    captured.release();
+                    release.acquire();
+                }
             }) as Arc<dyn Fn() + Send + Sync>
         };
         let control = FakeControl::new(Config {
@@ -1704,6 +1783,139 @@ fn captured_decoder_resumes_before_more_prefill() {
     );
 }
 
+/// Releases its semaphore when dropped: stored in a thread-local, it
+/// signals that the thread has exited.
+struct ExitSignal(Arc<Semaphore>);
+
+impl Drop for ExitSignal {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+thread_local! {
+    static ON_EXIT: std::cell::RefCell<Option<ExitSignal>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[test]
+fn captured_prefill_resumes_before_repeated_peer_prefill() {
+    let started = Instant::now();
+    for older_waiter in [false, true] {
+        let entered = Arc::new(Semaphore::default());
+        let release = Arc::new(Semaphore::default());
+        let exited = Arc::new(Semaphore::default());
+        let older_entered = Arc::new(Semaphore::default());
+        let release_older = Arc::new(Semaphore::default());
+        let captures = Arc::new(AtomicUsize::new(0));
+        let callback = {
+            let (entered, release, exited, captures) = (
+                entered.clone(),
+                release.clone(),
+                exited.clone(),
+                captures.clone(),
+            );
+            Arc::new(move || {
+                if captures.fetch_add(1, Ordering::SeqCst) == 0 {
+                    entered.release();
+                    release.acquire();
+                    // The capture thread signals once it has exited, when
+                    // the scheduler sees its capture finished.
+                    ON_EXIT.with(|slot| *slot.borrow_mut() = Some(ExitSignal(exited.clone())));
+                }
+            }) as Arc<dyn Fn() + Send + Sync>
+        };
+        let before_prefill = older_waiter.then(|| {
+            let (older_entered, release_older) = (older_entered.clone(), release_older.clone());
+            let older_calls = AtomicUsize::new(0);
+            Arc::new(move |label: Token| {
+                if label == 3 && older_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    older_entered.release();
+                    release_older.acquire();
+                }
+            }) as Arc<dyn Fn(Token) + Send + Sync>
+        });
+        let control = FakeControl::with_gate(
+            Config {
+                max_context: 4096,
+                preview_first_token: true,
+                snapshot_callback: Some(callback),
+                before_prefill,
+                ..Config::default()
+            },
+            |gate| gate.block_prefill_label = Some(2),
+        );
+        // Keep the production prompt unit and profile. The peer is longer
+        // than that unit, so it has another turn after the held prefill.
+        let scheduler = scheduler(&control, if older_waiter { 3 } else { 2 });
+        let mut first = submit(&scheduler, &[1; 2200], 3);
+        assert!(
+            entered.try_acquire_for(TEST_TIMEOUT),
+            "partial prompt capture starts"
+        );
+        let mut older = older_waiter.then(|| {
+            let request = submit(&scheduler, &[3; 3000], 1);
+            assert!(
+                older_entered.try_acquire_for(TEST_TIMEOUT),
+                "older prefill is resident before the peer is admitted"
+            );
+            request
+        });
+        let mut second = submit(&scheduler, &[2; 3000], 1);
+        if older_waiter {
+            release_older.release();
+        }
+        control.wait_for_prefill(2);
+        release.release();
+        // The scheduler stays inside the peer's held call while the capture
+        // thread finishes.
+        let ready = exited.try_acquire_for(TEST_TIMEOUT);
+        control.release_prefill();
+        assert!(
+            ready,
+            "partial prompt capture is ready before the peer returns"
+        );
+        let first_result = wait(&mut first);
+        let second_result = wait(&mut second);
+        assert!(
+            first_result.tokens == expected_tokens(1, 3) && first_result.prefill_tokens == 2200,
+            "captured prefill preserves output and exact prompt work"
+        );
+        assert!(
+            second_result.tokens == expected_tokens(2, 1) && second_result.prefill_tokens == 3000,
+            "peer prefill preserves output and exact prompt work"
+        );
+        if let Some(older) = older.as_mut() {
+            let result = wait(older);
+            assert!(
+                result.tokens == expected_tokens(3, 1) && result.prefill_tokens == 3000,
+                "older waiting prefill preserves output and exact prompt work"
+            );
+        }
+        let events = control.events();
+        let first_resume = event_index(&events, EventKind::Prefill, 1, 1);
+        let peer_repeat = event_index(&events, EventKind::Prefill, 2, 1);
+        assert!(
+            first_resume != events.len() && peer_repeat != events.len(),
+            "both requests have a partial prefill continuation: {events:?}"
+        );
+        assert!(
+            first_resume < peer_repeat,
+            "ready partial prefill resumes before its peer repeats: {events:?}"
+        );
+        if older_waiter {
+            assert!(
+                event_index(&events, EventKind::Prefill, 3, 1) < first_resume,
+                "resumed capture preserves an older queued prefill's turn: {events:?}"
+            );
+        }
+    }
+    println!(
+        "Captured prefill resume cases: {:.1} ms",
+        started.elapsed().as_secs_f64() * 1e3
+    );
+}
+
 #[test]
 fn captures_at_capacity_allow_queued_progress() {
     for multi in [false, true] {
@@ -1787,12 +1999,8 @@ fn shutdown_cancels_runner_acquisition() {
         TextRunnerPool::new(Arc::new(FakeRunner::new(control.clone())), 1, None).expect("pool"),
     );
     let lease = pool.acquire(vec![1, 10]).expect("acquire");
-    let scheduler = TextGenerationScheduler::new(
-        pool.clone(),
-        TextPrefillPolicy::default(),
-        TextSchedulerPolicy::default(),
-    )
-    .expect("scheduler");
+    let scheduler = TextGenerationScheduler::new(pool.clone(), TextSchedulerPolicy::default())
+        .expect("scheduler");
     let acquiring = Arc::new(Semaphore::default());
     let notified = Arc::new(AtomicBool::new(false));
     let check = {
@@ -2140,7 +2348,7 @@ fn admission_logging_is_debug_tier_only() {
         let scheduler = make_scheduler(
             &control,
             1,
-            TextPrefillPolicy::default(),
+            0,
             TextSchedulerPolicy {
                 max_pending_requests: 1,
                 max_pending_requests_per_client: 1,
@@ -2346,7 +2554,7 @@ fn failures_probe_the_device_only_when_unclassified() {
     let scheduler = make_scheduler(
         &control,
         1,
-        TextPrefillPolicy::default(),
+        0,
         TextSchedulerPolicy {
             max_output_bytes_per_request: 4,
             ..TextSchedulerPolicy::default()
@@ -2390,7 +2598,7 @@ fn idle_device_probe() {
     let scheduler = make_scheduler(
         &control,
         1,
-        TextPrefillPolicy::default(),
+        0,
         TextSchedulerPolicy {
             device_probe_interval: Duration::from_millis(10),
             ..TextSchedulerPolicy::default()
@@ -2463,7 +2671,7 @@ fn stream_start_precedes_prefill() {
         // Admission starts a stream while its prompt is processed.
         let control =
             FakeControl::with_gate(Config::default(), |g| g.block_prefill_label = Some(1));
-        let scheduler = make_scheduler(&control, 1, TextPrefillPolicy::default(), policy(hour));
+        let scheduler = make_scheduler(&control, 1, 0, policy(hour));
         let mut request = submit_stream(&scheduler, &[1, 10, 11], true);
         let started = Arc::new(Semaphore::default());
         let consumer = {
@@ -2504,12 +2712,7 @@ fn stream_start_precedes_prefill() {
         // A stream waiting behind another request starts after the bound.
         let control =
             FakeControl::with_gate(Config::default(), |g| g.block_advance_label = Some(1));
-        let scheduler = make_scheduler(
-            &control,
-            1,
-            TextPrefillPolicy::default(),
-            policy(Duration::from_millis(20)),
-        );
+        let scheduler = make_scheduler(&control, 1, 0, policy(Duration::from_millis(20)));
         let mut active = submit_stream(&scheduler, &[1, 10], true);
         control.wait_for_advance(1);
         let mut queued = submit_stream(&scheduler, &[2, 20], true);
@@ -2545,7 +2748,7 @@ fn stream_start_precedes_prefill() {
         // Buffered requests and failures before admission never start.
         let control =
             FakeControl::with_gate(Config::default(), |g| g.block_advance_label = Some(1));
-        let scheduler = make_scheduler(&control, 1, TextPrefillPolicy::default(), policy(hour));
+        let scheduler = make_scheduler(&control, 1, 0, policy(hour));
         let mut active = submit_stream(&scheduler, &[1, 10], false);
         control.wait_for_advance(1);
         let mut queued = submit_stream(&scheduler, &[2, 20], true);
@@ -2594,7 +2797,7 @@ fn abandoned_completed_streams_release_their_output() {
         let scheduler = make_scheduler(
             &control,
             1,
-            TextPrefillPolicy::default(),
+            0,
             TextSchedulerPolicy {
                 max_buffered_output_bytes_per_request: 3,
                 max_buffered_output_bytes_total: 3,
@@ -2699,6 +2902,33 @@ fn advances_per_yield(events: &[Event], prompt: Token) -> Vec<Vec<Token>> {
         );
     }
     rounds
+}
+
+/// Every runner declares a scheduling profile; an empty or incomplete one is
+/// refused at start-up.
+#[test]
+fn runner_without_profile_is_rejected() {
+    let refused = |scheduling: TextSchedulingProfile| {
+        let control = FakeControl::new(Config {
+            scheduling: Some(scheduling),
+            ..Config::default()
+        });
+        try_make_scheduler(&control, 2, 0, TextSchedulerPolicy::default())
+            .err()
+            .filter(|e| e.kind() == ErrorKind::InvalidArgument)
+            .map(|e| e.message().to_owned())
+    };
+    let message = refused(TextSchedulingProfile::default());
+    assert!(
+        message.is_some_and(|m| m.contains("scheduling profile")),
+        "a runner without a scheduling profile is rejected"
+    );
+    for incomplete in [profile(4, 0, 1), profile(4, 1, 0)] {
+        assert!(
+            refused(incomplete).is_some(),
+            "an incomplete scheduling profile is rejected: {incomplete:?}"
+        );
+    }
 }
 
 #[test]
@@ -2907,24 +3137,35 @@ fn layered_prefill_batches_decoders_per_round() {
     }
 }
 
+/// A runner that cannot resume a prompt mid-way prefills it whole beside a
+/// decoder, unsplit, whatever its profile allows.
 #[test]
-fn scheduling_profile_requires_incremental_prefill() {
-    let control = FakeControl::new(Config {
-        incremental_prefill: false,
-        scheduling: Some(profile(4, 2, 1)),
-        ..Config::default()
-    });
-    let pool = Arc::new(
-        TextRunnerPool::new(Arc::new(FakeRunner::new(control.clone())), 2, None).expect("pool"),
+fn whole_prompt_runner_ignores_layer_groups() {
+    let control = FakeControl::with_gate(
+        Config {
+            incremental_prefill: false,
+            scheduling: Some(profile(4, 3, 1)),
+            ..Config::default()
+        },
+        |g| g.block_advance_label = Some(1),
     );
-    let refused = TextGenerationScheduler::new(
-        pool,
-        TextPrefillPolicy::default(),
-        TextSchedulerPolicy::default(),
+    let scheduler = chunked(&control, 2, 1);
+    let mut request_a = submit(&scheduler, &[1], 30);
+    control.wait_for_advance(1);
+    let mut request_b = submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25], 2);
+    control.release_advance();
+    let result_a = wait(&mut request_a);
+    let result_b = wait(&mut request_b);
+    assert!(
+        result_a.tokens == expected_tokens(1, 30) && result_b.tokens == expected_tokens(2, 2),
+        "whole-prompt prefill preserves both trajectories"
     );
     assert!(
-        refused.is_err_and(|e| e.kind() == ErrorKind::InvalidArgument),
-        "a profile without incremental prefill is rejected"
+        advances_per_yield(&control.events(), 2).is_empty()
+            && result_b.prefill_chunks == 1
+            && result_b.max_prefill_chunk_tokens == 7
+            && result_b.max_prefill_layer_groups == 1,
+        "a whole-prompt runner prefills in one unsplit pass"
     );
 }
 
@@ -3037,10 +3278,11 @@ fn finished_capture_rejoins_yields() {
     }
 }
 
-/// Under a GPU grant, a profiled runner keeps its pass and pauses between
-/// layer groups instead of taking bounded chunks: the same passes as
-/// without the grant, so the same outputs. Runners without a profile still
-/// get bounded chunks.
+/// Under a GPU grant, a runner whose profile splits passes keeps its pass
+/// and pauses between layer groups instead of taking bounded chunks: the
+/// same passes as without the grant, so the same outputs. A single-group
+/// profile, which has no pause point inside a pass, still gets chunks of
+/// one prompt unit.
 #[test]
 fn gpu_share_pauses_between_layer_groups() {
     for profiled in [true, false] {
@@ -3053,9 +3295,7 @@ fn gpu_share_pauses_between_layer_groups() {
         let scheduler = make_scheduler(
             &control,
             2,
-            TextPrefillPolicy {
-                decode_active_tokens: 2,
-            },
+            2,
             TextSchedulerPolicy {
                 gpu_share: Some(share.clone()),
                 ..TextSchedulerPolicy::default()
@@ -3084,7 +3324,7 @@ fn gpu_share_pauses_between_layer_groups() {
         } else {
             assert!(
                 passes == [2, 2, 2, 1] && yields == 0,
-                "an unprofiled prompt takes bounded chunks under a grant: {passes:?}"
+                "an unsplit profile's prompt takes bounded chunks under a grant: {passes:?}"
             );
         }
         assert!(

@@ -31,7 +31,7 @@ use gufo_gemma4::runner::{Gemma4Runner, RunnerOptions};
 use gufo_serve::backend::{GenerationResult, TextGenerationBackend};
 use gufo_serve::pool::{TextRunnerDiskCacheOptions, TextRunnerPool};
 use gufo_serve::scheduled_backend::ScheduledBackend;
-use gufo_serve::scheduler::{TextPrefillPolicy, TextSchedulerPolicy};
+use gufo_serve::scheduler::TextSchedulerPolicy;
 
 const CONTEXT: u32 = 8192;
 const DECODED: usize = 24;
@@ -74,12 +74,7 @@ fn backend(
         ..TextRunnerDiskCacheOptions::default()
     };
     let pool = Arc::new(TextRunnerPool::new(Arc::new(runner), 1, Some(disk)).unwrap());
-    let backend = ScheduledBackend::new(
-        Arc::clone(&pool),
-        TextPrefillPolicy::default(),
-        TextSchedulerPolicy::default(),
-    )
-    .unwrap();
+    let backend = ScheduledBackend::new(Arc::clone(&pool), TextSchedulerPolicy::default()).unwrap();
     (backend, pool)
 }
 

@@ -18,6 +18,7 @@ pub mod adapter;
 pub mod backing;
 pub mod checkpoint;
 pub mod completion;
+pub mod cost;
 pub mod disk;
 pub mod error;
 pub mod events;
@@ -43,6 +44,7 @@ pub use checkpoint::{
 pub use completion::{
     Completion, CompletionSignal, HostStream, Stream, StreamLease, TransferResult,
 };
+pub use cost::CostEstimate;
 pub use error::{Error, Result};
 pub use events::{Event, EventKind, EventSink};
 pub use identity::{Identity, InputIdentity, InputPrefix};
@@ -56,9 +58,9 @@ pub use prefix_index::{
     PrefixIndex, PrefixLookup, PrefixQuery, SelectionReason,
 };
 pub use retention::{
-    CaptureCandidate, CapturePlanRequest, RetentionAction, RetentionEvent, RetentionEventSink,
-    RetentionPolicy, RetentionPurpose, RetentionReason, RetentionRequest, grid_limit,
-    plan_captures,
+    CaptureCandidate, CapturePlanRequest, Demotion, RetentionAction, RetentionEvent,
+    RetentionEventSink, RetentionPolicy, RetentionPurpose, RetentionReason, RetentionRequest,
+    grid_limit, plan_captures,
 };
 pub use slot::{
     AssignedBacking, BorrowedRows, IdleSpillConfig, LeasedSlot, RowPin, SlotLease, SpillMetrics,

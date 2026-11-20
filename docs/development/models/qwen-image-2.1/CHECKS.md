@@ -16,15 +16,19 @@ and fail without them.
 
 | Check | Test | Without device or weights |
 | --- | --- | --- |
-| Base model bit for bit against C++ | `tests/parity.rs` | No |
+| Base model bit for bit against C++ v0.35.0: generations, edits of one and two references (the two-reference cases through the chunked condition prefill), true CFG with and without a negative prompt (every tensor of both passes), a guided one-reference and a guided two-reference edit (shared condition rows, three key segments), image to image with and without references | `tests/parity.rs` | No |
+| Guidance and strength contracts: `StrengthTail` sizes, Turbo truncation, the start image's noise seed, `ResolveGuidance`, invalid requests | `tests/units.rs` | Yes |
+| Segmented attention over three head-major key segments with padded strides equals the contiguous kernel bit for bit, masked and unmasked (Gufo's `kernel_test.hip` `Fused`) | `tests/attention_kernel.rs` | Device only |
 | Turbo schedule and step resolution (Gufo #784) | `tests/units.rs` `turbo_schedule_comes_from_the_checkpoint` | Yes |
 | Turbo layout: one safetensors file per component, `processor_config.json` | `tests/weights.rs` `turbo_layout_loads_single_files_and_the_combined_processor` | Yes |
 | LoRA parser on synthetic files (Gufo's `lora_test.cpp`) | `tests/lora.rs` | Yes |
 | Low-rank and DoRA operators against an FP64 oracle (Gufo's `kernel_test.hip` `LoraMerge`) | `tests/lora_kernel.rs` | Device only |
 | Merged weights against Gufo 0.34.0's `lora_dump` on two synthetic adapters | `tests/lora_merge.rs` `merged_weights_match_cpp_lora_dump` | No |
 | Adapter switches rebuild from the checkpoint (`lora_dump --switch-check`) | `tests/lora_merge.rs` `adapter_switches_rebuild_from_the_checkpoint` | No |
-| Turbo generations, and base generations with a published DoRA adapter (scales 0.8, 1, −0.5, the default set, switching back to none), against Gufo 0.34.0's server | `tests/checkpoints.rs` | No |
-| Request, `loras` field, `/sdapi/v1/loras` and Turbo step contracts | `src/cli/serve/tests/image_api.rs` | Yes |
+| Turbo generations, and base generations with a published DoRA adapter (scales 0.8, 1, −0.5, the default set, switching back to none), guided, image to image and two-reference edits, against Gufo 0.35.0's server | `tests/checkpoints.rs` | No |
+| A large request beyond the free device memory is refused (the 503) before its caches fill and leaves the model usable | `tests/memory.rs` | No |
+| Request, `loras` field, flat guidance and strength fields, start images, capability refusals, the 503, `/sdapi/v1/loras` and Turbo step contracts | `src/cli/serve/tests/image_api.rs` | Yes |
+| A1111 routes (Gufo's `sdapi_test.cpp`) | `src/cli/serve/tests/sdapi.rs` | Yes |
 
 The synthetic adapters of `tests/lora_merge.rs` cover every merge path:
 low-rank pairs of ranks 1 to 16 (`hipblasSgemm` without atomics), 2-D and
@@ -34,27 +38,46 @@ metadata scales, BF16, F16 and F32 tensors, packed and unpacked targets. The
 test's header gives the commands that record `tests/fixtures/lora-merge.json`
 from the C++ tool.
 
-`tests/fixtures/qwen-image-0.34.json` holds the generation cases of an HTTP
-comparison (2026-11-15) of Gufo 0.34.0's release server with `gufo serve
-image`, request for request; its tools, cases and the C++ PNGs are in the
-local reference fixtures (`qwen-image-0.34`). All 18 requests gave the same
-pixels (decoded RGBA), errors, `/sdapi/v1/loras` listings and request-log
-fields:
+`tests/fixtures/qwen-image-0.35.json` holds the replayable cases of an HTTP
+comparison (2026-11-19) of Gufo 0.35.0's release server with `gufo serve
+image`, request for request: generations, and edits of synthetic patterns.
+Its tools, cases and the C++ PNGs are in the local reference fixtures
+(`qwen-image-0.35`). All 59 requests gave the same
+pixels (decoded RGBA), statuses, error texts, response bodies (A1111 `info`
+apart from its timings) and request-log fields (`event=generated`,
+`event=lora_registered`, `event=memory_check`):
 
 - Turbo: 1024² with the default steps, 512×768 transparent with `n=2`,
   768×512 opaque, an edit of one reference, an edit of an original plus a
-  mask at automatic size, `steps: 40` refused, an adapter and back;
+  mask at automatic size (two references, so through the chunked condition
+  prefill) unguided and guided, `steps: 40` refused, an adapter and back,
+  true CFG, image to image at strength 0.5 (four of the eight steps), an
+  edit below full strength, A1111 txt2img and img2img;
 - base with `e-n-v-y/Qwen-Image-2.1-Fix` (DoRA, fused `gate_up`, 154 targets,
   registered with `--lora-default fix:0.6`): no adapter, scales 0.8, 1 and
-  −0.5, the default set, the listing, back to none (the first image again),
-  an edit with the adapter and a 1024² generation.
+  −0.5, the default set, the listing, back to none, an edit with the adapter
+  and a 1024² generation; true CFG with
+  and without a negative prompt and a negative prompt alone (unguided),
+  image to image with an explicit and an automatic size, guided image to
+  image with the default adapter, guided and unguided two-reference edits,
+  an edit below full strength with a further reference, a guided
+  one-reference edit; the A1111 routes: txt2img (equal to the OpenAI
+  generation), a guided batch, img2img with the default and an explicit
+  strength and an adapter by listed path, the discovery routes, `options`
+  set and refused, and the error bodies (no prompt, `mask`, an unknown
+  adapter path, an unknown route, `POST /sdapi/v1/loras`); invalid
+  `strength`, `image` and `guidance_scale` on `/v1/images/generations`.
+
+The 18 requests repeated from the comparison with Gufo 0.34.0 (2026-11-15,
+local reference fixtures `qwen-image-0.34`) give Gufo 0.34.0's pixels on
+both servers.
 
 Not checked: merges of the other published layouts Gufo qualified
 (`prithivMLmods/Qwen-Image-2.1-Voxel-Style`, `Danrisi/samsung_qwen2.1`,
 `nynxz/Qwen-Image-2.1`, `lightx2v/Qwen-Image-2.1-Lightning` and others);
 their merge paths are covered by the synthetic adapters.
 
-Gufo's [quality report](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen-image-2.1/QUALITY.md#reproduce) compares its
+Gufo's [quality report](https://github.com/gufo-org/gufo/blob/v0.35.0/docs/internal/models/qwen-image-2.1/QUALITY.md#reproduce) compares its
 engine with Diffusers through its C++ probe and
 `tools/models/qwen_image_21/reference.py`, with teacher forcing or complete
 trajectories. The probe is kept as

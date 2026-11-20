@@ -976,6 +976,17 @@ impl Executor {
                                 vocab as u32,
                             )
                             .map_err(launch_error("draft logit gather"))?;
+                            // A requantized prefix scores its rows as alone;
+                            // the table rows above keep the full head's
+                            // values either way.
+                            if let Some(draft) = draft.filter(|d| d.requantized()) {
+                                pass.ctx.dense(
+                                    &draft.prefix,
+                                    at(&pass.s.mixed, slot[i] * cols),
+                                    logits.slice_mut(at_row..at_row + prefix),
+                                    1,
+                                )?;
+                            }
                         }
                         return Ok(());
                     }

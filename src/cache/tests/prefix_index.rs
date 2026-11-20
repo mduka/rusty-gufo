@@ -1138,7 +1138,8 @@ fn durable_mixed_and_catalog() {
         index
             .insert_durable(&[1], description.clone(), 0)
             .expect("durable insert");
-        let mut catalog = DiskCatalog::new(&ledger, store.clone(), &mut index).expect("catalog");
+        let mut catalog =
+            DiskCatalog::new(&ledger, store.clone(), &mut index, u64::MAX).expect("catalog");
         assert_eq!(catalog.size(), 1);
         assert!(catalog.find(checkpoint.id()).is_some());
         catalog.touch(checkpoint.id()).expect("touch");

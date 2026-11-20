@@ -32,18 +32,17 @@ pub struct HttpRequest {
 }
 
 impl HttpRequest {
-    /// The URL-decoded value of query parameter `key`, empty if absent.
+    /// The URL-decoded value of the first query parameter named `key`,
+    /// empty if absent; bytes that are not UTF-8 become U+FFFD.
     pub fn query_param(&self, key: &str) -> String {
-        for parameter in self.query.split('&') {
-            let (name, value) = match parameter.find('=') {
-                Some(equals) => (&parameter[..equals], Some(&parameter[equals + 1..])),
-                None => (parameter, None),
-            };
-            if url_decode(name) == key {
-                return value.map(url_decode).unwrap_or_default();
+        match gufo_http::request::query_param(self.query.as_bytes(), key.as_bytes()) {
+            gufo_http::request::Lookup::Found(value) => {
+                String::from_utf8_lossy(&value).into_owned()
+            }
+            gufo_http::request::Lookup::Missing | gufo_http::request::Lookup::NoMemory => {
+                String::new()
             }
         }
-        String::new()
     }
 
     /// Case-insensitive header lookup, empty if absent.
@@ -54,38 +53,6 @@ impl HttpRequest {
             .map(|(_, value)| value.clone())
             .unwrap_or_default()
     }
-}
-
-/// Decodes `+` and `%XX`; malformed escapes stay literal. Invalid UTF-8 in
-/// the decoded bytes becomes U+FFFD.
-pub fn url_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let hex = |h: u8| match h {
-        b'0'..=b'9' => Some(h - b'0'),
-        b'a'..=b'f' => Some(h - b'a' + 10),
-        b'A'..=b'F' => Some(h - b'A' + 10),
-        _ => None,
-    };
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'+' {
-            out.push(b' ');
-        } else if c == b'%' && i + 2 < bytes.len() {
-            match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                (Some(high), Some(low)) => {
-                    out.push((high << 4) | low);
-                    i += 2;
-                }
-                _ => out.push(c),
-            }
-        } else {
-            out.push(c);
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Writes one piece of a streamed body; false once the client is gone.

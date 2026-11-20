@@ -5,32 +5,34 @@ use gufo_core::text::{Error, Result, TextSchedulingProfile};
 
 use super::PrefillRate;
 
-/// Prompt tokens one prefill work unit may consume while other requests
-/// decode, for runners that have no scheduling profile.
-pub const DEFAULT_DECODE_ACTIVE_PREFILL_TOKENS: usize = 512;
+/// The policy's prompt granularity (`kPrefillUnitTokens`). A prompt within
+/// it runs unsplit beside decoders, a layered pass gets at most one group
+/// per unit of its tokens (arXiv 2510.08055, section 4.4), and a long prompt
+/// alone stops after each unit while a short peer or a capture waits.
+pub const PREFILL_UNIT_TOKENS: usize = 512;
 
 /// Longest a decoder should wait for one layer group of a prompt pass, in
 /// milliseconds. The group count follows from the measured pass time, up to
-/// the profile's maximum and one group per decode-active budget of the
-/// pass's tokens.
+/// the profile's maximum and one group per unit of the pass's tokens.
 pub const TARGET_DECODER_WAIT_MS: f64 = 250.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PolicyOptions {
-    pub decode_active_tokens: usize,
-    /// The runner can stop a prompt between passes and resume it.
+    /// The runner's profile; every field must be at least one.
+    pub profile: TextSchedulingProfile,
+    /// The runner can stop a prompt between passes and resume it. Without
+    /// it, every prompt runs whole, in one unsplit pass.
     pub incremental_prefill: bool,
-    /// Requires incremental prefill. `None` keeps decode-active passes
-    /// bounded by `decode_active_tokens`.
-    pub profile: Option<TextSchedulingProfile>,
+    /// Tests shrink it to keep prompts small.
+    pub unit_tokens: usize,
 }
 
 impl Default for PolicyOptions {
     fn default() -> Self {
         Self {
-            decode_active_tokens: DEFAULT_DECODE_ACTIVE_PREFILL_TOKENS,
+            profile: TextSchedulingProfile::default(),
             incremental_prefill: false,
-            profile: None,
+            unit_tokens: PREFILL_UNIT_TOKENS,
         }
     }
 }
@@ -79,7 +81,7 @@ impl Default for WorkQueues<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillWork {
     /// Index of that request in [`WorkQueues::prefilling`]; the front unless
-    /// a profiled pass lets a peer that one pass finishes go first.
+    /// a pass beside decoders lets a peer that one pass finishes go first.
     pub request: usize,
     /// Decoders are runnable and wait for this unit.
     pub beside_decoders: bool,
@@ -128,24 +130,19 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// Refuses an incomplete profile.
     pub fn new(options: PolicyOptions) -> Result<Self> {
-        if options.decode_active_tokens == 0 {
+        if options.unit_tokens == 0 {
+            return Err(Error::invalid("prefill unit must be at least one token"));
+        }
+        let profile = options.profile;
+        if profile.pass_tokens == 0 {
             return Err(Error::invalid(
-                "active-decode prefill budget must be at least one token",
+                "text runner declares no scheduling profile (TextRunnerDescriptor::scheduling)",
             ));
         }
-        if let Some(profile) = options.profile {
-            if !options.incremental_prefill {
-                return Err(Error::invalid(
-                    "a scheduling profile requires incremental prefill",
-                ));
-            }
-            if profile.pass_tokens == 0
-                || profile.max_layer_groups == 0
-                || profile.max_yield_decode_width == 0
-            {
-                return Err(Error::invalid("invalid text scheduling profile"));
-            }
+        if profile.max_layer_groups == 0 || profile.max_yield_decode_width == 0 {
+            return Err(Error::invalid("invalid text scheduling profile"));
         }
         Ok(Self { options })
     }
@@ -172,35 +169,30 @@ impl Policy {
             && !queues.decoding.is_empty()
             && (due == 0 || assemble_initial_batch)
         {
-            // A profiled runner keeps its efficient pass width and splits
-            // the pass by layers instead, so decoders wait for one group,
-            // not one pass.
-            if let Some(profile) = self.options.profile {
-                // Full passes would make a prompt that one pass finishes
-                // wait a whole pass of each longer peer per turn (chunks of
-                // the legacy budget interleaved them). It goes first, in
-                // queue order; a longer prompt waits at most one pass per
-                // such peer.
-                let request = queues
-                    .prefilling
-                    .iter()
-                    .position(|r| r.remaining_tokens <= profile.pass_tokens)
-                    .unwrap_or(0);
+            // A runner that cannot stop a prompt mid-way runs all of it.
+            if !self.options.incremental_prefill {
                 return Some(Work::Prefill(PrefillWork {
-                    request,
                     beside_decoders: true,
-                    max_tokens: Some(profile.pass_tokens),
-                    layer_groups: self
-                        .layer_groups(rate, queues.prefilling[request].remaining_tokens),
                     ..PrefillWork::default()
                 }));
             }
+            // The runner keeps its efficient pass width and splits the pass
+            // by layers, so decoders wait for one group, not one pass. Full
+            // passes would make a prompt that one pass finishes wait a whole
+            // pass of each longer peer per turn; it goes first, in queue
+            // order, and a longer prompt waits at most one pass per such
+            // peer.
+            let profile = self.options.profile;
+            let request = queues
+                .prefilling
+                .iter()
+                .position(|r| r.remaining_tokens <= profile.pass_tokens)
+                .unwrap_or(0);
             return Some(Work::Prefill(PrefillWork {
+                request,
                 beside_decoders: true,
-                max_tokens: self
-                    .options
-                    .incremental_prefill
-                    .then_some(self.options.decode_active_tokens),
+                max_tokens: Some(profile.pass_tokens),
+                layer_groups: self.layer_groups(rate, queues.prefilling[request].remaining_tokens),
                 ..PrefillWork::default()
             }));
         }
@@ -220,7 +212,7 @@ impl Policy {
         Some(Work::Prefill(PrefillWork {
             peer_waiting,
             max_tokens: (self.options.incremental_prefill && peer_waiting)
-                .then_some(self.options.decode_active_tokens),
+                .then_some(self.options.unit_tokens),
             ..PrefillWork::default()
         }))
     }
@@ -233,28 +225,22 @@ impl Policy {
         if decoding.is_empty() {
             return None;
         }
-        let width = self
-            .options
-            .profile
-            .map_or(1, |profile| profile.max_yield_decode_width);
         Some(DecodeWork {
-            candidates: decoding.len().min(width),
+            candidates: decoding
+                .len()
+                .min(self.options.profile.max_yield_decode_width),
             due_only: false,
         })
     }
 
-    /// The layer groups of a profiled pass over `remaining_tokens`
-    /// (`LayerGroups`); one without a profile.
+    /// The layer groups of a pass over `remaining_tokens` (`LayerGroups`).
     pub fn layer_groups(&self, rate: &PrefillRate, remaining_tokens: usize) -> usize {
-        let Some(profile) = self.options.profile else {
-            return 1;
-        };
-        let budget = self.options.decode_active_tokens;
+        let profile = self.options.profile;
+        let unit = self.options.unit_tokens;
         // A short remainder, such as a cached continuation, is a short pass:
         // each group adds a decode round to its time to first token. One
-        // within the legacy budget runs unsplit, as it would without a
-        // profile.
-        if remaining_tokens <= budget {
+        // within a unit runs unsplit.
+        if remaining_tokens <= unit {
             return 1;
         }
         let tokens = remaining_tokens.min(profile.pass_tokens);
@@ -265,19 +251,19 @@ impl Policy {
             None => (profile.max_layer_groups as f64 * tokens as f64 / profile.pass_tokens as f64)
                 .ceil(),
         };
-        // At most one group per legacy chunk of these tokens, which is how
-        // arXiv 2510.08055 (section 4.4) sizes its groups: every group adds a
+        // At most one group per unit of these tokens, which is how arXiv
+        // 2510.08055 (section 4.4) sizes its groups: every group adds a
         // decode round to the prompt's time to first token. A dense model's
-        // full pass saves too little over legacy chunks to pay for more
-        // rounds; a deep pass still gets groups no longer than a legacy chunk
-        // at that depth.
-        let legacy_chunks = tokens.div_ceil(budget);
-        (groups as usize).clamp(1, profile.max_layer_groups.min(legacy_chunks))
+        // full pass saves too little over unit-sized passes to pay for more
+        // rounds; a deep pass still gets groups no longer than a unit-sized
+        // pass at that depth.
+        let units = tokens.div_ceil(unit);
+        (groups as usize).clamp(1, profile.max_layer_groups.min(units))
     }
 
-    /// Whether `request` fits one decode-active budget.
+    /// Whether `request` fits one unit.
     fn short(&self, request: &PrefillingRequest) -> bool {
-        request.remaining_tokens <= self.options.decode_active_tokens
+        request.remaining_tokens <= self.options.unit_tokens
     }
 }
 
@@ -287,8 +273,16 @@ mod tests {
 
     use super::*;
 
+    /// An unsplit profile one unit wide, like a runner whose pass is short.
+    const UNIT: TextSchedulingProfile = TextSchedulingProfile {
+        pass_tokens: PREFILL_UNIT_TOKENS,
+        max_layer_groups: 1,
+        max_yield_decode_width: 1,
+    };
+
     fn incremental() -> Policy {
         Policy::new(PolicyOptions {
+            profile: UNIT,
             incremental_prefill: true,
             ..PolicyOptions::default()
         })
@@ -297,12 +291,12 @@ mod tests {
 
     fn profiled(pass_tokens: usize, max_layer_groups: usize, width: usize) -> Policy {
         Policy::new(PolicyOptions {
-            incremental_prefill: true,
-            profile: Some(TextSchedulingProfile {
+            profile: TextSchedulingProfile {
                 pass_tokens,
                 max_layer_groups,
                 max_yield_decode_width: width,
-            }),
+            },
+            incremental_prefill: true,
             ..PolicyOptions::default()
         })
         .unwrap()
@@ -363,8 +357,9 @@ mod tests {
     fn preconditions() {
         assert!(
             Policy::new(PolicyOptions {
-                decode_active_tokens: 0,
-                ..PolicyOptions::default()
+                profile: UNIT,
+                incremental_prefill: true,
+                unit_tokens: 0,
             })
             .is_err()
         );
@@ -526,15 +521,20 @@ mod tests {
     #[test]
     fn whole_prompt_runners() {
         // A runner that cannot resume a prompt mid-way always gets all of
-        // it.
+        // it, in one unsplit pass, whatever its profile.
         let whole = Policy::new(PolicyOptions {
-            decode_active_tokens: 64,
+            profile: TextSchedulingProfile {
+                pass_tokens: 4096,
+                max_layer_groups: 8,
+                max_yield_decode_width: 1,
+            },
+            unit_tokens: 64,
             ..PolicyOptions::default()
         })
         .unwrap();
         let queue = prefilling(&[9000, 1]);
         let decoding = started(1);
-        let work = prefill(next(
+        let beside = prefill(next(
             &whole,
             WorkQueues {
                 prefilling: &queue,
@@ -542,7 +542,7 @@ mod tests {
                 ..WorkQueues::default()
             },
         ));
-        assert!(work.max_tokens.is_none());
+        assert!(beside.beside_decoders && beside.max_tokens.is_none() && beside.layer_groups == 1);
         let work = prefill(next(
             &whole,
             WorkQueues {
@@ -554,11 +554,11 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_budget() {
+    fn a_custom_unit() {
         let policy = Policy::new(PolicyOptions {
-            decode_active_tokens: 2048,
+            profile: UNIT,
             incremental_prefill: true,
-            profile: None,
+            unit_tokens: 2048,
         })
         .unwrap();
         let queue = prefilling(&[9000, 2048]);
@@ -601,28 +601,26 @@ mod tests {
 
         // A shorter remainder is a shorter pass, with fewer groups: 1,000
         // tokens at 2.1 s per 4,096 take about 513 ms, three groups of
-        // 250 ms, but get no more than legacy 512-token chunks would: two.
+        // 250 ms, but get no more than one per 512-token unit: two.
         let tail = prefilling(&[1000]);
         let tail_queues = with_prefilling(queues, &tail);
         let work = prefill(policy.next(&tail_queues, &measured));
         assert!(work.max_tokens == Some(4096) && work.layer_groups == 2);
-        // 1,600 tokens take about 820 ms: four groups, the legacy chunk
-        // count.
+        // 1,600 tokens take about 820 ms: four groups, the unit count.
         let mid = prefilling(&[1600]);
         assert_eq!(groups(with_prefilling(queues, &mid), &measured), 4);
         // A cached continuation's few tokens run unsplit.
         let continuation = prefilling(&[300]);
         assert_eq!(groups(with_prefilling(queues, &continuation), &measured), 1);
-        // Up to the legacy 512-token budget, even a slow pass runs unsplit,
-        // as it would without a profile: 512 tokens at 2 ms each would be
-        // five groups.
+        // Up to one 512-token unit, even a slow pass runs unsplit: 512 tokens
+        // at 2 ms each would be five groups.
         let slow = rate(4096, 8192.0);
         assert_eq!(
             groups(with_prefilling(queues, &prefilling(&[512])), &slow),
             1
         );
-        // Past it, a slow pass gets at most one group per legacy chunk: 513
-        // tokens take about 1 s, four target waits, but two chunks.
+        // Past it, a slow pass gets at most one group per unit: 513 tokens
+        // take about 1 s, four target waits, but two units.
         assert_eq!(
             groups(with_prefilling(queues, &prefilling(&[513])), &slow),
             2
@@ -640,7 +638,8 @@ mod tests {
             1
         );
 
-        // Alone, or beside a waiting short peer, the profile does not apply.
+        // Alone, or beside a waiting short peer, the profile does not apply:
+        // a short peer bounds the long prompt to one unit.
         let work = prefill(policy.next(
             &WorkQueues {
                 prefilling: &queue,
@@ -692,7 +691,7 @@ mod tests {
             2
         );
         assert_eq!(next_with(&prefilling(&[9000, 5000]), &decoding).request, 0);
-        // Without decoders, or without a profile, the front runs.
+        // Without decoders, or when no peer fits one pass, the front runs.
         assert_eq!(next_with(&burst, &[]).request, 0);
         let work = prefill(next(
             &incremental(),
@@ -731,17 +730,26 @@ mod tests {
 
     #[test]
     fn invalid_profiles() {
+        // Every runner declares a profile; the default one is empty.
+        let error = Policy::new(PolicyOptions {
+            incremental_prefill: true,
+            ..PolicyOptions::default()
+        })
+        .unwrap_err();
+        assert!(error.message().contains("scheduling profile"), "{error:?}");
         let valid = TextSchedulingProfile {
             pass_tokens: 4096,
             max_layer_groups: 4,
             max_yield_decode_width: 1,
         };
+        // One that cannot resume a prompt mid-way may declare any valid
+        // profile.
         assert!(
             Policy::new(PolicyOptions {
-                profile: Some(valid),
+                profile: valid,
                 ..PolicyOptions::default()
             })
-            .is_err()
+            .is_ok()
         );
         for profile in [
             TextSchedulingProfile {
@@ -759,8 +767,8 @@ mod tests {
         ] {
             assert!(
                 Policy::new(PolicyOptions {
+                    profile,
                     incremental_prefill: true,
-                    profile: Some(profile),
                     ..PolicyOptions::default()
                 })
                 .is_err()

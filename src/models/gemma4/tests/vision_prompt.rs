@@ -91,25 +91,7 @@ fn build_tokenizer() -> Tokenizer {
 }
 
 fn base64(text: &str) -> Vec<u8> {
-    let value = |c: u8| match c {
-        b'A'..=b'Z' => c - b'A',
-        b'a'..=b'z' => c - b'a' + 26,
-        b'0'..=b'9' => c - b'0' + 52,
-        b'+' => 62,
-        _ => 63,
-    };
-    let digits: Vec<u8> = text.bytes().filter(|&c| c != b'=').map(value).collect();
-    digits
-        .chunks(4)
-        .flat_map(|chunk| {
-            let bits = chunk
-                .iter()
-                .enumerate()
-                .fold(0u32, |acc, (i, &d)| acc | (u32::from(d) << (18 - 6 * i)));
-            let bytes = bits.to_be_bytes();
-            bytes[1..chunk.len()].to_vec()
-        })
-        .collect()
+    gufo_base64::decode_to_vec(text.as_bytes(), true, usize::MAX).expect("valid base64")
 }
 
 /// A 64x64 PNG; the processor enlarges it to 768x768, 256 soft tokens.

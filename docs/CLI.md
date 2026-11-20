@@ -43,13 +43,11 @@ of text, images, video and audio.
   holds at most 262144 tokens, then takes the smallest whole factor covering
   its positions, up to `--context` / 262144. Required above 262144 and
   rejected at or below it.
-- `--prefill-chunk` — prompt tokens processed between active decode steps in
-  HTTP serving, for models that do not split prompt passes by layers. Model
-  runtimes choose their own internal prefill batch sizes. Models that split
-  their passes (Qwen3.8 27B, dense Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4
-  Flash, Nemotron 3.5 Bolt) ignore it with a warning: beside
-  decoding requests they keep their full pass and run a decode round between
-  layer groups ([server](SERVER.md)). Gufo 0.34.0 ignores it for every model.
+- `--prefill-chunk` — deprecated and ignored with a warning; it will be
+  removed. Every model declares how its prompt passes run beside decoding
+  requests: a model that splits its passes by layers runs a decode round
+  between layer groups, the others take passes of 512 tokens
+  ([server](SERVER.md)).
 - `--max-tokens` — maximum number of tokens a request may generate. In practice:
   stops a model that rambles forever.
 
@@ -138,10 +136,13 @@ seed. Speed depends on acceptance and verification cost.
 
 **Server limits (protecting the machine from clients)**
 
-- `--max-pending` — maximum requests waiting in the queue. Over the limit,
-  clients wait or are refused rather than exhausting memory.
+- `--max-pending` — maximum requests waiting in the queue for a session. Over
+  the limit, clients are refused (`429`) rather than exhausting memory. `0`
+  turns the queue off: when every session is busy, a request gets `429` at
+  once, so a router can fail over.
 - `--max-pending-per-client` — the same cap but per client IP. It defaults to
-  `--max-pending`; set it lower so one client cannot hog the whole queue.
+  `--max-pending` and is at most that; set it lower so one client cannot hog
+  the whole queue. `0` lets a client run only on a free session.
 - `--request-timeout-ms` — requests are killed after this many milliseconds. In
   practice: prevents stuck requests from holding GPU sessions forever.
 - `--stall-timeout-ms` — the server exits as `device_lost` when generation makes
@@ -210,6 +211,7 @@ Use `gufo serve image --model DIR` for [Qwen-Image-2.1](models/qwen-image-2.1/RE
 - `--served-model-name` is the model ID, `Qwen-Image-2.1` by default; repeat it to accept aliases, the first being primary
 - `--lora NAME=PATH` registers a LoRA adapter for the transformer at startup (repeatable); requests select it by name ([LoRA adapters](models/qwen-image-2.1/README.md#lora-adapters)). Names are 1 to 64 of `A-Z a-z 0-9 . _ -`; an adapter that does not fit the checkpoint stops startup
 - `--lora-default NAME:SCALE` applies a registered adapter to requests that omit `loras` (repeatable, in order)
+- `--max-request-bytes` defaults to 32 MiB here, so an edit can carry its 20 MiB of reference images; an explicit value is kept
 
 ```sh
 gufo serve image --model "$MODEL_DIR" --lora voxel=/models/loras/voxel.safetensors \
@@ -235,8 +237,10 @@ These apply to every modality, before or after the subcommand:
   that reads its reply and reconnects immediately is not refused while the
   server is still closing the old connection. Connections that are only
   closing can briefly add to the count of open sockets.
-- `--max-request-bytes` — maximum request body size. In practice: matters mostly
-  for ASR, since requests carry whole audio files.
+- `--max-request-bytes` — maximum request body size, 8 MiB by default and
+  32 MiB for `serve image`, whose edits carry up to 20 MiB of reference
+  images. In practice: matters mostly for ASR, since requests carry whole
+  audio files.
 - `--api-key` — if set, requests require `Authorization: Bearer <key>` or, as
   llama-server accepts from Anthropic clients, `X-Api-Key: <key>`; a browser
   WebSocket may send it as the `openai-insecure-api-key.<key>` subprotocol.

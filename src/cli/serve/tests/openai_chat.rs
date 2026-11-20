@@ -4536,11 +4536,19 @@ fn initial_output_phases() {
 
 /// Only the separator after `</think>` is framing: Qwen's whitespace before
 /// the answer goes, in plain, tool and JSON answers, buffered and streamed,
-/// split per byte or not; whitespace inside the answer and an answer without
-/// reasoning stay exact.
+/// split per byte or not, after reasoning the model closed or the prompt
+/// closed; whitespace inside the answer and an answer without reasoning stay
+/// exact.
 #[test]
 fn reasoning_answer_separator() {
-    for thinking in [false, true] {
+    // No reasoning, reasoning the model closed, and reasoning the prompt
+    // closed.
+    for initial in [
+        InitialOutputState::Content,
+        InitialOutputState::Reasoning,
+        InitialOutputState::ContentAfterReasoning,
+    ] {
+        let thinking = initial == InitialOutputState::Reasoning;
         for stream in [false, true] {
             for split in [false, true] {
                 for mode in 0..3 {
@@ -4558,6 +4566,7 @@ fn reasoning_answer_separator() {
                                 if thinking { "Check</think>" } else { "" }
                             );
                             let backend = FakeBackend::new();
+                            backend.config().initial = Some(initial);
                             if truncated {
                                 backend.config().finish_reason = FinishReason::Length;
                             }
@@ -4633,20 +4642,119 @@ fn reasoning_answer_separator() {
                                     .expect("message")
                                     .member_str("content", "")
                             };
-                            let expected = if thinking {
-                                answer.to_owned()
-                            } else {
+                            let expected = if initial == InitialOutputState::Content {
                                 format!("{separator}{answer}")
+                            } else {
+                                answer.to_owned()
                             };
                             assert_eq!(
                                 content, expected,
                                 "only the reasoning separator is removed; answer whitespace \
-                                 survives: thinking={thinking} stream={stream} split={split} \
+                                 survives: initial={initial:?} stream={stream} split={split} \
                                  mode={mode} truncated={truncated} separator={separator:?}"
                             );
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// After reasoning the prompt closed, a model without Qwen's tool format
+/// writes line breaks as the separator: they go, other whitespace stays
+/// content, buffered and streamed, split per byte or not.
+#[test]
+fn line_break_separator_after_prompt_closed_reasoning() {
+    for (raw, expected) in [("\r\n\r\nAnswer.", "Answer."), (" Answer.", " Answer.")] {
+        for stream in [false, true] {
+            for split in [false, true] {
+                let backend = FakeBackend::new();
+                backend.config().initial = Some(InitialOutputState::ContentAfterReasoning);
+                backend.config().pieces = if split {
+                    raw.bytes().map(|b| vec![b]).collect()
+                } else {
+                    vec![raw.as_bytes().to_vec()]
+                };
+                let body = format!(
+                    r#"{{"model":"test-model","stream":{stream},
+                       "messages":[{{"role":"user","content":"Reason about it."}}]}}"#
+                );
+                let mut response = chat(&backend, &body);
+                let mut content = String::new();
+                for event in events(&mut response, stream) {
+                    for choice in event.find("choices").expect("choices").items() {
+                        let part = choice
+                            .find(if stream { "delta" } else { "message" })
+                            .expect("part");
+                        content += &part.member_str("content", "");
+                    }
+                }
+                assert_eq!(
+                    content, expected,
+                    "only line breaks are the separator: {raw:?} stream={stream} split={split}"
+                );
+            }
+        }
+    }
+}
+
+/// A template that ends in `<think></think>` leaves the separator to the
+/// model. It is framing before a call as before an answer; returned as
+/// content, the replayed turn would no longer render as the generated
+/// tokens.
+#[test]
+fn tool_call_after_prompt_closed_reasoning() {
+    let call = "<tool_call>\n<function=read>\n<parameter=path>\nfixture.xml\n</parameter>\n\
+                </function>\n</tool_call>";
+    for separator in ["\n", "\n\n"] {
+        for stream in [false, true] {
+            for split in [false, true] {
+                let backend = FakeBackend::new();
+                backend.config().tool_format = Some(ToolFormat::Qwen);
+                backend.config().initial = Some(InitialOutputState::ContentAfterReasoning);
+                let raw = format!("{separator}{call}");
+                backend.config().pieces = if split {
+                    raw.bytes().map(|b| vec![b]).collect()
+                } else {
+                    vec![raw.into_bytes()]
+                };
+                let body = format!(
+                    r#"{{"model":"test-model","reasoning_effort":"none","stream":{stream},
+                       "messages":[{{"role":"user","content":"Read fixture.xml."}}],
+                       "tool_choice":"auto","tools":[{{"type":"function","function":{{
+                         "name":"read","parameters":{{"type":"object",
+                         "properties":{{"path":{{"type":"string"}}}},"required":["path"]}}}}}}]}}"#
+                );
+                let mut response = chat(&backend, &body);
+                assert_eq!(response.status, 200);
+                let (mut content, mut arguments, mut calls, mut content_delta) =
+                    (String::new(), String::new(), 0, false);
+                for event in events(&mut response, stream) {
+                    for choice in event.find("choices").expect("choices").items() {
+                        let part = choice
+                            .find(if stream { "delta" } else { "message" })
+                            .expect("part");
+                        let text = part.member_str("content", "");
+                        content_delta |= !text.is_empty();
+                        content += &text;
+                        for item in part.find("tool_calls").map_or(&[][..], Value::items) {
+                            calls += usize::from(!stream || !item.member_str("id", "").is_empty());
+                            if let Some(function) = item.find("function") {
+                                arguments += &function.member_str("arguments", "");
+                            }
+                        }
+                    }
+                }
+                let path = json::parse_str(&arguments)
+                    .map(|arguments| arguments.member_str("path", ""))
+                    .unwrap_or_default();
+                assert!(
+                    calls == 1 && content.is_empty() && !content_delta && path == "fixture.xml",
+                    "the separator before a call after prompt-closed reasoning is not content: \
+                     {separator:?} stream={stream} split={split} content={content:?} \
+                     calls={calls} arguments={arguments:?}"
+                );
             }
         }
     }
@@ -7346,10 +7454,44 @@ fn responses_logprobs() {
             deepseek,
         }
     };
-    use InitialOutputState::{Auto, Content, Reasoning};
+    use InitialOutputState::{Auto, Content, ContentAfterReasoning, Reasoning};
     let repeated = format!("repeat{call}repeat");
     let fixtures = [
         fixture(&[b"Hel", b"lo", b""], &[0, 1], Content, false, false, false),
+        // Separator-only tokens are hidden; a token spanning the boundary
+        // still supplies the score for its visible answer text.
+        fixture(
+            &[b"\r", b"\n", b"answer"],
+            &[2],
+            ContentAfterReasoning,
+            false,
+            false,
+            false,
+        ),
+        fixture(
+            &[b"\nanswer"],
+            &[0],
+            ContentAfterReasoning,
+            false,
+            false,
+            false,
+        ),
+        fixture(
+            &[b"\n", call.as_bytes(), b"\n", b"repeat"],
+            &[2, 3],
+            ContentAfterReasoning,
+            true,
+            false,
+            false,
+        ),
+        fixture(
+            &[b"\r", b"\n", b"{\"answer\":9}"],
+            &[2],
+            ContentAfterReasoning,
+            false,
+            true,
+            false,
+        ),
         fixture(&[b"only thought", b""], &[], Reasoning, false, false, false),
         fixture(&[call.as_bytes(), b"\n"], &[], Content, true, false, false),
         fixture(&[repeated.as_bytes()], &[0], Content, true, false, false),

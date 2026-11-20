@@ -4,6 +4,36 @@
 use super::*;
 
 impl<R: TextModelRunner> Worker<R> {
+    /// Aligns a replayed answer to the frontier that sampled it
+    /// (`AlignToLiveFrontier`). Admission runs after earlier requests on
+    /// this scheduler committed their frontiers, so an immediate retry after
+    /// a cancelled stream sees the cancelled frontier whenever its HTTP
+    /// request arrived.
+    pub(super) fn align_to_live_frontier(&self, work: &mut Work<R>) {
+        let Some(chat_template) = work.align_frontier.take() else {
+            return;
+        };
+        if !self.pool.align_to_live_frontier(
+            &mut work.prompt,
+            &mut work.cache_prefix_tokens,
+            chat_template,
+        ) {
+            return;
+        }
+        // The aligned prompt stays below the context; keep its output room.
+        let context = self.pool.descriptor().max_context as usize;
+        work.result.prompt_tokens = work.prompt.len();
+        work.token_limit = work
+            .token_limit
+            .min(context.saturating_sub(work.prompt.len()));
+        work.shared
+            .prompt_tokens
+            .store(work.prompt.len(), Ordering::Relaxed);
+        work.shared
+            .token_limit
+            .store(work.token_limit, Ordering::Relaxed);
+    }
+
     /// Parks a cold request behind a resident one still prefilling the
     /// longest prefix both prompts share: that request publishes a checkpoint
     /// there, which this one restores instead of prefilling the same tokens
@@ -276,6 +306,7 @@ impl<R: TextModelRunner> Worker<R> {
             if self.complete_if_stopped(&mut work) {
                 continue;
             }
+            self.align_to_live_frontier(&mut work);
             if self.wait_for_shared_prefix(&mut work, prefilling, capturing, waiting.len())
                 || self.wait_for_publication(&mut work)
             {

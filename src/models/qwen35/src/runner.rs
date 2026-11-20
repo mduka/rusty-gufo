@@ -36,8 +36,9 @@ use crate::dflash::model::DFlashModel;
 use crate::dflash::policy::DraftPolicy;
 use crate::engine::{
     MAX_WIDE_VERIFY_ROWS, Model, PromptError, PromptPass, PromptProgress, SSM_REPLAY_CAPACITY,
-    Session, ssm_replay_bytes,
+    Session, ssm_replay_bytes, yield_layers,
 };
+use crate::prefill_groups::{PREFILL_UNIT_TOKENS, PrefillPassTime, prefill_yield_layers};
 use crate::verifier::{SpecExec, StepRequest, StepResult, Verifier};
 use gufo_qwen::chat_template::{
     ChatTemplate, OFFICIAL_TEMPLATE_SHA256, render_and_tokenize, render_request, request_options,
@@ -233,6 +234,43 @@ pub(crate) struct Exec {
 /// Beside decoders, prompts keep the 4,096-row pass and split it into layer
 /// groups: one pass of the 27B takes about 6.5 s, a decode step about 82 ms.
 const MAX_PREFILL_LAYER_GROUPS: usize = 16;
+/// Cache boundaries one prefill step captures in place
+/// (`kMaxInPassCheckpoints`): within a 4,096-row pass, its grid checkpoints
+/// and both prompt targets.
+const MAX_IN_PASS_CHECKPOINTS: usize = 4;
+
+/// A prefill step that captures prompt checkpoints in place
+/// (`PrefillThrough`, #1224): it runs the passes that separate steps ending
+/// at each boundary would run, so every capture and output keeps their
+/// arithmetic, and the host's layer groups span the passes. Between two
+/// passes the state is the frontier at a boundary, which the cache captures
+/// ([`TextPrefillProgress::Boundary`]); it then takes no call but
+/// `resume_prefill` and `invalidate`.
+struct InPassStep {
+    /// The step's prompt tokens, from `offset` to its end.
+    tokens: Vec<u32>,
+    offset: usize,
+    /// Where each pass ends: the boundaries, then the step's end.
+    ends: Vec<usize>,
+    /// The step's end is the prompt's, so its last pass is decode-ready.
+    completes: bool,
+    /// The layers each pass yields before.
+    yields: Vec<Vec<u32>>,
+    /// The pass running, or the one whose boundary the cache reads.
+    pass: usize,
+    /// The cache reads the frontier the pass left (`at_boundary`).
+    at_boundary: bool,
+}
+
+impl InPassStep {
+    /// Where pass `pass` starts.
+    fn start(&self, pass: usize) -> usize {
+        match pass.checked_sub(1) {
+            Some(previous) => self.ends[previous],
+            None => self.offset,
+        }
+    }
+}
 
 /// A prefill step stopped between two layer groups (#1079), with the work
 /// that finishes it after the pass and the entry a cancellation returns
@@ -406,6 +444,8 @@ pub struct QwenState {
     /// A prefill step waiting between two layer groups; the state takes no
     /// other work until it ends.
     paused: Option<PausedPrefill>,
+    /// A prefill step of several passes that captures checkpoints in place.
+    in_pass: Option<InPassStep>,
     /// The session's logits buffer holds the last executed row's logits
     /// (`logits_valid`), which a component capture keeps.
     logits_valid: bool,
@@ -450,6 +490,13 @@ impl QwenState {
         self.paused.is_some()
     }
 
+    /// An in-pass checkpoint consumer reads the frontier a prefill step's
+    /// pass left (`at_boundary`): the state refuses execution, reset and
+    /// invalidation by the cache.
+    pub(crate) fn at_boundary(&self) -> bool {
+        self.in_pass.as_ref().is_some_and(|step| step.at_boundary)
+    }
+
     pub(crate) fn session_ref(&self) -> &Session {
         &self.session
     }
@@ -470,6 +517,7 @@ impl QwenState {
     /// pass (`BeginRestore`).
     pub(crate) fn begin_component_restore(&mut self) {
         self.paused = None;
+        self.in_pass = None;
         self.reset_pending = false;
         self.logits_valid = false;
         self.position = 0;
@@ -509,12 +557,15 @@ impl QwenState {
     }
 
     /// Refuses work on a state whose prefill step waits between layer
-    /// groups.
+    /// groups or at an in-pass checkpoint.
     fn check_running(&self) -> Result<()> {
-        match self.paused {
-            Some(_) => Err(Error::logic("Qwen state has a paused prefill pass")),
-            None => Ok(()),
+        if self.paused.is_some() {
+            return Err(Error::logic("Qwen state has a paused prefill pass"));
         }
+        if self.in_pass.is_some() {
+            return Err(Error::logic("Qwen state waits at an in-pass checkpoint"));
+        }
+        Ok(())
     }
 
     fn set_frontier(&mut self, frontier: u32) {
@@ -572,6 +623,7 @@ impl QwenState {
 impl text::TextRunnerState for QwenState {
     fn invalidate(&mut self) {
         self.paused = None;
+        self.in_pass = None;
         self.logits_valid = false;
         if let Some(verifier) = self.verifier.as_mut() {
             verifier.reset();
@@ -670,6 +722,7 @@ pub(crate) fn new_state(
         rollback_logits: Vec::new(),
         stop_at_eos: true,
         paused: None,
+        in_pass: None,
         logits_valid: false,
         component: ComponentSlot::default(),
     })
@@ -952,6 +1005,31 @@ impl QwenRunner {
         }
         let tokens = &prompt[offset..offset + consumed];
         let decode_ready = offset + consumed == prompt.len();
+        let layers = yield_layers(self.config.num_layers, groups);
+        self.start_pass(state, tokens, offset, decode_ready, layers, entry)
+    }
+
+    /// `PrefillPass`: one prompt pass over `tokens` from `offset`, stopping
+    /// before the given `layers`, after the step's entry was taken. With
+    /// `decode_ready` it completes the next-token frontier at its end, logits
+    /// included, as a pass ending the model prompt does.
+    fn start_pass(
+        &self,
+        state: &mut QwenState,
+        tokens: &[u32],
+        offset: usize,
+        decode_ready: bool,
+        layers: Vec<u32>,
+        entry: PrefillEntry,
+    ) -> Result<TextPrefillProgress> {
+        let consumed = tokens.len();
+        if consumed == 0 {
+            return Err(Error::logic(if offset == 0 {
+                "Qwen prefill requires a nonzero token budget"
+            } else {
+                "Qwen retained prefix has no suffix to prefill"
+            }));
+        }
         let start = u32::try_from(offset)
             .map_err(|_| Error::length("prompt exceeds the GPU context length"))?;
         continuation::guard_writes(state, offset, offset + consumed)?;
@@ -985,7 +1063,7 @@ impl QwenRunner {
             };
             spec.model.pin_prefill(session, start).map_err(engine)?;
             spec.model
-                .begin_prompt(session, tokens, start, decode_ready, groups)
+                .begin_prompt_yielding(session, tokens, start, decode_ready, layers)
                 .map(|pass| (pass, end))
         } else {
             self.reset_if_pending(&exec.model, state)?;
@@ -998,7 +1076,7 @@ impl QwenRunner {
                 decode_ready,
             };
             exec.model
-                .begin_prompt(&mut state.session, tokens, start, decode_ready, groups)
+                .begin_prompt_yielding(&mut state.session, tokens, start, decode_ready, layers)
                 .map(|pass| (pass, end))
         };
         match begun {
@@ -1009,6 +1087,179 @@ impl QwenRunner {
             Err(PromptError::Failed(error)) => {
                 exec.model.unpin_prefill(&mut state.session);
                 Err(engine(error))
+            }
+        }
+    }
+
+    /// Where a step from `offset` with a budget of `max_input_tokens` ends
+    /// when it can capture checkpoints in place (`InPassEnd`); none when it
+    /// would replay a published token ([`Self::resume_generated_token`])
+    /// instead of running a pass.
+    fn in_pass_end(
+        &self,
+        state: &QwenState,
+        prompt: &[Token],
+        offset: usize,
+        max_input_tokens: usize,
+    ) -> Option<usize> {
+        if offset != state.position
+            || offset >= prompt.len()
+            || (offset != 0 && state.resume_tokens.first() == Some(&prompt[offset]))
+        {
+            return None;
+        }
+        let count = max_input_tokens
+            .min(self.max_prompt_batch)
+            .min(prompt.len() - offset);
+        (count != 0).then_some(offset + count)
+    }
+
+    /// `PrefillThrough`: starts a step that ends a pass at each of
+    /// `boundaries` and stops there for the cache's capture. Its layer groups
+    /// take about equal time over all passes: a short pass costs more per
+    /// row than a long one, which shares its weight reads and may take the
+    /// FP16 route, and DFlash2 then injects the pass's rows into its draft,
+    /// about 0.12 ms per row, before the next pass can yield.
+    fn begin_in_pass(
+        &self,
+        state: &mut QwenState,
+        pass: TextPrefillPass<'_>,
+    ) -> Result<TextPrefillProgress> {
+        state.check_running()?;
+        let TextPrefillPass {
+            prompt,
+            offset,
+            max_input_tokens,
+            boundaries,
+            layer_groups,
+            ..
+        } = pass;
+        let end = self
+            .in_pass_end(state, prompt, offset, max_input_tokens)
+            .filter(|&end| {
+                boundaries.len() <= MAX_IN_PASS_CHECKPOINTS
+                    && boundaries.first().is_some_and(|&first| first > offset)
+                    && boundaries.last().is_some_and(|&last| last < end)
+                    && boundaries.windows(2).all(|pair| pair[0] < pair[1])
+            })
+            .ok_or_else(|| Error::logic("invalid Qwen in-pass checkpoint request"))?;
+        let mut ends = boundaries.to_vec();
+        ends.push(end);
+        let speculative = state.verifier.is_some();
+        let times: Vec<PrefillPassTime> = {
+            let exec = self.exec();
+            let mut start = offset;
+            ends.iter()
+                .map(|&end| {
+                    let rows = end - start;
+                    start = end;
+                    PrefillPassTime {
+                        layers: exec.model.prefill_pass_cost(rows),
+                        end: if speculative { 0.12 * rows as f64 } else { 0.0 },
+                    }
+                })
+                .collect()
+        };
+        let yields = prefill_yield_layers(&times, self.config.num_layers, layer_groups);
+        state.in_pass = Some(InPassStep {
+            tokens: prompt[offset..end].to_vec(),
+            offset,
+            ends,
+            completes: end == prompt.len(),
+            yields,
+            pass: 0,
+            at_boundary: false,
+        });
+        self.start_in_pass(state)
+    }
+
+    /// Starts the current pass of the state's in-pass step. Each pass pins
+    /// its own entry recurrence, as a separate step would. Published tokens
+    /// the prompt does not continue with are dropped inside the first pass's
+    /// scope, as [`Self::start_prefill`] drops them, so cancelling that pass
+    /// keeps them.
+    fn start_in_pass(&self, state: &mut QwenState) -> Result<TextPrefillProgress> {
+        let Some(step) = state.in_pass.as_mut() else {
+            return Err(Error::logic("Qwen state has no in-pass prefill step"));
+        };
+        let pass = step.pass;
+        let (offset, start, end) = (step.offset, step.start(pass), step.ends[pass]);
+        // A boundary is a complete frontier, logits included, like the prompt
+        // snapshot target a pass ends at without in-pass checkpoints.
+        let decode_ready = pass + 1 < step.ends.len() || step.completes;
+        let tokens = step.tokens[start - offset..end - offset].to_vec();
+        let layers = std::mem::take(&mut step.yields[pass]);
+        let entry = match PrefillEntry::new(state) {
+            Ok(entry) => entry,
+            Err(error) => {
+                state.in_pass = None;
+                return Err(error);
+            }
+        };
+        if pass == 0 && offset != 0 {
+            state.resume_tokens.clear();
+        }
+        let progress = self.start_pass(state, &tokens, start, decode_ready, layers, entry);
+        self.in_pass_progress(state, progress)
+    }
+
+    /// Where the state's in-pass step stands after its current pass's
+    /// `progress`; other steps pass it through. A pass short of the step's
+    /// end exposes its boundary, the last one ends the step. A cancelled
+    /// first pass rolls the step back; a cancelled later pass rolls back only
+    /// itself, and the completed passes stay, as their separate steps would
+    /// have.
+    fn in_pass_progress(
+        &self,
+        state: &mut QwenState,
+        progress: Result<TextPrefillProgress>,
+    ) -> Result<TextPrefillProgress> {
+        if state.in_pass.is_none() {
+            return progress;
+        }
+        let progress = match progress {
+            Ok(TextPrefillProgress::Paused) => return Ok(TextPrefillProgress::Paused),
+            Ok(progress) => progress,
+            Err(error) => {
+                state.in_pass = None;
+                return Err(error);
+            }
+        };
+        let Some(step) = state.in_pass.as_mut() else {
+            return Err(Error::logic("Qwen state has no in-pass prefill step"));
+        };
+        let pass = step.pass;
+        match progress {
+            TextPrefillProgress::Done(_) if pass + 1 < step.ends.len() => {
+                // The cache reads the frontier until the step resumes
+                // (`CaptureAtBoundary`).
+                step.at_boundary = true;
+                Ok(TextPrefillProgress::Boundary(pass))
+            }
+            TextPrefillProgress::Done(_) => {
+                let consumed_tokens = step.ends[pass] - step.offset;
+                let decode_ready = step.completes;
+                state.in_pass = None;
+                Ok(TextPrefillProgress::Done(TextPrefillStep {
+                    consumed_tokens,
+                    decode_ready,
+                }))
+            }
+            TextPrefillProgress::Interrupted if pass > 0 => {
+                let consumed_tokens = step.start(pass) - step.offset;
+                state.in_pass = None;
+                Ok(TextPrefillProgress::Done(TextPrefillStep {
+                    consumed_tokens,
+                    decode_ready: false,
+                }))
+            }
+            TextPrefillProgress::Interrupted => {
+                state.in_pass = None;
+                Ok(TextPrefillProgress::Interrupted)
+            }
+            TextPrefillProgress::Paused | TextPrefillProgress::Boundary(_) => {
+                state.in_pass = None;
+                Err(Error::logic("Qwen prefill pass stopped at a boundary"))
             }
         }
     }
@@ -1372,11 +1623,12 @@ impl TextModelRunner for QwenRunner {
                 batched_multi_token_decode: speculative && width > 1,
                 batched_multi_token_decode_max_width: if speculative { width } else { 0 },
                 prefix_reuse: true,
-                in_pass_checkpoint: false,
+                in_pass_checkpoint: true,
                 // A cancelled step rolls back to its entry, and every
                 // completed step stays ([`QwenRunner::start_prefill`]).
                 partial_prefill_retention: true,
                 prefill_rollback: true,
+                max_in_pass_checkpoints: MAX_IN_PASS_CHECKPOINTS,
                 ..TextRunnerCapabilities::default()
             },
         }
@@ -1568,12 +1820,41 @@ impl TextModelRunner for QwenRunner {
     /// parks the scratch rows it carries, so the decode steps between
     /// groups, batched ones included, share no buffer with it
     /// (`TextSchedulingProfile` of the C++ runner).
-    fn scheduling_profile(&self) -> Option<TextSchedulingProfile> {
-        Some(TextSchedulingProfile {
+    fn scheduling_profile(&self) -> TextSchedulingProfile {
+        TextSchedulingProfile {
             pass_tokens: self.max_prompt_batch,
             max_layer_groups: MAX_PREFILL_LAYER_GROUPS,
             max_yield_decode_width: self.maximum_decode_batch_width(),
-        })
+        }
+    }
+
+    /// A boundary joins the step only when at most one prefill unit follows
+    /// it, which would otherwise run as a step of its own, unsplit beside
+    /// decoders; a boundary with more after it still ends the step, where
+    /// the scheduler admits prompts that arrived meanwhile. Nor does a step
+    /// of one unit or less take one: the scheduler runs it unsplit, so
+    /// joining the passes would only make decoders wait for both. The step
+    /// ends a pass at the boundary and the capture reads the live state
+    /// there, so it needs no checkpoint memory of its own.
+    fn prefill_checkpoint_bytes(
+        &self,
+        state: &QwenState,
+        prompt: &[Token],
+        offset: usize,
+        max_input_tokens: usize,
+        boundary: usize,
+    ) -> Result<Option<usize>> {
+        let Some(end) = self.in_pass_end(state, prompt, offset, max_input_tokens) else {
+            return Ok(None);
+        };
+        if boundary <= offset
+            || boundary >= end
+            || end - boundary > PREFILL_UNIT_TOKENS
+            || end - offset <= PREFILL_UNIT_TOKENS
+        {
+            return Ok(None);
+        }
+        Ok(Some(0))
     }
 
     fn begin_prefill(
@@ -1582,9 +1863,7 @@ impl TextModelRunner for QwenRunner {
         pass: TextPrefillPass<'_>,
     ) -> Result<TextPrefillProgress> {
         if !pass.boundaries.is_empty() {
-            return Err(Error::logic(
-                "text runner does not support in-pass checkpoints",
-            ));
+            return self.begin_in_pass(state, pass);
         }
         self.start_prefill(
             state,
@@ -1595,13 +1874,32 @@ impl TextModelRunner for QwenRunner {
         )
     }
 
+    /// Continues a paused pass, or after the cache captured an in-pass
+    /// boundary, starts the next pass. Every transfer reading the boundary
+    /// has settled by then, because the next pass overwrites the recurrent
+    /// state in place.
     fn resume_prefill(&self, state: &mut QwenState) -> Result<TextPrefillProgress> {
-        let paused = state
-            .paused
-            .take()
+        if let Some(paused) = state.paused.take() {
+            let progress = {
+                let mut exec = self.exec();
+                self.run_prefill(&mut exec, state, paused)
+            };
+            return self.in_pass_progress(state, progress);
+        }
+        let step = state
+            .in_pass
+            .as_mut()
+            .filter(|step| step.at_boundary)
             .ok_or_else(|| Error::logic("Qwen state has no paused prefill pass"))?;
-        let mut exec = self.exec();
-        self.run_prefill(&mut exec, state, paused)
+        step.at_boundary = false;
+        step.pass += 1;
+        if state.component.pending() {
+            state.in_pass = None;
+            return Err(Error::logic(
+                "Qwen in-pass capture returned with pending copies",
+            ));
+        }
+        self.start_in_pass(state)
     }
 
     fn select_next(

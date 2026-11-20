@@ -823,12 +823,12 @@ impl TextModelRunner for DeepSeekRunner {
     /// The decodes between layer groups, batched ones and DSpark
     /// verification included, use the engine's decode workspace
     /// (`rocm_graph_yield_prefill`).
-    fn scheduling_profile(&self) -> Option<TextSchedulingProfile> {
-        Some(TextSchedulingProfile {
+    fn scheduling_profile(&self) -> TextSchedulingProfile {
+        TextSchedulingProfile {
             pass_tokens: prefill_capacity(self.max_context) as usize,
             max_layer_groups: MAX_PREFILL_LAYER_GROUPS,
             max_yield_decode_width: MAX_BATCH_WIDTH,
-        })
+        }
     }
 
     fn begin_prefill(

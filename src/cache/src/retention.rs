@@ -8,7 +8,8 @@
 //! record is rank-eligible, an optional retry/history copy takes the least
 //! recently used conversation that it and its retained descendants have not
 //! used within one record-table turnover (Gufo #1104). Byte pressure
-//! removes, in order: retry copies; cheap checkpoints, whose private state
+//! removes, in order: unused generated copies; retry copies; cheap
+//! checkpoints, whose private state
 //! exceeds eight times the rows they restore; conversations not reused
 //! within one RAM-budget turnover, least recently used first; then reused
 //! ones. A conversation's recency includes its retained descendants. An
@@ -244,6 +245,13 @@ pub struct RetentionRequest<'a> {
     pub reused: bool,
     /// Frontier actually reused by this turn, before its new prefill.
     pub reused_tokens: Rows,
+    /// Captures of one serving turn share this nonzero sequence.
+    pub turn: u64,
+    /// A request that opted out of disk also stays off disk on demotion.
+    pub persistable: bool,
+    /// A speculative generated copy may replace only another unused
+    /// frontier.
+    pub optional_frontier: bool,
 }
 
 impl<'a> RetentionRequest<'a> {
@@ -262,6 +270,9 @@ impl<'a> RetentionRequest<'a> {
             protected_checkpoints: &[],
             reused: false,
             reused_tokens: 0,
+            turn: 0,
+            persistable: true,
+            optional_frontier: false,
         }
     }
 
@@ -334,9 +345,19 @@ struct Record {
     reused_at: Option<u64>,
     /// Two continuations once extended this record directly.
     forked: bool,
+    /// A request that opted out of disk keeps this record off disk.
+    persistable: bool,
+    /// A generated copy was restored at least once.
+    frontier_used: bool,
+    /// The serving turn that captured it.
+    turn: u64,
     /// Retained records extending this one, by slot.
     below: Bits,
 }
+
+/// Called before pressure removes a RAM-only record; may pin one bounded
+/// demotion and must not reenter the policy.
+pub type Demotion = Box<dyn FnMut(Arc<Checkpoint>) + Send>;
 
 /// RAM retention of checkpoints, up to [`RetentionPolicy::RECORD_LIMIT`]
 /// records. Lookup and reader pins handed out earlier stay valid after
@@ -346,6 +367,7 @@ pub struct RetentionPolicy {
     index: PrefixIndex,
     ledger: ResourceLedger,
     sink: Option<Arc<dyn RetentionEventSink>>,
+    demote: Option<Demotion>,
     limit: usize,
     size: usize,
     clock: u64,
@@ -380,6 +402,7 @@ impl RetentionPolicy {
             index,
             ledger: ledger.clone(),
             sink,
+            demote: None,
             limit: record_limit,
             size: 0,
             clock: 0,
@@ -422,6 +445,26 @@ impl RetentionPolicy {
 
     fn branch(&self, candidate: usize) -> bool {
         let e = &self.records[candidate];
+        if e.forked {
+            // A shared fallback can precede the actual divergence by
+            // hundreds of tokens; its immediate next token then agrees on
+            // both branches. The recorded prefix relation protects it while
+            // both branches live.
+            let mut deepest = self.limit;
+            for i in 0..self.limit {
+                if !e.below.get(i)
+                    || self.records[i].checkpoint.is_none()
+                    || !continuation(self.records[i].purpose)
+                {
+                    continue;
+                }
+                if deepest == self.limit || self.records[deepest].below.get(i) {
+                    deepest = i;
+                } else if !self.records[i].below.get(deepest) {
+                    return true;
+                }
+            }
+        }
         if !continuation(e.purpose) {
             return false;
         }
@@ -462,6 +505,12 @@ impl RetentionPolicy {
         if self.branch(candidate) {
             return 3;
         }
+        // Before its first restore a generated copy is speculative extra
+        // state: prompt captures reclaim it before an exact retry
+        // checkpoint.
+        if checkpoint.purpose() == CheckpointPurpose::Generated && !e.frontier_used && !e.forked {
+            return 0;
+        }
         if let Some(incoming) = incoming
             && continuation(incoming.purpose)
             && Self::covers(checkpoint, incoming)
@@ -471,6 +520,17 @@ impl RetentionPolicy {
                 RetentionPurpose::History => 1,
                 _ => 2,
             };
+        }
+        // An exact prompt that was actually restored is no longer a
+        // disposable retry copy: unrelated cold retries must not evict it
+        // because its earlier stable prefix is also retained. Advancing the
+        // same history above still replaces it; the protection ages by
+        // bytes.
+        if e.purpose == RetentionPurpose::Retry
+            && e.reused_at
+                .is_some_and(|at| self.admitted_bytes - at < self.ledger.limits().ram_bytes as u64)
+        {
+            return 3;
         }
         for (i, peer) in self.records.iter().enumerate() {
             let Some(peer_checkpoint) = &peer.checkpoint else {
@@ -554,12 +614,14 @@ impl RetentionPolicy {
             .is_some_and(|at| self.admitted_bytes - at < turnover)
     }
 
-    fn pressure_order(&self, i: usize, r: &RetentionRequest<'_>, priority: u32) -> [u64; 4] {
+    fn pressure_order(&self, i: usize, r: &RetentionRequest<'_>, priority: u32) -> [u64; 5] {
         let e = &self.records[i];
-        if priority == 0 {
-            return [0, e.last_used, 0, 0];
-        }
         let checkpoint = self.checkpoint(i);
+        if priority == 0 {
+            let used =
+                u64::from(checkpoint.purpose() != CheckpointPurpose::Generated || e.frontier_used);
+            return [0, used, e.last_used, 0, 0];
+        }
         let (mut rows, mut state) = (0usize, 0usize);
         for c in checkpoint.components() {
             match c.descriptor.kind {
@@ -583,7 +645,7 @@ impl RetentionPolicy {
         let shared_prefix = Self::covers(checkpoint, r);
         let cheap = rows * 8 < state && !shared_prefix;
         if cheap && !self.fresh(e, turnover) {
-            return [1, e.last_used, 0, 0];
+            return [1, 0, e.last_used, 0, 0];
         }
         let mut rooted = false;
         let mut reused = self.fresh(e, turnover);
@@ -607,15 +669,38 @@ impl RetentionPolicy {
                     RetentionPurpose::History | RetentionPurpose::BranchPoint
                 ));
         let depth = u64::MAX - checkpoint.boundary();
+        let durable = u64::from(!self.index.is_durable(e.entry));
         if reused && !cheap {
+            // Count turns, not captures: the prompt, stable and generated
+            // checkpoints of one request must not age its predecessor
+            // several times. The two newest covered turns outlive older
+            // covered history under pressure.
+            let mut turns = [0u64; 3];
+            let mut count = 0;
+            for j in 0..self.limit {
+                if count == 3 {
+                    break;
+                }
+                let peer = &self.records[j];
+                if !e.below.get(j)
+                    || !continuation(peer.purpose)
+                    || peer.turn <= e.turn
+                    || turns[..count].contains(&peer.turn)
+                {
+                    continue;
+                }
+                turns[count] = peer.turn;
+                count += 1;
+            }
             return [
                 3,
+                durable,
                 if fork {
-                    2
+                    3
                 } else if covered {
-                    0
+                    u64::from(count < 3)
                 } else {
-                    1
+                    2
                 },
                 recency,
                 depth,
@@ -623,6 +708,7 @@ impl RetentionPolicy {
         }
         [
             2,
+            durable,
             recency,
             if shared {
                 2
@@ -782,6 +868,16 @@ impl RetentionPolicy {
             priorities[i].set(Some(value));
             value
         };
+        let record_order = |i: usize| {
+            let level = priority(i);
+            let generated =
+                level == 0 && self.checkpoint(i).purpose() == CheckpointPurpose::Generated;
+            [
+                u64::from(level),
+                u64::from(!generated),
+                self.records[i].last_used,
+            ]
+        };
         // An unchanged retry's full-prompt copy may replace the checkpoint
         // it was restored from when only the assistant framing separates
         // them.
@@ -801,6 +897,7 @@ impl RetentionPolicy {
         let replaces_source = !record_pressure
             && r.purpose == RetentionPurpose::Retry
             && source != limit
+            && !self.branch(source)
             && !self.persisting(source)
             && !self.protected(r, source)
             && Self::covers(self.checkpoint(source), r)
@@ -823,6 +920,14 @@ impl RetentionPolicy {
                 return false;
             }
             let level = priority(i);
+            if r.optional_frontier
+                && (self.checkpoint(i).purpose() != CheckpointPurpose::Generated
+                    || self.records[i].frontier_used
+                    || self.records[i].forked
+                    || self.branch(i))
+            {
+                return false;
+            }
             if level <= maximum {
                 return true;
             }
@@ -890,7 +995,7 @@ impl RetentionPolicy {
             self.clock - recency >= limit as u64
         };
         let mut target = limit;
-        let mut order = [0u64; 4];
+        let mut order = [0u64; 5];
         // Byte pressure may select a last copy while covered records remain.
         // The redundant source still advances only when every candidate is a
         // last copy.
@@ -906,11 +1011,7 @@ impl RetentionPolicy {
                     target = i;
                     order = candidate;
                 }
-            } else if target == limit
-                || priority(i) < priority(target)
-                || (priority(i) == priority(target)
-                    && self.records[i].last_used < self.records[target].last_used)
-            {
+            } else if target == limit || record_order(i) < record_order(target) {
                 target = i;
             }
         }
@@ -985,6 +1086,20 @@ impl RetentionPolicy {
             0
         };
         let before = self.ledger.snapshot().total_bytes;
+        if self.demote.is_some()
+            && matches!(
+                reason,
+                RetentionReason::ByteCapacity | RetentionReason::RecordCapacity
+            )
+            && self.records[i].persistable
+            && let Some(checkpoint) = self.records[i].checkpoint.clone()
+            && !self.is_unused_frontier(checkpoint.id())
+            && !self.index.is_durable(self.records[i].entry)
+            && let Some(demote) = self.demote.as_mut()
+        {
+            // Demotion is optional; pressure still releases the record.
+            demote(checkpoint);
+        }
         let record = std::mem::take(&mut self.records[i]);
         let (id, boundary) = record
             .checkpoint
@@ -1121,6 +1236,11 @@ impl RetentionPolicy {
         }
         // An exact replacement keeps its conversation's reuse.
         let mut reused_at = None;
+        let mut frontier_used = false;
+        if exact != limit {
+            reused_at = self.records[exact].reused_at;
+            frontier_used = self.records[exact].frontier_used;
+        }
         loop {
             if r.stop.stop_requested() {
                 return self.refuse(r, purpose, RetentionReason::Cancelled);
@@ -1175,6 +1295,7 @@ impl RetentionPolicy {
             };
             if exact != limit && self.records[exact].checkpoint.is_some() {
                 reused_at = self.records[exact].reused_at;
+                frontier_used = self.records[exact].frontier_used;
                 let rank = self.priority(exact, Some(r));
                 self.erase(exact, RetentionReason::ExactReplacement, rank);
             } else if self.size == limit {
@@ -1209,6 +1330,9 @@ impl RetentionPolicy {
                 purpose,
                 stable: r.stable,
                 last_used: self.clock,
+                persistable: r.persistable,
+                frontier_used,
+                turn: if r.turn != 0 { r.turn } else { self.clock },
                 ..Record::default()
             };
             self.size += 1;
@@ -1320,6 +1444,23 @@ impl RetentionPolicy {
         total
     }
 
+    /// Installs the demotion called before pressure removes a RAM-only
+    /// record (under the caller's serialization).
+    pub fn set_demotion(&mut self, demote: Option<Demotion>) {
+        self.demote = demote;
+    }
+
+    /// Whether `id` is a retained generated copy never restored, neither
+    /// forked nor a branch point.
+    pub fn is_unused_frontier(&self, id: CheckpointId) -> bool {
+        let i = self.find(id);
+        i != self.limit
+            && self.checkpoint(i).purpose() == CheckpointPurpose::Generated
+            && !self.records[i].frontier_used
+            && !self.records[i].forked
+            && !self.branch(i)
+    }
+
     /// Records a successful use.
     pub fn touch(&mut self, id: CheckpointId) -> Result<()> {
         let i = self.find(id);
@@ -1331,6 +1472,7 @@ impl RetentionPolicy {
         let admitted = self.admitted_bytes;
         let e = &mut self.records[i];
         e.last_used = clock;
+        e.frontier_used = true;
         e.reused_at = Some(admitted);
         let purpose = e.purpose;
         let boundary = self.checkpoint(i).boundary();

@@ -67,33 +67,10 @@ fn bad_request(message: &str, code: &str) -> HttpResponse {
     error(400, message, code)
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let word = (u32::from(chunk[0]) << 16)
-            | chunk.get(1).map_or(0, |&b| u32::from(b) << 8)
-            | chunk.get(2).map_or(0, |&b| u32::from(b));
-        output.push(char::from(ALPHABET[(word >> 18) as usize & 63]));
-        output.push(char::from(ALPHABET[(word >> 12) as usize & 63]));
-        output.push(if chunk.len() > 1 {
-            char::from(ALPHABET[(word >> 6) as usize & 63])
-        } else {
-            '='
-        });
-        output.push(if chunk.len() > 2 {
-            char::from(ALPHABET[word as usize & 63])
-        } else {
-            '='
-        });
-    }
-    output
-}
-
 /// Little-endian IEEE-754 binary32, as OpenAI's base64 format specifies.
 fn encode_base64_floats(values: &[f32]) -> String {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    base64(&bytes)
+    gufo_base64::encode_to_string(&bytes)
 }
 
 /// `std::to_chars(float)`: the shortest digits that parse back to the same
@@ -875,11 +852,7 @@ mod tests {
 
     #[test]
     fn base64_pads_like_rfc_4648() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_base64_floats(&[]), "");
         assert_eq!(encode_base64_floats(&[1.0]), "AACAPw==");
     }
 }

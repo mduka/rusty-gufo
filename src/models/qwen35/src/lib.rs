@@ -20,6 +20,7 @@ pub mod mtp;
 mod pack;
 pub mod persistent;
 mod prefill;
+pub mod prefill_groups;
 pub mod routes;
 pub mod runner;
 pub mod speculative;

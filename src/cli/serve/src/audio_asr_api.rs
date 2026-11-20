@@ -12,13 +12,19 @@ use gufo_core::text::{Error, Result};
 use crate::asr_model::{TranscriptionRequest, TranscriptionTimings};
 use crate::asr_service::AsrService;
 use crate::http::{BodyWriter, HttpRequest, HttpResponse, StreamLog};
-use crate::multipart::asr::{self as multipart, Part};
+use crate::multipart::{self, Failure, Limits};
 
 pub const AUDIO_ASR_API_SCHEMA: &str = "gufo.audio-asr-api.v1";
 
 const TRANSCRIPTIONS_PATH: &str = "/v1/audio/transcriptions";
 const MAXIMUM_TEXT_FIELD_BYTES: usize = 16 << 10;
 const MAXIMUM_NEW_TOKENS: usize = 512;
+const MAXIMUM_FIELDS: usize = 12;
+
+/// A form field's content (`MultipartPart`).
+struct Part {
+    body: Vec<u8>,
+}
 
 fn dump(value: &Value) -> String {
     value.dump().unwrap_or_default()
@@ -108,18 +114,49 @@ fn text(part: Option<&Part>) -> String {
 }
 
 fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpResponse> {
-    let Some(boundary) = multipart::boundary(&request.header("content-type")) else {
-        return Ok(error(
-            400,
-            "Bad Request",
-            "Content-Type must be multipart/form-data with a boundary",
-            "invalid_content_type",
-        ));
+    let mut parts: HashMap<String, Part> = HashMap::new();
+    let form = multipart::parse(
+        &request.header("content-type"),
+        &request.body,
+        Limits {
+            max_fields: MAXIMUM_FIELDS,
+            unique_names: true,
+        },
+        &mut |field| {
+            parts.insert(
+                field.name,
+                Part {
+                    body: field.content.to_vec(),
+                },
+            );
+            true
+        },
+    );
+    let message = match form {
+        Ok(()) => None,
+        Err(Failure::NotFormData | Failure::Boundary) => {
+            return Ok(error(
+                400,
+                "Bad Request",
+                "Content-Type must be multipart/form-data with a boundary",
+                "invalid_content_type",
+            ));
+        }
+        Err(Failure::NoMemory) => {
+            return Err(Error::runtime("Rust multipart parser failed internally"));
+        }
+        Err(Failure::TooManyFields) => Some("multipart request contains too many fields".into()),
+        Err(Failure::Duplicate(name)) => Some(format!(
+            "multipart field is duplicated: {}",
+            String::from_utf8_lossy(&name)
+        )),
+        Err(Failure::Malformed(message)) => Some(message.to_owned()),
+        // The field handler never stops.
+        Err(Failure::Stopped) => Some(String::new()),
     };
-    let parts: HashMap<String, Part> = match multipart::parse(&request.body, &boundary) {
-        Ok(parts) => parts,
-        Err(message) => return Ok(error(400, "Bad Request", &message, "invalid_multipart")),
-    };
+    if let Some(message) = message {
+        return Ok(error(400, "Bad Request", &message, "invalid_multipart"));
+    }
     // As in vLLM and the other OpenAI-compatible servers, unknown fields are
     // ignored.
     let Some(file) = parts.get("file").filter(|f| !f.body.is_empty()) else {

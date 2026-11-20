@@ -58,8 +58,8 @@ gufo serve asr --arbiter A ──status (presence)─────────▶
   device for seconds: a model that splits prompt passes by layers (Qwen3.8
   27B, dense Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash, Nemotron 3.5
   Bolt) keeps its pass and pauses between layer groups, so
-  its output stays that of an unthrottled server; other models prefill in
-  bounded chunks.
+  its output stays that of an unthrottled server; Gemma 4 and Qwen3.6
+  35B-A3B, whose passes run unsplit, prefill in chunks of 512 tokens.
 - **Failures lift the grant.** A lease lapses unless the arbiter renews it.
   When the connection drops, the server returns to full speed at once and
   reconnects with backoff. A server never goes below a 5% share, whatever an

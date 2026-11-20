@@ -18,12 +18,13 @@ use gufo_core::text::{
     ErrorKind, InitialOutputState, NoPromptContext, OutputGrammar, ReasoningMarkup,
     ReasoningOptions, ReasoningTags, Result, Sampler, TextDecodeSelection, TextExecutionPlan,
     TextModelRunner, TextPrefillStep, TextRunnerDescriptor, TextRunnerResourceClaim,
-    TextRunnerState, Token, ToolChoice,
+    TextRunnerState, TextSchedulingProfile, Token, ToolChoice,
 };
 use gufo_serve::backend::{self, FinishReason, TextGenerationBackend, TokenPiece};
 use gufo_serve::pool::TextRunnerPool;
+use gufo_serve::sched::PREFILL_UNIT_TOKENS;
 use gufo_serve::scheduled_backend::ScheduledBackend;
-use gufo_serve::scheduler::{TextPrefillPolicy, TextSchedulerPolicy};
+use gufo_serve::scheduler::TextSchedulerPolicy;
 
 use fake_cache::{
     FakeCacheOptions, ObservedAdapter, ObservedSlot, Observer, SlotFields,
@@ -41,6 +42,10 @@ struct EchoRunner {
     /// Gemma 4's thought channel ([`ReasoningMarkup::model_opens`]), with the
     /// control tokens of `reasoning`.
     opens: bool,
+    /// Output starts as content after reasoning the prompt closed
+    /// ([`InitialOutputState::ContentAfterReasoning`]), with the control
+    /// tokens of `reasoning`.
+    after_reasoning: bool,
     /// The reasoning budget of the last sampler created.
     budget: Mutex<Option<Arc<ReasoningBudget>>>,
     /// The grammar of the last sampler created.
@@ -53,6 +58,7 @@ impl Default for EchoRunner {
             tool_format: ToolFormat::Json,
             reasoning: false,
             opens: false,
+            after_reasoning: false,
             budget: Mutex::new(None),
             constraint: Mutex::new(None),
         }
@@ -98,6 +104,14 @@ impl TextModelRunner for EchoRunner {
     type Sampler = NoSampler;
     type PromptContext = NoPromptContext;
 
+    /// One unsplit pass of the scheduler's prompt unit beside decoders.
+    fn scheduling_profile(&self) -> TextSchedulingProfile {
+        TextSchedulingProfile {
+            pass_tokens: PREFILL_UNIT_TOKENS,
+            ..TextSchedulingProfile::default()
+        }
+    }
+
     fn descriptor(&self) -> TextRunnerDescriptor {
         TextRunnerDescriptor {
             model_id: "echo".into(),
@@ -124,7 +138,7 @@ impl TextModelRunner for EchoRunner {
     }
 
     fn tokenize_control(&self, text: &str) -> Result<Vec<Token>> {
-        let control = self.reasoning || self.opens;
+        let control = self.reasoning || self.opens || self.after_reasoning;
         Ok(match text {
             "<think>" if control => vec![300],
             "</think>" if control => vec![301],
@@ -152,6 +166,8 @@ impl TextModelRunner for EchoRunner {
             InitialOutputState::Reasoning
         } else if self.opens {
             InitialOutputState::Auto
+        } else if self.after_reasoning {
+            InitialOutputState::ContentAfterReasoning
         } else {
             InitialOutputState::Content
         }
@@ -266,12 +282,7 @@ fn backend() -> ScheduledBackend<EchoRunner> {
 
 fn backend_over(runner: EchoRunner) -> ScheduledBackend<EchoRunner> {
     let pool = Arc::new(TextRunnerPool::new(Arc::new(runner), 1, None).expect("pool"));
-    ScheduledBackend::new(
-        pool,
-        TextPrefillPolicy::default(),
-        TextSchedulerPolicy::default(),
-    )
-    .expect("backend")
+    ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend")
 }
 
 fn chat(text: &str) -> ChatRequest {
@@ -660,12 +671,7 @@ fn reasoning_budgets_reach_the_sampler() {
         ..EchoRunner::default()
     });
     let pool = Arc::new(TextRunnerPool::new(runner.clone(), 1, None).expect("pool"));
-    let backend = ScheduledBackend::new(
-        pool,
-        TextPrefillPolicy::default(),
-        TextSchedulerPolicy::default(),
-    )
-    .expect("backend");
+    let backend = ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend");
     let mut request = chat("a<think>b");
     request.reasoning.budget_tokens = Some(7);
     backend
@@ -720,12 +726,7 @@ fn output_that_opens_its_reasoning() {
         ..EchoRunner::default()
     });
     let pool = Arc::new(TextRunnerPool::new(runner.clone(), 1, None).expect("pool"));
-    let backend = ScheduledBackend::new(
-        pool,
-        TextPrefillPolicy::default(),
-        TextSchedulerPolicy::default(),
-    )
-    .expect("backend");
+    let backend = ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend");
     let mut request = chat("a<think>b");
     request.reasoning.budget_tokens = Some(7);
     backend
@@ -784,4 +785,48 @@ fn output_that_opens_its_reasoning() {
             "budget: {enabled:?}"
         );
     }
+}
+
+/// Output after reasoning the prompt closed is content: no reasoning budget,
+/// no reasoning phase in a constrained answer and no reasoning tokens, even
+/// when it spells the reasoning tags.
+#[test]
+fn content_after_prompt_closed_reasoning() {
+    let runner = Arc::new(EchoRunner {
+        after_reasoning: true,
+        ..EchoRunner::default()
+    });
+    let pool = Arc::new(TextRunnerPool::new(runner.clone(), 1, None).expect("pool"));
+    let backend = ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend");
+    let mut request = chat("\n<think>x</think>");
+    request.reasoning.budget_tokens = Some(7);
+    let result = backend
+        .chat(&request, 64, &SamplingConfig::default(), None, None)
+        .expect("chat");
+    assert!(runner.budget.lock().expect("budget").is_none(), "no budget");
+    assert_eq!(result.reasoning_tokens, 0, "text output has no reasoning");
+    request.response_format = Some(OutputGrammar(
+        JsonConstraint::compile(
+            &gufo_core::json::parse_str(
+                r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            )
+            .expect("schema"),
+            false,
+        )
+        .expect("grammar"),
+    ));
+    backend
+        .chat(&request, 4, &SamplingConfig::default(), None, None)
+        .expect("chat");
+    let constraint = runner
+        .constraint
+        .lock()
+        .expect("constraint")
+        .clone()
+        .expect("a grammar");
+    let grammar = constraint.grammar();
+    assert!(
+        accepts(grammar, "{}") && !accepts(grammar, "<think>plan</think>{}"),
+        "content output admits no reasoning phase"
+    );
 }

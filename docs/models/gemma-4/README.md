@@ -66,7 +66,9 @@ MTP=models/gemma-4-26b-a4b/mtp-gemma-4-26B-A4B-it.gguf
   verification row equals decoding its token alone, so greedy output with
   the drafter equals greedy output without it.
 - Concurrent requests decode together in one verification forward of up to
-  16 rows.
+  16 rows. Beside decoding requests a prompt runs in unsplit passes of up to
+  512 tokens, the scheduling profile of the extension on Gufo 0.35.0
+  (`40c573f`).
 - `--prefill-weights compact|decoded` keeps prefill copies of the
   projections: more memory for faster prefill, with identical results.
 - Images: PNG, JPEG and WebP with the vision sidecar, found beside the model

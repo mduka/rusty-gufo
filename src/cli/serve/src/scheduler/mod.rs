@@ -5,10 +5,10 @@
 //! admission, runner leases, prefill and decode work units, cancellation
 //! and reclamation. Pending requests queue per client and are admitted in
 //! round-robin order. The [policy](crate::sched::Policy) picks each work
-//! unit: prefill runs one chunk at a time, bounded while any request decodes
-//! (or, for a runner with a scheduling profile, a full pass split by layers
-//! with a decode round between groups), and every due decoder runs before
-//! further prefill.
+//! unit from the runner's scheduling profile: while any request decodes,
+//! prefill runs one pass of the profile's width, split by layers with a
+//! decode round between groups, and every due decoder runs before further
+//! prefill.
 //! Decode is batched across requests at the smallest plan that covers them.
 //! Output pieces reach the waiting thread through bounded per-request
 //! queues. A panic on the scheduler thread fails every request, resident
@@ -59,26 +59,9 @@ mod worker;
 pub use request::*;
 use worker::*;
 
-pub use crate::sched::DEFAULT_DECODE_ACTIVE_PREFILL_TOKENS;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_BUFFERED_OUTPUT_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_BUFFERED_OUTPUT_BYTES_TOTAL: usize = 256 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TextPrefillPolicy {
-    /// The prefill chunk while any request decodes (`--prefill-chunk`). A
-    /// runner with a scheduling profile splits its passes by layers instead
-    /// and gets [`DEFAULT_DECODE_ACTIVE_PREFILL_TOKENS`], as in Gufo v0.34.0.
-    pub decode_active_tokens: usize,
-}
-
-impl Default for TextPrefillPolicy {
-    fn default() -> Self {
-        Self {
-            decode_active_tokens: DEFAULT_DECODE_ACTIVE_PREFILL_TOKENS,
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct TextSchedulerPolicy {
@@ -102,6 +85,10 @@ pub struct TextSchedulerPolicy {
     pub stall_timeout: Duration,
     /// The arbiter's GPU grant (`--arbiter`); `None` runs unthrottled.
     pub gpu_share: Option<Arc<GpuShare>>,
+    /// Internal prompt granularity of the scheduling policy
+    /// ([`sched::PREFILL_UNIT_TOKENS`]); tests shrink it to keep prompts
+    /// small.
+    pub prefill_unit_tokens: usize,
 }
 
 /// Two policies are equal with the same limits and the same grant (by
@@ -120,6 +107,7 @@ impl PartialEq for TextSchedulerPolicy {
             stream_start_delay,
             stall_timeout,
             gpu_share,
+            prefill_unit_tokens,
         } = self;
         *max_pending_requests == other.max_pending_requests
             && *max_pending_requests_per_client == other.max_pending_requests_per_client
@@ -131,6 +119,7 @@ impl PartialEq for TextSchedulerPolicy {
             && *device_probe_interval == other.device_probe_interval
             && *stream_start_delay == other.stream_start_delay
             && *stall_timeout == other.stall_timeout
+            && *prefill_unit_tokens == other.prefill_unit_tokens
             && match (gpu_share, &other.gpu_share) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -155,6 +144,7 @@ impl Default for TextSchedulerPolicy {
             stream_start_delay: Duration::from_secs(5),
             stall_timeout: Duration::ZERO,
             gpu_share: None,
+            prefill_unit_tokens: sched::PREFILL_UNIT_TOKENS,
         }
     }
 }
@@ -278,9 +268,10 @@ struct RequestShared {
     output: Mutex<Output>,
     output_condition: Condvar,
     /// `/slots` progress; the scheduler thread updates the counters while
-    /// the session table holds the request.
-    prompt_tokens: usize,
-    token_limit: usize,
+    /// the session table holds the request. Admission may align the prompt
+    /// to a live frontier, which changes its size and limit.
+    prompt_tokens: AtomicUsize,
+    token_limit: AtomicUsize,
     live_cached_prompt_tokens: AtomicUsize,
     live_prefill_tokens: AtomicUsize,
     live_generated_tokens: AtomicUsize,
@@ -322,6 +313,9 @@ struct Work<R: TextModelRunner> {
     cache_prompt: bool,
     cache_persist: bool,
     cache_prefix_tokens: usize,
+    /// Align the prompt to a live frontier when admitted (#1154); the value
+    /// says whether a chat template trimmed reply whitespace.
+    align_frontier: Option<bool>,
     stop_at_eos: bool,
     token_limit: usize,
     sampling: SamplingConfig,
@@ -593,7 +587,6 @@ impl<R: TextModelRunner> SchedulerShared<R> {
 pub struct TextGenerationScheduler<R: TextModelRunner> {
     shared: Arc<SchedulerShared<R>>,
     pool: Arc<TextRunnerPool<R>>,
-    prefill_policy: TextPrefillPolicy,
     policy: TextSchedulerPolicy,
     output_budget: Arc<OutputBudget>,
     next_request_id: AtomicU64,

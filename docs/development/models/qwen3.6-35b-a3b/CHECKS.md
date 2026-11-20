@@ -30,9 +30,15 @@ whose README gives the build and the recording.
 The extension's C++ build refuses images for this model: its vision gate
 admits the projection widths of the 27B and of Ornith only. For the image
 fixtures a local three-line patch admits the width 2048 in the gate; the
-encoder's arithmetic and weight formats are unchanged. The encoder sources
-equal Gufo v0.28.1's, so rusty-gufo's shared Qwen encoder serves the 35B as
-well, with 2048 added to its admitted widths.
+encoder's arithmetic and weight formats are unchanged. A second patch gives
+the extension's vendored encoder Gufo v0.35.0's fused attention (Gufo #1236),
+as rusty-gufo's shared Qwen encoder runs it for all three Qwen models; the
+encoder then equals Gufo v0.35.0's, stage by stage (the C++ dump of
+`cpp_vision_dump.cpp` at width 2048 gives the probe's embeddings), and serves
+the 35B with 2048 added to its admitted widths. The extension's own build
+encodes images with the earlier hipBLAS attention, so its image embeddings
+and some image-prompt tokens differ from these fixtures
+([relation to Gufo](../../PARITY.md#implemented-differently)).
 
 ## What matches the reference bit for bit
 
@@ -63,7 +69,7 @@ the bytes and the continuation of a slot that never saw the cancellation.
 
 The CLI and the server were compared with the extension's: `gufo prompt`
 gives the same prompt ids and tokens (greedy, seeded sampled, MTP, DFlash2,
-images), and `gufo serve llm` the same responses and draft counters for
+and images while both encoders had the hipBLAS attention), and `gufo serve llm` the same responses and draft counters for
 buffered and streamed requests, tool calls, multi-turn conversations and
 concurrent sessions. Prompts with thinking on differ on purpose: rusty-gufo
 renders the model's own chat template, the extension Qwen3.8's.

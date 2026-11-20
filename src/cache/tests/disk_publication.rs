@@ -308,18 +308,22 @@ fn io_ordering_and_short_writes() {
     faults.short_writes.store(false, Ordering::SeqCst);
     // Independently observe the actual fsync descriptors. Crash tests alone
     // cannot model loss of the kernel page cache on a power failure.
+    // Payloads synchronize concurrently, in any order, before the directories.
     let sync = |relative: &str| format!("sync:{}", path.join(relative).display());
     let mut expected: Vec<String> = [id(1), id(11), id(21)]
         .into_iter()
         .map(|file| sync(&format!("v2/tmp/{}", disk_file_name(file))))
         .collect();
+    expected.sort();
     for name in ["tmp", "chunks", "private"] {
         expected.push(sync(&format!("v2/{name}")));
     }
     expected.push(sync(&format!("v2/tmp/{}", disk_file_name(id(100)))));
     expected.push(sync("v2/manifests"));
     expected.push(sync("v2/tmp"));
-    assert_eq!(faults.take_events(), expected);
+    let mut events = faults.take_events();
+    events[..3].sort();
+    assert_eq!(events, expected);
     check_published(&store, &path);
     faults.record.store(true, Ordering::SeqCst);
     assert!(store.retire(CheckpointId(1)).expect("retire"));
@@ -797,5 +801,181 @@ fn failures() {
             .is_err()
     );
     assert_eq!(store.entries().len(), 1);
+    check_published(&store, &path);
+}
+
+/// More payloads than one concurrent sync batch.
+struct ManyFixture {
+    chunks: Vec<Vec<u8>>,
+    tail: Vec<u8>,
+    state: Vec<u8>,
+    manifest: DiskManifest,
+}
+
+impl ManyFixture {
+    const CHUNKS: u32 = 300;
+
+    fn new() -> Self {
+        let rows: Rows = 2 * Rows::from(Self::CHUNKS) + 1;
+        let tail = vec![17u8; 4];
+        let state = vec![9u8; 16];
+        let chunks: Vec<Vec<u8>> = (0..Self::CHUNKS)
+            .map(|i| {
+                let mut chunk = vec![i as u8; 8];
+                chunk[1] = (i >> 8) as u8;
+                chunk
+            })
+            .collect();
+        let manifest = DiskManifest {
+            checkpoint: CheckpointId(1),
+            lineage: LineageId(1),
+            tokens: (1..=rows).map(|i| i as u32).collect(),
+            components: vec![
+                component(
+                    ComponentDescriptor::append(1, 1, 4, 2),
+                    rows,
+                    chunks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, chunk)| DiskPayload {
+                            file: id(1 + i as u32),
+                            bytes: 8,
+                            checksum: disk_checksum(chunk, 0),
+                        })
+                        .collect(),
+                    Some(DiskPayload {
+                        file: id(1000),
+                        bytes: 4,
+                        checksum: disk_checksum(&tail, 0),
+                    }),
+                    None,
+                ),
+                component(
+                    ComponentDescriptor::private(2, 1, 16),
+                    rows,
+                    vec![],
+                    None,
+                    Some(DiskPayload {
+                        file: id(1001),
+                        bytes: 16,
+                        checksum: disk_checksum(&state, 0),
+                    }),
+                ),
+            ],
+            ..DiskManifest::default()
+        };
+        Self {
+            chunks,
+            tail,
+            state,
+            manifest,
+        }
+    }
+
+    fn buffers(&self) -> Vec<DiskWriteBuffer<'_>> {
+        let mut buffers: Vec<DiskWriteBuffer<'_>> = self
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(i, chunk)| DiskWriteBuffer {
+                private_file: false,
+                file: id(1 + i as u32),
+                bytes: chunk,
+            })
+            .collect();
+        buffers.push(DiskWriteBuffer {
+            private_file: true,
+            file: id(1000),
+            bytes: &self.tail,
+        });
+        buffers.push(DiskWriteBuffer {
+            private_file: true,
+            file: id(1001),
+            bytes: &self.state,
+        });
+        buffers
+    }
+}
+
+#[test]
+fn many_payloads() {
+    let ledger = ledger();
+    let faults = IoFaults::new();
+    {
+        let (_dir, path) = temp();
+        let store = open(&ledger, &path, 100_000, &faults);
+        let f = ManyFixture::new();
+        faults.take_events();
+        faults.record.store(true, Ordering::SeqCst);
+        store
+            .publish(id(2000), &f.manifest, &f.buffers())
+            .expect("publish");
+        faults.record.store(false, Ordering::SeqCst);
+        check_published(&store, &path);
+        assert_eq!(store.entries().len(), 1);
+        assert_eq!(store.stats().managed_bytes, managed(&path));
+        assert!(is_empty_dir(&path.join("v2/tmp")));
+        // One sync per payload, all before the dependency directories.
+        let events = faults.take_events();
+        let payloads = ManyFixture::CHUNKS as usize + 2;
+        assert_eq!(events.len(), payloads + 6);
+        let tmp = format!("sync:{}/", path.join("v2/tmp").display());
+        assert!(events[..payloads].iter().all(|e| e.starts_with(&tmp)));
+        assert_eq!(
+            events[payloads],
+            format!("sync:{}", path.join("v2/tmp").display())
+        );
+    }
+    // Crashes and sync failures in a later batch leave only reclaimable
+    // orphans, including payloads an earlier batch already renamed into
+    // place.
+    for (step, occurrence) in [
+        (DiskPublicationStep::PayloadWritten, 200),
+        (DiskPublicationStep::PayloadSynced, 150),
+        (DiskPublicationStep::PayloadRenamed, 280),
+    ] {
+        let (_dir, path) = temp();
+        let crashed = {
+            let store = open(&ledger, &path, 100_000, &faults);
+            let f = ManyFixture::new();
+            let count = AtomicUsize::new(0);
+            store.set_crash_hook(Box::new(move |s| {
+                if s == step && count.fetch_add(1, Ordering::SeqCst) == occurrence {
+                    panic!("simulated crash at {s:?}");
+                }
+            }));
+            std::panic::catch_unwind(AssertUnwindSafe(|| {
+                store
+                    .publish(id(2000), &f.manifest, &f.buffers())
+                    .expect("publish");
+            }))
+            .is_err()
+        };
+        assert!(crashed, "{step:?}");
+        let reopened = open(&ledger, &path, 100_000, &faults);
+        assert!(reopened.entries().is_empty(), "{step:?}");
+        reopened.reclaim_orphans().expect("reclaim");
+        reopened.wait_for_reclamation().expect("reclaimed");
+        assert_eq!(managed(&path), 0, "{step:?}");
+    }
+    let (_dir, path) = temp();
+    {
+        let store = open(&ledger, &path, 100_000, &faults);
+        let f = ManyFixture::new();
+        faults.fail_sync.store(200, Ordering::SeqCst);
+        assert!(store.publish(id(2000), &f.manifest, &f.buffers()).is_err());
+        faults.fail_sync.store(-1, Ordering::SeqCst);
+        assert!(store.entries().is_empty());
+        assert_eq!(store.stats().managed_bytes, managed(&path));
+    }
+    let store = open(&ledger, &path, 100_000, &faults);
+    assert!(store.entries().is_empty());
+    store.reclaim_orphans().expect("reclaim");
+    store.wait_for_reclamation().expect("reclaimed");
+    assert_eq!(managed(&path), 0);
+    let f = ManyFixture::new();
+    store
+        .publish(id(2000), &f.manifest, &f.buffers())
+        .expect("publish");
     check_published(&store, &path);
 }

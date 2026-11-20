@@ -31,6 +31,9 @@ pub(crate) const ATTN_SPLITS: u32 = 8;
 pub(crate) const SELECT_CHUNK: u32 = 512;
 /// Most rollback rows a session keeps (`RollbackRows`).
 pub(crate) const ROLLBACK_ROWS: u32 = 7;
+/// Rows of one draft head projection: a batch drafts at most eight
+/// sessions.
+pub(crate) const DRAFT_HEAD_ROWS: u32 = 8;
 
 /// A zeroed buffer of the scratch or of a session, exactly sized like the
 /// C++ `Alloc`. Both live as long as the executor or a server slot. The
@@ -104,6 +107,8 @@ pub(crate) struct Stage {
     pub q8t_src: Option<(usize, u32, usize)>,
     /// (device address, rows, cols, bf16) of the rows in `x_half`.
     pub half_src: Option<(usize, u32, usize, bool)>,
+    /// Expert IDs (all zero) of the Q4_K draft head's rows.
+    pub draft_head_ids: DeviceIndices,
 }
 
 /// A run of the phase scratch, in floats (one of the views `stage` hands
@@ -416,6 +421,7 @@ impl Scratch {
                 1,
             ))
             .max(k::moe_vec_scratch(slots, hidden.max(c.expert_ff as usize)))
+            .max(k::moe_vec_scratch(DRAFT_HEAD_ROWS as usize, hidden))
             .max(k::moe_gated_vec_scratch(t.min(64), hidden, used));
         let stage = Stage {
             x_half: alloc::<F16>(stream, t * model.max_half_cols)?,
@@ -429,6 +435,11 @@ impl Scratch {
             mmq: alloc::<u8>(stream, mmq)?,
             q8t_src: None,
             half_src: None,
+            draft_head_ids: zeroed_indices(
+                stream,
+                DRAFT_HEAD_ROWS as usize,
+                IndexSpec::below(1).padded(),
+            )?,
         };
         let host = Host {
             tokens: PinnedBuffer::zeroed(t)?,

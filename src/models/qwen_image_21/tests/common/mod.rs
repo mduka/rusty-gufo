@@ -62,6 +62,13 @@ pub struct Case {
 }
 
 pub fn generations() -> Vec<Case> {
+    let image = |image: &Value| {
+        pattern(
+            image.member_double("width", 0.0) as i32,
+            image.member_double("height", 0.0) as i32,
+            image.member_double("pattern", 0.0) as u32,
+        )
+    };
     let cases = cases();
     cases
         .find("generations")
@@ -77,27 +84,35 @@ pub fn generations() -> Vec<Case> {
                     .unwrap()
                     .items()
                     .iter()
-                    .map(|image| {
-                        pattern(
-                            image.member_double("width", 0.0) as i32,
-                            image.member_double("height", 0.0) as i32,
-                            image.member_double("pattern", 0.0) as u32,
-                        )
-                    })
+                    .map(image)
                     .collect(),
                 width: item.member_double("width", 0.0) as i32,
                 height: item.member_double("height", 0.0) as i32,
                 steps: item.member_double("steps", 0.0) as i32,
                 seed: item.member_double("seed", 0.0) as u64,
                 loras: Vec::new(),
+                negative_prompt: item.member_str("negative_prompt", ""),
+                guidance_scale: item
+                    .find("guidance_scale")
+                    .map(|scale| scale.as_double(0.0) as f32),
+                init_image: item.find("init_image").map(image),
+                strength: item.member_double("strength", 1.0),
             },
             all: item.member_str("observe", "") == "all",
         })
         .collect()
 }
 
-/// The observer filter of `tests/reference/cpp_reference.cpp`.
+/// The observer filter of `tests/reference/cpp_reference.cpp`: the stage
+/// outputs of every pass, the start latent and the guided velocities.
 pub fn coarse(name: &str) -> bool {
+    if name == "init.latent" || name.ends_with(".guided") {
+        return true;
+    }
+    let name = ["negative.", "init."]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name);
     matches!(
         name,
         "noise"

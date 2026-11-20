@@ -1,11 +1,14 @@
-//! Generations of Gufo 0.34.0's image server on Qwen-Image-2.1-Turbo and on
-//! the base model with a published DoRA adapter, replayed through
-//! [`Model::generate`]: the RGBA SHA-256 of every image must equal the C++
-//! server's (`tests/fixtures/qwen-image-0.34.json`).
+//! Generations of Gufo 0.35.0's image server on Qwen-Image-2.1-Turbo and on
+//! the base model with a published DoRA adapter, guided, image to image and
+//! multi-reference requests included, replayed through [`Model::generate`]:
+//! the RGBA SHA-256 of every image must equal the C++ server's
+//! (`tests/fixtures/qwen-image-0.35.json`).
 //!
-//! The fixture holds the generation cases of an HTTP comparison of the C++
-//! v0.34.0 release server with `gufo serve image` (edits included there),
-//! kept with the C++ PNGs in the local reference fixtures (`qwen-image-0.34`).
+//! The fixture holds the replayable cases of an HTTP comparison of the C++
+//! v0.35.0 release server with `gufo serve image` (generations, and edits of
+//! synthetic patterns; the comparison also covered edits of files and the
+//! A1111 routes), kept with the C++ PNGs in the local reference fixtures
+//! (`qwen-image-0.35`).
 //! The checkpoints (`QWEN_IMAGE_21_TURBO_ROOT`, else the pinned Turbo
 //! snapshot in the Hugging Face cache) and the adapter
 //! (`QWEN_IMAGE_21_LORA`, else `e-n-v-y/Qwen-Image-2.1-Fix` at 5b2c7be6 in
@@ -22,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use gufo_core::json::{self, Value};
-use gufo_qwen_image_21::{Lora, Model, Request};
+use gufo_qwen_image_21::{Image, Lora, Model, Request};
 use sha2::{Digest, Sha256};
 
 /// One checkpoint (about 31 GiB) on the device at a time.
@@ -54,7 +57,7 @@ fn adapter() -> PathBuf {
 
 fn cases(model: &str) -> Vec<Value> {
     let fixture =
-        json::parse(&std::fs::read(common::fixture("qwen-image-0.34.json")).unwrap()).unwrap();
+        json::parse(&std::fs::read(common::fixture("qwen-image-0.35.json")).unwrap()).unwrap();
     fixture
         .find("generations")
         .unwrap()
@@ -65,12 +68,31 @@ fn cases(model: &str) -> Vec<Value> {
         .collect()
 }
 
+/// A synthetic pattern image of the fixture.
+fn pattern(image: &Value) -> Image {
+    common::pattern(
+        image.member_double("width", 0.0) as i32,
+        image.member_double("height", 0.0) as i32,
+        image.member_double("pattern", 0.0) as u32,
+    )
+}
+
 /// Runs the cases in fixture order (adapter switches follow the server's
 /// request order) and returns the mismatching ones.
 fn replay(model: &Model, cases: &[Value]) -> Vec<String> {
     let mut mismatches = Vec::new();
     for case in cases {
         let request = Request {
+            images: case
+                .find("images")
+                .map(|images| images.items().iter().map(pattern).collect())
+                .unwrap_or_default(),
+            negative_prompt: case.member_str("negative_prompt", ""),
+            guidance_scale: case
+                .find("guidance_scale")
+                .map(|scale| scale.as_double(0.0) as f32),
+            init_image: case.find("init_image").map(pattern),
+            strength: case.member_double("strength", 1.0),
             prompt: case.member_str("prompt", ""),
             width: case.member_double("width", 0.0) as i32,
             height: case.member_double("height", 0.0) as i32,
@@ -89,7 +111,6 @@ fn replay(model: &Model, cases: &[Value]) -> Vec<String> {
                         .collect()
                 })
                 .unwrap_or_default(),
-            ..Request::default()
         };
         let generation = model.generate(&request, None, None).unwrap();
         let digest: String = Sha256::digest(&generation.image.rgba)

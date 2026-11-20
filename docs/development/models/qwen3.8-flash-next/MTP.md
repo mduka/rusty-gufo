@@ -7,7 +7,13 @@ Adaptive MTP is default and proposes 1–7 tokens. Eligible
 requests draft over the first 98,304 token IDs plus a 1,024-row table containing
 special tokens and other tokens already used by the request. The full head
 remains the fallback when the anchor or two of the last 32 committed tokens
-fall outside this vocabulary.
+fall outside this vocabulary. The 98,304 prefix rows are a Q4_K copy of the
+Q8_0 output head (141.6 MiB more device memory), quantized once at load on
+the GPU with ggml's reference `quantize_row_q4_K_ref` arithmetic (Gufo #1209;
+the kernel is built without fast math or contraction); the table rows and
+every target head stay Q8_0. The copy projects as one routed expert, so a
+row's draft logits are the same alone and in any batch, and seeded sampled
+requests still replay independently of scheduling.
 
 Single-session sampling, including the default thinking-on and thinking-off
 presets, can use this smaller head with the existing acceptance/length

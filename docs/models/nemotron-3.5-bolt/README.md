@@ -49,7 +49,11 @@ PROJECTOR=models/nemotron-3.5-bolt/mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.
 
 - Thinking is on by default and its text arrives as `reasoning_content`;
   `reasoning_effort: "none"` turns it off, `"minimal"`, `"low"` and
-  `"medium"` select the template's efficient mode.
+  `"medium"` select the template's efficient mode. With thinking off the
+  prompt ends in `<think></think>`, and the server drops the whitespace the
+  model writes after it before the answer or call, as after a `</think>` the
+  model wrote (as the extension's 0.4.0, `e7ab2da`, leaves it to Gufo
+  0.35.0).
 - Tool calls use the template's Qwen3-Coder XML format.
 - Sampling defaults to temperature 1.0 and top-p 0.95, as NVIDIA recommends.
   For top-k sampling the GPU summarizes each row, so the host sorts a few

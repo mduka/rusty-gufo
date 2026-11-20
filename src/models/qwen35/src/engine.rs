@@ -906,7 +906,29 @@ impl Model {
         compute_logits: bool,
         groups: usize,
     ) -> Result<PromptPass, PromptError> {
+        let layers = yield_layers(self.weights.config.num_layers, groups);
+        self.begin_prompt_yielding(st, tokens, start_pos, compute_logits, layers)
+    }
+
+    /// [`Model::begin_prompt`] stopping before the given ascending `layers`
+    /// of each chunk instead (`SetPrefillYieldLayers`); layer zero stops
+    /// before a chunk's first layer, after its embedding.
+    pub fn begin_prompt_yielding(
+        &mut self,
+        st: &mut Session,
+        tokens: &[u32],
+        start_pos: u32,
+        compute_logits: bool,
+        layers: Vec<u32>,
+    ) -> Result<PromptPass, PromptError> {
         st.check(self)?;
+        if layers.windows(2).any(|pair| pair[0] >= pair[1])
+            || layers
+                .last()
+                .is_some_and(|&last| last >= self.weights.config.num_layers)
+        {
+            return Err("prefill yield layers must ascend in range".into());
+        }
         if st.buffers.cancelled() {
             return Err(PromptError::Cancelled);
         }
@@ -914,7 +936,7 @@ impl Model {
             tokens: Vec::new(),
             start_pos,
             compute_logits,
-            yield_layers: yield_layers(self.weights.config.num_layers, groups),
+            yield_layers: layers,
             chunk: None,
             next: 0,
             parked: None,
@@ -1156,6 +1178,20 @@ impl Model {
     /// Rows one prefill chunk takes (`GetMaxPromptBatch`).
     pub fn max_prompt_batch(&self) -> u32 {
         self.max_context.min(MAX_PROMPT_BATCH)
+    }
+
+    /// Estimated milliseconds of one prompt pass of `rows` rows on gfx1151
+    /// (`PrefillPassCost`), for spreading layer groups over passes of
+    /// different widths. Measured at depth 2048 (gufo-org/gufo#1178): every
+    /// pass reads all weights once, about 120 ms, and each row then costs
+    /// about 2.25 ms, or 1.80 ms on the FP16 route of a large low-bit pass.
+    pub fn prefill_pass_cost(&self, rows: usize) -> f64 {
+        let per_row = if crate::routes::use_fp16_prefill(&self.weights, rows) {
+            1.80
+        } else {
+            2.25
+        };
+        120.0 + rows as f64 * per_row
     }
 
     /// Copies the state of the first `valid_context` positions on the

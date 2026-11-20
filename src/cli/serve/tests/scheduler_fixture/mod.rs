@@ -23,9 +23,9 @@ use gufo_core::text::{
 };
 use gufo_serve::backend::GenerationResult;
 use gufo_serve::pool::TextRunnerPool;
+use gufo_serve::sched::PREFILL_UNIT_TOKENS;
 use gufo_serve::scheduler::{
-    RequestMetadata, SchedulerRequest, TextGenerationScheduler, TextPrefillPolicy,
-    TextSchedulerPolicy,
+    RequestMetadata, SchedulerRequest, TextGenerationScheduler, TextSchedulerPolicy,
 };
 
 use crate::fake_cache::{
@@ -99,6 +99,12 @@ pub struct Config {
     pub snapshots: bool,
     /// Runs as each capture reads the private state.
     pub snapshot_callback: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs with the prompt's label after a prefill enters, past the prefill
+    /// gate, and before it updates the state.
+    pub before_prefill: Option<Arc<dyn Fn(Token) + Send + Sync>>,
+    /// `None`: an unsplit profile one scheduler unit wide
+    /// ([`FakeControl::unit_tokens`]), so passes beside decoders take one
+    /// unit.
     pub scheduling: Option<TextSchedulingProfile>,
     /// Each decode advance inside a yield takes this long.
     pub yield_advance_delay: Duration,
@@ -130,6 +136,7 @@ impl Default for Config {
             eos_after: None,
             snapshots: false,
             snapshot_callback: None,
+            before_prefill: None,
             scheduling: None,
             yield_advance_delay: Duration::ZERO,
         }
@@ -152,6 +159,9 @@ pub struct FakeControl {
     pub first_request_advance_ns: AtomicI64,
     /// Between the layer groups of a pass.
     pub yielding: AtomicBool,
+    /// The scheduler's prompt unit, set by [`make_scheduler`]; zero is
+    /// [`PREFILL_UNIT_TOKENS`].
+    pub unit_tokens: AtomicUsize,
 }
 
 impl FakeControl {
@@ -389,24 +399,29 @@ impl FakeRunner {
         let consumed = max_input_tokens
             .min(prompt.len() - offset)
             .min(self.control.config.prefill_capacity);
-        let mut gate = self.control.gate();
-        gate.events.push(Event {
-            kind: EventKind::Prefill,
-            label,
-            count: consumed,
-        });
-        if gate.block_prefill_label == Some(label) && !gate.prefill_gate_entered {
-            gate.prefill_gate_entered = true;
-            gate.prefill_gate_label = label;
-            self.control.condition.notify_all();
-            let (_gate, timeout) = self
-                .control
-                .condition
-                .wait_timeout_while(gate, TEST_TIMEOUT, |g| !g.release_prefill)
-                .expect("gate");
-            if timeout.timed_out() {
-                return Err(Error::runtime("prefill gate timed out"));
+        {
+            let mut gate = self.control.gate();
+            gate.events.push(Event {
+                kind: EventKind::Prefill,
+                label,
+                count: consumed,
+            });
+            if gate.block_prefill_label == Some(label) && !gate.prefill_gate_entered {
+                gate.prefill_gate_entered = true;
+                gate.prefill_gate_label = label;
+                self.control.condition.notify_all();
+                let (_gate, timeout) = self
+                    .control
+                    .condition
+                    .wait_timeout_while(gate, TEST_TIMEOUT, |g| !g.release_prefill)
+                    .expect("gate");
+                if timeout.timed_out() {
+                    return Err(Error::runtime("prefill gate timed out"));
+                }
             }
+        }
+        if let Some(before_prefill) = &self.control.config.before_prefill {
+            before_prefill(label);
         }
         Ok(consumed)
     }
@@ -565,8 +580,14 @@ impl TextModelRunner for FakeRunner {
         Ok(())
     }
 
-    fn scheduling_profile(&self) -> Option<TextSchedulingProfile> {
-        self.control.config.scheduling
+    fn scheduling_profile(&self) -> TextSchedulingProfile {
+        self.control.config.scheduling.unwrap_or_else(|| {
+            let unit = self.control.unit_tokens.load(Ordering::Relaxed);
+            TextSchedulingProfile {
+                pass_tokens: if unit == 0 { PREFILL_UNIT_TOKENS } else { unit },
+                ..TextSchedulingProfile::default()
+            }
+        })
     }
 
     fn begin_prefill(
@@ -824,35 +845,39 @@ impl TextModelRunner for FakeRunner {
 
 pub type Scheduler = TextGenerationScheduler<FakeRunner>;
 
+/// A scheduler over a fake runner; a non-zero `unit_tokens` shrinks the
+/// scheduler's prompt unit and the default profile's pass with it.
+pub fn try_make_scheduler(
+    control: &Arc<FakeControl>,
+    capacity: usize,
+    unit_tokens: usize,
+    mut scheduler_policy: TextSchedulerPolicy,
+) -> Result<Scheduler> {
+    if unit_tokens != 0 {
+        scheduler_policy.prefill_unit_tokens = unit_tokens;
+        control.unit_tokens.store(unit_tokens, Ordering::Relaxed);
+    }
+    let runner = Arc::new(FakeRunner::new(control.clone()));
+    let pool = Arc::new(TextRunnerPool::new(runner, capacity, None).expect("pool"));
+    TextGenerationScheduler::new(pool, scheduler_policy)
+}
+
 pub fn make_scheduler(
     control: &Arc<FakeControl>,
     capacity: usize,
-    prefill_policy: TextPrefillPolicy,
+    unit_tokens: usize,
     scheduler_policy: TextSchedulerPolicy,
 ) -> Scheduler {
-    let runner = Arc::new(FakeRunner::new(control.clone()));
-    let pool = Arc::new(TextRunnerPool::new(runner, capacity, None).expect("pool"));
-    TextGenerationScheduler::new(pool, prefill_policy, scheduler_policy).expect("scheduler")
+    try_make_scheduler(control, capacity, unit_tokens, scheduler_policy).expect("scheduler")
 }
 
 pub fn scheduler(control: &Arc<FakeControl>, capacity: usize) -> Scheduler {
-    make_scheduler(
-        control,
-        capacity,
-        TextPrefillPolicy::default(),
-        TextSchedulerPolicy::default(),
-    )
+    make_scheduler(control, capacity, 0, TextSchedulerPolicy::default())
 }
 
-pub fn chunked(control: &Arc<FakeControl>, capacity: usize, chunk: usize) -> Scheduler {
-    make_scheduler(
-        control,
-        capacity,
-        TextPrefillPolicy {
-            decode_active_tokens: chunk,
-        },
-        TextSchedulerPolicy::default(),
-    )
+/// A scheduler whose prompt unit is `unit` tokens.
+pub fn chunked(control: &Arc<FakeControl>, capacity: usize, unit: usize) -> Scheduler {
+    make_scheduler(control, capacity, unit, TextSchedulerPolicy::default())
 }
 
 pub fn submit(scheduler: &Scheduler, prompt: &[Token], max_tokens: usize) -> SchedulerRequest {

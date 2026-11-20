@@ -454,6 +454,76 @@ fn validation() {
     );
 }
 
+/// Forms are read per RFC 7578 (Gufo #1176): the parser's messages for
+/// malformed bodies, the API's own for the boundary, repeated names and more
+/// than 16 fields; a Content-Type that is no form takes the JSON path.
+#[test]
+fn multipart_rfc_7578() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let runner = FakeRunner::new(false);
+    let service = service(&base.path().join("multipart"), &runner);
+    let fields = [
+        ("model", "minimax-h3-fast"),
+        ("prompt", "A red fox walking through snow"),
+        ("seconds", "1"),
+    ];
+    let create = |body: &[u8], content_type: &str| {
+        send(&service, "POST", "/v1/videos", body, "", content_type)
+    };
+    // An epilogue after the close delimiter's line is ignored, and the media
+    // type ignores case.
+    let mut body = multipart("b", &fields);
+    body.extend_from_slice(b"epilogue");
+    let accepted = create(&body, "Multipart/Form-Data; boundary=b");
+    assert_eq!(accepted.status, 202, "{}", text(&accepted));
+    let rejected = |body: &[u8], content_type: &str, message: &str| {
+        let response = create(body, content_type);
+        let response_text = text(&response);
+        assert_eq!(response.status, 400, "{response_text}");
+        assert!(
+            response_text.contains("invalid_multipart_form")
+                && response_text.contains(&format!("\"message\":\"{message}\"")),
+            "{response_text}"
+        );
+    };
+    let long = "x".repeat(71);
+    rejected(
+        &multipart(&long, &fields),
+        &format!("multipart/form-data; boundary={long}"),
+        "multipart video request has an invalid boundary",
+    );
+    rejected(
+        &multipart("b", &[fields[0], fields[1], fields[1]]),
+        "multipart/form-data; boundary=b",
+        "multipart video request repeats a field",
+    );
+    let names: Vec<String> = (0..17).map(|index| format!("x{index}")).collect();
+    let many: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "v")).collect();
+    rejected(
+        &multipart("b", &many),
+        "multipart/form-data; boundary=b",
+        "multipart video request contains too many fields",
+    );
+    let mut preamble = b"preamble\r\n".to_vec();
+    preamble.extend(multipart("b", &fields));
+    rejected(
+        &preamble,
+        "multipart/form-data; boundary=b",
+        "multipart body has no opening boundary",
+    );
+    rejected(
+        b"--b\r\nContent-Disposition: form-data; name=\"gufo\"\r\n\r\n[]\r\n--b--",
+        "multipart/form-data; boundary=b",
+        "multipart 'gufo' field must contain a JSON object",
+    );
+    let other = create(&multipart("b", &fields), "multipart/mixed; boundary=b");
+    assert!(
+        other.status == 415 && text(&other).contains("unsupported_media_type"),
+        "{}",
+        text(&other)
+    );
+}
+
 #[test]
 fn durations() {
     let base = tempfile::tempdir().expect("tempdir");

@@ -243,8 +243,9 @@ impl TextRunnerNgramRows {
 }
 
 /// How a runner wants its prompts scheduled while other states decode
-/// (`TextSchedulingProfile`, `src/sched/profile.hpp`). A runner without one
-/// gets passes bounded by the host's decode-active budget instead.
+/// (`TextSchedulingProfile`, `src/sched/profile.hpp`). Every runner declares
+/// one; the host refuses a runner whose fields are not all at least one, so
+/// the default, which leaves `pass_tokens` zero, is no profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextSchedulingProfile {
     /// Prompt tokens one pass covers beside decoders: the model's efficient
@@ -256,6 +257,18 @@ pub struct TextSchedulingProfile {
     /// States one decode step between layer groups may batch. Each round
     /// steps every decoder once, in as many steps as this width needs.
     pub max_yield_decode_width: usize,
+}
+
+impl Default for TextSchedulingProfile {
+    /// Unsplit passes and one decoder per yield step, with no pass width:
+    /// a runner sets `pass_tokens`.
+    fn default() -> Self {
+        Self {
+            pass_tokens: 0,
+            max_layer_groups: 1,
+            max_yield_decode_width: 1,
+        }
+    }
 }
 
 /// One prefill step as [`TextModelRunner::begin_prefill`] takes it: the
@@ -361,6 +374,19 @@ pub enum InitialOutputState {
     Auto,
     Reasoning,
     Content,
+    /// The prompt closed reasoning (for example, it ends in
+    /// `<think></think>`): output is content, and the host drops the
+    /// separator before it as after a reasoning end the model wrote
+    /// (`kContentAfterReasoning`).
+    ContentAfterReasoning,
+}
+
+impl InitialOutputState {
+    /// Output that starts as content, after a reasoning block the prompt
+    /// closed or with no reasoning at all (`IsContent`).
+    pub fn is_content(self) -> bool {
+        matches!(self, Self::Content | Self::ContentAfterReasoning)
+    }
 }
 
 /// Model-private mutable continuation state.
@@ -650,16 +676,14 @@ pub trait TextModelRunner: Send + Sync + 'static {
     }
 
     /// How this runner's prompts are scheduled beside other states'
-    /// decoding (`TextRunnerDescriptor::scheduling`); `None` keeps passes
-    /// bounded by the host's decode-active budget. A profile requires
-    /// `incremental_prefill`, and every field must be at least one; the host
-    /// refuses the runner otherwise.
-    fn scheduling_profile(&self) -> Option<TextSchedulingProfile> {
-        None
-    }
+    /// decoding (`TextRunnerDescriptor::scheduling`). Required: every field
+    /// must be at least one, and the host refuses the runner otherwise. A
+    /// runner without `incremental_prefill` prefills every prompt whole, in
+    /// one unsplit pass; its profile is only checked.
+    fn scheduling_profile(&self) -> TextSchedulingProfile;
 
-    /// Starts one prefill step. A runner with a scheduling profile splits
-    /// the pass into about `pass.layer_groups` layer groups of similar
+    /// Starts one prefill step. A runner whose scheduling profile allows
+    /// layer groups splits the pass into about `pass.layer_groups` of similar
     /// duration and returns [`TextPrefillProgress::Paused`] between them;
     /// the host then decodes other states and calls
     /// [`resume_prefill`](Self::resume_prefill). Every layer keeps the
@@ -739,6 +763,21 @@ pub trait TextModelRunner: Send + Sync + 'static {
         ledger: &gufo_cache::ResourceLedger,
         ram_bytes: usize,
     ) -> Result<ComponentCacheResources<Self::State>>;
+
+    /// [`create_cache_resources`](Self::create_cache_resources) for a cache
+    /// of `sessions` serving slots (Gufo
+    /// `CreateComponentCacheResourcesForSessions`): a runner may size its
+    /// eager transfer resources from them before the slots and the cache
+    /// budget exist. The default keeps the runner's own policy.
+    fn create_cache_resources_for_sessions(
+        &self,
+        ledger: &gufo_cache::ResourceLedger,
+        ram_bytes: usize,
+        sessions: usize,
+    ) -> Result<ComponentCacheResources<Self::State>> {
+        let _ = sessions;
+        self.create_cache_resources(ledger, ram_bytes)
+    }
 
     /// Brings a state whose components were restored at `position` prompt
     /// tokens into a consistent logical state (Gufo

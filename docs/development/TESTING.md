@@ -149,7 +149,7 @@ recorded locally; the tests that read them fail with the path they expect:
 
 | Set | Variable (default) | Read by | Recorded by |
 | --- | --- | --- | --- |
-| Flash-Next C++ dumps (2.4 GB) | `GUFO_FLASH_NEXT_FIXTURES` (`target/flash-next`) | The Flash-Next forward and session tests | `src/models/qwen38_flash_next/tests/reference/cpp_*.cpp`, built against Gufo v0.34.0 with the same ROCm as the Rust build (each file's header gives the command): the kernels are Gufo's, but another compiler orders their arithmetic differently |
+| Flash-Next C++ dumps (2.4 GB) | `GUFO_FLASH_NEXT_FIXTURES` (`target/flash-next`) | The Flash-Next forward and session tests | `src/models/qwen38_flash_next/tests/reference/cpp_*.cpp`, built against Gufo v0.35.0 with the same ROCm as the Rust build (each file's header gives the command): the kernels are Gufo's, but another compiler orders their arithmetic differently |
 | Dense Qwen MTP test head | `GUFO_QWEN27B_MTP` (`target/qwen-mtp/qwen36-mtp-head.gguf`) | `gufo-qwen35`'s MTP test | `src/models/qwen35/tests/reference/mtp_test_head.py` from the Qwen3.6 27B MTP GGUF |
 | Qwen-Image C++ dumps and PNG corpus | `QWEN_IMAGE_CPP_DUMPS`, `QWEN_IMAGE_PNG_CORPUS` (`target/image-ref/cpp`, `/png`) | Only the ignored recording and comparison tests of `gufo-qwen-image-21` | `src/models/qwen_image_21/tests/reference/cpp_reference.cpp` and the ignored `write_png_corpus` test |
 

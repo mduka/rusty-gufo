@@ -13,16 +13,16 @@ use gufo_hip::blas::{
     AlgoPolicy, Blas, BlasLt, Heuristic, Layout, MatmulBatch, MatmulShape, Op, Strides,
 };
 use gufo_hip::{
-    Bf16, DeviceBuffer, DeviceIndices, DeviceSlice, DeviceSliceMut, FileUpload, HipError,
-    IndexSpec, Launch, LaunchError, PinnedBuffer, Stream,
+    Bf16, DeviceBuffer, DeviceIndices, DeviceSlice, DeviceSliceMut, ErrorKind as HipErrorKind,
+    FileUpload, HipError, IndexSpec, Launch, LaunchError, PinnedBuffer, Stream,
 };
 use gufo_qwen_image_21_kernels as k;
 
 use crate::lora::{Tensor, Term};
 use crate::weights::{Weight, Weights};
 
-/// Freed blocks the pool keeps for reuse (`Pool::kMaxCachedBytes`).
-const MAX_CACHED_BYTES: usize = 8 << 30;
+/// Freed blocks the pool keeps for reuse by default (`Pool::max_cached_bytes`).
+pub const MAX_CACHED_BYTES: usize = 8 << 30;
 /// The largest single tensor (`Runtime::Raw`).
 const MAX_TENSOR_BYTES: usize = 32 << 30;
 /// `hipErrorOutOfMemory`.
@@ -30,8 +30,15 @@ const OUT_OF_MEMORY: i32 = 2;
 /// Each of the two page-locked buffers weight uploads go through.
 const STAGING_BYTES: usize = 64 << 20;
 
+/// A failed HIP call (`Check`); a refusal before calling HIP is a contract
+/// error, not a failed device.
 pub(crate) fn hip_error(error: HipError) -> Error {
-    Error::runtime(format!("Qwen-Image HIP: {error}"))
+    match error.kind {
+        HipErrorKind::Refused | HipErrorKind::CaptureViolation => {
+            Error::runtime(format!("Qwen-Image launch: {error}"))
+        }
+        _ => Error::runtime(format!("Qwen-Image HIP: {error}")),
+    }
 }
 
 /// The weight upload buffers, allocated on first use. A copy straight from
@@ -47,8 +54,16 @@ fn staging_buffers(slot: &mut Option<[PinnedBuffer<u8>; 2]>) -> Result<&mut [Pin
     }
 }
 
+/// A failed launch; HIP and hipBLAS(Lt) failures keep the C++ texts, by
+/// which a request marks the device lost.
 pub(crate) fn launch_error(error: LaunchError) -> Error {
-    Error::runtime(format!("Qwen-Image launch: {error}"))
+    match error {
+        LaunchError::Hip(error) if error.kind == HipErrorKind::Blas => {
+            Error::runtime(format!("Qwen-Image hipBLAS failed: {error}"))
+        }
+        LaunchError::Hip(error) => hip_error(error),
+        error => Error::runtime(format!("Qwen-Image launch: {error}")),
+    }
 }
 
 /// The C++ shape errors (`std::logic_error`).
@@ -67,16 +82,28 @@ fn dim(value: usize) -> Result<u32> {
 // ---- Pool ----
 
 /// `Runtime::Pool`: freed blocks by size, oldest first per size.
-#[derive(Default)]
 struct Pool {
     free: BTreeMap<usize, VecDeque<DeviceBuffer<u8>>>,
     cached: usize,
+    /// Upper bound of `cached` (`max_cached_bytes`); a lowered bound keeps
+    /// the blocks cached before and caches no more until below it.
+    max_cached: usize,
+}
+
+impl Default for Pool {
+    fn default() -> Self {
+        Self {
+            free: BTreeMap::new(),
+            cached: 0,
+            max_cached: MAX_CACHED_BYTES,
+        }
+    }
 }
 
 impl Pool {
     fn release(&mut self, buffer: DeviceBuffer<u8>) {
         let bytes = buffer.len();
-        if bytes <= MAX_CACHED_BYTES - self.cached {
+        if self.cached <= self.max_cached && bytes <= self.max_cached - self.cached {
             self.free.entry(bytes).or_default().push_back(buffer);
             self.cached += bytes;
         }
@@ -317,6 +344,14 @@ struct Limits {
     values: Vec<i32>,
     keys: usize,
     indices: DeviceIndices,
+}
+
+/// Rows `[0, rows)` of head-major key/value buffers (`Runtime::HeadKeys`);
+/// the per-head stride is `keys.rows`.
+pub struct HeadKeys<'a> {
+    pub keys: &'a Matrix,
+    pub values: &'a Matrix,
+    pub rows: usize,
 }
 
 /// Device buffers for one weight (`StagedWeight`): `m` in BF16, plus `raw`
@@ -822,6 +857,66 @@ impl Runtime {
     /// streamed ([`Runtime::weight`] then reads the mapping).
     pub fn upload_missing(&mut self, weights: &Weights, prefix: &str) -> Result<bool> {
         self.upload_group(weights, prefix)
+    }
+
+    /// `Runtime::Evict`: drops a resident weight component (the text encoder
+    /// once the prompts are encoded); it streams in again on next use. Also
+    /// trims the pool.
+    pub fn evict(&mut self, prefix: &str) -> Result<()> {
+        self.synchronize()?;
+        let mut released = 0;
+        self.device_weights.retain(|name, matrix| {
+            let keep = !name.starts_with(prefix);
+            if !keep {
+                released += matrix.size() * 2;
+            }
+            keep
+        });
+        self.weight_bytes -= released;
+        self.prefetched.retain(|group| *group != prefix);
+        self.trim()
+    }
+
+    /// `Runtime::Trim`: returns the cached pool blocks to HIP. Freed tensors
+    /// otherwise stay cached (up to the cache limit) and push the next phase
+    /// into shared (host) memory.
+    pub fn trim(&mut self) -> Result<()> {
+        self.synchronize()?;
+        self.packed_source = None;
+        self.packed_input = None;
+        self.pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        Ok(())
+    }
+
+    /// `Runtime::SetCacheLimit`: the upper bound of freed blocks kept for
+    /// reuse ([`MAX_CACHED_BYTES`] by default).
+    pub fn set_cache_limit(&mut self, bytes: usize) {
+        self.pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .max_cached = bytes;
+    }
+
+    /// `Runtime::CachedBytes`.
+    pub fn cached_bytes(&self) -> usize {
+        self.pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cached
+    }
+
+    /// `Runtime::MissingBytes`: the BF16 bytes of a weight group that are not
+    /// resident yet.
+    pub fn missing_bytes(&self, weights: &Weights, prefix: &str) -> usize {
+        weights
+            .group(prefix)
+            .into_iter()
+            .filter(|(name, _)| !self.device_weights.contains_key(*name))
+            .map(|(_, w)| w.bytes() / if w.bf16 { 1 } else { 2 })
+            .sum()
     }
 
     /// `Runtime::PackedInput`: the packed copy of `x`, cached for the next
@@ -1568,6 +1663,162 @@ impl Runtime {
         Ok(out)
     }
 
+    /// `Runtime::CopyRows`: `source` into rows `row..row + source.rows` of
+    /// `destination`.
+    pub fn copy_rows(
+        &mut self,
+        destination: &mut Matrix,
+        row: usize,
+        source: &Matrix,
+    ) -> Result<()> {
+        if destination.packed
+            || source.packed
+            || destination.cols != source.cols
+            || row > destination.rows
+            || source.rows > destination.rows - row
+        {
+            return Err(logic("Qwen-Image row copy shape mismatch"));
+        }
+        let start = row * destination.cols;
+        let target = destination.bf16_mut()?.range(start..start + source.size());
+        self.stream.copy(source.bf16()?, target).map_err(hip_error)
+    }
+
+    /// `Runtime::HeadLayout`: the 32-head, 128-dim head-major copy of a
+    /// row-major K or V matrix.
+    pub fn head_layout(&mut self, x: &Matrix) -> Result<Matrix> {
+        if x.cols != 4096 || x.packed {
+            return Err(logic("Qwen-Image head layout shape mismatch"));
+        }
+        let mut out = self.new_matrix(x.rows, x.cols)?;
+        k::reorder_heads(
+            &self.stream,
+            x.bf16()?,
+            out.bf16_mut()?,
+            dim(x.rows)?,
+            32,
+            32,
+            128,
+        )
+        .map_err(launch_error)?;
+        Ok(out)
+    }
+
+    /// `Runtime::SegmentedAttention`: attention of row-major queries over
+    /// the concatenated segments without copying them; `key_limits` as in
+    /// [`Runtime::attention`].
+    pub fn segmented_attention(
+        &mut self,
+        q: &Matrix,
+        segments: &[HeadKeys<'_>],
+        key_limits: &[i32],
+    ) -> Result<Matrix> {
+        if q.cols != 4096
+            || segments.is_empty()
+            || segments.len() > 3
+            || (!key_limits.is_empty() && key_limits.len() != q.rows)
+        {
+            return Err(logic("segmented attention shape mismatch"));
+        }
+        let mut count = 0;
+        for s in segments {
+            if s.rows > s.keys.rows
+                || s.keys.rows != s.values.rows
+                || s.keys.cols != 4096
+                || s.values.cols != 4096
+                || s.keys.packed
+                || s.values.packed
+            {
+                return Err(logic("segmented attention segment mismatch"));
+            }
+            count += s.rows;
+        }
+        if count < 1 {
+            return Err(logic("segmented attention without keys"));
+        }
+        let mut qh = self.new_matrix(q.rows, 4096)?;
+        let mut out = self.new_matrix(q.rows, 4096)?;
+        let rows = dim(q.rows)?;
+        k::reorder_heads(&self.stream, q.bf16()?, qh.bf16_mut()?, rows, 32, 32, 128)
+            .map_err(launch_error)?;
+        if !key_limits.is_empty() {
+            if key_limits.iter().any(|&n| n < 1 || n as usize > count) {
+                return Err(logic("invalid attention key limit"));
+            }
+            self.limits(key_limits, count)?;
+        }
+        // Unused trailing segments: no rows over the previous segment's
+        // buffers, never read.
+        let last = &segments[segments.len() - 1];
+        let segment = |i: usize| segments.get(i).map_or((last, 0), |s| (s, s.rows));
+        let (s0, rows0) = segment(0);
+        let (s1, rows1) = segment(1);
+        let (s2, rows2) = segment(2);
+        let (k0, v0, k1, v1, k2, v2) = (
+            s0.keys.bf16()?,
+            s0.values.bf16()?,
+            s1.keys.bf16()?,
+            s1.values.bf16()?,
+            s2.keys.bf16()?,
+            s2.values.bf16()?,
+        );
+        let (stride0, stride1, stride2) =
+            (dim(s0.keys.rows)?, dim(s1.keys.rows)?, dim(s2.keys.rows)?);
+        let (rows0, rows1, rows2) = (dim(rows0)?, dim(rows1)?, dim(rows2)?);
+        if key_limits.is_empty() {
+            k::fused_attention128_segmented(
+                &self.stream,
+                qh.bf16()?,
+                k0,
+                v0,
+                rows0,
+                stride0,
+                k1,
+                v1,
+                rows1,
+                stride1,
+                k2,
+                v2,
+                rows2,
+                stride2,
+                out.bf16_mut()?,
+                32,
+                rows,
+                0,
+                rows,
+            )
+        } else {
+            let limits = self
+                .limits
+                .as_ref()
+                .ok_or_else(|| logic("missing attention limits"))?;
+            k::fused_attention128_segmented_masked(
+                &self.stream,
+                qh.bf16()?,
+                k0,
+                v0,
+                rows0,
+                stride0,
+                k1,
+                v1,
+                rows1,
+                stride1,
+                k2,
+                v2,
+                rows2,
+                stride2,
+                out.bf16_mut()?,
+                32,
+                rows,
+                0,
+                rows,
+                limits.indices.view(),
+            )
+        }
+        .map_err(launch_error)?;
+        Ok(out)
+    }
+
     /// `Runtime::Columns`.
     pub fn columns(&mut self, x: &Matrix, start: usize, count: usize) -> Result<Matrix> {
         if count == 0 || start > x.cols || count > x.cols - start {
@@ -1843,6 +2094,46 @@ impl Runtime {
             out.bf16_mut()?,
             size,
             dt,
+        )
+        .map_err(launch_error)?;
+        Ok(out)
+    }
+
+    /// `Runtime::Guidance`: true CFG `negative + scale * (positive -
+    /// negative)` with BF16 rounding after every operation.
+    pub fn guidance(&mut self, positive: &Matrix, negative: &Matrix, scale: f32) -> Result<Matrix> {
+        if positive.rows != negative.rows || positive.cols != negative.cols {
+            return Err(logic("Qwen-Image guidance shape mismatch"));
+        }
+        let mut out = self.new_matrix(positive.rows, positive.cols)?;
+        let size = out.size();
+        k::guidance(
+            &self.stream,
+            positive.bf16()?,
+            negative.bf16()?,
+            out.bf16_mut()?,
+            size,
+            scale,
+        )
+        .map_err(launch_error)?;
+        Ok(out)
+    }
+
+    /// `Runtime::NoiseMix`: the image to image start latent `sigma * noise +
+    /// (1 - sigma) * image`.
+    pub fn noise_mix(&mut self, noise: &Matrix, image: &Matrix, sigma: f32) -> Result<Matrix> {
+        if noise.rows != image.rows || noise.cols != image.cols {
+            return Err(logic("Qwen-Image start latent shape mismatch"));
+        }
+        let mut out = self.new_matrix(noise.rows, noise.cols)?;
+        let size = out.size();
+        k::noise_mix(
+            &self.stream,
+            noise.bf16()?,
+            image.bf16()?,
+            out.bf16_mut()?,
+            size,
+            sigma,
         )
         .map_err(launch_error)?;
         Ok(out)

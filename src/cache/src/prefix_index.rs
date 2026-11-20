@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint::{Checkpoint, CheckpointPurpose};
 use crate::disk::{CompatibilityDigest, DiskDescription, DiskReadPin};
 use crate::error::{Error, Result};
 use crate::identity::{Identity, InputIdentity};
@@ -1042,13 +1042,9 @@ impl PrefixIndex {
         Ok(())
     }
 
-    /// RAM retention drops only its payload ownership when a usable durable
-    /// copy exists; a checkpoint without one is erased instead.
-    pub fn drop_resident(&mut self, id: IndexEntryId) {
-        let Ok(record) = self.record(id) else {
-            return;
-        };
-        let complete = match (&record.durable, &record.availability) {
+    /// Whether a record's complete published copy can still be pinned.
+    fn record_durable(&self, record: &Record) -> bool {
+        match (&record.durable, &record.availability) {
             (Some(durable), Some(availability)) => {
                 description_pin(durable).is_active()
                     && self.trees[record.tree].descriptors.iter().all(|d| {
@@ -1060,8 +1056,50 @@ impl PrefixIndex {
                     })
             }
             _ => false,
+        }
+    }
+
+    /// True only while a complete published copy can still be pinned.
+    pub fn is_durable(&self, id: IndexEntryId) -> bool {
+        self.record(id)
+            .is_ok_and(|record| self.record_durable(record))
+    }
+
+    /// Visits the usable generated frontiers of `compatibility` that carry
+    /// no non-text input identity. The visitor must not reenter the index.
+    pub fn visit_generated(&self, compatibility: &[u8], visit: &mut dyn FnMut(&[Token])) {
+        let Ok(tree) = self.tree_of(compatibility) else {
+            return;
         };
-        if !complete {
+        for id in self.directory.keys() {
+            let Ok(record) = self.record(IndexEntryId(*id)) else {
+                continue;
+            };
+            if record.tree != tree || !record.input().is_empty() {
+                continue;
+            }
+            if let Some(checkpoint) = record
+                .checkpoint
+                .as_ref()
+                .filter(|c| c.is_valid() && c.purpose() == CheckpointPurpose::Generated)
+            {
+                visit(checkpoint.tokens());
+            } else if let Some(durable) = record.durable.as_ref().filter(|d| {
+                description_pin(d).is_active()
+                    && d.manifest().purpose == CheckpointPurpose::Generated
+            }) {
+                visit(&durable.manifest().tokens);
+            }
+        }
+    }
+
+    /// RAM retention drops only its payload ownership when a usable durable
+    /// copy exists; a checkpoint without one is erased instead.
+    pub fn drop_resident(&mut self, id: IndexEntryId) {
+        let Ok(record) = self.record(id) else {
+            return;
+        };
+        if !self.record_durable(record) {
             self.erase(id);
             return;
         }

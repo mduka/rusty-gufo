@@ -3,12 +3,18 @@
 //! single-stream DiT with block-causal conditioning whose condition K/V is
 //! cached after the first step, the flow-matching Euler steps (base or
 //! Turbo schedule) and the VAE decoder, with LoRA adapters merged into the
-//! transformer weights per request. Every operation and host computation
-//! follows the C++ order, so the device plans, allocations and results are
-//! the C++ ones.
+//! transformer weights per request. True classifier-free guidance runs a
+//! second, negative pass that shares the reference rows' K/V; image to image
+//! starts from the noised latent of a start image on the tail of the
+//! schedule; requests with many condition rows release the text encoder and
+//! fill their condition caches chunk by chunk before the first step. Every
+//! operation and host computation follows the C++ order, so the device
+//! plans, allocations and results are the C++ ones.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -16,11 +22,13 @@ use gufo_core::text::{Error, Result};
 
 use crate::host::fill_rows;
 use crate::image::{
-    Image, Lora, LoraInfo, Request, SamplingConfig, resize_image, validate_request,
+    Image, Lora, LoraInfo, Request, SamplingConfig, initial_noise_seed, resize_image,
+    resolve_guidance, validate_request,
 };
 use crate::lora::{Adapter, Term};
+use crate::memory::{DeviceMemory, MemoryEvent};
 use crate::random::{Mt19937_64, Normal};
-use crate::runtime::{Activation, Matrix, Norm, Observer, Runtime};
+use crate::runtime::{Activation, HeadKeys, MAX_CACHED_BYTES, Matrix, Norm, Observer, Runtime};
 use crate::tokenizer::Tokenizer;
 use crate::weights::Weights;
 
@@ -43,7 +51,52 @@ pub struct Metrics {
     pub steps: i32,
     /// Adapter switch, before prompt encoding.
     pub lora_ms: f64,
+    /// Classifier-free guidance scale applied after resolving the default
+    /// (at most 1 is unguided).
+    pub guidance_scale: f32,
+    /// The `event=memory_check` of a large request (Gufo's engine logs it
+    /// before the condition caches fill).
+    pub memory_check: Option<MemoryEvent>,
 }
+
+/// `Model::generate`'s failure.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GenerateError {
+    /// Any failure but the one below, with the kind of the C++ exception.
+    Failed(Error),
+    /// `InsufficientMemory` (`ext::ImageResourceError`): the request does not
+    /// fit into the GPU memory free now (checked before the condition caches
+    /// fill, and per step for large requests); it may fit later or with
+    /// fewer inputs. The model stays usable; a server answers 503. `events`
+    /// are the request's memory log lines, in order.
+    InsufficientMemory {
+        message: String,
+        events: Vec<MemoryEvent>,
+    },
+}
+
+impl GenerateError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Failed(error) => error.message(),
+            Self::InsufficientMemory { message, .. } => message,
+        }
+    }
+}
+
+impl From<Error> for GenerateError {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl fmt::Display for GenerateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for GenerateError {}
 
 /// `Result`.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -76,6 +129,9 @@ struct Context<'a, 'o> {
     weights: &'a Weights,
     cancelled: Option<&'a dyn Fn() -> bool>,
     observer: Option<&'a mut (dyn Observer + 'o)>,
+    /// Observation names of a second pass (`Prefixed`: the negative prompt,
+    /// the start image) start with this.
+    prefix: &'static str,
 }
 
 impl Context<'_, '_> {
@@ -91,7 +147,11 @@ impl Context<'_, '_> {
             Some(observer) => Some(&mut **observer),
             None => None,
         };
-        self.rt.observe(observer, name, matrix)
+        if self.prefix.is_empty() || observer.is_none() {
+            return self.rt.observe(observer, name, matrix);
+        }
+        self.rt
+            .observe(observer, &format!("{}{name}", self.prefix), matrix)
     }
 
     fn linear(&mut self, x: &Matrix, name: &str) -> Result<Matrix> {
@@ -686,16 +746,48 @@ struct DiffusionContext {
     limits: Vec<i32>,
     keys: Vec<Option<Matrix>>,
     values: Vec<Option<Matrix>>,
+    /// Leading condition rows taken from a base context's caches instead of
+    /// `prefix`. Block-causal rows never see later tokens, so a prefix that
+    /// is identical in both prompts (the reference images before the prompt
+    /// text) has identical K/V for the negative pass. `rope` and `limits`
+    /// cover only the own rows; limits count keys in the full sequence. The
+    /// base is passed to [`prefill`] and [`denoise`] alongside.
+    shared_rows: usize,
+    /// [`prefill`] already filled keys/values (head-major); every step then
+    /// runs target rows.
+    prefilled: bool,
+}
+
+/// `SharedConditionTokens`: the leading encoder tokens shared by two
+/// prompts with the same references, ending after the last shared reference
+/// image; 0 without one. The remaining tail is never empty.
+fn shared_condition_tokens(a: &EncodedPrompt, b: &EncodedPrompt) -> usize {
+    let length = (a.ids.len() - a.drop).min(b.ids.len() - b.drop);
+    let mut common = 0;
+    while common + 1 < length && a.ids[a.drop + common] == b.ids[b.drop + common] {
+        common += 1;
+    }
+    let mut shared = 0;
+    for i in 0..common {
+        if a.ids[a.drop + i] == IMAGE_PAD && (i + 1 == common || a.ids[a.drop + i + 1] != IMAGE_PAD)
+        {
+            shared = i + 1;
+        }
+    }
+    shared
 }
 
 /// `PrepareDiffusion`: the condition rows (projected text and reference
 /// latents), the 3-axis rotary table of every row and the block-causal key
-/// limits.
+/// limits. With `shared_tokens`, the leading encoder tokens come from
+/// `base`'s caches: their rows are neither encoded nor kept here.
 fn prepare_diffusion(
     cx: &mut Context<'_, '_>,
     prompt: &EncodedPrompt,
     height: usize,
     width: usize,
+    base: Option<&DiffusionContext>,
+    shared_tokens: usize,
 ) -> Result<DiffusionContext> {
     let text = {
         let norm = cx.rt.normalize(
@@ -716,8 +808,13 @@ fn prepare_diffusion(
     let mut position = 0i32;
     let mut cursor = 0;
     let mut image_index = 0;
+    let mut shared_rows = 0;
     let length = text.rows;
     while cursor < length {
+        if cursor == shared_tokens {
+            shared_rows = positions.len();
+        }
+        let shared = cursor < shared_tokens;
         if prompt.ids[prompt.drop + cursor] == IMAGE_PAD {
             let image = prompt
                 .images
@@ -726,11 +823,14 @@ fn prepare_diffusion(
             image_index += 1;
             let slots = (image.height / 32) as usize * (image.width / 32) as usize;
             let (h, w) = (image.height / 16, image.width / 16);
-            let projected = {
+            if shared && cursor + slots > shared_tokens {
+                return Err(Error::logic("shared condition ends inside an image"));
+            }
+            if !shared {
                 let latent = encode_vae(cx, image)?;
-                cx.linear(&latent, "transformer.img_in")?
-            };
-            parts.push(projected);
+                let projected = cx.linear(&latent, "transformer.img_in")?;
+                parts.push(projected);
+            }
             let end = (positions.len() + (h * w) as usize) as i32;
             for y in 0..h {
                 for x in 0..w {
@@ -742,14 +842,22 @@ fn prepare_diffusion(
             cursor += slots;
         } else {
             let start = cursor;
-            while cursor < length && prompt.ids[prompt.drop + cursor] != IMAGE_PAD {
+            let stop = if shared { shared_tokens } else { length };
+            while cursor < stop && prompt.ids[prompt.drop + cursor] != IMAGE_PAD {
                 positions.push([position; 3]);
                 limits.push(positions.len() as i32);
                 position += 1;
                 cursor += 1;
             }
-            parts.push(text.slice(start, cursor - start)?);
+            if !shared {
+                parts.push(text.slice(start, cursor - start)?);
+            }
         }
+    }
+    if shared_tokens > 0
+        && (shared_tokens >= length || base.is_none_or(|base| shared_rows > base.prefix.rows))
+    {
+        return Err(Error::logic("invalid shared condition prefix"));
     }
     let prefix = cx.rt.concat(&parts.iter().collect::<Vec<_>>())?;
     let (h, w) = (height as i32, width as i32);
@@ -760,6 +868,8 @@ fn prepare_diffusion(
             limits.push(end);
         }
     }
+    positions.drain(..shared_rows);
+    limits.drain(..shared_rows);
     let axis = |pair: usize| {
         if pair < 8 {
             0
@@ -797,28 +907,71 @@ fn prepare_diffusion(
         limits,
         keys: vec![None; 32],
         values: vec![None; 32],
+        shared_rows,
+        prefilled: false,
     })
 }
 
-/// `Denoise`: one DiT velocity. The first step runs the condition rows too
-/// and keeps their K/V; later steps attend to the cached rows.
-fn denoise(
-    cx: &mut Context<'_, '_>,
-    context: &mut DiffusionContext,
-    latent: &Matrix,
-    sigma: f32,
-    step: usize,
-) -> Result<Matrix> {
-    let prefix = if step == 0 { context.prefix.rows } else { 0 };
-    let mut x = cx.linear(latent, "transformer.img_in")?;
-    if prefix > 0 {
-        x = cx.rt.concat(&[&context.prefix, &x])?;
+/// `ConditionRows`: the DiT condition rows of a prompt, text tokens plus 4
+/// rows per image token.
+fn condition_rows(prompt: &EncodedPrompt) -> usize {
+    let mut rows = prompt.ids.len() - prompt.drop;
+    for image in &prompt.images {
+        rows += 3 * (image.height / 32) as usize * (image.width / 32) as usize;
     }
-    let rope = if prefix > 0 {
-        context.rope.clone()
-    } else {
-        context.rope.slice(context.prefix.rows, latent.rows)?
-    };
+    rows
+}
+
+/// About one 1 MP reference (`kReleaseEncoderRows`): 0-1 references keep
+/// every weight resident.
+const RELEASE_ENCODER_ROWS: usize = 6144;
+/// `kMinimumFreeBytes`: a large request's steps stop below this.
+const MINIMUM_FREE_BYTES: u64 = 512 << 20;
+/// `kLargeRequestCacheBytes`: the pool bound while a large request runs.
+const LARGE_REQUEST_CACHE_BYTES: usize = 2 << 30;
+
+/// `RowsOf`: the DiT rows of encoder tokens `begin..end`, 4 per image token
+/// and 1 otherwise.
+fn rows_of(prompt: &EncodedPrompt, begin: usize, end: usize) -> usize {
+    prompt.ids[prompt.drop + begin..prompt.drop + end]
+        .iter()
+        .map(|&id| if id == IMAGE_PAD { 4 } else { 1 })
+        .sum()
+}
+
+/// `LargeRequestBytes`: the GPU memory a large request still needs after
+/// the text encoder left: missing DiT/VAE weights, both condition caches,
+/// the larger of the prefill and per-step working sets, the bounded pool
+/// cache and a margin.
+fn large_request_bytes(
+    rt: &Runtime,
+    weights: &Weights,
+    prompt: &EncodedPrompt,
+    negative: Option<&EncodedPrompt>,
+    target_rows: usize,
+) -> u64 {
+    const CACHE_ROW: u64 = 32 * 2 * 4096 * 2;
+    // Activations of one row through a DiT block (about 19 row-sized
+    // 4096-wide BF16 tensors including the 12288-wide MLP).
+    const WORK_ROW: u64 = 19 * 4096 * 2;
+    let rows = condition_rows(prompt) as u64;
+    let mut cache = rows;
+    if let Some(negative) = negative {
+        let shared = shared_condition_tokens(prompt, negative);
+        cache += rows_of(negative, shared, negative.ids.len() - negative.drop) as u64;
+    }
+    let prefill = 3 * rows * 4096 * 2 + 4096 * WORK_ROW;
+    let step = target_rows as u64 * WORK_ROW;
+    (rt.missing_bytes(weights, "transformer.") + rt.missing_bytes(weights, "vae.")) as u64
+        + cache * CACHE_ROW
+        + prefill.max(step)
+        + (2 << 30)
+        + (1 << 30)
+}
+
+/// The timestep embedding of `sigma` (both modulation rows), as the first
+/// operations of every DiT pass.
+fn time_embedding(cx: &mut Context<'_, '_>, sigma: f32) -> Result<Matrix> {
     let timestep = bf16(bf16(sigma * 1000.0) / 1000.0);
     // `std::log(10000.0F)` is folded at compile time in C++: the correctly
     // rounded value.
@@ -832,18 +985,185 @@ fn denoise(
             time[row * 256 + 128 + i] = angle.sin();
         }
     }
-    let temb = {
-        let uploaded = cx.rt.upload(&time, 2, 256)?;
-        let projected = cx.linear(
-            &uploaded,
-            "transformer.time_text_embed.timestep_embedder.linear_1",
-        )?;
-        let activated = cx.rt.activate(&projected, Activation::Silu)?;
-        cx.linear(
-            &activated,
-            "transformer.time_text_embed.timestep_embedder.linear_2",
-        )?
+    let uploaded = cx.rt.upload(&time, 2, 256)?;
+    let projected = cx.linear(
+        &uploaded,
+        "transformer.time_text_embed.timestep_embedder.linear_1",
+    )?;
+    let activated = cx.rt.activate(&projected, Activation::Silu)?;
+    cx.linear(
+        &activated,
+        "transformer.time_text_embed.timestep_embedder.linear_2",
+    )
+}
+
+/// `Prefill`: the condition K/V caches before the first step, without the
+/// target rows. Block-causal condition rows never attend to the target and
+/// use the timestep-zero modulation, so this matches the joint first step;
+/// 4096-row chunks bound the temporaries of multi-reference prompts (a
+/// joint first step over 38k rows holds about 6 GB). Cached blocks of the
+/// growing key spans are returned after every layer.
+fn prefill(
+    cx: &mut Context<'_, '_>,
+    context: &mut DiffusionContext,
+    base: Option<&DiffusionContext>,
+    sigma: f32,
+) -> Result<()> {
+    const CHUNK: usize = 4096;
+    let rows = context.prefix.rows;
+    let mut chunks: Vec<(usize, usize)> = (0..rows)
+        .step_by(CHUNK)
+        .map(|start| (start, CHUNK.min(rows - start)))
+        .collect();
+    // The fused attention kernel needs at least 128 query rows.
+    if chunks.len() > 1 && chunks[chunks.len() - 1].1 < 128 {
+        let (_, last) = chunks.pop().unwrap_or_default();
+        let count = chunks.len();
+        chunks[count - 1].1 += last;
+    }
+    let shared = context.shared_rows;
+    let base = base.filter(|_| shared > 0);
+    if rows < 1 || (shared > 0 && !base.is_some_and(|base| base.prefilled)) {
+        return Err(Error::logic("invalid condition prefill"));
+    }
+    let temb = time_embedding(cx, sigma)?;
+    let factors = {
+        let activated = cx.rt.activate(&temb, Activation::Silu)?;
+        let modulation = cx.linear(&activated, "transformer.modulation.1")?;
+        cx.rt.modulation_factors(&modulation, true)?
     };
+    let missing = || Error::logic("missing condition K/V");
+    let mut x = cx.rt.concat(&[&context.prefix])?;
+    for layer in 0..32 {
+        cx.cancel()?;
+        let p = format!("transformer.transformer_blocks.{layer}");
+        // Image rows attend to their whole image block, which can extend
+        // past a chunk: first project every chunk, then attend.
+        let mut queries = cx.rt.new_matrix(rows, 4096)?;
+        let mut keys = cx.rt.new_matrix(rows, 4096)?;
+        let mut values = cx.rt.new_matrix(rows, 4096)?;
+        for &(start, count) in &chunks {
+            let rope = context.rope.slice(start, count)?;
+            // Every row is a condition row: modulation part with timestep
+            // zero.
+            let norm = cx
+                .rt
+                .normalize_modulate(&x.slice(start, count)?, &factors, 0, count)?;
+            let q = {
+                let projected = cx.linear(&norm, &format!("{p}.attn.to_q"))?;
+                cx.rt.normalize_rope(
+                    cx.weights,
+                    &projected,
+                    &format!("{p}.attn.norm_q"),
+                    32,
+                    &rope,
+                )?
+            };
+            cx.rt.copy_rows(&mut queries, start, &q)?;
+            let k = {
+                let projected = cx.linear(&norm, &format!("{p}.attn.to_k"))?;
+                cx.rt.normalize_rope(
+                    cx.weights,
+                    &projected,
+                    &format!("{p}.attn.norm_k"),
+                    32,
+                    &rope,
+                )?
+            };
+            cx.rt.copy_rows(&mut keys, start, &k)?;
+            let v = cx.linear(&norm, &format!("{p}.attn.to_v"))?;
+            cx.rt.copy_rows(&mut values, start, &v)?;
+        }
+        // The caches stay in the attention kernel's head-major layout, so
+        // later steps read them in place (no per-step concatenation or
+        // reordering).
+        let head_keys = cx.rt.head_layout(&keys)?;
+        let head_values = cx.rt.head_layout(&values)?;
+        drop(keys);
+        drop(values);
+        // The last layer's condition outputs are never read.
+        let attended: &[(usize, usize)] = if layer == 31 { &[] } else { &chunks };
+        for &(start, count) in attended {
+            let limits = &context.limits[start..start + count];
+            let span = limits.iter().copied().max().unwrap_or(0) as usize - shared;
+            let mut segments = Vec::with_capacity(2);
+            if let Some(base) = base {
+                segments.push(HeadKeys {
+                    keys: base.keys[layer].as_ref().ok_or_else(missing)?,
+                    values: base.values[layer].as_ref().ok_or_else(missing)?,
+                    rows: shared,
+                });
+            }
+            segments.push(HeadKeys {
+                keys: &head_keys,
+                values: &head_values,
+                rows: span,
+            });
+            let attention = {
+                let attended =
+                    cx.rt
+                        .segmented_attention(&queries.slice(start, count)?, &segments, limits)?;
+                cx.linear(&attended, &format!("{p}.attn.to_out.0"))?
+            };
+            let out = {
+                let chunk = x.slice(start, count)?;
+                let out = cx
+                    .rt
+                    .modulate(&attention, &factors, 1, count, Some(&chunk))?;
+                let norm2 = cx.rt.normalize_modulate(&out, &factors, 2, count)?;
+                let mlp = {
+                    let gated = cx.rt.gated_linear(
+                        cx.weights,
+                        &norm2,
+                        &format!("{p}.img_mlp.gate_layer"),
+                        &format!("{p}.img_mlp.proj"),
+                    )?;
+                    cx.linear(&gated, &format!("{p}.img_mlp.out"))?
+                };
+                cx.rt.modulate(&mlp, &factors, 3, count, Some(&out))?
+            };
+            cx.rt.copy_rows(&mut x, start, &out)?;
+        }
+        context.keys[layer] = Some(head_keys);
+        context.values[layer] = Some(head_values);
+        cx.rt.trim()?;
+    }
+    context.prefilled = true;
+    Ok(())
+}
+
+/// `Denoise`: one DiT velocity. The first step runs the condition rows too
+/// and keeps their K/V; later steps attend to the cached rows. A prefilled
+/// context runs target rows only. `base` holds the rows a context shares.
+fn denoise(
+    cx: &mut Context<'_, '_>,
+    context: &mut DiffusionContext,
+    base: Option<&DiffusionContext>,
+    latent: &Matrix,
+    sigma: f32,
+    step: usize,
+) -> Result<Matrix> {
+    let shared = context.shared_rows;
+    let base = match base {
+        Some(base) if shared > 0 => Some(base),
+        None if shared > 0 => return Err(Error::logic("missing shared condition rows")),
+        _ => None,
+    };
+    let prefix = if step == 0 && !context.prefilled {
+        context.prefix.rows
+    } else {
+        0
+    };
+    let mut x = cx.linear(latent, "transformer.img_in")?;
+    if prefix > 0 {
+        x = cx.rt.concat(&[&context.prefix, &x])?;
+    }
+    let rope = if prefix > 0 {
+        context.rope.clone()
+    } else {
+        context.rope.slice(context.prefix.rows, latent.rows)?
+    };
+    let temb = time_embedding(cx, sigma)?;
     let activated = cx.rt.activate(&temb, Activation::Silu)?;
     let modulation = cx.linear(&activated, "transformer.modulation.1")?;
     cx.observe(&format!("dit.{step}.input"), &x)?;
@@ -874,25 +1194,63 @@ fn denoise(
             )?
         };
         let mut v = cx.linear(&norm, &format!("{p}.attn.to_v"))?;
-        if prefix > 0 {
-            // Copy only the prefix rows: a view would keep the full K/V of
-            // every layer alive.
-            context.keys[layer] = Some(cx.rt.concat(&[&k.slice(0, prefix)?])?);
-            context.values[layer] = Some(cx.rt.concat(&[&v.slice(0, prefix)?])?);
+        let missing = || Error::logic("missing condition K/V");
+        let cached = |caches: &[Option<Matrix>]| caches[layer].clone().ok_or_else(missing);
+        let shared_slice =
+            |caches: &[Option<Matrix>]| -> Result<Matrix> { cached(caches)?.slice(0, shared) };
+        let attended = if context.prefilled {
+            // Head-major caches read in place: shared reference rows, own
+            // condition rows, then this step's target rows.
+            let (own_keys, own_values) = (cached(&context.keys)?, cached(&context.values)?);
+            let (base_keys, base_values) = match base {
+                Some(base) => (Some(cached(&base.keys)?), Some(cached(&base.values)?)),
+                None => (None, None),
+            };
+            let (step_keys, step_values) = (cx.rt.head_layout(&k)?, cx.rt.head_layout(&v)?);
+            let mut segments = Vec::with_capacity(3);
+            if let (Some(keys), Some(values)) = (&base_keys, &base_values) {
+                segments.push(HeadKeys {
+                    keys,
+                    values,
+                    rows: shared,
+                });
+            }
+            segments.push(HeadKeys {
+                keys: &own_keys,
+                values: &own_values,
+                rows: context.prefix.rows,
+            });
+            segments.push(HeadKeys {
+                keys: &step_keys,
+                values: &step_values,
+                rows: latent.rows,
+            });
+            cx.rt.segmented_attention(&q, &segments, &[])?
         } else {
-            let missing = || Error::logic("missing condition K/V");
-            k = cx
-                .rt
-                .concat(&[context.keys[layer].as_ref().ok_or_else(missing)?, &k])?;
-            v = cx
-                .rt
-                .concat(&[context.values[layer].as_ref().ok_or_else(missing)?, &v])?;
-        }
-        let limits: &[i32] = if prefix > 0 { &context.limits } else { &[] };
-        let attention = {
-            let attended = cx.rt.attention(&q, &k, &v, 32, 32, 128, limits)?;
-            cx.linear(&attended, &format!("{p}.attn.to_out.0"))?
+            if prefix > 0 {
+                // Copy only the prefix rows: a view would keep the full K/V
+                // of every layer alive.
+                context.keys[layer] = Some(cx.rt.concat(&[&k.slice(0, prefix)?])?);
+                context.values[layer] = Some(cx.rt.concat(&[&v.slice(0, prefix)?])?);
+                if let Some(base) = base {
+                    k = cx.rt.concat(&[&shared_slice(&base.keys)?, &k])?;
+                    v = cx.rt.concat(&[&shared_slice(&base.values)?, &v])?;
+                }
+            } else if let Some(base) = base {
+                k = cx
+                    .rt
+                    .concat(&[&shared_slice(&base.keys)?, &cached(&context.keys)?, &k])?;
+                v = cx
+                    .rt
+                    .concat(&[&shared_slice(&base.values)?, &cached(&context.values)?, &v])?;
+            } else {
+                k = cx.rt.concat(&[&cached(&context.keys)?, &k])?;
+                v = cx.rt.concat(&[&cached(&context.values)?, &v])?;
+            }
+            let limits: &[i32] = if prefix > 0 { &context.limits } else { &[] };
+            cx.rt.attention(&q, &k, &v, 32, 32, 128, limits)?
         };
+        let attention = cx.linear(&attended, &format!("{p}.attn.to_out.0"))?;
         x = cx.rt.modulate(&attention, &factors, 1, prefix, Some(&x))?;
         let norm2 = cx.rt.normalize_modulate(&x, &factors, 2, prefix)?;
         let mlp = {
@@ -939,6 +1297,7 @@ pub struct Model {
     state: Mutex<State>,
     /// Published by a completed switch.
     active: Mutex<Vec<Lora>>,
+    lost: AtomicBool,
 }
 
 impl Model {
@@ -955,6 +1314,7 @@ impl Model {
                 installed: Some(Vec::new()),
             }),
             active: Mutex::new(Vec::new()),
+            lost: AtomicBool::new(false),
         })
     }
 
@@ -1007,16 +1367,20 @@ impl Model {
         request: &Request,
         cancelled: Option<&dyn Fn() -> bool>,
         observer: Option<&mut (dyn Observer + '_)>,
-    ) -> Result<Generation> {
+    ) -> std::result::Result<Generation, GenerateError> {
         validate_request(request)?;
         let steps = self.sampling().resolve_steps(request.steps)?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.device_lost() {
+            return Err(Error::runtime("Qwen-Image GPU context lost; restart the server").into());
+        }
         let state = &mut *state;
         let mut cx = Context {
             rt: &mut state.runtime,
             weights: &self.weights,
             cancelled,
             observer,
+            prefix: "",
         };
         cx.cancel()?;
         let total_start = Instant::now();
@@ -1038,10 +1402,27 @@ impl Model {
         // Every launch of the request must finish before its buffers return
         // to the pool and the next request starts.
         let finished = cx.rt.finish_request();
+        cx.rt.set_cache_limit(MAX_CACHED_BYTES);
+        // A failed HIP or hipBLAS(Lt) call leaves this process unable to run
+        // later requests (they fail with "unspecified launch failure").
+        let failed_on_device = |error: &GenerateError| {
+            let message = error.message();
+            message.starts_with("Qwen-Image HIP") || message.starts_with("Qwen-Image hipBLAS")
+        };
+        if finished.is_err() || result.as_ref().is_err_and(failed_on_device) {
+            self.lost.store(true, Ordering::Release);
+        }
         let mut generation = result?;
         finished?;
         generation.metrics.lora_ms = lora_ms;
         Ok(generation)
+    }
+
+    /// `Model::DeviceLost`: true after a failed request left the HIP context
+    /// unusable (a sticky launch failure or a failed library call); only a
+    /// new process recovers.
+    pub fn device_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
     }
 }
 
@@ -1119,22 +1500,109 @@ fn generate(
     request: &Request,
     steps: i32,
     total_start: Instant,
-) -> Result<Generation> {
+) -> std::result::Result<Generation, GenerateError> {
     let start = Instant::now();
     let mut metrics = Metrics::default();
     let prompt = encode_prompt(cx, tokenizer, request)?;
     let height = (request.height / 16) as usize;
     let width = (request.width / 16) as usize;
-    let mut context = prepare_diffusion(cx, &prompt, height, width)?;
-    cx.rt.synchronize()?;
+    // True CFG: a second prompt; its boundaries are observed under
+    // "negative.".
+    let guidance = resolve_guidance(request);
+    let guided = guidance > 1.0;
+    let mut negative = None;
+    if guided {
+        let text = Request {
+            prompt: request.negative_prompt.clone(),
+            images: request.images.clone(),
+            ..Request::default()
+        };
+        cx.prefix = "negative.";
+        negative = Some(encode_prompt(cx, tokenizer, &text)?);
+        cx.prefix = "";
+    }
+    // Every DiT condition row keeps 32 layers of K and V (512 KiB per row).
+    // With several references these caches outgrow the memory beside all
+    // weights, so the text encoder (16 GB) leaves until the next request.
+    let rows = condition_rows(&prompt);
+    let large = rows > RELEASE_ENCODER_ROWS;
+    if large {
+        cx.rt.evict("text_encoder.model.language_model.")?;
+        cx.rt.evict("text_encoder.model.visual.")?;
+        // Freed temporaries stay cached up to this bound (8 GB otherwise).
+        cx.rt.set_cache_limit(LARGE_REQUEST_CACHE_BYTES);
+        // Refuse before the caches fill instead of failing inside a kernel:
+        // an exhausted shared segment ends in a launch failure or a driver
+        // reset, not in an allocation error.
+        let need = large_request_bytes(
+            cx.rt,
+            cx.weights,
+            &prompt,
+            negative.as_ref(),
+            height * width,
+        );
+        let memory = DeviceMemory::query();
+        let available = memory.available();
+        let check = MemoryEvent::Check {
+            need,
+            available,
+            memory,
+        };
+        if need > available {
+            return Err(GenerateError::InsufficientMemory {
+                message: format!(
+                    "Qwen-Image needs about {} GiB of GPU memory for {rows} condition rows, but \
+                     only {} GiB are free; use fewer or smaller reference images",
+                    need >> 30,
+                    available >> 30
+                ),
+                events: vec![check],
+            });
+        }
+        metrics.memory_check = Some(check);
+    }
+    let mut context = prepare_diffusion(cx, &prompt, height, width, None, 0)?;
+    let mut negative_context = None;
+    if let Some(negative) = negative.take() {
+        // The references before the prompt text share their K/V with the
+        // positive pass; only the negative text rows get their own cache.
+        let shared = shared_condition_tokens(&prompt, &negative);
+        cx.prefix = "negative.";
+        negative_context = Some(prepare_diffusion(
+            cx,
+            &negative,
+            height,
+            width,
+            Some(&context),
+            shared,
+        )?);
+        cx.prefix = "";
+    }
+    let mut init_image = None;
+    let mut init_latent = None;
+    if let Some(image) = request
+        .init_image
+        .as_ref()
+        .filter(|_| request.strength < 1.0)
+    {
+        let resized = resize_image(image, request.width, request.height)?;
+        cx.prefix = "init.";
+        init_latent = Some(encode_vae(cx, &resized)?);
+        cx.prefix = "";
+        init_image = Some(resized);
+    }
+    // Drop cached encoder and VAE-encoder temporaries before the caches
+    // fill.
+    cx.rt.trim()?;
     metrics.prompt_ms = milliseconds(start);
     // Independent full-precision normal draws: seed replay never depends on
     // admission order, wall time or another request. An edit's references
-    // join the seed, so a generated source is never edited with its own
-    // noise.
-    let mut rng = Mt19937_64::new(crate::image::initial_noise_seed(
+    // and an image to image start image join the seed, so a generated
+    // source is never edited with its own noise.
+    let mut rng = Mt19937_64::new(initial_noise_seed(
         request.seed,
         &prompt.images,
+        init_image.as_ref(),
     )?);
     let mut normal = Normal::default();
     let noise: Vec<f32> = (0..height * width * 64)
@@ -1143,14 +1611,59 @@ fn generate(
     let mut latent = cx.rt.upload(&noise, height * width, 64)?;
     cx.observe("noise", &latent)?;
     let denoise_start = Instant::now();
-    let sigmas = sampling.sigmas(steps, (height * width) as i32)?;
+    let sigmas = sampling.denoise_sigmas(steps, request.strength, (height * width) as i32)?;
     if let Some(observer) = cx.observer.as_deref_mut()
         && observer.wants("sigmas")
     {
         observer.write("sigmas", &sigmas, 1, sigmas.len());
     }
-    for step in 0..steps as usize {
-        let velocity = denoise(cx, &mut context, &latent, sigmas[step], step)?;
+    // Image to image runs the tail of the schedule (Diffusers strength).
+    let run_steps = sigmas.len() - 1;
+    if let Some(init_latent) = &init_latent {
+        latent = cx.rt.noise_mix(&latent, init_latent, sigmas[0])?;
+        cx.observe("init.latent", &latent)?;
+    }
+    if large {
+        // Condition caches in head-major layout, filled chunk by chunk.
+        prefill(cx, &mut context, None, sigmas[0])?;
+        if let Some(negative) = negative_context.as_mut() {
+            prefill(cx, negative, Some(&context), sigmas[0])?;
+        }
+    }
+    for step in 0..run_steps {
+        if large {
+            // Large requests stop cleanly when the shared segment runs out
+            // anyway.
+            let memory = DeviceMemory::query();
+            if memory.available() < MINIMUM_FREE_BYTES {
+                return Err(GenerateError::InsufficientMemory {
+                    message: format!(
+                        "Qwen-Image ran out of GPU memory at step {step}; use fewer or smaller \
+                         reference images"
+                    ),
+                    events: metrics
+                        .memory_check
+                        .into_iter()
+                        .chain([MemoryEvent::Exhausted { step, memory }])
+                        .collect(),
+                });
+            }
+        }
+        let mut velocity = denoise(cx, &mut context, None, &latent, sigmas[step], step)?;
+        if let Some(negative_context) = negative_context.as_mut() {
+            cx.prefix = "negative.";
+            let negative = denoise(
+                cx,
+                negative_context,
+                Some(&context),
+                &latent,
+                sigmas[step],
+                step,
+            )?;
+            cx.prefix = "";
+            velocity = cx.rt.guidance(&velocity, &negative, guidance)?;
+            cx.observe(&format!("dit.{step}.guided"), &velocity)?;
+        }
         latent = cx
             .rt
             .euler(&latent, &velocity, sigmas[step + 1] - sigmas[step])?;
@@ -1159,12 +1672,18 @@ fn generate(
     }
     cx.rt.synchronize()?;
     metrics.denoise_ms = milliseconds(denoise_start);
+    // The condition caches and DiT temporaries are done; give the VAE
+    // decoder their memory.
+    drop(negative_context);
+    drop(context);
+    cx.rt.trim()?;
     let vae_start = Instant::now();
     let image = decode_vae(cx, &latent, height, width)?;
     metrics.vae_ms = milliseconds(vae_start);
     metrics.total_ms = milliseconds(total_start);
     metrics.resident_weight_bytes = cx.rt.weight_bytes();
-    metrics.steps = steps;
+    metrics.steps = run_steps as i32;
+    metrics.guidance_scale = guidance;
     Ok(Generation { image, metrics })
 }
 
