@@ -622,6 +622,7 @@ impl QwenState {
 
 impl text::TextRunnerState for QwenState {
     fn invalidate(&mut self) {
+        self.component.fence.clear();
         self.paused = None;
         self.in_pass = None;
         self.logits_valid = false;
@@ -1727,15 +1728,9 @@ impl TextModelRunner for QwenRunner {
         state: &mut QwenState,
         context: Option<&Arc<ImageContext>>,
     ) -> Result<()> {
-        let exec = self.exec();
-        self.reset_if_pending(&exec.model, state)?;
-        exec.model
-            .configure_vision(
-                &mut state.session,
-                context.map(|c| Arc::clone(&c.prompt)),
-                self.vision.clone(),
-            )
-            .map_err(Error::invalid)
+        self.fenced(state, |state| {
+            self.set_prompt_context_unfenced(state, context)
+        })
     }
 
     fn tool_format(&self) -> ToolFormat {
@@ -1775,30 +1770,15 @@ impl TextModelRunner for QwenRunner {
         state: &mut QwenState,
         sampler: &mut SamplerState,
     ) -> Result<Option<TextDecodeSelection>> {
-        self.select_next(state, sampler).map(Some)
+        self.fenced(state, |state| {
+            self.preview_first_token_unfenced(state, sampler)
+        })
     }
 
     fn prepare_prefix_reuse(&self, state: &mut QwenState, prefix: &[Token]) -> Result<()> {
-        if state.position != prefix.len() || state.frontier.is_none() {
-            return Err(Error::logic(
-                "Qwen retained prefix does not match its target state",
-            ));
-        }
-        if let Some(verifier) = state.verifier.as_mut() {
-            verifier.begin_request();
-            state.sequence.clear();
-            state.sequence.extend_from_slice(prefix);
-            // Verification's frontier may be a sampled draw. A new request
-            // selects from its distribution again, including when it
-            // switches to greedy or omits the published pending token.
-            if !state.resume_tokens.is_empty() && !state.frontier_logits.is_empty() {
-                let mut greedy = SamplerState::new(SamplingConfig::default(), &[])?;
-                state.frontier = Some(greedy.sample(&state.frontier_logits)?);
-            }
-        }
-        state.frontier_published = false;
-        state.rollback_position = None;
-        Ok(())
+        self.fenced(state, |state| {
+            self.prepare_prefix_reuse_unfenced(state, prefix)
+        })
     }
 
     fn prefill(
@@ -1808,12 +1788,9 @@ impl TextModelRunner for QwenRunner {
         offset: usize,
         max_input_tokens: usize,
     ) -> Result<TextPrefillStep> {
-        match self.start_prefill(state, prompt, offset, max_input_tokens, 1)? {
-            TextPrefillProgress::Done(step) => Ok(step),
-            // Rolled back to its entry, which stays valid.
-            TextPrefillProgress::Interrupted => Err(Error::runtime("Qwen prefill cancelled")),
-            _ => Err(Error::logic("Qwen prefill stopped without a layer group")),
-        }
+        self.fenced(state, |state| {
+            self.prefill_unfenced(state, prompt, offset, max_input_tokens)
+        })
     }
 
     /// Each session owns its caches and recurrent state, and a stopped pass
@@ -1862,6 +1839,212 @@ impl TextModelRunner for QwenRunner {
         state: &mut QwenState,
         pass: TextPrefillPass<'_>,
     ) -> Result<TextPrefillProgress> {
+        self.fenced(state, |state| self.begin_prefill_unfenced(state, pass))
+    }
+
+    /// Continues a paused pass, or after the cache captured an in-pass
+    /// boundary, starts the next pass. Every transfer reading the boundary
+    /// has settled by then, because the next pass overwrites the recurrent
+    /// state in place.
+    fn resume_prefill(&self, state: &mut QwenState) -> Result<TextPrefillProgress> {
+        self.fenced(state, |state| self.resume_prefill_unfenced(state))
+    }
+
+    fn select_next(
+        &self,
+        state: &mut QwenState,
+        sampler: &mut SamplerState,
+    ) -> Result<TextDecodeSelection> {
+        self.fenced(state, |state| self.select_next_unfenced(state, sampler))
+    }
+
+    fn advance(&self, state: &mut QwenState, token: Token) -> Result<()> {
+        self.fenced(state, |state| self.advance_unfenced(state, token))
+    }
+
+    fn decode_step(
+        &self,
+        state: &mut QwenState,
+        max_tokens: usize,
+        sampler: &mut SamplerState,
+    ) -> Result<TextDecodeStep> {
+        self.fenced(state, |state| {
+            self.decode_step_unfenced(state, max_tokens, sampler)
+        })
+    }
+
+    /// Verification steps of two to eight speculative states in shared
+    /// passes (`DecodeBatch`).
+    fn decode_batch(
+        &self,
+        decodes: &mut [TextRunnerDecode<'_, QwenState, SamplerState>],
+    ) -> Result<Vec<Result<TextDecodeStep>>> {
+        for item in decodes.iter_mut() {
+            item.state.component.fence.clear();
+        }
+        let result = self.decode_batch_unfenced(decodes);
+        self.record_fences(decodes.iter_mut().map(|item| &mut *item.state));
+        result
+    }
+
+    fn advance_batch(
+        &self,
+        advances: &mut [TextRunnerAdvance<'_, QwenState>],
+    ) -> Result<Vec<Result<()>>> {
+        for item in advances.iter_mut() {
+            item.state.component.fence.clear();
+        }
+        let result = self.advance_batch_unfenced(advances);
+        self.record_fences(advances.iter_mut().map(|item| &mut *item.state));
+        result
+    }
+
+    fn checkpoint_position(&self, state: &QwenState) -> Result<usize> {
+        Ok(state.position)
+    }
+
+    /// `CreateComponentCacheResources`: the HIP backing of the Qwen adapter.
+    /// Qwen's 256-row chunks are small, so preservation submits a bounded
+    /// group before waiting instead of synchronizing every half-MiB range.
+    /// The slots pin nothing of their own: the prompt-feature capture is one
+    /// buffer of the model.
+    fn create_cache_resources(
+        &self,
+        ledger: &gufo_cache::ResourceLedger,
+        ram_bytes: usize,
+    ) -> Result<text::ComponentCacheResources<QwenState>> {
+        let _ = ram_bytes;
+        let adapter = QwenAdapter::new(
+            self.exec.clone(),
+            self.dflash.clone(),
+            self.state_bytes,
+            self.config.clone(),
+            self.max_context,
+            self.max_prompt_batch,
+            self.component_identity.clone(),
+            // `--draft-tokens` as configured, before the draft's block clamp
+            // (`QwenDFlashGpuDraftConfig::max_draft_tokens`).
+            self.dflash
+                .as_ref()
+                .map_or(0, |dflash| dflash.max_draft_tokens),
+        )
+        .map_err(Error::invalid)?;
+        let adapter: Arc<dyn gufo_cache::Adapter<Slot = QwenState>> = Arc::new(adapter);
+        let hooks = text::component_cache_hooks();
+        let mut resources =
+            gufo_hip::cache_backing::component_cache_resources(adapter, ledger, hooks)?;
+        resources.reassignment_batch_size = 16;
+        Ok(resources)
+    }
+
+    /// `ReconcileComponentState`: the restored position; a partial prefill
+    /// computes its frontier from the suffix.
+    fn reconcile_state(&self, state: &mut QwenState, position: usize) -> Result<()> {
+        self.fenced(state, |state| {
+            self.reconcile_state_unfenced(state, position)
+        })
+    }
+
+    fn has_decode_frontier(&self, state: &QwenState) -> bool {
+        state.frontier.is_some() && (state.logits_valid() || !state.frontier_logits.is_empty())
+    }
+
+    /// `PrepareCancellation`: returns to the frontier before an unfinished
+    /// verification; its tokens become pending again.
+    fn prepare_cancellation(&self, state: &mut QwenState) -> Result<()> {
+        self.fenced(state, |state| self.prepare_cancellation_unfenced(state))
+    }
+}
+/// The runner calls on states, between clearing their capture fences and
+/// recording them again (`continuation::CaptureFence`): every trait method
+/// that may queue work for a state goes through [`QwenRunner::fenced`] or
+/// [`QwenRunner::record_fences`].
+impl QwenRunner {
+    fn fenced<T>(&self, state: &mut QwenState, run: impl FnOnce(&mut QwenState) -> T) -> T {
+        state.component.fence.clear();
+        let result = run(state);
+        self.record_fences(std::iter::once(state));
+        result
+    }
+
+    /// Fences everything queued so far for `states`; a fence that cannot be
+    /// recorded stays clear, so its capture waits behind the lock instead.
+    fn record_fences<'a>(&self, states: impl Iterator<Item = &'a mut QwenState>) {
+        let exec = self.exec();
+        for state in states {
+            if state.component.fence.record(&exec).is_err() {
+                state.component.fence.clear();
+            }
+        }
+    }
+
+    fn set_prompt_context_unfenced(
+        &self,
+        state: &mut QwenState,
+        context: Option<&Arc<ImageContext>>,
+    ) -> Result<()> {
+        let exec = self.exec();
+        self.reset_if_pending(&exec.model, state)?;
+        exec.model
+            .configure_vision(
+                &mut state.session,
+                context.map(|c| Arc::clone(&c.prompt)),
+                self.vision.clone(),
+            )
+            .map_err(Error::invalid)
+    }
+
+    fn preview_first_token_unfenced(
+        &self,
+        state: &mut QwenState,
+        sampler: &mut SamplerState,
+    ) -> Result<Option<TextDecodeSelection>> {
+        self.select_next(state, sampler).map(Some)
+    }
+
+    fn prepare_prefix_reuse_unfenced(&self, state: &mut QwenState, prefix: &[Token]) -> Result<()> {
+        if state.position != prefix.len() || state.frontier.is_none() {
+            return Err(Error::logic(
+                "Qwen retained prefix does not match its target state",
+            ));
+        }
+        if let Some(verifier) = state.verifier.as_mut() {
+            verifier.begin_request();
+            state.sequence.clear();
+            state.sequence.extend_from_slice(prefix);
+            // Verification's frontier may be a sampled draw. A new request
+            // selects from its distribution again, including when it
+            // switches to greedy or omits the published pending token.
+            if !state.resume_tokens.is_empty() && !state.frontier_logits.is_empty() {
+                let mut greedy = SamplerState::new(SamplingConfig::default(), &[])?;
+                state.frontier = Some(greedy.sample(&state.frontier_logits)?);
+            }
+        }
+        state.frontier_published = false;
+        state.rollback_position = None;
+        Ok(())
+    }
+
+    fn prefill_unfenced(
+        &self,
+        state: &mut QwenState,
+        prompt: &[Token],
+        offset: usize,
+        max_input_tokens: usize,
+    ) -> Result<TextPrefillStep> {
+        match self.start_prefill(state, prompt, offset, max_input_tokens, 1)? {
+            TextPrefillProgress::Done(step) => Ok(step),
+            // Rolled back to its entry, which stays valid.
+            TextPrefillProgress::Interrupted => Err(Error::runtime("Qwen prefill cancelled")),
+            _ => Err(Error::logic("Qwen prefill stopped without a layer group")),
+        }
+    }
+
+    fn begin_prefill_unfenced(
+        &self,
+        state: &mut QwenState,
+        pass: TextPrefillPass<'_>,
+    ) -> Result<TextPrefillProgress> {
         if !pass.boundaries.is_empty() {
             return self.begin_in_pass(state, pass);
         }
@@ -1874,11 +2057,7 @@ impl TextModelRunner for QwenRunner {
         )
     }
 
-    /// Continues a paused pass, or after the cache captured an in-pass
-    /// boundary, starts the next pass. Every transfer reading the boundary
-    /// has settled by then, because the next pass overwrites the recurrent
-    /// state in place.
-    fn resume_prefill(&self, state: &mut QwenState) -> Result<TextPrefillProgress> {
+    fn resume_prefill_unfenced(&self, state: &mut QwenState) -> Result<TextPrefillProgress> {
         if let Some(paused) = state.paused.take() {
             let progress = {
                 let mut exec = self.exec();
@@ -1902,7 +2081,7 @@ impl TextModelRunner for QwenRunner {
         self.start_in_pass(state)
     }
 
-    fn select_next(
+    fn select_next_unfenced(
         &self,
         state: &mut QwenState,
         sampler: &mut SamplerState,
@@ -1935,7 +2114,7 @@ impl TextModelRunner for QwenRunner {
         })
     }
 
-    fn advance(&self, state: &mut QwenState, token: Token) -> Result<()> {
+    fn advance_unfenced(&self, state: &mut QwenState, token: Token) -> Result<()> {
         state.check_running()?;
         if state.verifier.is_some() {
             return Err(Error::logic(
@@ -1963,7 +2142,7 @@ impl TextModelRunner for QwenRunner {
         Ok(())
     }
 
-    fn decode_step(
+    fn decode_step_unfenced(
         &self,
         state: &mut QwenState,
         max_tokens: usize,
@@ -1976,9 +2155,52 @@ impl TextModelRunner for QwenRunner {
         self.decode_speculative(state, max_tokens, sampler)
     }
 
-    /// Verification steps of two to eight speculative states in shared
-    /// passes (`DecodeBatch`).
-    fn decode_batch(
+    fn reconcile_state_unfenced(&self, state: &mut QwenState, position: usize) -> Result<()> {
+        state.position = position;
+        if state.frontier.is_none() {
+            state.set_frontier(0);
+        }
+        Ok(())
+    }
+
+    fn prepare_cancellation_unfenced(&self, state: &mut QwenState) -> Result<()> {
+        let Some(rollback) = state.rollback_position else {
+            return Ok(());
+        };
+        if state.rollback_tokens.is_empty()
+            || state.rollback_tokens.len() > MAX_RESUME_TOKENS
+            || state.rollback_logits.is_empty()
+        {
+            return Err(Error::logic(
+                "Qwen cancelled verification has no exact frontier",
+            ));
+        }
+        // Verification already saved the target state; its features are
+        // still pending in the draft.
+        let exec = self.exec();
+        let position = u32::try_from(rollback)
+            .map_err(|_| Error::length("token position exceeds the GPU context length"))?;
+        state
+            .verifier()?
+            .draft_mut()
+            .discard_pending(position)
+            .map_err(engine)?;
+        exec.model
+            .restore_state(&mut state.session)
+            .map_err(engine)?;
+        state.position = rollback;
+        state.logits_valid = false;
+        state.sequence.resize(rollback, 0);
+        state.frontier_logits = std::mem::take(&mut state.rollback_logits);
+        let mut greedy = SamplerState::new(SamplingConfig::default(), &[])?;
+        state.frontier = Some(greedy.sample(&state.frontier_logits)?);
+        state.frontier_published = false;
+        state.resume_tokens = std::mem::take(&mut state.rollback_tokens);
+        state.rollback_position = None;
+        Ok(())
+    }
+
+    fn decode_batch_unfenced(
         &self,
         decodes: &mut [TextRunnerDecode<'_, QwenState, SamplerState>],
     ) -> Result<Vec<Result<TextDecodeStep>>> {
@@ -2064,7 +2286,7 @@ impl TextModelRunner for QwenRunner {
         Ok(steps.into_iter().map(Ok).collect())
     }
 
-    fn advance_batch(
+    fn advance_batch_unfenced(
         &self,
         advances: &mut [TextRunnerAdvance<'_, QwenState>],
     ) -> Result<Vec<Result<()>>> {
@@ -2118,97 +2340,6 @@ impl TextModelRunner for QwenRunner {
             advance.state.set_frontier(frontier);
         }
         Ok(advances.iter().map(|_| Ok(())).collect())
-    }
-
-    fn checkpoint_position(&self, state: &QwenState) -> Result<usize> {
-        Ok(state.position)
-    }
-
-    /// `CreateComponentCacheResources`: the HIP backing of the Qwen adapter.
-    /// Qwen's 256-row chunks are small, so preservation submits a bounded
-    /// group before waiting instead of synchronizing every half-MiB range.
-    /// The slots pin nothing of their own: the prompt-feature capture is one
-    /// buffer of the model.
-    fn create_cache_resources(
-        &self,
-        ledger: &gufo_cache::ResourceLedger,
-        ram_bytes: usize,
-    ) -> Result<text::ComponentCacheResources<QwenState>> {
-        let _ = ram_bytes;
-        let adapter = QwenAdapter::new(
-            self.exec.clone(),
-            self.dflash.clone(),
-            self.state_bytes,
-            self.config.clone(),
-            self.max_context,
-            self.max_prompt_batch,
-            self.component_identity.clone(),
-            // `--draft-tokens` as configured, before the draft's block clamp
-            // (`QwenDFlashGpuDraftConfig::max_draft_tokens`).
-            self.dflash
-                .as_ref()
-                .map_or(0, |dflash| dflash.max_draft_tokens),
-        )
-        .map_err(Error::invalid)?;
-        let adapter: Arc<dyn gufo_cache::Adapter<Slot = QwenState>> = Arc::new(adapter);
-        let hooks = text::component_cache_hooks();
-        let mut resources =
-            gufo_hip::cache_backing::component_cache_resources(adapter, ledger, hooks)?;
-        resources.reassignment_batch_size = 16;
-        Ok(resources)
-    }
-
-    /// `ReconcileComponentState`: the restored position; a partial prefill
-    /// computes its frontier from the suffix.
-    fn reconcile_state(&self, state: &mut QwenState, position: usize) -> Result<()> {
-        state.position = position;
-        if state.frontier.is_none() {
-            state.set_frontier(0);
-        }
-        Ok(())
-    }
-
-    fn has_decode_frontier(&self, state: &QwenState) -> bool {
-        state.frontier.is_some() && (state.logits_valid() || !state.frontier_logits.is_empty())
-    }
-
-    /// `PrepareCancellation`: returns to the frontier before an unfinished
-    /// verification; its tokens become pending again.
-    fn prepare_cancellation(&self, state: &mut QwenState) -> Result<()> {
-        let Some(rollback) = state.rollback_position else {
-            return Ok(());
-        };
-        if state.rollback_tokens.is_empty()
-            || state.rollback_tokens.len() > MAX_RESUME_TOKENS
-            || state.rollback_logits.is_empty()
-        {
-            return Err(Error::logic(
-                "Qwen cancelled verification has no exact frontier",
-            ));
-        }
-        // Verification already saved the target state; its features are
-        // still pending in the draft.
-        let exec = self.exec();
-        let position = u32::try_from(rollback)
-            .map_err(|_| Error::length("token position exceeds the GPU context length"))?;
-        state
-            .verifier()?
-            .draft_mut()
-            .discard_pending(position)
-            .map_err(engine)?;
-        exec.model
-            .restore_state(&mut state.session)
-            .map_err(engine)?;
-        state.position = rollback;
-        state.logits_valid = false;
-        state.sequence.resize(rollback, 0);
-        state.frontier_logits = std::mem::take(&mut state.rollback_logits);
-        let mut greedy = SamplerState::new(SamplingConfig::default(), &[])?;
-        state.frontier = Some(greedy.sample(&state.frontier_logits)?);
-        state.frontier_published = false;
-        state.resume_tokens = std::mem::take(&mut state.rollback_tokens);
-        state.rollback_position = None;
-        Ok(())
     }
 }
 

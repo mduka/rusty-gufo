@@ -1812,6 +1812,69 @@ impl Drop for Event {
     }
 }
 
+/// An event its owner records on a stream after the work it fences, so
+/// that a host thread without the stream can wait for that work alone
+/// ([`crate::cache_backing::Settled::after`]); the stream itself may queue
+/// further work, or record a graph, meanwhile. Recording takes `&mut`, so a
+/// shared fence only waits.
+pub struct StreamFence {
+    event: Event,
+    /// The stream of the recording that holds; `None` before one or after
+    /// [`StreamFence::clear`].
+    stream: Option<u64>,
+}
+
+// SAFETY: shared access only waits for the event (`hipEventSynchronize`,
+// thread-safe in HIP) and reads `stream`; recording and clearing take
+// `&mut self`.
+unsafe impl Sync for StreamFence {}
+
+impl StreamFence {
+    pub fn new() -> Result<Self, HipError> {
+        Ok(Self {
+            event: Event::new()?,
+            stream: None,
+        })
+    }
+
+    /// Fences the work queued on `stream` so far.
+    pub fn record(&mut self, stream: &Stream) -> Result<(), HipError> {
+        self.stream = None;
+        stream.record(&self.event)?;
+        self.stream = Some(stream.id());
+        Ok(())
+    }
+
+    /// Forgets the recording: work it does not fence may follow.
+    pub fn clear(&mut self) {
+        self.stream = None;
+    }
+
+    /// The stream whose work the fence holds, if it was recorded and not
+    /// cleared since.
+    pub fn stream(&self) -> Option<u64> {
+        self.stream
+    }
+
+    /// Waits on the host until the fenced work finished and returns its
+    /// stream. Refused without a recording.
+    pub fn synchronize(&self) -> Result<u64, HipError> {
+        let stream = self
+            .stream
+            .ok_or_else(|| HipError::refused("synchronize an unrecorded stream fence"))?;
+        self.event.synchronize()?;
+        Ok(stream)
+    }
+}
+
+impl std::fmt::Debug for StreamFence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamFence")
+            .field("stream", &self.stream)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(all(test, feature = "gpu"))]
 #[allow(clippy::unwrap_used)]
 mod tests {

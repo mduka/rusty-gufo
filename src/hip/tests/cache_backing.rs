@@ -12,7 +12,7 @@ use gufo_cache::{
     BackingClass, Error, Memory, Region, ResourceCategory, ResourceLedger, ResourceLimits,
     TransferResult,
 };
-use gufo_hip::Stream;
+use gufo_hip::{Stream, StreamFence};
 use gufo_hip::cache_backing::{
     CopyRuns, DeviceRows, PinnedPageProvider, PinnedPages, Settled, TransferPool,
     component_cache_resources, copy_observed_rows, flush_page_releases, pinned_staging,
@@ -280,6 +280,40 @@ fn device_rows_views() {
     let mut done = transfer.download_rows(&region, &destination).unwrap();
     assert_eq!(done.wait(), TransferResult::Succeeded);
     assert_eq!(destination.to_vec().unwrap(), rows);
+}
+
+/// A fence proves its stream settled for the work queued before its
+/// recording, from another thread and while the stream queues more; an
+/// unrecorded or cleared fence proves nothing.
+#[test]
+fn stream_fence_settles_the_fenced_work() {
+    let home = Stream::new().unwrap();
+    const N: usize = 1 << 20;
+    let mut device = home.alloc::<u8>(N).unwrap();
+    let mut fence = StreamFence::new().unwrap();
+    assert!(fence.stream().is_none());
+    assert!(Settled::after(&fence).is_err());
+    home.fill_bytes(device.as_mut_slice(), 0x5a).unwrap();
+    fence.record(&home).unwrap();
+    assert_eq!(fence.stream(), Some(home.id()));
+    // Work queued after the recording is not part of the proof.
+    home.fill_bytes(device.slice_mut(0..64), 0x11).unwrap();
+    let settled = std::thread::scope(|scope| {
+        scope
+            .spawn(|| Settled::after(&fence).unwrap())
+            .join()
+            .unwrap()
+    });
+    assert_eq!(settled.stream(), home.id());
+    // The proof lends the fenced stream's rows, and no other stream's.
+    assert!(DeviceRows::lend(device.as_slice(), &settled).is_ok());
+    let other = Stream::new().unwrap();
+    let foreign = other.alloc::<u8>(64).unwrap();
+    assert!(DeviceRows::lend(foreign.as_slice(), &settled).is_err());
+    home.synchronize().unwrap();
+    fence.clear();
+    assert!(fence.stream().is_none());
+    assert!(Settled::after(&fence).is_err());
 }
 
 /// Adjacent lent ranges of one allocation join into one region and one copy

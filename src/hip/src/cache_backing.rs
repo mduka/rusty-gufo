@@ -533,6 +533,17 @@ impl Settled {
         })
     }
 
+    /// Waits on the host for `fence`, without its stream: the proof covers
+    /// the work queued on the fence's stream until its recording, and the
+    /// holder promises, as for [`Settled::new`], that no work writing the
+    /// rows it lends was queued on that stream since. Refused without a
+    /// recording.
+    pub fn after(fence: &crate::StreamFence) -> Result<Self, HipError> {
+        Ok(Self {
+            stream: fence.synchronize()?,
+        })
+    }
+
     /// The stream that was synchronized.
     pub fn stream(&self) -> u64 {
         self.stream

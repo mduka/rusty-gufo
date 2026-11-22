@@ -25,6 +25,7 @@ use gufo_cache::{
     TransferResult,
 };
 use gufo_core::prompt_lookup::LookupState;
+use gufo_hip::StreamFence;
 use gufo_hip::cache_backing::{DeviceRows, Settled, TransferStream};
 
 use crate::config::ModelConfig;
@@ -471,6 +472,65 @@ pub(crate) struct ComponentSlot {
     /// proof that the model stream (and the draft's) finished the state's
     /// work, taken once for the whole capture.
     pub(crate) capture: CaptureCell,
+    /// This state's work on the shared streams, fenced at the end of its
+    /// last runner call (`QwenRunner::fenced`).
+    pub(crate) fence: CaptureFence,
+}
+
+/// Fences recorded on the model's stream and the draft's at the end of
+/// every runner call on a state, and cleared at its start and by every
+/// adapter call that writes the state: while they hold, the streams
+/// finished all of this state's work once they pass them. A capture then
+/// waits for them instead of for every session's work behind the runner's
+/// lock, as a capture beside Gufo's per-session executors syncs only its
+/// own session's stream.
+#[derive(Debug, Default)]
+pub(crate) struct CaptureFence {
+    model: Option<StreamFence>,
+    draft: Option<StreamFence>,
+}
+
+impl CaptureFence {
+    pub(crate) fn clear(&mut self) {
+        for fence in [&mut self.model, &mut self.draft].into_iter().flatten() {
+            fence.clear();
+        }
+    }
+
+    /// Fences the work queued on `exec`'s streams so far: the draft's
+    /// first, so a holding model fence implies a holding draft fence for a
+    /// runner with a draft.
+    pub(crate) fn record(&mut self, exec: &Exec) -> Result<(), gufo_hip::HipError> {
+        self.clear();
+        if let Some(draft) = &exec.draft {
+            let fence = match &mut self.draft {
+                Some(fence) => fence,
+                None => self.draft.insert(StreamFence::new()?),
+            };
+            fence.record(&draft.stream)?;
+        }
+        let fence = match &mut self.model {
+            Some(fence) => fence,
+            None => self.model.insert(StreamFence::new()?),
+        };
+        fence.record(exec.model.stream())
+    }
+
+    /// Waits for the fenced work and proves the model stream settled for
+    /// it; `None` while the fences do not hold.
+    fn settle(&self) -> Option<Result<Settled, gufo_hip::HipError>> {
+        let model = self
+            .model
+            .as_ref()
+            .filter(|fence| fence.stream().is_some())?;
+        let draft = self.draft.as_ref().filter(|fence| fence.stream().is_some());
+        Some((|| {
+            if let Some(draft) = draft {
+                draft.synchronize()?;
+            }
+            Settled::after(model)
+        })())
+    }
 }
 
 /// The settled streams of the capture in progress, if any.
@@ -1013,6 +1073,7 @@ impl Adapter for QwenAdapter {
         state: &mut QwenState,
         positions: &[ComponentPosition],
     ) -> CacheResult<()> {
+        state.component.fence.clear();
         if !self.is_valid(state) || state.component.pending() || state.at_boundary() {
             return Err(CacheError::Logic("Qwen slot is not ready for execution"));
         }
@@ -1073,12 +1134,18 @@ impl Adapter for QwenAdapter {
     /// another session's work on the shared stream. The cache holds the
     /// state until it drops the scope, so no work for it is queued meanwhile.
     fn begin_capture(&self, state: &QwenState) -> CacheResult<CaptureScope> {
-        let settled = {
-            let exec = lock(&self.exec);
-            if let Some(draft) = &exec.draft {
-                draft.stream.synchronize().map_err(hip)?;
+        // The state's own work, fenced after its last runner call; other
+        // sessions may run meanwhile. Without the fences, everything queued
+        // on the shared streams, behind the runner's lock.
+        let settled = match state.component.fence.settle() {
+            Some(settled) => settled.map_err(hip)?,
+            None => {
+                let exec = lock(&self.exec);
+                if let Some(draft) = &exec.draft {
+                    draft.stream.synchronize().map_err(hip)?;
+                }
+                Settled::new(exec.model.stream()).map_err(hip)?
             }
-            Settled::new(exec.model.stream()).map_err(hip)?
         };
         *state
             .component
@@ -1311,6 +1378,7 @@ impl Adapter for QwenAdapter {
         source: &Region,
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
+        state.component.fence.clear();
         let Some(restore) = state.component.restore.as_ref() else {
             return Err(CacheError::Logic("Qwen load requires an unfailed restore"));
         };
@@ -1388,6 +1456,7 @@ impl Adapter for QwenAdapter {
         source: &Region,
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
+        state.component.fence.clear();
         if state.component.restore.is_none() || state.component.failed {
             return Err(CacheError::Logic("Qwen load requires an unfailed restore"));
         }
@@ -1406,6 +1475,7 @@ impl Adapter for QwenAdapter {
         source: &Region,
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
+        state.component.fence.clear();
         if state.component.restore.is_none() || state.component.failed {
             return Err(CacheError::Logic("Qwen load requires an unfailed restore"));
         }
@@ -1421,6 +1491,7 @@ impl Adapter for QwenAdapter {
         state: &mut QwenState,
         positions: &[ComponentPosition],
     ) -> CacheResult<bool> {
+        state.component.fence.clear();
         let Some(restore) = state.component.restore.take() else {
             return Err(CacheError::Logic(
                 "Qwen validation requires an active restore",
@@ -1554,6 +1625,7 @@ impl Adapter for QwenAdapter {
     }
 
     fn invalidate(&self, state: &mut QwenState) -> bool {
+        state.component.fence.clear();
         if state.component.pending() || state.at_boundary() {
             return false;
         }

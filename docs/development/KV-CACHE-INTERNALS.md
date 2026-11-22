@@ -97,12 +97,22 @@ that stream, so the shared streams never wait for another stream nor make
 one wait for them. Every capture
 runs in its adapter's capture scope (`Adapter::begin_capture`): the serving
 cache holds the slot and runs nothing on it until the scope ends. Qwen 27B
-and Qwen3.5 MoE synchronize the model's stream (shared by all sessions) and
-the draft's once per capture, under the model lock once, then copy as
-settled memory on transfer streams (`download_settled`) without the lock;
-Gufo synchronizes the session's own stream before each copy. Taking the lock
-per copy made a capture wait behind another session's whole prefill step for
-every copy. Nemotron captures synchronize the model's stream per copy. The
+waits once per capture for its state's capture fences (`gufo-hip`
+`StreamFence`, `Settled::after`): every runner call on a state clears them
+first and records them on the model's stream and the draft's (both shared
+by all sessions) after its work, and every adapter call that writes the
+state clears them, so a holding fence covers exactly the state's own work
+and the capture waits neither for the model lock nor for another session's
+queued work, as Gufo synchronizes only the session's own stream. Without
+holding fences (after a restore), and for Qwen3.5 MoE, the capture
+synchronizes both shared streams under the model lock once. The copies then
+run as settled memory on transfer streams (`download_settled`) without the
+lock. Waiting for the lock let a capture sit behind every other session's
+prefill pass (the scheduler holds it through a pass and takes it again at
+once): up to 6 s at four concurrent Qwen 27B DFlash2 requests, while its
+request could not decode. Taking the lock per copy had made a capture wait
+behind another session's whole prefill step for every copy. Nemotron
+captures synchronize the model's stream per copy. The
 slot's guard refuses execution while a copy is pending. Ordering each copy
 before the model's later work instead (an event join per copy) chained a
 capture's copies one after another through the model's stream.
