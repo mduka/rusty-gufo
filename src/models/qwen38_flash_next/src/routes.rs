@@ -12,7 +12,7 @@ use gufo_qwen38_flash_next_kernels as k;
 
 use crate::config::Config;
 use crate::device::{DeviceModel, Matrix};
-use crate::state::{DRAFT_HEAD_ROWS, Stage, VEC_BATCH};
+use crate::state::{DRAFT_HEAD_ROWS, Q8tKey, Stage, VEC_BATCH};
 
 /// Wide dense Q8_0 projections take the F16 WMMA GEMM when its 256-row
 /// tiles fill the device and the K sweep keeps the F16 rows cache-resident
@@ -381,8 +381,28 @@ impl Ctx<'_> {
     ) -> Result<()> {
         let (m, kk) = (rows(w), cols(w));
         if w.format() == GgmlType::Q4K {
-            // The draft head (`DeviceModel::set_draft_vocab`) as one routed
-            // expert: every row's logits are the same at any batch width.
+            // The draft head (`DeviceModel::set_draft_vocab`): the dense Q4_K
+            // decode kernel at decode widths (its one-row form rounds apart
+            // from the routed expert below, as in the C++ engine).
+            if n <= VEC_BATCH && w.cols.is_multiple_of(256) && w.experts == 1 {
+                let q = self.quantize(x, n, w.cols)?;
+                let slot = q.slot.ok_or("Q4_K draft head projection failed")?;
+                let bytes = k::q8_1_bytes(n as usize, kk);
+                return launched(
+                    k::mmq_q4k_dense_vec(
+                        self.stream,
+                        w.view(),
+                        self.stage.x_q8[slot].slice(0..bytes),
+                        out.range(0..n as usize * m),
+                        w.rows,
+                        n,
+                        w.cols,
+                    ),
+                    "Q4_K draft head projection failed",
+                );
+            }
+            // Otherwise as one routed expert: every row's logits are the same
+            // at any batch width.
             if n > DRAFT_HEAD_ROWS || w.experts != 1 {
                 return Err("Q4_K draft head projection failed".into());
             }
@@ -439,7 +459,7 @@ impl Ctx<'_> {
                         "dense F16 GEMM failed",
                     )?;
                 } else {
-                    let key = (src.address(), rows_now, kk);
+                    let key = Q8tKey::tiled(src.address(), rows_now, kk);
                     let bytes = k::q8_tiled_bytes(rows_now as usize, kk);
                     if self.stage.q8t_src != Some(key) {
                         k::quantize_q8_tiled(
@@ -654,7 +674,7 @@ impl Ctx<'_> {
                 )
                 .map_err(launch_error("SwiGLU"))?;
                 if result == Launch::Launched {
-                    self.stage.q8t_src = Some((out.address(), n, rows(up)));
+                    self.stage.q8t_src = Some(Q8tKey::tiled(out.address(), n, rows(up)));
                     return Ok(None);
                 }
             }

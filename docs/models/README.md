@@ -21,6 +21,7 @@ describes, and mind their licenses.
 | VoxCPM2 | BF16 safetensors, or audio.cpp's BF16/Q8_0 GGUF | Text, reference audio → speech in 30 languages | [VoxCPM2](voxcpm2/README.md) |
 | EmbeddingGemma 2 | BF16 safetensors | Text, images, video, audio → embeddings | [EmbeddingGemma 2](embeddinggemma-2/README.md) |
 | Qwen-Image-2.1 | BF16 safetensors | Text, images → images | [Qwen-Image-2.1](qwen-image-2.1/README.md) |
+| Loom packages | Any loom-fun text package (`gufo model install loom-fun/<NAME>`), run by the Loom runtime | Text, images → text | [Loom packages](loom/README.md) |
 
 Each page gives the files with their pinned revisions, how to run the model,
 its options and known limits, and how its outputs are verified. Current

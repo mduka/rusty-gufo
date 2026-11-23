@@ -12,7 +12,7 @@ impl<'a> Compiler<'a> {
     /// each model's chat template teaches.
     pub(in crate::json_constraint) fn tool_parameters(
         mut self,
-        format: ToolFormat,
+        tags: &TaggedArguments,
         best_effort: bool,
     ) -> Result<Option<JsonConstraint>, SchemaError> {
         self.ignore_unknown_keys = best_effort && !self.strict;
@@ -34,10 +34,11 @@ impl<'a> Compiler<'a> {
             && !closed_properties(root, best_effort)
             && (root.contains("additionalProperties")
                 || (best_effort && admits_extra_properties(root)));
-        let qwen = format == ToolFormat::Qwen;
-        // Qwen has no type flag for wildcard parameters: its parser reads
-        // unknown names as text, which would turn 1/true/null/[]/{} into
-        // strings. JSON keeps their types instead of guessing.
+        // Untyped tags (Qwen's) have no type flag for wildcard parameters:
+        // the parser reads unknown names as text, which would turn
+        // 1/true/null/[]/{} into strings. JSON keeps their types instead of
+        // guessing.
+        let qwen = tags.untyped();
         if open && qwen {
             return Ok(None);
         }
@@ -60,16 +61,8 @@ impl<'a> Compiler<'a> {
                 required.insert(field.str().to_owned());
             }
         }
-        let close = if qwen {
-            "\n</parameter>\n"
-        } else {
-            "</｜DSML｜parameter>"
-        };
-        let end_tag = if qwen {
-            close.to_owned()
-        } else {
-            format!("{close}\n")
-        };
+        let close = tags.value_close.as_str();
+        let end_tag = format!("{close}{}", tags.parameter_separator);
         let mut members: Vec<(String, u32)> = Vec::new();
         for (name, original) in properties.members() {
             if name.is_empty() || name.contains(['<', '>', '"', '=', '\r', '\n']) {
@@ -114,22 +107,7 @@ impl<'a> Compiler<'a> {
                 }
                 let raw = self.lexeme(JsonSchemaLexeme::raw_string(&Value::object(), close)?);
                 let raw = self.optional(raw)?;
-                let value = if qwen {
-                    let tag = self.literal(format!("<parameter={name}>\n").as_bytes())?;
-                    self.seq(vec![tag, if text { raw } else { typed }])?
-                } else {
-                    let tag = format!("<｜DSML｜parameter name=\"{name}\" string=\"");
-                    let mut choices = Vec::new();
-                    if text {
-                        let string = self.literal(format!("{tag}true\">").as_bytes())?;
-                        choices.push(self.seq(vec![string, raw])?);
-                    }
-                    if types.count_ones() > u32::from(text) {
-                        let other = self.literal(format!("{tag}false\">").as_bytes())?;
-                        choices.push(self.seq(vec![other, typed])?);
-                    }
-                    self.alt(choices)?
-                };
+                let value = self.tagged_value(tags, name, text, raw, typed, types)?;
                 let end = self.literal(end_tag.as_bytes())?;
                 members.push((name.clone(), self.seq(vec![value, end])?));
                 continue;
@@ -179,27 +157,28 @@ impl<'a> Compiler<'a> {
                     match ty {
                         "array" => self.generic_array(MAX_DEPTH)?,
                         "object" => self.generic_object(MAX_DEPTH)?,
-                        other => self.primitive(other)?,
+                        other => self.primitive(other, false)?,
                     }
                 }
             } else {
                 self.visit(original, 1)?
             };
-            let tag = if qwen {
-                format!("<parameter={name}>\n")
-            } else {
-                format!(
-                    "<｜DSML｜parameter name=\"{name}\" string=\"{}\">",
-                    if string { "true" } else { "false" }
-                )
-            };
+            let tag = format!(
+                "{}{name}{}",
+                tags.parameter_open,
+                if string {
+                    &tags.raw_value_open
+                } else {
+                    &tags.typed_value_open
+                }
+            );
             let tag = self.literal(tag.as_bytes())?;
             let end = self.literal(end_tag.as_bytes())?;
             members.push((name.clone(), self.seq(vec![tag, value, end])?));
         }
         let body = self.arguments(&members, &required)?;
         self.grammar.root = if open {
-            let wildcard = self.open_tool_parameter(format, properties)?;
+            let wildcard = self.open_tool_parameter(tags, properties)?;
             let wildcards = self.repeat(wildcard)?;
             self.seq(vec![body, wildcards])?
         } else {
@@ -217,15 +196,13 @@ impl<'a> Compiler<'a> {
     ///.
     pub(in crate::json_constraint) fn loose_tool_parameters(
         mut self,
-        format: ToolFormat,
+        tags: &TaggedArguments,
     ) -> Result<JsonConstraint, SchemaError> {
         self.ignore_unknown_keys = true;
-        let qwen = format == ToolFormat::Qwen;
-        let close = if qwen {
-            "\n</parameter>\n"
-        } else {
-            "</｜DSML｜parameter>"
-        };
+        let qwen = tags.untyped();
+        let close = tags.value_close.as_str();
+        // A key ends at the first byte of the value openers.
+        let key_end = [char::from(tags.raw_value_open.as_bytes()[0]), '\r', '\n'];
         // A root reference is followed as `tool_parameters` does; other
         // roots that are not objects declare no parameters, as in llama.cpp.
         let mut root = self.schema;
@@ -259,12 +236,7 @@ impl<'a> Compiler<'a> {
             // A name holding the tag's own delimiter cannot be read back.
             // Other names, surrounding spaces included, are written literally
             // as llama.cpp does; the parser matches declared names exactly.
-            let delimiters: &[char] = if qwen {
-                &['>', '\r', '\n']
-            } else {
-                &['"', '\r', '\n']
-            };
-            if name.is_empty() || name.contains(delimiters) {
+            if name.is_empty() || name.contains(key_end) {
                 required.remove(name);
                 continue;
             }
@@ -296,30 +268,8 @@ impl<'a> Compiler<'a> {
                     Err(error) => return Err(error),
                 }
             }
-            let value = if qwen {
-                let tag = self.literal(format!("<parameter={name}>\n").as_bytes())?;
-                self.seq(vec![tag, if text { raw } else { typed }])?
-            } else {
-                let tag = format!("<｜DSML｜parameter name=\"{name}\" string=\"");
-                let mut choices = Vec::new();
-                if text {
-                    let string = self.literal(format!("{tag}true\">").as_bytes())?;
-                    choices.push(self.seq(vec![string, raw])?);
-                }
-                if types.count_ones() > u32::from(text) {
-                    let other = self.literal(format!("{tag}false\">").as_bytes())?;
-                    choices.push(self.seq(vec![other, typed])?);
-                }
-                self.alt(choices)?
-            };
-            let end = self.literal(
-                if qwen {
-                    close.to_owned()
-                } else {
-                    format!("{close}\n")
-                }
-                .as_bytes(),
-            )?;
+            let value = self.tagged_value(tags, name, text, raw, typed, types)?;
+            let end = self.literal(format!("{close}{}", tags.parameter_separator).as_bytes())?;
             members.push((name.clone(), self.seq(vec![value, end])?));
         }
         self.grammar.root = self.arguments(&members, &required)?;
@@ -436,9 +386,9 @@ impl<'a> Compiler<'a> {
     /// typed values.
     pub(in crate::json_constraint) fn open_tool_parameters(
         mut self,
-        format: ToolFormat,
+        tags: &TaggedArguments,
     ) -> Result<JsonConstraint, SchemaError> {
-        let parameter = self.open_tool_parameter(format, &EMPTY_OBJECT)?;
+        let parameter = self.open_tool_parameter(tags, &EMPTY_OBJECT)?;
         self.grammar.root = self.repeat(parameter)?;
         self.finish()
     }
@@ -446,10 +396,9 @@ impl<'a> Compiler<'a> {
     /// One parameter of any name outside `properties` (`OpenToolParameter`).
     pub(super) fn open_tool_parameter(
         &mut self,
-        format: ToolFormat,
+        tags: &TaggedArguments,
         properties: &Value,
     ) -> Result<u32, SchemaError> {
-        let qwen = format == ToolFormat::Qwen;
         // Dynamic names must survive the native parser's trimming and contain
         // no tag or attribute delimiter; values keep literal UTF-8.
         const NAME: &str = r#"^[^<>"=\s](?:[^<>"=\r\n]*[^<>"=\s])?$"#;
@@ -461,42 +410,59 @@ impl<'a> Compiler<'a> {
         let name_schema = Value::object()
             .with("type", "string")
             .with("pattern", pattern);
-        let name = self.lexeme(JsonSchemaLexeme::raw_string(
-            &name_schema,
-            if qwen { ">" } else { "\"" },
-        )?);
-        let close = if qwen {
-            "\n</parameter>\n"
-        } else {
-            "</｜DSML｜parameter>"
-        };
+        let key_end = &tags.raw_value_open[..1];
+        let name = self.lexeme(JsonSchemaLexeme::raw_string(&name_schema, key_end)?);
+        let close = tags.value_close.as_str();
         let raw = self.lexeme(JsonSchemaLexeme::raw_string(&Value::object(), close)?);
         let raw = self.optional(raw)?;
-        let value = if qwen {
-            let tag = self.literal(b">\n")?;
+        let value = if tags.untyped() {
+            let tag = self.literal(tags.raw_value_open.as_bytes())?;
             self.seq(vec![tag, raw])?
         } else {
-            let string = self.literal(b"\" string=\"true\">")?;
+            let string = self.literal(tags.raw_value_open.as_bytes())?;
             let string = self.seq(vec![string, raw])?;
-            let other = self.literal(b"\" string=\"false\">")?;
+            let other = self.literal(tags.typed_value_open.as_bytes())?;
             let any = self.generic_value(MAX_DEPTH)?;
             let other = self.seq(vec![other, any])?;
             self.alt(vec![string, other])?
         };
-        let open = self.literal(if qwen {
-            b"<parameter=".as_slice()
-        } else {
-            "<｜DSML｜parameter name=\"".as_bytes()
-        })?;
-        let end = self.literal(
-            if qwen {
-                close.to_owned()
-            } else {
-                format!("{close}\n")
-            }
-            .as_bytes(),
-        )?;
+        let open = self.literal(tags.parameter_open.as_bytes())?;
+        let end = self.literal(format!("{close}{}", tags.parameter_separator).as_bytes())?;
         self.seq(vec![open, name, value, end])
+    }
+
+    /// A tagged parameter's opening tag and value: untyped tags (Qwen's)
+    /// take raw text when the parameter admits strings, typed tags offer the
+    /// raw and the JSON form where the schema allows each.
+    fn tagged_value(
+        &mut self,
+        tags: &TaggedArguments,
+        name: &str,
+        text: bool,
+        raw: u32,
+        typed: u32,
+        types: ValueTypes,
+    ) -> Result<u32, SchemaError> {
+        if tags.untyped() {
+            let tag = self.literal(
+                format!("{}{name}{}", tags.parameter_open, tags.raw_value_open).as_bytes(),
+            )?;
+            return self.seq(vec![tag, if text { raw } else { typed }]);
+        }
+        let mut choices = Vec::new();
+        if text {
+            let string = self.literal(
+                format!("{}{name}{}", tags.parameter_open, tags.raw_value_open).as_bytes(),
+            )?;
+            choices.push(self.seq(vec![string, raw])?);
+        }
+        if types.count_ones() > u32::from(text) {
+            let other = self.literal(
+                format!("{}{name}{}", tags.parameter_open, tags.typed_value_open).as_bytes(),
+            )?;
+            choices.push(self.seq(vec![other, typed])?);
+        }
+        self.alt(choices)
     }
 
     /// Whether `schema` compiles on its own into a productive grammar, with

@@ -72,9 +72,9 @@ flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-value", "-W
 defines = ["GGML_HIP_NO_VMM"]
 
 [[source]]
-path = "src/models/qwen38_flash_next/kernels/rocm/mmq/moe_wave64.hip.cpp"
+path = "src/models/qwen38_flash_next/kernels/rocm/mmq/moe_wave32.hip.cpp"
 std = "c++17"
-flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-value", "-Wno-unused-command-line-argument", "-mwavefrontsize64"]
+flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-value", "-Wno-unused-command-line-argument"]
 defines = ["GGML_HIP_NO_VMM"]
 
 [[source]]
@@ -2189,7 +2189,7 @@ probes = [{ n = 64, prefix = 98304, table_rows = 1024, vocab = 248320 }, { n = 1
 name = "verification_candidates"
 cpp = "VerificationCandidatesFlat"
 returns = "supported"
-doc = "Compact sampled verification of 1-7 rows: the exact top 64 unpenalized tokens, then every penalized token, with their original logits as 8-byte (id u32, logit f32) candidates; row r starts at r * 64 + end_(r-1) (row 0 at 0). Row r's sorted history is penalties[end_(r-1) .. end_r) as (token, generated count, repeated) triples (ends past the last row repeat it). Invalid entries are (u32::MAX, -inf)."
+doc = "Compact sampled verification of 1-7 rows: the exact top 64 unpenalized tokens, then every penalized token, with their original logits as 8-byte (id u32, logit f32) candidates; row r starts at r * 64 + end_(r-1) (row 0 at 0). Row r's sorted history is penalties[end_(r-1) .. end_r) as (token, generated count, repeated) triples (ends past the last row repeat it). Invalid entries are (u32::MAX, -inf). With `allowed_masks`, a row whose bit is set in `mask_active` takes only the IDs its bitmask (bit id % 32 of word row * mask_stride + id / 32) allows into the top 64; false unless mask_stride covers the vocabulary and mask_active names rows below `rows`."
 params = [
   { name = "logits", kind = "in", elem = "f32", len = "rows * vocab" },
   { name = "penalties", kind = "in", elem = "u32", len = "3 * capacity" },
@@ -2205,18 +2205,23 @@ params = [
   { name = "out", kind = "out", elem = "bytes", len = "8 * (rows * 64 + capacity)" },
   { name = "rows", kind = "scalar", type = "u32" },
   { name = "vocab", kind = "scalar", type = "u32" },
+  { name = "allowed_masks", kind = "in", elem = "u32", len = "rows * mask_stride", optional = true },
+  { name = "mask_stride", kind = "scalar", type = "u32" },
+  { name = "mask_active", kind = "scalar", type = "u32" },
   { name = "capacity", kind = "scalar", type = "u32", contract_only = true },
   { name = "workspace", kind = "scalar", type = "u32", contract_only = true },
 ]
-# MtpCandidateWorkspaceSize: max(tiles of 1024, 2) * 64 IDs per row.
+# MtpCandidateWorkspaceSize: max(tiles of 1024, 2) * 64 IDs per row. The
+# adapter rejects masks whose stride does not cover the vocabulary.
 requires = [
   "rows >= 1", "rows <= 7", "vocab >= 1",
   "workspace >= (vocab + 1023) / 1024 * 64", "workspace >= 128",
   "end_0 <= end_1", "end_1 <= end_2", "end_2 <= end_3", "end_3 <= end_4", "end_4 <= end_5", "end_5 <= end_6", "end_6 <= capacity",
 ]
 probes = [
-  { rows = 7, vocab = 248320, capacity = 9, workspace = 15552, end_0 = 1, end_1 = 2, end_2 = 4, end_3 = 5, end_4 = 6, end_5 = 8, end_6 = 9 },
-  { rows = 1, vocab = 50, capacity = 1, workspace = 128, end_0 = 1, end_1 = 1, end_2 = 1, end_3 = 1, end_4 = 1, end_5 = 1, end_6 = 1 },
+  { rows = 7, vocab = 248320, capacity = 9, workspace = 15552, end_0 = 1, end_1 = 2, end_2 = 4, end_3 = 5, end_4 = 6, end_5 = 8, end_6 = 9, mask_stride = 0, mask_active = 0 },
+  { rows = 7, vocab = 248320, capacity = 9, workspace = 15552, end_0 = 1, end_1 = 2, end_2 = 4, end_3 = 5, end_4 = 6, end_5 = 8, end_6 = 9, mask_stride = 7760, mask_active = 101, with = ["allowed_masks"] },
+  { rows = 1, vocab = 50, capacity = 1, workspace = 128, end_0 = 1, end_1 = 1, end_2 = 1, end_3 = 1, end_4 = 1, end_5 = 1, end_6 = 1, mask_stride = 2, mask_active = 1, with = ["allowed_masks"] },
 ]
 
 [[launcher]]
@@ -2276,7 +2281,7 @@ probes = [{ n = 8, k = 10240 }, { n = 1, k = 640 }]
 name = "mmq_q8_dense_vec"
 cpp = "MmqQ8DenseVec"
 returns = "supported"
-doc = "out[t][m] = W . x[t] over Q8_0 weights and Q8_1 rows: 1-32 rows, up to 48 for wide [M >= 8192, K = 2560] projections, multiples of eight for the 320 x 10240 HC projection. Matrix tiles for 9-48 rows of [M >= 1024, K = 2560] and [10240, 320] keep each row's vector arithmetic."
+doc = "out[t][m] = W . x[t] over Q8_0 weights and Q8_1 rows: 1-32 rows; projections of M >= 256 rows also up to 48 rows and wider multiples of 32, the 320 x 10240 HC projection wider multiples of eight. Matrix tiles for 9-48 rows of every M >= 256 projection keep each row's vector arithmetic."
 params = [
   { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["Q8_0"], tail = "4096" },
   { name = "rows_q8", kind = "in", elem = "bytes", len = "n * ((k + 511) / 512 * 512) / 32 * 36" },
@@ -2292,6 +2297,10 @@ probes = [
   { w = "Q8_0", m = 8192, n = 48, k = 2560 },
   { w = "Q8_0", m = 1024, n = 32, k = 2560 },
   { w = "Q8_0", m = 10240, n = 32, k = 320 },
+  { w = "Q8_0", m = 640, n = 16, k = 2560 },
+  { w = "Q8_0", m = 320, n = 24, k = 10240 },
+  { w = "Q8_0", m = 320, n = 56, k = 10240 },
+  { w = "Q8_0", m = 1024, n = 64, k = 2560 },
 ]
 
 [[launcher]]
@@ -2308,7 +2317,30 @@ params = [
   { name = "n", kind = "scalar", type = "u32" },
   { name = "k", kind = "scalar", type = "u32" },
 ]
+# The tier also takes 9-32 gated rows; no caller passes them (the C++
+# executor's GatedDenseBatch chunks by eight as well).
+requires = ["n >= 1", "n <= 8"]
 probes = [{ up = "Q8_0", gate = "Q8_0", m = 640, n = 3, k = 2560 }]
+
+[[launcher]]
+name = "mmq_q4k_dense_vec"
+cpp = "MmqQ4KDenseVec"
+returns = "supported"
+doc = "out[t][m] = W . x[t] over Q4_K weights (the MTP draft head) and 1-8 Q8_1 rows, one wave per weight row: 2-8 rows equal mmq_moe_vec's routed expert bit for bit; the one-row form, compiled apart under fast math, rounds differently in the last bits (as in the C++ build)."
+params = [
+  { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["Q4_K"], tail = "4096" },
+  { name = "rows_q8", kind = "in", elem = "bytes", len = "n * ((k + 511) / 512 * 512) / 32 * 36" },
+  { name = "out", kind = "out", elem = "f32", len = "n * m" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+]
+requires = ["n >= 1", "n <= 8"]
+probes = [
+  { w = "Q4_K", m = 1100, n = 1, k = 2560 },
+  { w = "Q4_K", m = 300, n = 8, k = 2560 },
+  { w = "Q4_K", m = 3, n = 5, k = 256 },
+]
 
 [[launcher]]
 name = "mmq_moe_vec"
@@ -2376,14 +2408,17 @@ params = [
   { name = "n_tokens", kind = "scalar", type = "u32" },
   { name = "n_experts", kind = "scalar", type = "u32" },
   { name = "n_used", kind = "scalar", type = "u32" },
-  # Q8_1 rows plus the larger of both expert group layouts.
+  # Q8_1 rows plus a bound on both expert group layouts: up to eight rows,
+  # the per-slot groups (mmvq_moe_group_ints); more, two counters and two
+  # lists of 72-byte groups, one entry per slot each.
   { name = "scratch", kind = "out", elem = "bytes", len = "scratch_bytes" },
   { name = "scratch_bytes", kind = "scalar", type = "usize" },
 ]
-requires = ["scratch_bytes >= (n_tokens * ((k + 511) / 512 * 512) / 32 * 36 + 4 + n_tokens * n_used * 72 + n_tokens * n_used * (n_tokens + 1) * 4 + 255) / 256 * 256"]
+requires = ["scratch_bytes >= (n_tokens * ((k + 511) / 512 * 512) / 32 * 36 + 8 + 2 * n_tokens * n_used * 72 + n_tokens * n_used * (n_tokens + 1) * 4 + 255) / 256 * 256"]
 probes = [
   { gate = "Q4_K", up = "Q4_K", m = 640, k = 2560, n_tokens = 1, n_experts = 4, n_used = 2, scratch_bytes = 4194304 },
   { gate = "Q4_K", up = "Q4_K", m = 640, k = 2560, n_tokens = 40, n_experts = 4, n_used = 3, scratch_bytes = 4194304 },
+  { gate = "Q4_K", up = "Q4_K", m = 640, k = 2560, n_tokens = 12, n_experts = 12, n_used = 10, scratch_bytes = 58112 },
   { gate = "Q8_0", up = "Q8_0", m = 640, k = 2560, n_tokens = 5, n_experts = 3, n_used = 2, scratch_bytes = 4194304 },
 ]
 
@@ -2404,14 +2439,15 @@ params = [
   { name = "n_tokens", kind = "scalar", type = "u32" },
   { name = "n_experts", kind = "scalar", type = "u32" },
   { name = "n_used", kind = "scalar", type = "u32" },
-  # The larger of both expert group layouts.
+  # A bound on both expert group layouts (see `mmq_moe_gated_vec`).
   { name = "scratch", kind = "out", elem = "bytes", len = "scratch_bytes" },
   { name = "scratch_bytes", kind = "scalar", type = "usize" },
 ]
-requires = ["scratch_bytes >= (4 + n_tokens * n_used * 72 + n_tokens * n_used * (n_tokens + 1) * 4 + 255) / 256 * 256"]
+requires = ["scratch_bytes >= (8 + 2 * n_tokens * n_used * 72 + n_tokens * n_used * (n_tokens + 1) * 4 + 255) / 256 * 256"]
 probes = [
   { gate = "Q4_K", up = "Q4_K", m = 640, k = 2560, n_tokens = 1, n_experts = 4, n_used = 2, scratch_bytes = 4194304 },
   { gate = "Q4_K", up = "Q4_K", m = 640, k = 2560, n_tokens = 40, n_experts = 4, n_used = 3, scratch_bytes = 4194304 },
+  { gate = "Q4_K", up = "Q4_K", m = 640, k = 2560, n_tokens = 12, n_experts = 12, n_used = 10, scratch_bytes = 23552 },
   { gate = "Q8_0", up = "Q8_0", m = 640, k = 2560, n_tokens = 5, n_experts = 3, n_used = 2, scratch_bytes = 4194304 },
 ]
 

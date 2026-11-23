@@ -1798,3 +1798,74 @@ fn number_digit_limits() {
     assert!(tool.advance(&state, b'0').unwrap().is_empty());
     assert!(accepts(&tool, format!("{prefix}1140}}]\n</parameter>\n")));
 }
+
+/// The binding keeps its 128 most recently used masks with their packed
+/// bits; a full cache drops the least recently used one, never the initial
+/// state's, and a cached bit mask is found without building one
+/// (`LookupCachedBitmask`).
+#[test]
+fn mask_cache_keeps_recent_masks_and_their_bits() {
+    let _serial = serial();
+    let literal: String = (0..160)
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect();
+    let grammar = property(&format!(r#"{{"type":"string","enum":["{literal}"]}}"#));
+    let vocabulary = Arc::new(
+        ConstraintVocabulary::new(129, |id| {
+            Ok(Piece {
+                text: if id == 128 {
+                    Vec::new()
+                } else {
+                    vec![id as u8]
+                },
+                stop: id == 128,
+            })
+        })
+        .unwrap(),
+    );
+    let binding = TokenConstraint::new(grammar.clone(), vocabulary);
+    let initial = grammar.start().unwrap();
+    assert!(binding.lookup_cached_bitmask(&initial).is_none());
+    let mask = binding.allowed(&initial).unwrap();
+    let bits = binding.lookup_cached_bitmask(&initial).unwrap();
+    assert_eq!(bits.words.len(), 5);
+    assert_eq!(bits.restricts, mask.iter().any(|&allowed| !allowed));
+    for (token, &allowed) in mask.iter().enumerate() {
+        assert_eq!(
+            bits.words[token / 32] >> (token % 32) & 1 == 1,
+            allowed,
+            "token {token}"
+        );
+    }
+    // One distinct state per byte of the constant.
+    let mut states = Vec::new();
+    let mut state = initial.clone();
+    for &byte in br#"{"x":""#.iter().chain(literal.as_bytes()) {
+        state = grammar.advance(&state, byte).unwrap();
+        assert!(!state.is_empty());
+        states.push(state.clone());
+    }
+    let states = &states[6..];
+    // The initial mask and 127 more fill the cache.
+    for state in &states[..127] {
+        binding.allowed(state).unwrap();
+    }
+    assert!(binding.lookup_cached_bitmask(&states[0]).is_some());
+    // states[0] is now the most recent; the initial state, the least recent,
+    // stays: states[1] goes.
+    let last = binding.allowed(&states[127]).unwrap();
+    assert!(binding.lookup_cached_bitmask(&states[1]).is_none());
+    for state in [&initial, &states[0], &states[2], &states[127]] {
+        assert!(binding.lookup_cached_bitmask(state).is_some());
+    }
+    assert!(Arc::ptr_eq(&binding.allowed(&initial).unwrap(), &mask));
+    let bits = binding.lookup_cached_bitmask(&states[127]).unwrap();
+    assert!(bits.restricts);
+    for (token, &allowed) in last.iter().enumerate() {
+        assert_eq!(
+            bits.words[token / 32] >> (token % 32) & 1 == 1,
+            allowed,
+            "token {token}"
+        );
+    }
+}

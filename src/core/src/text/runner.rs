@@ -12,7 +12,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::json_constraint::{ConstraintVocabulary, ToolFormat};
+use crate::json_constraint::{ConstraintVocabulary, ToolFormat, ToolSyntax};
 use crate::sampling::{SamplingConfig, TokenLogprobs};
 
 use super::chat::ChatRequest;
@@ -586,6 +586,23 @@ pub trait TextModelRunner: Send + Sync + 'static {
     /// calls use it unless a schema needs the JSON fallback.
     fn tool_format(&self) -> ToolFormat {
         ToolFormat::Json
+    }
+
+    /// For a runner that publishes [`Self::tool_format`] markup but whose
+    /// model writes another call syntax: the syntax grammars constrain for
+    /// `request` (`ToolGrammarSyntax`, Gufo #1303). `None` constrains the
+    /// published one.
+    fn tool_grammar_syntax(&self, request: &ChatRequest) -> Option<ToolSyntax> {
+        let _ = request;
+        None
+    }
+
+    /// As [`Self::tool_grammar_syntax`] for reasoning: the markers grammars
+    /// use for `request` when the model writes other ones than
+    /// [`Self::reasoning_markup`] publishes (`ReasoningGrammarMarkers`).
+    fn reasoning_grammar_markers(&self, request: &ChatRequest) -> Option<ReasoningMarkup> {
+        let _ = request;
+        None
     }
 
     /// Whether chat requests may carry images: a vision encoder is loaded.

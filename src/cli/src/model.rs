@@ -41,9 +41,9 @@ fn builtins() -> Builtins {
     ] {
         builtins.add_catalog(manifest, lock);
     }
-    // A model source (`gufo model install <OWNER>/<NAME>`) registers here:
-    // `builtins.add_source(gufo_<model>::model_source())`, a
-    // `gufo_model::source::ModelSource` for its Hugging Face owner.
+    // Model sources (`gufo model install <OWNER>/<NAME>`): every loom-fun
+    // package.
+    builtins.add_source(gufo_loom::model_source());
     builtins
 }
 

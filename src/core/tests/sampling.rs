@@ -1799,3 +1799,215 @@ fn raw_logprobs_ignore_sampling_transformations() {
         .is_err()
     );
 }
+
+/// The constrained top-k row and the compact candidates equal masking the
+/// full row and sampling it without the grammar, bit for bit
+/// (`TestConstrainedTopKMatchesMaskedRow`).
+#[test]
+fn constrained_top_k_matches_the_masked_row() {
+    let mut rng: u64 = 0x1234567;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let fragments = [
+        "{", "}", "\"x\"", ":", "1", "2", "true", "false", ",", " ", "\"", "a", "{\"x\":", "null",
+        "[", "]", "prose", "</think>", "thinking",
+    ];
+    let (mut compared, mut compact) = (0, 0);
+    for trial in 0..600 {
+        let vocab = 64 + (next() % 3000) as usize;
+        let pieces: Vec<&str> = (0..vocab)
+            .map(|i| {
+                if i + 1 < vocab {
+                    fragments[(next() % fragments.len() as u64) as usize]
+                } else {
+                    ""
+                }
+            })
+            .collect();
+        let grammar = if trial % 2 == 0 {
+            JsonConstraint::object().unwrap()
+        } else {
+            JsonConstraint::with_reasoning(JsonConstraint::object().unwrap())
+        };
+        let vocabulary = Arc::new(
+            ConstraintVocabulary::new(vocab as u32, |i| {
+                Ok(Piece {
+                    text: pieces[i as usize].as_bytes().to_vec(),
+                    stop: i as usize + 1 == vocab,
+                })
+            })
+            .unwrap(),
+        );
+        let mut config = SamplingConfig {
+            temperature: 0.2 + (next() % 100) as f32 / 100.0,
+            top_k: 1 + (next() % 80) as i32,
+            ..SamplingConfig::default()
+        };
+        if next() % 2 != 0 {
+            config.top_p = 0.5 + (next() % 50) as f32 / 100.0;
+        }
+        if next() % 3 == 0 {
+            config.min_p = (next() % 20) as f32 / 100.0;
+        }
+        config.min_keep = (next() % 4) as usize;
+        if next() % 2 != 0 {
+            config.presence_penalty = (next() % 41) as f32 / 10.0 - 2.0;
+        }
+        if next() % 2 != 0 {
+            config.frequency_penalty = (next() % 41) as f32 / 10.0 - 2.0;
+        }
+        if next() % 3 == 0 {
+            config.repeat_penalty = 1.0 + (next() % 5) as f32 / 10.0;
+        }
+        config.constraint = Some(Arc::new(TokenConstraint::new(grammar, vocabulary)));
+        let prompt: Vec<TokenId> = (0..next() % 40)
+            .map(|_| (next() % vocab as u64) as TokenId)
+            .collect();
+        let mut sampler = SamplerState::new(config, &prompt).unwrap();
+        // A few grammar steps through allowed tokens.
+        for _ in 0..next() % 6 {
+            let allowed: Vec<TokenId> = (0..vocab as TokenId)
+                .filter(|&t| sampler.allows_token(t).unwrap())
+                .collect();
+            if allowed.is_empty() {
+                break;
+            }
+            let token = allowed[(next() % allowed.len() as u64) as usize];
+            sampler.accept(token).unwrap();
+        }
+        let ties = next() % 2 != 0;
+        let mut logits: Vec<f32> = (0..vocab)
+            .map(|_| {
+                if ties {
+                    (next() % 16) as f32 / 4.0 - 2.0
+                } else {
+                    ((next() % 100_000) as f64 / 10_000.0 - 5.0) as f32
+                }
+            })
+            .collect();
+        if next() % 4 == 0 {
+            logits[(next() % vocab as u64) as usize] = f32::NEG_INFINITY;
+        }
+        let mut masked = logits.clone();
+        let mut any = false;
+        for (t, value) in masked.iter_mut().enumerate() {
+            if !sampler.allows_token(t as TokenId).unwrap() {
+                *value = f32::NEG_INFINITY;
+            } else {
+                any = any || value.is_finite();
+            }
+        }
+        if !any || sampler.forced_token().is_some() {
+            continue;
+        }
+        let expected = sampler.without_constraint().distribution(&masked).unwrap();
+        let same = |actual: &SamplingDistribution, what: &str| {
+            let (e, a) = (expected.entries(), actual.entries());
+            assert_eq!(e.len(), a.len(), "{what} (trial {trial})");
+            for (e, a) in e.iter().zip(a) {
+                assert!(
+                    e.token == a.token && e.value.to_bits() == a.value.to_bits(),
+                    "{what} (trial {trial}): {e:?} vs {a:?}"
+                );
+            }
+        };
+        same(
+            &sampler.distribution(&logits).unwrap(),
+            "constrained top-k equals the masked row",
+        );
+        compared += 1;
+        // The device's candidate layout: the top 64 unpenalized logits
+        // (optionally only allowed ones), then every penalized token with
+        // its raw logit.
+        let mut penalized = vec![false; vocab];
+        for penalty in sampler.penalties() {
+            penalized[penalty.token as usize] = true;
+        }
+        let gpu_mask = next() % 2 != 0;
+        let mut pool: Vec<LogitCandidate> = (0..vocab)
+            .filter(|&t| {
+                !penalized[t] && (!gpu_mask || sampler.allows_token(t as TokenId).unwrap())
+            })
+            .map(|t| LogitCandidate {
+                token: t as TokenId,
+                value: if logits[t].is_finite() {
+                    logits[t]
+                } else {
+                    f32::NEG_INFINITY
+                },
+            })
+            .collect();
+        pool.sort_by(|a, b| b.value.total_cmp(&a.value));
+        let mut candidates: Vec<LogitCandidate> = (0..64)
+            .map(|i| match pool.get(i) {
+                Some(c) if c.value.is_finite() => *c,
+                _ => LogitCandidate {
+                    token: TokenId::MAX,
+                    value: f32::NEG_INFINITY,
+                },
+            })
+            .collect();
+        candidates.extend(sampler.penalties().iter().map(|p| LogitCandidate {
+            token: p.token,
+            value: logits[p.token as usize],
+        }));
+        if let Some(actual) = sampler
+            .try_distribution_from_candidates(&candidates, 64)
+            .unwrap()
+        {
+            same(
+                &actual,
+                "constrained compact candidates equal the masked row",
+            );
+            compact += 1;
+        }
+    }
+    assert!(
+        compared > 300 && compact > 50,
+        "fuzz covered both paths: {compared} rows, {compact} compact"
+    );
+}
+
+/// A sampler finds its state's packed mask only once the binding built it,
+/// and never while a token is forced (`CachedConstraintBitmask`).
+#[test]
+fn cached_constraint_bitmask_follows_the_binding() {
+    let pieces: [&[u8]; 4] = [b"prose", b"{", b"}", b""];
+    let vocabulary = Arc::new(
+        ConstraintVocabulary::new(pieces.len() as u32, |i| {
+            Ok(Piece {
+                text: pieces[i as usize].to_vec(),
+                stop: i == 3,
+            })
+        })
+        .unwrap(),
+    );
+    let config = SamplingConfig {
+        temperature: 0.7,
+        top_k: 2,
+        constraint: Some(Arc::new(TokenConstraint::new(
+            JsonConstraint::object().unwrap(),
+            vocabulary,
+        ))),
+        ..SamplingConfig::default()
+    };
+    let sampler = SamplerState::new(config, &[]).unwrap();
+    assert!(sampler.has_constraint());
+    assert!(sampler.cached_constraint_bitmask().is_none());
+    assert!(!sampler.allows_token(0).unwrap() && sampler.allows_token(1).unwrap());
+    assert!(sampler.needs_constraint_mask().unwrap());
+    let bits = sampler.cached_constraint_bitmask().unwrap();
+    assert_eq!(bits.words, vec![0b0010]);
+    assert!(bits.restricts);
+    assert!(!sampler.without_constraint().has_constraint());
+    assert!(
+        sampler
+            .without_constraint()
+            .cached_constraint_bitmask()
+            .is_none()
+    );
+}

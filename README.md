@@ -72,6 +72,7 @@ about 88% of its speed. Rules, interfaces and the measurements:
 | VoxCPM2 | Text, reference audio → speech in 30 languages | Automatic voice, voice design, cloning | [VoxCPM2](docs/models/voxcpm2/README.md) |
 | EmbeddingGemma 2 | Text, images, video, audio → embeddings | | [EmbeddingGemma 2](docs/models/embeddinggemma-2/README.md) |
 | Qwen-Image-2.1 | Text, images → images | Generation and editing | [Qwen-Image-2.1](docs/models/qwen-image-2.1/README.md) |
+| Loom packages (loom-fun) | Text, images → text | On AMD Loom, without ROCm; experimental | [Loom packages](docs/models/loom/README.md) |
 
 Each page gives the files with pinned download commands, the options and the
 known limits. The weights are not part of rusty-gufo and keep their

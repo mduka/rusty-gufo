@@ -1,0 +1,24 @@
+[package]
+name = "gufo-loom"
+version = "0.1.0"
+description = "Loom packages (loom-fun) served on AMD Loom through libloom_text_embed, without ROCm (Gufo 0.36.0's src/models/loom)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gufo-cache.workspace = true
+gufo-core.workspace = true
+gufo-loom-embed.workspace = true
+gufo-model.workspace = true
+# The private package directory's owner lock (flock, as Gufo).
+rustix.workspace = true
+# Package fingerprints and image identities (OpenSSL's SHA-256 in C++).
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

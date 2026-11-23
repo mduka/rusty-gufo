@@ -14,7 +14,7 @@ use crate::forward::{AttentionControl, Pass, at, at_mut};
 use crate::mtp::{MTP_CANDIDATES, MtpOutput};
 use crate::ngram::{NgramGatherOwner, hash_ngram_rows};
 use crate::routes::{Ctx, Result, launch_error, launched};
-use crate::state::{ROLLBACK_ROWS, Session};
+use crate::state::{Q8tKey, ROLLBACK_ROWS, Session};
 use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
 /// Sessions a batch holds.
@@ -118,7 +118,9 @@ impl Ctx<'_> {
                 cols,
             ),
             "batched activation quantization failed",
-        )
+        )?;
+        self.stage.q8t_src = Some(Q8tKey::q8_1(x.address(), rows, cols as usize));
+        Ok(())
     }
 
     /// `out[t] = w . x[t]` over the rows of several requests, each keeping

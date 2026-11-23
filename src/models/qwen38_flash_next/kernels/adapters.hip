@@ -485,15 +485,23 @@ bool VerificationCandidatesFlat(
     std::uint32_t end_1, std::uint32_t end_2, std::uint32_t end_3,
     std::uint32_t end_4, std::uint32_t end_5, std::uint32_t end_6,
     std::uint32_t* ids, std::uint32_t* scratch_ids, void* out,
-    std::uint32_t rows, std::uint32_t vocab, hipStream_t stream) {
-  if (rows == 0 || rows > 7 || vocab == 0) {
+    std::uint32_t rows, std::uint32_t vocab, const std::uint32_t* allowed_masks,
+    std::uint32_t mask_stride, std::uint32_t mask_active, hipStream_t stream) {
+  if (rows == 0 || rows > 7 || vocab == 0 || (mask_active >> rows) != 0) {
+    return false;
+  }
+  // The first tile pass reads word row * mask_stride + id / 32 of every
+  // active row for id < vocab.
+  if (allowed_masks != nullptr &&
+      mask_stride < vocab / 32 + (vocab % 32 != 0)) {
     return false;
   }
   const std::uint32_t ends[7] = {end_0, end_1, end_2, end_3,
                                  end_4, end_5, end_6};
   VerificationCandidates(logits, PenaltyRows(penalties, ends), ids, scratch_ids,
                          static_cast<sampling::LogitCandidate*>(out), rows,
-                         vocab, stream);
+                         vocab, stream, allowed_masks, mask_stride,
+                         mask_active);
   return true;
 }
 
@@ -534,6 +542,15 @@ bool MmqQ8GatedDenseVec(const void* up, const void* gate, const void* x_q8,
                         std::uint32_t k, hipStream_t stream) {
   return MmqReady() && FitsInt(m) && FitsInt(n) && FitsInt(k) &&
          qfn_mmq_q8_0_dense_vec_preq(up, gate, x_q8, out, static_cast<int>(m),
+                                     static_cast<int>(n), static_cast<int>(k),
+                                     stream) == 0;
+}
+
+bool MmqQ4KDenseVec(const void* w, const void* x_q8, float* out,
+                    std::uint32_t m, std::uint32_t n, std::uint32_t k,
+                    hipStream_t stream) {
+  return MmqReady() && FitsInt(m) && FitsInt(n) && FitsInt(k) &&
+         qfn_mmq_q4_K_dense_vec_preq(w, x_q8, out, static_cast<int>(m),
                                      static_cast<int>(n), static_cast<int>(k),
                                      stream) == 0;
 }

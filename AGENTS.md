@@ -40,8 +40,9 @@ python3 tools/ci/check-docs.py --root .                    # after documentation
 - Output equivalence: the same output tokens as the model's C++ reference
   ([relation to Gufo](docs/development/PARITY.md)). An optimization that
   changes output bits is not merged as one.
-- `unsafe` stays in `gufo-hip`, `gufo-ffmpeg`, the generated launchers and
-  the kernel build's jobserver call (`tools/ci/check-unsafe.py`).
+- `unsafe` stays in `gufo-hip`, `gufo-ffmpeg`, `gufo-loom-embed`, the
+  generated launchers and the kernel build's jobserver call
+  (`tools/ci/check-unsafe.py`).
 - Qwen control-token spellings are mirrored in three files (see the
   contributor guide); keep them identical.
 - One canonical long option and backend name per behavior; no aliases.

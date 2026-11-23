@@ -1,0 +1,102 @@
+# Loom packages
+
+rusty-gufo serves the text models published by
+[loom-fun](https://huggingface.co/loom-fun) on Hugging Face, using AMD's
+[Loom](https://github.com/ROCm/hrx-system) kernels. They work with the same
+APIs as the other models. Loom drives the GPU through its own driver
+(libamdf over KFD) and needs no ROCm.
+
+rusty-gufo runs them as Gufo v0.36.0 does (`src/models/loom`, which started
+as the community loom-gufo-extension 0.3.6): the server, scheduler and
+prompt cache are rusty-gufo's, while each package brings its chat program,
+tokenizer, output parser, kernels and drafter, run by the Loom runtime
+library `libloom_text_embed` ([verification](#verification)).
+
+> **Experimental.** Loom support is new. Requests with tools or JSON schemas
+> decode without the draft model, so they run slower.
+
+## Supported models
+
+Any loom-fun text package, including Qwen3, Qwen3.5, Qwen3.8, Gemma, gpt-oss,
+Llama 3.2 and more. New packages work without an update of rusty-gufo, as
+long as they are built for the runtime's Loom SDK series (0.2). Image
+generation packages aren't supported.
+
+## Run
+
+```sh
+gufo model install loom-fun/unsloth-Qwen3.5-2B-loom
+GUFO_LOOM_LIBRARY=/path/to/libloom_text_embed.so \
+  gufo serve llm --model loom-fun/unsloth-Qwen3.5-2B-loom
+curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen3.5-2B","messages":[{"role":"user","content":"Hello!"}]}'
+```
+
+`--model` takes the installed repository name or the package directory
+(`gufo prompt`, `chat` and `bench` take it too). In requests, use the model
+ID that `/v1/models` lists (here `Qwen/Qwen3.5-2B`). `gufo model update`,
+`remove` and `verify` take the same repository name.
+
+Useful options:
+
+- `--sessions N` and `--context N`: how many requests run at once, and how
+  long each can be (the package's own context by default). The KV pool holds
+  every session's full context and is committed at load.
+- `--cache-disk DIR`: keep the prompt cache across restarts (checkpoints
+  then travel as host images).
+- `--mmproj FILE` or a draft model option replaces the package's vision or
+  draft file.
+
+## The Loom runtime
+
+The runtime library is not built by Cargo. Build it from hrx-system v0.2.0
+(the release loom-fun packages target, with Gufo v0.36.0's
+`src/models/loom/embed` sources), then let rusty-gufo find it. It is looked
+for, in order:
+
+1. `GUFO_LOOM_LIBRARY`, a path to `libloom_text_embed.so`: tried alone when
+   set (for development against a runtime outside the install layout).
+2. `<prefix>/lib/gufo/libloom_text_embed.so` beside the binary's `bin`, the
+   layout Gufo installs.
+3. The runtime of the build: when a `loom-text-embed` pkg-config module was
+   found while building (`PKG_CONFIG_PATH`), its library.
+4. The loader's search path (`LD_LIBRARY_PATH`).
+
+The library is opened when the first package opens, so `gufo` starts, and
+serves every other model, without it.
+
+## Platforms
+
+Linux on the Strix Halo GPU (`gfx1151`); the runtime also supports other
+AMD GPUs, for which the package's preset follows Gufo's choice (`chat` on
+gfx1151, `chat-gfx1150`/`chat-gfx1152` on those APUs, `chat-r9700` or
+`chat-16gb` on gfx1201).
+
+- A Loom model and a HIP model can't share one `gufo serve`: libamdf and
+  ROCm's runtime cannot share the GPU in one process, so a server that
+  loads a Loom package makes no HIP call. Run them in separate servers.
+- With the default locked-memory limit (`ulimit -l`, often 8 MiB), Loom
+  reads the weights into host memory at load; raise the limit to let it
+  stream them from disk. In a container, add
+  `--security-opt seccomp=unconfined --ulimit memlock=-1`.
+
+## Limits
+
+- Strict tools, JSON schemas, logprobs, min-p and penalties need a package
+  built with logits (`llm.logits`). Without them, requests are served
+  unconstrained on the device sampler.
+- Tool grammars follow the package's own call syntax (`chat.call_format` in
+  its llm_config.json: Qwen XML, hermes, GLM, Gemma 4, harmony, Llama JSON,
+  pythonic or Glimmer). With `tool_choice: "auto"`, harmony and Glimmer
+  calls are not constrained, because their call headers start like an
+  answer; `required` and named choices are. A package without tool calls
+  serves tool requests unconstrained.
+- Greedy output can differ from loom-serve at near-ties, because Loom's
+  results depend on batch shape.
+
+## Verification
+
+Unit tests run the runner against a fake runtime (host sampling, grammars,
+batching) and the package layer against local package trees, without a GPU.
+On the GPU, the same greedy requests against Gufo v0.36.0 built with Loom
+give the same output ([checks](../../development/models/loom/CHECKS.md)).

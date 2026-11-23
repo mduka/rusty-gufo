@@ -1,22 +1,16 @@
 //! Values of one schema: literals, primitives and lexemes, and integer
-//! bounds as digit grammars. The Gemma 4 forms follow franzmoca/gufo's
-//! `feat/gemma` branch (`src/core/json_constraint.cpp`), whose names the
-//! comments cite.
+//! bounds as digit grammars, spelled in the compiler's value syntax
+//! (`ValueSyntax`): JSON, raw strings between delimiters with bare sorted
+//! keys (Gemma 4), or Python keyword arguments at the root.
 
 use super::*;
 
-/// Gemma 4's string delimiter in call arguments.
-pub(super) const GEMMA_QUOTE: &str = "<|\"|>";
-
-/// Whether Gemma 4's parser reads `name` as a bare key (`BareGemmaKey`): it
-/// ends at the first ':' and is trimmed, and `<|"|>` starts a quoted key.
-pub(super) fn bare_gemma_key(name: &str) -> bool {
-    const SPACE: &[char] = &[' ', '\t', '\r', '\n', '\x0c', '\x0b'];
-    !name.is_empty()
-        && !name.contains([':', '{', '}', '[', ']', ','])
-        && !name.starts_with(SPACE)
-        && !name.ends_with(SPACE)
-        && !name.starts_with('<')
+/// Whether `name` is a Python identifier (`IsIdentifier`).
+pub(super) fn is_identifier(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|first| !first.is_ascii_digit())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 pub(super) fn count_characters(value: &str) -> usize {
@@ -202,16 +196,47 @@ impl<'a> Compiler<'a> {
     }
 
     /// The exact serialization of a finite value, with optional
-    /// whitespace between tokens (`ValueLiteral`).
-    pub(super) fn value_literal(&mut self, value: &Value) -> Result<u32, SchemaError> {
+    /// whitespace between tokens (`ValueLiteral`); a `root` value of keyword
+    /// arguments may also take Python's spelling.
+    pub(super) fn value_literal(&mut self, value: &Value, root: bool) -> Result<u32, SchemaError> {
+        let (open_quote, close_quote) = (
+            self.values.string_open.clone(),
+            self.values.string_close.clone(),
+        );
+        if root && self.values.keyword_root {
+            match value {
+                Value::String(text) => {
+                    let mut choices = vec![self.literal(dump(value)?.as_bytes())?];
+                    if !text.contains(close_quote.as_str()) && !text.contains('\\') {
+                        choices.push(
+                            self.literal(format!("{open_quote}{text}{close_quote}").as_bytes())?,
+                        );
+                    }
+                    return self.alt(choices);
+                }
+                Value::Bool(truth) => {
+                    let json = self.literal(dump(value)?.as_bytes())?;
+                    let python = self.literal(if *truth { b"True" } else { b"False" })?;
+                    return self.alt(vec![json, python]);
+                }
+                Value::Null => {
+                    let json = self.literal(b"null")?;
+                    let python = self.literal(b"None")?;
+                    return self.alt(vec![json, python]);
+                }
+                _ => {}
+            }
+        }
         let (open, close) = match value {
             Value::Object(_) => (b'{', b'}'),
             Value::Array(_) => (b'[', b']'),
-            Value::String(text) if self.gemma => {
-                if text.contains(GEMMA_QUOTE) {
-                    return Err(invalid("string value cannot be a Gemma 4 string"));
+            Value::String(text) if !open_quote.is_empty() && !self.values.keyword_root => {
+                if text.contains(close_quote.as_str()) {
+                    return Err(invalid(
+                        "string value cannot be written in this value syntax",
+                    ));
                 }
-                return self.literal(format!("{GEMMA_QUOTE}{text}{GEMMA_QUOTE}").as_bytes());
+                return self.literal(format!("{open_quote}{text}{close_quote}").as_bytes());
             }
             _ => return self.literal(dump(value)?.as_bytes()),
         };
@@ -226,79 +251,160 @@ impl<'a> Compiler<'a> {
         if let Value::Object(_) = value {
             for (name, item) in self.members(value) {
                 separator(&mut parts, &mut comma, self.ws);
-                let name = self.key_literal(name)?;
-                let item = self.value_literal(item)?;
+                let name = self.key_literal(name, false)?;
+                let item = self.value_literal(item, false)?;
                 parts.extend([name, self.ws, byte(b':'), self.ws, item]);
             }
         } else {
             for item in value.items() {
                 separator(&mut parts, &mut comma, self.ws);
-                parts.push(self.value_literal(item)?);
+                parts.push(self.value_literal(item, false)?);
             }
         }
         parts.extend([self.ws, byte(close)]);
         self.seq(parts)
     }
 
-    /// A Gemma 4 string satisfying the JSON string `predicate`
-    /// (`GemmaString`). Its raw text cannot hold the closing delimiter, which
-    /// the parser takes at its first occurrence.
-    pub(super) fn gemma_string(&mut self, predicate: &Value) -> Result<u32, SchemaError> {
-        let raw = JsonSchemaLexeme::raw_string(predicate, GEMMA_QUOTE)?;
+    /// A string satisfying a JSON string `predicate`, in the value syntax
+    /// (`StringValue`): a JSON string, or raw text between the delimiters
+    /// that cannot hold the closing one, which the parser takes at its first
+    /// occurrence. A `root` string of keyword arguments may also be quoted
+    /// as Python does.
+    pub(super) fn string_value(
+        &mut self,
+        predicate: &Value,
+        root: bool,
+    ) -> Result<u32, SchemaError> {
+        if self.values.string_open.is_empty() || self.values.keyword_root {
+            let json_string = self.lexeme(JsonSchemaLexeme::string(predicate)?);
+            if root && self.values.keyword_root {
+                let python = self.python_string(predicate)?;
+                return self.alt(vec![json_string, python]);
+            }
+            return Ok(json_string);
+        }
+        let raw = JsonSchemaLexeme::raw_string(predicate, &self.values.string_close)?;
         let nullable = raw.check(b"").complete;
         let mut text = self.lexeme(raw);
         if nullable {
             text = self.optional(text)?;
         }
-        let quote = self.literal(GEMMA_QUOTE.as_bytes())?;
-        self.seq(vec![quote, text, quote])
+        let open = self.literal(self.values.string_open.clone().as_bytes())?;
+        let close = self.literal(self.values.string_close.clone().as_bytes())?;
+        self.seq(vec![open, text, close])
     }
 
-    /// A dynamic bare Gemma 4 key other than the `excluded` names
-    /// (`GemmaKey`): it ends at its first ':', holds no structure bytes and
-    /// neither starts nor ends with whitespace, nor starts like a string.
-    pub(super) fn gemma_key(&mut self, excluded: &BTreeSet<String>) -> Result<u32, SchemaError> {
+    /// The first UTF-8 character of a quoted string, which no bare key
+    /// begins with (`StringStart`).
+    pub(super) fn string_start(&self) -> &str {
+        let open = &self.values.string_open;
+        let Some(&lead) = open.as_bytes().first() else {
+            return "\"";
+        };
+        let length = match lead {
+            0..0x80 => 1,
+            0x80..0xe0 => 2,
+            0xe0..0xf0 => 3,
+            _ => 4,
+        };
+        open.get(..length.min(open.len())).unwrap_or(open)
+    }
+
+    /// Whether the parser reads `name` as a bare key (`BareKeyName`): it
+    /// ends at the first ':' and is trimmed, and the string opener starts a
+    /// quoted key.
+    pub(super) fn bare_key_name(&self, name: &str) -> bool {
+        const SPACE: &[char] = &[' ', '\t', '\r', '\n', '\x0c', '\x0b'];
+        !name.is_empty()
+            && !name.contains([':', '{', '}', '[', ']', ','])
+            && !name.starts_with(SPACE)
+            && !name.ends_with(SPACE)
+            && !name.starts_with(self.string_start())
+    }
+
+    /// A dynamic bare key other than the `excluded` names (`BareKey`): it
+    /// ends at its first ':', holds no structure bytes and neither starts
+    /// nor ends with whitespace, nor starts like a string.
+    pub(super) fn bare_key(&mut self, excluded: &BTreeSet<String>) -> Result<u32, SchemaError> {
         let mut pattern = "^".to_owned();
         if !excluded.is_empty() {
             let names: Vec<String> = excluded.iter().map(|name| regex_literal(name)).collect();
             pattern.push_str(&format!("(?!(?:{})$)", names.join("|")));
         }
-        pattern.push_str(r"[^:{}\[\],<\s](?:[^:{}\[\],]*[^:{}\[\],\s])?$");
+        let mut start = String::new();
+        for c in self.string_start().chars() {
+            if "\\]^-[".contains(c) {
+                start.push('\\');
+            }
+            start.push(c);
+        }
+        pattern.push_str(&format!(
+            r"[^:{{}}\[\],\s{start}](?:[^:{{}}\[\],]*[^:{{}}\[\],\s])?$"
+        ));
         let predicate = Value::object().with("pattern", pattern);
         Ok(self.lexeme(JsonSchemaLexeme::raw_string(&predicate, ":")?))
     }
 
-    /// A declared property name as the syntax spells it (`KeyLiteral`): JSON
-    /// quoted, or for Gemma 4 bare where its parser reads it so and
-    /// `<|"|>`-quoted otherwise, as declarations render it.
-    pub(super) fn key_literal(&mut self, name: &str) -> Result<u32, SchemaError> {
-        if !self.gemma {
+    /// A declared property name as the syntax spells it (`KeyLiteral`):
+    /// bare where the parser reads it so, quoted otherwise, as declarations
+    /// render it; a `keyword` name of the root's keyword arguments as is.
+    pub(super) fn key_literal(&mut self, name: &str, keyword: bool) -> Result<u32, SchemaError> {
+        if self.values.keyword_root {
+            if keyword {
+                return self.literal(name.as_bytes());
+            }
             return self.literal(dump(&Value::from(name))?.as_bytes());
         }
-        if bare_gemma_key(name) {
+        if self.values.bare_keys && self.bare_key_name(name) {
             return self.literal(name.as_bytes());
         }
-        if name.contains(GEMMA_QUOTE) {
-            return Err(invalid("property name cannot be a Gemma 4 key"));
+        if self.values.string_open.is_empty() {
+            return self.literal(dump(&Value::from(name))?.as_bytes());
         }
-        self.literal(format!("{GEMMA_QUOTE}{name}{GEMMA_QUOTE}").as_bytes())
+        if name.contains(self.values.string_close.as_str()) {
+            return Err(invalid(
+                "property name cannot be written in this value syntax",
+            ));
+        }
+        let quoted = format!(
+            "{}{name}{}",
+            self.values.string_open, self.values.string_close
+        );
+        self.literal(quoted.as_bytes())
     }
 
-    /// The members of `object` in the order the syntax writes them: Gemma 4
-    /// renders keys sorted at every depth (`Members`).
+    /// The members of `object` in the order the syntax writes them: sorted
+    /// keys at every depth, or schema order (`Members`).
     pub(super) fn members<'v>(&self, object: &'v Value) -> Vec<(&'v str, &'v Value)> {
         let mut members: Vec<(&str, &Value)> = object
             .members()
             .iter()
             .map(|(name, value)| (name.as_str(), value))
             .collect();
-        if self.gemma {
+        if self.values.sorted_keys {
             members.sort_by(|a, b| a.0.cmp(b.0));
         }
         members
     }
 
-    pub(super) fn primitive(&self, ty: &str) -> Result<u32, SchemaError> {
+    /// A primitive type's values; a `root` value of keyword arguments may
+    /// also take Python's spelling (`Primitive`).
+    pub(super) fn primitive(&mut self, ty: &str, root: bool) -> Result<u32, SchemaError> {
+        if root && self.values.keyword_root {
+            match ty {
+                "string" => return self.string_value(&Value::object(), true),
+                "boolean" => {
+                    let truth = self.literal(b"True")?;
+                    let falsity = self.literal(b"False")?;
+                    return self.alt(vec![self.boolean, truth, falsity]);
+                }
+                "null" => {
+                    let none = self.literal(b"None")?;
+                    return self.alt(vec![self.null, none]);
+                }
+                _ => {}
+            }
+        }
         match ty {
             "string" => Ok(self.string),
             "integer" => Ok(self.integer),

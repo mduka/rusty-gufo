@@ -1,0 +1,103 @@
+# Loom packages: checks
+
+`src/models/loom` (`gufo-loom`) serves loom-fun packages through the ordinary
+text runner, as Gufo v0.36.0's `src/models/loom` does (Gufo #1315, from the
+community loom-gufo-extension 0.3.6, with the provider hooks of #1303).
+`src/models/loom/embed` (`gufo-loom-embed`) is the only `unsafe` of it: the
+Loom runtime, `libloom_text_embed`, opened with `dlopen` when the first
+package opens.
+
+```
+gufo serve llm --model loom-fun/<name>
+ └─ server, scheduler, component cache, parsers        (rusty-gufo)
+     └─ gufo-loom: LoomRunner (TextModelRunner) + LoomAdapter (cache)
+         └─ gufo-loom-embed: TextEmbed over libloom_text_embed (C API)
+             └─ the package's chat program, tokenizer, kernels and drafter
+```
+
+## How it maps to Gufo
+
+| Gufo v0.36.0 | rusty-gufo |
+| --- | --- |
+| `loom_api.hpp` (symbol table, library search) | `gufo-loom-embed`: `runtime()`, `sys.rs`, `library.rs` |
+| `embed/loom_text_embed.h` | copied verbatim to `src/models/loom/embed`; `layout.c` asserts every structure layout and function signature `sys.rs` declares (compiled by `build.rs`) |
+| `loom_package.hpp` | `package.rs` |
+| `loom_model.hpp` | `model.rs` (`LoomModel`, `probe`) |
+| `loom_cache.hpp` | `cache.rs` (`LoomAdapter`, endpoint and image modes) and `state.rs` (the slot is the runner's state) |
+| `loom_chat.{hpp,cpp}` | `chat.rs` |
+| `loom_dialect.hpp` | `dialect.rs` |
+| `loom_runner.cpp` | `runner.rs` |
+| `loom_source.hpp` | `source.rs`, registered in `src/cli/src/model.rs` |
+| `TextModelRunner::ToolGrammarSyntax`, `ReasoningGrammarMarkers` (#1303) | `tool_grammar_syntax`, `reasoning_grammar_markers` of gufo-core's `TextModelRunner`, used by `ScheduledBackend::constrain` |
+| `JsonConstraint::ToolSyntax`, `ValueSyntax`, `TaggedArguments` | the same types in `gufo_core::json_constraint`; `ToolFormat::syntax()` gives the built-in models' descriptors, and their grammars are built from them |
+| `runner_cli.cpp` (#1303) | `src/cli/src/prompt/loom.rs`, `src/cli/src/bench/loom.rs` |
+| `serving.hip: false` | `start_loom` in `src/cli/src/serve.rs`: no GGUF read, no `hipMemGetInfo` in the load log |
+
+Every Loom call goes through `&mut` of the embed handle behind the model's
+mutex, as the C API requires. Gufo's recursive mutex covers a cache payload
+released inside a runner call; here a released payload queues its
+checkpoint, which the next holder of the lock releases. A request, decoder
+or checkpoint handle is freed only by its own model (`gufo-loom-embed`
+refuses another model's handle).
+
+## Tests
+
+```sh
+cargo test --profile gpu-test -p gufo-loom-embed   # library search, header constants, dlopen
+cargo test --profile gpu-test -p gufo-loom         # no GPU, no Loom runtime
+```
+
+- `gufo-loom-embed`: the library search order, the header's ABI version and
+  SDK, symbol resolution; `build.rs` fails when the header and the Rust
+  declarations differ.
+- `runner_tests` (upstream `runner_logits_test.cpp`, against `fake.rs`, a
+  port of `fake_embed.cpp`): the device path without host needs, logprobs
+  from the logit rows (greedy equal to the device), penalties and min-p on
+  the host, seeded sampling, JSON schemas enforced from the logits, a
+  required tool call in the package's native syntax, automatic tools on the
+  device until the call marker, a package without a dialect (no tool
+  grammar; a reasoning close other than `</think>` turns grammars off),
+  hosted and device rows in one batch, select/advance against the batch,
+  the reasoning close from the template, and the native grammars accepting
+  the templates' own renderings (`qwen_xml`, `gemma4`).
+- `tests/package.rs` (upstream `package_test.cpp`): presets per GPU,
+  installed and fetched layouts, option overrides, missing files, stale
+  private directories (the `flock` owner lock, as Gufo's), linked
+  directories, SDK series, unsafe card paths, probing, and loom-fun
+  repositories resolved to models against a fake Hub.
+
+## Against Gufo v0.36.0
+
+`cpp/gufo-cpp-v0.36.0-loom` (Gufo v0.36.0 with Loom, runtime from
+hrx-system 0cd370f2 = v0.2.0) and rusty-gufo served
+`loom-fun/unsloth-Qwen3.5-2B-loom` (installed by Gufo's `gufo model
+install`, preset `chat`, logits on, `qwen_xml`), one after the other on
+gfx1151, 2026-11-23, with the same greedy requests: plain chat, thinking off,
+automatic and required tool calls, a strict JSON schema, logprobs (top 2),
+an image (96x64 PNG), thinking on alone, with tools and with a JSON object,
+a streamed request with and without thinking, and a second turn served from
+the prefix cache (twice). Content, reasoning, tool calls, finish reasons,
+logprobs, prompt and completion tokens, reasoning tokens and cached tokens
+are equal in every case (15/15):
+
+- RAM cache (endpoint mode: device checkpoints).
+- `--cache-disk`: the first server (image mode, checkpoints as host images)
+  and a second one that restored them from disk (equal cached token counts).
+- `--sessions 4` with four concurrent requests (batched epochs of width 4):
+  each equals its serial output, on both.
+- `gufo prompt`, `chat` and `bench` on the package directory: the same
+  prompt output and statistics lines; Gufo's runner `chat` prints no
+  responses (it waits without a token callback), rusty-gufo's does.
+
+With `AMD_LOG_LEVEL=3`, neither server printed a HIP log line while serving
+the package (`gufo diagnose` prints 19), so the Loom process makes no HIP
+call. `gufo model list` shows the two installed packages as Gufo does.
+
+`loom-fun/unsloth-Qwen3.8-27B-UD-Q4_K_XL` (smoke, rusty-gufo only): the
+same requests complete, with reasoning, tool calls, the JSON schema, the
+image and the cache reuse.
+
+## Open
+
+- Reasoning tokens are counted from token sequences, Gufo v0.36.0 counts
+  them in the emitted text (`piece_ends`); equal on every comparison above.

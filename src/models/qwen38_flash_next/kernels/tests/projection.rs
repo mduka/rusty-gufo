@@ -98,7 +98,8 @@ fn check_decode_grouping(m: usize, k: usize) {
     stream.download(out.as_slice(), &mut single).unwrap();
 
     for n in 2..=tokens {
-        if m == 320 && k == 10240 && n > 32 && n % 8 != 0 {
+        // The HC projection takes wider batches in multiples of eight.
+        if m == 320 && k == 10240 && n > 48 && n % 8 != 0 {
             continue;
         }
         let mut batch = stream.alloc::<f32>(n * m + 4).unwrap();
@@ -139,6 +140,7 @@ fn batched_rows_keep_their_vector_arithmetic() {
     for (m, k) in [
         (64, 2560),
         (320, 10240),
+        (640, 2560),
         (1024, 2560),
         (10240, 320),
         (2561, 2560),

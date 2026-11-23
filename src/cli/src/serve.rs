@@ -860,6 +860,15 @@ fn start_text(
 ) -> Result<Arc<dyn TextGenerationBackend>> {
     report_load_stage(0.05, "Loading weights");
     let model = Path::new(&options.model);
+    if gufo_loom::probe(model) {
+        return start_loom(options, session_count);
+    }
+    // A directory is a model only when a model claims it (Gufo #1303).
+    if model.is_dir() {
+        return Err(Error::invalid(
+            "No text provider found for model architecture",
+        ));
+    }
     if gufo_gemma4::runner::supports(model) {
         return start_gemma4(options, session_count);
     }
@@ -1342,6 +1351,56 @@ fn start_gemma4(
     )?))
 }
 
+/// A Loom package (a model directory with a Loom card), served on Loom's
+/// kernels through libloom_text_embed (`CreateLoomRunner`): `--sessions`
+/// rows, each able to reach `--context` (the package's own when zero), and
+/// `--mmproj` or the draft model in place of the card's vision or draft
+/// file. It makes no HIP call.
+fn start_loom(
+    options: &LlmOptions,
+    session_count: usize,
+) -> Result<Arc<dyn TextGenerationBackend>> {
+    let draft_option = match options.speculative {
+        serve_cli::SpeculativeBackend::DFlash => "--dflash-model",
+        serve_cli::SpeculativeBackend::DSpark => "--dspark-model",
+        _ => "--mtp-model",
+    };
+    let runner = gufo_loom::load(&gufo_loom::LoomOptions {
+        model_path: options.model.clone(),
+        sessions: session_count,
+        max_context: options.max_context,
+        disk_cache: !options.cache_disk_directory.as_os_str().is_empty(),
+        ram_cache_bytes: if options.cache_ram.enabled {
+            options.cache_ram.capacity_bytes
+        } else {
+            0
+        },
+        vision_model_path: (!options.vision_model.is_empty())
+            .then(|| options.vision_model.clone().into()),
+        draft_model: (!options.draft_model_path.is_empty()).then(|| {
+            (
+                options.draft_model_path.clone().into(),
+                draft_option.to_owned(),
+            )
+        }),
+    })?;
+    let disk_cache = (!options.cache_disk_directory.as_os_str().is_empty()).then(|| {
+        TextRunnerDiskCacheOptions {
+            directory: options.cache_disk_directory.clone(),
+            capacity_bytes: options.cache_disk_bytes,
+            staging_capacity_bytes: options.cache_disk_staging_bytes,
+            ..TextRunnerDiskCacheOptions::default()
+        }
+    });
+    report_load_stage(0.9, "Preparing sessions and cache");
+    Ok(Arc::new(start_backend(
+        runner,
+        disk_cache,
+        options,
+        session_count,
+    )?))
+}
+
 /// `--context 0`: the native context of the GGUF metadata
 /// (`<architecture>.context_length`), per session.
 fn resolve_context(options: &LlmOptions) -> Result<u32> {
@@ -1401,7 +1460,16 @@ fn load_text_stages(
     session_count: usize,
 ) -> std::result::Result<Arc<dyn TextGenerationBackend>, u8> {
     let mut load_log = ModelLoadLog::new("text", Path::new(&options.model));
-    let options = &match resolve_context(options) {
+    // A Loom package drives the GPU through Loom's own driver, which cannot
+    // share the device with HIP in one process: the server then makes no
+    // HIP call at all (Gufo's `serving.hip: false`).
+    let loom = gufo_loom::probe(Path::new(&options.model));
+    let context = if loom {
+        Ok(options.max_context)
+    } else {
+        resolve_context(options)
+    };
+    let options = &match context {
         Ok(max_context) => LlmOptions {
             max_context,
             ..options.clone()
@@ -1437,7 +1505,11 @@ fn load_text_stages(
             "model={} sessions={session_count} context_tokens={} speculative={} \
              draft_limit={} disk_cache={}{served_names}",
             backend.model_id(),
-            options.max_context,
+            if loom {
+                backend.max_context()
+            } else {
+                options.max_context
+            },
             options.speculative.name(),
             draft_limit(options),
             if options.cache_disk_directory.as_os_str().is_empty() {
@@ -1446,7 +1518,7 @@ fn load_text_stages(
                 "enabled"
             }
         ),
-        true,
+        !loom,
     );
     log_sampling_defaults(&*backend, options);
     Ok(backend)

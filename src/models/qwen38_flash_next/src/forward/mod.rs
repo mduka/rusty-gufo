@@ -20,8 +20,8 @@ use crate::routes::{
     Ctx, Error, PendingCombine, Q8Input, Result, launch_error, launched, routed_tile_rows,
 };
 use crate::state::{
-    ATTN_SPLITS, AttentionState, DraftTable, Host, LinearState, RollbackRow, SELECT_CHUNK, Scratch,
-    VEC_BATCH,
+    ATTN_SPLITS, AttentionState, DraftTable, Host, LinearState, Q8tKey, RollbackRow, SELECT_CHUNK,
+    Scratch, VEC_BATCH,
 };
 use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 

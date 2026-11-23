@@ -273,7 +273,7 @@ impl Pass<'_> {
                     .address();
                 self.ctx.stage.half_src = Some((address, n, w.hidden, false));
                 if !half_only {
-                    self.ctx.stage.q8t_src = Some((address, n, w.hidden));
+                    self.ctx.stage.q8t_src = Some(Q8tKey::tiled(address, n, w.hidden));
                 }
             }
         } else if rows_slot.is_some() {

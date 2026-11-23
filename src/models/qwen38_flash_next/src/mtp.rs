@@ -460,6 +460,9 @@ impl Executor {
                 .slice_mut(0..8 * (rows * MTP_CANDIDATES + capacity)),
             rows as u32,
             vocab,
+            None,
+            0,
+            0,
             capacity as u32,
             workspace as u32,
         )

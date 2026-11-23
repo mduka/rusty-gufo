@@ -103,12 +103,53 @@ pub(crate) struct Stage {
     pub q8_src: [Option<(usize, u32, u32)>; 2],
     pub x_q8t: DeviceBuffer<u8>,
     pub mmq: DeviceBuffer<u8>,
-    /// (device address, rows, cols) of the rows in `x_q8t`.
-    pub q8t_src: Option<(usize, u32, usize)>,
+    /// The rows in `x_q8t` and their layout.
+    pub q8t_src: Option<Q8tKey>,
     /// (device address, rows, cols, bf16) of the rows in `x_half`.
     pub half_src: Option<(usize, u32, usize, bool)>,
     /// Expert IDs (all zero) of the Q4_K draft head's rows.
     pub draft_head_ids: DeviceIndices,
+}
+
+/// The layout of the activation rows in `Stage::x_q8t`: the W8A8 GEMM's
+/// tiles or the quantized tier's Q8_1 rows, which the batched decode routes
+/// read. Both are bytes of the same rows, so a reuse must match the layout.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Q8tLayout {
+    /// Tiled Q8 activations (`q8_tiled_bytes`).
+    Tiled,
+    /// Q8_1 rows padded to 512 values (`q8_1_bytes`).
+    Q8_1,
+}
+
+/// What `Stage::x_q8t` holds: `rows` rows of `cols` values from the device
+/// address `address`, in `layout`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Q8tKey {
+    pub address: usize,
+    pub rows: u32,
+    pub cols: usize,
+    pub layout: Q8tLayout,
+}
+
+impl Q8tKey {
+    pub fn tiled(address: usize, rows: u32, cols: usize) -> Self {
+        Self {
+            address,
+            rows,
+            cols,
+            layout: Q8tLayout::Tiled,
+        }
+    }
+
+    pub fn q8_1(address: usize, rows: u32, cols: usize) -> Self {
+        Self {
+            address,
+            rows,
+            cols,
+            layout: Q8tLayout::Q8_1,
+        }
+    }
 }
 
 /// A run of the phase scratch, in floats (one of the views `stage` hands

@@ -481,15 +481,22 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
         if tools_apply {
             let required = request.tool_choice == ToolChoice::Required;
             // A native model keeps its call syntax for every schema: what the tags cannot carry is best effort.
-            let format = self.scheduler.runner().tool_format();
+            // A runner whose model writes another syntax than the markup it
+            // publishes names the one grammars constrain (Gufo #1303).
+            let runner = self.scheduler.runner();
+            let native = runner.tool_grammar_syntax(request);
+            let format = runner.tool_format();
             let mut parameters = Vec::with_capacity(request.tools.len());
             for tool in &request.tools {
                 let enforce = strict_tool(&tool.definition_json)?;
                 let schema = json::parse_str(&tool.parameters_json)?;
-                parameters.push(
-                    JsonConstraint::tool_parameters(&schema, enforce, format)?
+                parameters.push(match &native {
+                    Some(syntax) => {
+                        JsonConstraint::tool_parameters_syntax(&schema, enforce, syntax)?
+                    }
+                    None => JsonConstraint::tool_parameters(&schema, enforce, format)?
                         .ok_or_else(|| Error::logic("tool parameters always compile"))?,
-                );
+                });
             }
             let tools: Vec<Tool> = request
                 .tools
@@ -497,14 +504,14 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
                 .map(|tool| tool.name.clone())
                 .zip(parameters)
                 .collect();
-            grammar = JsonConstraint::with_tools(
-                grammar,
-                tools,
-                required,
-                response_format.is_none() && request.parallel_tool_calls,
-                format,
-            )?;
-            if format == ToolFormat::Json {
+            let parallel = response_format.is_none() && request.parallel_tool_calls;
+            grammar = match &native {
+                Some(syntax) => {
+                    JsonConstraint::with_tools_syntax(grammar, tools, required, parallel, syntax)?
+                }
+                None => JsonConstraint::with_tools(grammar, tools, required, parallel, format)?,
+            };
+            if native.is_none() && format == ToolFormat::Json {
                 instruction.push_str(
                     "\nIf a tool is needed, respond using the JSON tool-call form \
                      <tool_call>{\"name\":\"function_name\",\"arguments\":{...}}</tool_call>. \
@@ -540,9 +547,13 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
         let mut grammar =
             grammar.ok_or_else(|| Error::logic("structured request has no grammar"))?;
         // The reasoning phase uses the model's delimiters, as the response
-        // parsers do; output that may open it itself keeps that choice.
+        // parsers do (or the ones its model writes, when the runner
+        // publishes others); output that may open it itself keeps that
+        // choice.
         let runner = self.scheduler.runner();
-        let markup = runner.reasoning_markup();
+        let markup = runner
+            .reasoning_grammar_markers(request)
+            .unwrap_or_else(|| runner.reasoning_markup());
         match runner.initial_output_state(request) {
             InitialOutputState::Reasoning => {
                 grammar = JsonConstraint::with_reasoning_markup(grammar, markup.end, "")?;

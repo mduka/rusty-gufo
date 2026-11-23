@@ -40,7 +40,11 @@ transcription endpoint) and `diagnose`. Their options are in
 Requests share the loaded weights and tokenizer; each request leases a
 preallocated session with its own KV, recurrent, graph, activation and logit
 state.
-`--sessions N` controls the bounded execution session pool, not the number of
+`--model` names a GGUF file, or a model directory that a model claims: a
+[Loom package](models/loom/README.md) (a directory with a Loom card,
+`model.json`) is served on AMD Loom, whose kernels the package brings; that
+server makes no HIP call, so a Loom package and a HIP model run in separate
+servers. `--sessions N` controls the bounded execution session pool, not the number of
 remembered conversations. Checkpoints have separate entry and memory limits;
 see [KV cache](KV-CACHE.md#limits). The scheduler batches ready
 requests when the model runner supports their execution mode.

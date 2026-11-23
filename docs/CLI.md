@@ -352,6 +352,14 @@ gufo model verify                 # check the installed files' SHA-256
 gufo model remove qwen3-asr
 ```
 
+Models resolved at install time are named by their Hugging Face repository:
+every loom-fun package installs with `gufo model install loom-fun/<NAME>`,
+at the revision built for the Loom runtime's SDK, with the repositories of
+its parameter files at the revisions its card pins
+([Loom packages](models/loom/README.md)); `--model loom-fun/<NAME>` then
+names it, and `prompt`, `chat`, `bench` and `serve llm` also take a package
+directory.
+
 Pass an installed model's ID to `--model` of any command; a path still works
 for weights you download yourself, and an ID that is known but not installed
 is an error. `install` also fetches a model's default companions, such as an

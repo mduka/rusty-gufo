@@ -20,6 +20,7 @@ for inference; everything around inference is free to change.
 | VoxCPM2 | [gufo-extensions/voxcpm](https://github.com/gufo-extensions/voxcpm) `0941cd1`, built on Gufo 0.34.0 (`2845939b`) |
 | Nemotron 3.5 ASR Streaming 0.6B | [gufo-extensions/nemotron_asr](https://github.com/gufo-extensions/nemotron_asr) `c256b69` (0.1.2), built on Gufo 0.34.0 (`2845939b`) |
 | Qwen3.6 35B-A3B | [strycast-qwen35moe-gufo-extension](https://github.com/slimsami/strycast-qwen35moe-gufo-extension) `4882b7a`, built on Gufo `0fb50ce4`; for images with its vision gate opened to width 2048 and Gufo v0.35.0's fused vision attention (Gufo #1236) in its encoder |
+| Loom packages (loom-fun) | Gufo [v0.36.0](https://github.com/gufo-org/gufo/releases/tag/v0.36.0) (`4a7d8c6d`) built with Loom (`src/models/loom`), on the Loom runtime of hrx-system v0.2.0 (`0cd370f2`); no kernels of its own: the package's kernels run in that runtime ([checks](models/loom/CHECKS.md)) |
 
 1. **Inference stays equivalent.** From the same inputs, every model produces
    the same output tokens as the C++ build of its reference with the same
@@ -100,6 +101,7 @@ Against Gufo v0.34.0, for users and contributors alike. Everything not listed be
 | A stream cancelled before any output | Still commits its empty response (logged as `disconnected` once the client is gone); Gufo writes nothing and logs `completed`. |
 | Range errors | Bounds print as integers, without `std::to_string`'s decimals. |
 | Unicode property escapes in schema patterns | General categories and the binary properties listed under [structured output](../SERVER.md#structured-output) are accepted; scripts, blocks and other properties are rejected, where Gufo resolves them through ICU. |
+| Loom provider (Gufo #1315, #1303) | A built-in model crate (`gufo-loom`) instead of an extension: no extension manifest or `serving.hip` metadata; a server that loads a Loom package makes no HIP call, as Gufo's. The runtime is loaded through `gufo-loom-embed`, the crate that holds every call into it; besides Gufo's places it honours `GUFO_LOOM_LIBRARY` ([Loom packages](../models/loom/README.md#the-loom-runtime)). Checkpoints whose cache payloads die inside a runner call are released by the next holder of the model lock (Gufo's mutex is recursive). Gufo's runner `chat` prints no responses; rusty-gufo's does. |
 | A panic on the scheduler thread | Fails resident and queued requests with 503 `scheduler_failed` and exits with status 70 ([lifecycle](../SERVER.md#lifecycle-and-limits)); Gufo terminates. |
 | Structured-output vocabulary at startup | A build failure does not stop the server; the first constrained request builds it again and reports the error. Gufo fails startup. |
 | DeepSeek V4 Flash startup lines | Written to stderr directly, so `--log-level` does not filter them. |

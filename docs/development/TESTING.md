@@ -140,7 +140,9 @@ variable's name stands in for the path, so the failure says what to set.
 `GUFO_QWEN35MOE_FIXTURES` names the local Qwen3.6 35B-A3B reference set
 instead (default `target/qwen35moe`). Each model's
 [page](../models/README.md) gives its files and how to download them; the
-largest models take 80 to 100 GB each.
+largest models take 80 to 100 GB each. Loom packages need no file for their
+tests (a fake runtime stands in); serving one needs the Loom runtime,
+which `GUFO_LOOM_LIBRARY` can name ([Loom packages](../models/loom/README.md#the-loom-runtime)).
 
 ## Local fixtures
 

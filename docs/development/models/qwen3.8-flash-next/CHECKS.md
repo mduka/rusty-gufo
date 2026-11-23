@@ -49,9 +49,12 @@ against the separate and the batched kernels, eager and replayed
 (`hc_mix.rs`, `CheckFusedDecodeMixer`), and projection rows across pass
 widths and launch groups (`projection.rs`, `CheckW8A8PassWidths`), up to
 four checkpoints inside one Gated DeltaNet pass and the raw rows the fused
-SSM projection keeps for them (`checkpoint.rs`), and dynamic YaRN's key
+SSM projection keeps for them (`checkpoint.rs`), dynamic YaRN's key
 re-rotation against keys written at the target factor (`rope_yarn.rs`,
-`CheckRerotation`):
+`CheckRerotation`), every row of a routed gate/up batch over eight rows (the
+wave32 expert groups) against the row projected alone with the contract's
+exact scratch (`moe_gated.rs`), and the dense Q4_K draft head against the
+routed one at one to eight rows (`draft_head.rs`):
 
 ```sh
 cargo test --profile gpu-test -p gufo-qwen38-flash-next-kernels --features gpu

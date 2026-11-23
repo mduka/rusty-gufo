@@ -4,8 +4,9 @@ check-unsafe.py — Rust `unsafe` policy for gufo (docs/development/DESIGN.md)
 
 Validates that:
 1. Hand-written `unsafe` appears only in src/hip (gufo-hip), in src/ffmpeg
-   (gufo-ffmpeg, the FFmpeg boundary) and in the jobserver handoff of
-   src/kernel_build/src/compile.rs.
+   (gufo-ffmpeg, the FFmpeg boundary), in src/models/loom/embed
+   (gufo-loom-embed, the Loom runtime's C API) and in the jobserver handoff
+   of src/kernel_build/src/compile.rs.
 2. Kernel crates (src/models/*/kernels, src/cli/kernels) allow `unsafe_code`
    only on their generated module and deny it everywhere else.
 3. Every other crate root forbids `unsafe_code`.
@@ -18,9 +19,12 @@ from pathlib import Path
 from typing import List
 
 # The gufo-hip crate itself; other crates below src/hip (e.g. smoke) are checked.
-# gufo-ffmpeg holds the FFmpeg calls of video decoding.
-UNSAFE_ANYWHERE = ("src/hip/src/", "src/hip/build.rs", "src/ffmpeg/src/")
-UNSAFE_CRATE_ROOTS = {"src/hip/src/lib.rs", "src/ffmpeg/src/lib.rs"}
+# gufo-ffmpeg holds the FFmpeg calls of video decoding, gufo-loom-embed the
+# calls into the Loom runtime (libloom_text_embed).
+UNSAFE_ANYWHERE = ("src/hip/src/", "src/hip/build.rs", "src/ffmpeg/src/",
+                   "src/models/loom/embed/src/")
+UNSAFE_CRATE_ROOTS = {"src/hip/src/lib.rs", "src/ffmpeg/src/lib.rs",
+                      "src/models/loom/embed/src/lib.rs"}
 UNSAFE_FILES = {"src/kernel_build/src/compile.rs"}
 DENY_ROOTS = {"src/kernel_build/src/lib.rs"}
 KERNEL_ROOT = re.compile(r"^src/(models/[^/]+|cli)/kernels/src/lib\.rs$")
@@ -66,7 +70,8 @@ def check(root: Path) -> List[str]:
         for number, line in enumerate(code.splitlines(), start=1):
             if UNSAFE_TOKEN.search(line):
                 errors.append(
-                    f"{rel}:{number}: unsafe outside gufo-hip and gufo-ffmpeg: {line.strip()}"
+                    f"{rel}:{number}: unsafe outside gufo-hip, gufo-ffmpeg and gufo-loom-embed: "
+                    f"{line.strip()}"
                 )
 
     for path in crate_roots(root):
@@ -92,7 +97,8 @@ def main() -> int:
     if errors:
         return 1
     print(
-        "[check-unsafe] PASSED: unsafe code is confined to gufo-hip, gufo-ffmpeg and generated launchers."
+        "[check-unsafe] PASSED: unsafe code is confined to gufo-hip, gufo-ffmpeg, "
+        "gufo-loom-embed and generated launchers."
     )
     return 0
 

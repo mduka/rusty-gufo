@@ -10,7 +10,8 @@ use gufo_cache::ResourceLedger;
 use gufo_cache::testing::FakeAdapter;
 
 use gufo_core::json_constraint::{
-    ConstraintVocabulary, JsonConstraint, Piece, TokenConstraint, ToolFormat,
+    ConstraintVocabulary, JsonConstraint, Piece, TokenConstraint, ToolFormat, ToolSyntax,
+    ValueSyntax,
 };
 use gufo_core::sampling::{ReasoningBudget, SamplingConfig, SamplingOverrides, TextModelPreset};
 use gufo_core::text::{
@@ -35,6 +36,8 @@ use fake_cache::{
 /// the messages' content with their server framing.
 struct EchoRunner {
     tool_format: ToolFormat,
+    /// The call syntax grammars constrain, beside the published format.
+    grammar_syntax: Option<ToolSyntax>,
     /// Output starts in reasoning, and `<think>`, `</think>` and `\n</think>`
     /// are control tokens 300, 301 and [10, 301].
     reasoning: bool,
@@ -61,6 +64,7 @@ impl Default for EchoRunner {
     fn default() -> Self {
         Self {
             tool_format: ToolFormat::Json,
+            grammar_syntax: None,
             reasoning: false,
             opens: false,
             after_reasoning: false,
@@ -195,6 +199,10 @@ impl TextModelRunner for EchoRunner {
 
     fn tool_format(&self) -> ToolFormat {
         self.tool_format
+    }
+
+    fn tool_grammar_syntax(&self, _: &ChatRequest) -> Option<ToolSyntax> {
+        self.grammar_syntax.clone()
     }
 
     fn build_constraint_vocabulary(&self) -> Result<ConstraintVocabulary> {
@@ -727,6 +735,65 @@ fn accepts(grammar: &JsonConstraint, text: &str) -> bool {
         }
     }
     grammar.complete(&state)
+}
+
+/// A runner's grammar syntax spells the constrained calls while parsing
+/// keeps the published format, and adds no JSON-call instruction (Gufo
+/// #1303, upstream's `RawRunner`).
+#[test]
+fn a_grammar_syntax_spells_the_calls() {
+    let runner = Arc::new(EchoRunner {
+        grammar_syntax: Some(ToolSyntax {
+            open: "<<invoke:".into(),
+            name_suffix: ">>".into(),
+            close: "<</invoke>>".into(),
+            name_delimiters: ">".into(),
+            values: ValueSyntax {
+                string_open: "«".into(),
+                string_close: "»".into(),
+                bare_keys: true,
+                whitespace: false,
+                sorted_keys: true,
+                keyword_root: false,
+            },
+            ..ToolSyntax::default()
+        }),
+        ..EchoRunner::default()
+    });
+    let pool = Arc::new(TextRunnerPool::new(runner.clone(), 1, None).expect("pool"));
+    let backend: Arc<dyn TextGenerationBackend> =
+        Arc::new(ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend"));
+    let mut request = chat("go");
+    request.tool_choice = ToolChoice::Required;
+    request.tools = vec![ChatTool {
+        name: "record".into(),
+        parameters_json: r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}"#.into(),
+        ..ChatTool::default()
+    }];
+    let mut generation = backend::start_chat(
+        &backend,
+        &request,
+        4096,
+        &SamplingConfig::default(),
+        None,
+        false,
+    )
+    .expect("start");
+    assert_eq!(generation.tool_format(), Some(ToolFormat::Json));
+    let prompt = generation.wait(None).expect("wait").text;
+    assert_eq!(prompt, b"go", "no JSON-call instruction");
+    let constraint = runner
+        .constraint
+        .lock()
+        .expect("constraint")
+        .clone()
+        .expect("a grammar");
+    let grammar = constraint.grammar();
+    assert!(accepts(grammar, "<<invoke:record>>{text:«hi»}<</invoke>>"));
+    assert!(!accepts(
+        grammar,
+        r#"<tool_call>{"name":"record","arguments":{"text":"hi"}}</tool_call>"#
+    ));
 }
 
 /// A model that opens its reasoning itself (Gemma 4's thought channel):

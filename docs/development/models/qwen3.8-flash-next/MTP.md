@@ -11,9 +11,13 @@ fall outside this vocabulary. The 98,304 prefix rows are a Q4_K copy of the
 Q8_0 output head (141.6 MiB more device memory), quantized once at load on
 the GPU with ggml's reference `quantize_row_q4_K_ref` arithmetic (Gufo #1209;
 the kernel is built without fast math or contraction); the table rows and
-every target head stay Q8_0. The copy projects as one routed expert, so a
-row's draft logits are the same alone and in any batch, and seeded sampled
-requests still replay independently of scheduling.
+every target head stay Q8_0. At one to eight rows the copy projects through
+the dense Q4_K decode kernel (Gufo #1321), as the C++ engine does: two to
+eight rows reproduce the routed-expert projection of earlier releases bit
+for bit, while the one-row form, compiled apart under fast math, rounds
+differently in the last bits. A draft row's logits are thus the same in
+every batch of two or more subset rows, but a lone draft can differ from a
+batched one; sampled text can follow, as in the C++ engine.
 
 Single-session sampling, including the default thinking-on and thinking-off
 presets, can use this smaller head with the existing acceptance/length

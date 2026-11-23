@@ -20,6 +20,7 @@ to make it faster. How to use a model is on its page under
 | Nemotron 3.5 ASR Streaming 0.6B | `src/models/nemotron_asr` | gufo-extensions/nemotron_asr `c256b69` (0.1.2) | [checks](nemotron-3.5-asr/CHECKS.md) | [experiments](nemotron-3.5-asr/EXPERIMENTS.md) |
 | EmbeddingGemma 2 | `src/models/embedding_gemma2` | Gufo v0.34.0 | [checks](embeddinggemma-2/CHECKS.md) | [experiments](embeddinggemma-2/EXPERIMENTS.md) |
 | Qwen-Image-2.1 | `src/models/qwen_image_21` | Gufo v0.34.0 | [checks](qwen-image-2.1/CHECKS.md) | [experiments](qwen-image-2.1/EXPERIMENTS.md) |
+| Loom packages | `src/models/loom` | Gufo v0.36.0 (`src/models/loom`) | [checks](loom/CHECKS.md) | [experiments](loom/EXPERIMENTS.md) |
 
 The extensions are built on the Gufo revisions [relation to Gufo](../PARITY.md)
 names; it explains the references and the equivalence rule.

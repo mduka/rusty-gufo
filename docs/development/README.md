@@ -99,10 +99,11 @@ are set at build time.
 - **Speed, load time and memory** stay at least as good as the reference's,
   by the gates of [performance against Gufo](PARITY.md#performance-against-gufo).
   Successful optimizations become the default path, without extra switches.
-- **`unsafe`** lives in `gufo-hip`, `gufo-ffmpeg`, the generated launcher
-  modules of the kernel crates and the kernel build's one call into Cargo's
-  jobserver; every other crate forbids it (`tools/ci/check-unsafe.py`).
-  Changes to `src/hip/`, `src/ffmpeg/`, the shims and any `launch.toml` get
+- **`unsafe`** lives in `gufo-hip`, `gufo-ffmpeg`, `gufo-loom-embed` (the
+  Loom runtime's C API), the generated launcher modules of the kernel crates
+  and the kernel build's one call into Cargo's jobserver; every other crate
+  forbids it (`tools/ci/check-unsafe.py`). Changes to `src/hip/`,
+  `src/ffmpeg/`, `src/models/loom/embed/`, the shims and any `launch.toml` get
   the review of `unsafe` code ([safety model](DESIGN.md#safety-model)).
 - **Qwen control-token spellings** live in `src/core/src/qwen_tokenizer.rs`
   and `src/models/qwen/src/chat_template.rs`, mirrored for Python in

@@ -250,14 +250,10 @@ impl<'a> Compiler<'a> {
                     .any(|key| schema.contains(key)) =>
             {
                 let predicate = self.string_predicate(schema);
-                if self.gemma {
-                    self.gemma_string(&predicate)?
-                } else {
-                    self.lexeme(JsonSchemaLexeme::string(&predicate)?)
-                }
+                self.string_value(&predicate, depth == 1)?
             }
             "integer" => self.integer_bounds(schema)?,
-            other => self.primitive(other)?,
+            other => self.primitive(other, depth == 1)?,
         })
     }
 
@@ -306,7 +302,7 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             match self.value_for(&base, value, 0) {
-                Ok(Some(canonical)) => choices.push(self.value_literal(&canonical)?),
+                Ok(Some(canonical)) => choices.push(self.value_literal(&canonical, depth == 1)?),
                 Ok(None) | Err(SchemaError::Empty(_)) => {}
                 Err(error) => return Err(error),
             }
@@ -346,6 +342,13 @@ impl<'a> Compiler<'a> {
                 "objects require properties and additionalProperties: false",
             ));
         }
+        // The root object of keyword arguments has no braces and `=` after
+        // each name.
+        let keywords = self.values.keyword_root && depth == 0;
+        if keywords && !closed {
+            return Err(invalid("keyword arguments need a closed parameter object"));
+        }
+        let assign = if keywords { b'=' } else { b':' };
         self.properties += properties.len();
         if self.properties > 5000 {
             return Err(invalid("maximum property count is 5000"));
@@ -380,18 +383,18 @@ impl<'a> Compiler<'a> {
             // may follow them. The wildcard excludes declared names, so an
             // extra, wrongly typed duplicate cannot overwrite a validated
             // field; it matches decoded Unicode, so escapes cannot bypass it.
-            let key = if self.gemma {
+            let key = if self.values.bare_keys {
                 let declared = properties
                     .members()
                     .iter()
                     .map(|(name, _)| name.clone())
                     .collect();
-                self.gemma_key(&declared)?
+                self.bare_key(&declared)?
             } else if properties.is_empty() {
-                self.string
+                self.key
             } else {
                 let predicate = Value::object().with("pattern", exclude_names(properties, ""));
-                self.lexeme(JsonSchemaLexeme::string(&predicate)?)
+                self.string_value(&predicate, false)?
             };
             let value = match additional {
                 Some(extra)
@@ -402,7 +405,7 @@ impl<'a> Compiler<'a> {
                 }
                 _ => self.generic_value(MAX_DEPTH - depth)?,
             };
-            let member = self.seq(vec![key, self.ws, byte(b':'), self.ws, value])?;
+            let member = self.seq(vec![key, self.ws, byte(assign), self.ws, value])?;
             let more = self.seq(vec![self.ws, byte(b','), self.ws, member])?;
             let tail = self.repeat(more)?;
             let first = self.seq(vec![member, tail])?;
@@ -415,11 +418,17 @@ impl<'a> Compiler<'a> {
             if required.contains(key) {
                 required_at.push(members.len());
             }
-            let name = self.key_literal(key)?;
+            if keywords && !is_identifier(key) {
+                return Err(invalid(
+                    "property name cannot be written as a keyword argument",
+                ));
+            }
+            let name = self.key_literal(key, keywords)?;
+            let ws = if keywords { self.seq(vec![])? } else { self.ws };
             let body = self.visit(value, depth + 1)?;
-            members.push(self.seq(vec![name, self.ws, byte(b':'), self.ws, body])?);
+            members.push(self.seq(vec![name, ws, byte(assign), ws, body])?);
         }
-        self.object_members(&members, &required_at, suffix)
+        self.object_members(&members, &required_at, suffix, keywords)
     }
 
     /// The members of an object after its `{`, then `suffix`: index 0 of a
@@ -431,6 +440,7 @@ impl<'a> Compiler<'a> {
         members: &[u32],
         required_at: &[usize],
         suffix: [u32; 2],
+        keywords: bool,
     ) -> Result<u32, SchemaError> {
         type Next = [u32; 2];
         let ws = self.ws;
@@ -465,7 +475,7 @@ impl<'a> Compiler<'a> {
         // and the rules stay linear in the member count.
         let last = required_at.last().copied().unwrap_or(0);
         if required_at.is_empty() || last + 1 == required_at.len() {
-            return self.seq(vec![byte(b'{'), self.ws, after[0][0], self.ws, byte(b'}')]);
+            return self.braces(after[0][0], keywords);
         }
         let early: Vec<usize> = (0..last).filter(|&p| !is_required(p)).collect();
         // any_early[j]: early members from j onwards in order, then the
@@ -519,7 +529,15 @@ impl<'a> Compiler<'a> {
             }
             spine = next;
         }
-        self.seq(vec![byte(b'{'), self.ws, spine[0], self.ws, byte(b'}')])
+        self.braces(spine[0], keywords)
+    }
+
+    /// An object's members in braces, or bare as keyword arguments.
+    fn braces(&mut self, inner: u32, keywords: bool) -> Result<u32, SchemaError> {
+        if keywords {
+            return self.seq(vec![inner]);
+        }
+        self.seq(vec![byte(b'{'), self.ws, inner, self.ws, byte(b'}')])
     }
 
     pub(super) fn array(&mut self, schema: &Value, depth: usize) -> Result<u32, SchemaError> {

@@ -23,7 +23,7 @@ use crate::ngram::{NgramCounters, NgramGatherOwner, NgramHistory, NgramTable, ha
 use crate::rope_scaling::{RopeScaling, YarnRope, make_yarn_rope};
 use crate::routes::{Ctx, Error, Route, launch_error};
 use crate::state::{
-    Host, ROLLBACK_ROWS, Scratch, Session, Stage, VEC_BATCH, gdn_rollback_row_floats,
+    Host, Q8tKey, ROLLBACK_ROWS, Scratch, Session, Stage, VEC_BATCH, gdn_rollback_row_floats,
     indexer_capacity,
 };
 use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
@@ -1862,7 +1862,7 @@ pub(crate) struct Dispatch {
     route: Route,
     q8_slot: usize,
     q8_src: [Option<(usize, u32, u32)>; 2],
-    q8t_src: Option<(usize, u32, usize)>,
+    q8t_src: Option<Q8tKey>,
     half_src: Option<(usize, u32, usize, bool)>,
 }
 

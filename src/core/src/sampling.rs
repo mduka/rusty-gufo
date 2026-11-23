@@ -11,7 +11,7 @@ mod logit_row;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, OnceLock};
 
-use crate::json_constraint::{State as ConstraintState, TokenConstraint};
+use crate::json_constraint::{State as ConstraintState, TokenBitmask, TokenConstraint};
 use crate::text::{Error, Result};
 
 use logit_row::LogitRow;
@@ -480,6 +480,30 @@ fn better_first(left: &Probability, right: &Probability) -> std::cmp::Ordering {
 
 /// `IsBetterCandidate` over penalized logits, the same order.
 type Candidate = Probability;
+
+/// A finite candidate ordered worse-last, so a max-heap keeps the worst of
+/// its top-k on top (the C++ `std::push_heap` with `IsBetterProbability`).
+struct Worst(Candidate);
+
+impl Ord for Worst {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        better_first(&self.0, &other.0)
+    }
+}
+
+impl PartialOrd for Worst {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Worst {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Worst {}
 
 /// `sum > 0 && isfinite(sum)`: false for NaN too.
 fn positive_finite(value: f64) -> bool {
@@ -1090,6 +1114,41 @@ impl SamplerState {
             .then(|| budget.forced[self.reasoning.forced])
     }
 
+    /// Whether a grammar binds this sampler (`HasConstraint`).
+    pub fn has_constraint(&self) -> bool {
+        self.config.constraint.is_some()
+    }
+
+    /// Whether the next sampled token may be `token` (`AllowsToken`): the
+    /// forced token, or one the grammar admits in its current state.
+    pub fn allows_token(&self, token: TokenId) -> Result<bool> {
+        if let Some(forced) = self.forced_token() {
+            return Ok(token == forced);
+        }
+        let Some(constraint) = &self.config.constraint else {
+            return Ok(true);
+        };
+        if let Some((mask, _)) = self.constraint_mask.0.get() {
+            return Ok(mask.get(token as usize).copied().unwrap_or(false));
+        }
+        let vocabulary = constraint.vocabulary();
+        Ok((token as usize) < vocabulary.len()
+            && vocabulary.allows(constraint.grammar(), &self.constraint_state, token)?)
+    }
+
+    /// The current state's packed grammar mask if the binding has it cached
+    /// (`CachedConstraintBitmask`); none without a grammar, while a token is
+    /// forced or before the mask is built.
+    pub fn cached_constraint_bitmask(&self) -> Option<Arc<TokenBitmask>> {
+        if self.forced_token().is_some() {
+            return None;
+        }
+        self.config
+            .constraint
+            .as_ref()?
+            .lookup_cached_bitmask(&self.constraint_state)
+    }
+
     /// Restarts the budget, counting the reasoning already in the prompt,
     /// or waiting for the output to open it.
     fn start_reasoning(&mut self) {
@@ -1384,6 +1443,23 @@ impl SamplerState {
                 1.0,
             );
         }
+        // A grammar's greedy and top-k rows read the mask instead of masking
+        // a copy of the logits; both equal the masked row bit for bit.
+        if let Some(constraint) = &self.config.constraint {
+            if self.config.temperature == 0.0 {
+                self.config.validate()?;
+                return SamplingDistribution::with_total(
+                    vec![Probability {
+                        token: self.sample_constrained_greedy(constraint, logits)?,
+                        value: 1.0,
+                    }],
+                    1.0,
+                );
+            }
+            if self.config.top_k > 0 {
+                return self.distribution_constrained_top_k(constraint, logits);
+            }
+        }
         if let Some(constraint) = &self.config.constraint
             && self.needs_constraint_mask()?
         {
@@ -1469,6 +1545,198 @@ impl SamplerState {
             .min((self.config.top_k as usize).max(self.config.min_keep.max(1)));
         candidates.sort_unstable_by(better_first);
         candidates.truncate(keep);
+        self.filter_selected(&mut candidates, None);
+        self.selected_distribution(candidates)
+    }
+
+    /// [`distribution_from_candidates`](Self::distribution_from_candidates)
+    /// that also takes a grammar (`TryDistributionFromCandidates`). The
+    /// first `unpenalized_count` candidates are the largest raw logits (an
+    /// invalid ID or a non-finite value marks fewer); every penalized token
+    /// follows. `None` when they cannot prove the full row's top-k, for
+    /// example when too few of them are allowed.
+    pub fn try_distribution_from_candidates(
+        &self,
+        logits: &[LogitCandidate],
+        unpenalized_count: usize,
+    ) -> Result<Option<SamplingDistribution>> {
+        self.config.validate()?;
+        if let Some(forced) = self.forced_token() {
+            return SamplingDistribution::with_total(
+                vec![Probability {
+                    token: forced,
+                    value: 1.0,
+                }],
+                1.0,
+            )
+            .map(Some);
+        }
+        if self.config.temperature <= 0.0 || self.config.top_k <= 0 {
+            return Ok(None);
+        }
+        let Some(constraint) = &self.config.constraint else {
+            return self.distribution_from_candidates(logits).map(Some);
+        };
+        if unpenalized_count == 0 || logits.len() < unpenalized_count {
+            return Ok(None);
+        }
+        let keep = (self.config.top_k as usize).max(self.config.min_keep.max(1));
+        // A token outside the candidates lies at or below the smallest of
+        // the unpenalized ones, unless they ran out of valid entries.
+        let mut saw_empty = false;
+        let mut floor = f64::INFINITY;
+        for candidate in &logits[..unpenalized_count] {
+            if candidate.token == TokenId::MAX || !candidate.value.is_finite() {
+                saw_empty = true;
+                break;
+            }
+            floor = floor.min(f64::from(candidate.value));
+        }
+        if saw_empty {
+            floor = f64::NEG_INFINITY;
+        }
+        let vocabulary = constraint.vocabulary();
+        let mask = self.constraint_mask.0.get().map(|(mask, _)| mask.clone());
+        let mut candidates = Vec::with_capacity(logits.len().min(128));
+        for candidate in logits {
+            if candidate.token == TokenId::MAX || !candidate.value.is_finite() {
+                continue;
+            }
+            if candidate.token as usize >= vocabulary.len() {
+                return Err(Error::invalid("invalid compact token ID"));
+            }
+            let raw = f64::from(candidate.value);
+            let adjusted = find_penalty(&self.penalty_counts, candidate.token)
+                .map_or(raw, |penalty| penalize(raw, &self.config, penalty));
+            if !saw_empty && adjusted.is_finite() && adjusted <= floor {
+                continue;
+            }
+            let allowed = match &mask {
+                Some(mask) => mask.get(candidate.token as usize).copied().unwrap_or(false),
+                None => vocabulary.allows(
+                    constraint.grammar(),
+                    &self.constraint_state,
+                    candidate.token,
+                )?,
+            };
+            if !allowed {
+                continue;
+            }
+            if !adjusted.is_finite() {
+                return Err(Error::runtime(
+                    "sampling penalties produced a non-finite logit",
+                ));
+            }
+            candidates.push(Candidate {
+                token: candidate.token,
+                value: adjusted,
+            });
+        }
+        if candidates.is_empty() || (!saw_empty && candidates.len() < keep) {
+            return Ok(None);
+        }
+        let keep = candidates.len().min(keep);
+        keep_best(&mut candidates, keep);
+        self.filter_selected(&mut candidates, None);
+        self.selected_distribution(candidates).map(Some)
+    }
+
+    /// The top-k distribution under the grammar without a masked copy of
+    /// the row (`DistributionConstrainedTopK`): blocks that cannot reach the
+    /// top-k are skipped, the grammar judges only tokens that could enter
+    /// it, and after 512 such questions the whole mask serves. Equal to
+    /// masking the full row bit for bit.
+    fn distribution_constrained_top_k(
+        &self,
+        constraint: &TokenConstraint,
+        logits: &[f32],
+    ) -> Result<SamplingDistribution> {
+        self.config.validate()?;
+        if logits.is_empty() || logits.len() > TokenId::MAX as usize {
+            return Err(Error::invalid("invalid sampling vocabulary size"));
+        }
+        let vocabulary = constraint.vocabulary();
+        if logits.len() != vocabulary.len() {
+            return Err(Error::invalid(
+                "JSON constraint vocabulary differs from logits",
+            ));
+        }
+        let limit = logits
+            .len()
+            .min((self.config.top_k as usize).max(self.config.min_keep.max(1)));
+        let mut mask = self.constraint_mask.0.get().map(|(mask, _)| mask.clone());
+        let mut allows_calls = 0usize;
+        // The worst kept candidate on top.
+        let mut heap = std::collections::BinaryHeap::with_capacity(limit);
+        let mut walk = PenaltyWalk::new(&self.penalty_counts);
+        for (block_index, block) in logits.chunks(SKIP_BLOCK).enumerate() {
+            let begin = block_index * SKIP_BLOCK;
+            if let Some(Worst(worst)) = heap.peek()
+                && heap.len() == limit
+                && walk.none_in(begin, begin + block.len())
+                && f64::from(block_maximum(block)) <= worst.value
+            {
+                continue;
+            }
+            for (offset, &logit) in block.iter().enumerate() {
+                if !logit.is_finite() {
+                    continue;
+                }
+                let index = begin + offset;
+                let raw = f64::from(logit);
+                let adjusted = walk
+                    .at(index)
+                    .map_or(raw, |penalty| penalize(raw, &self.config, penalty));
+                let candidate = Candidate {
+                    token: index as TokenId,
+                    value: adjusted,
+                };
+                if let Some(Worst(worst)) = heap.peek()
+                    && heap.len() == limit
+                    && adjusted.is_finite()
+                    && better_first(&candidate, worst) != std::cmp::Ordering::Less
+                {
+                    continue;
+                }
+                let allowed = match &mask {
+                    Some(mask) => mask[index],
+                    None => {
+                        allows_calls += 1;
+                        if allows_calls > 512 {
+                            let full = constraint.allowed(&self.constraint_state)?;
+                            let allowed = full[index];
+                            mask = Some(full);
+                            allowed
+                        } else {
+                            vocabulary.allows(
+                                constraint.grammar(),
+                                &self.constraint_state,
+                                candidate.token,
+                            )?
+                        }
+                    }
+                };
+                if !allowed {
+                    continue;
+                }
+                if !adjusted.is_finite() {
+                    return Err(Error::runtime(
+                        "sampling penalties produced a non-finite logit",
+                    ));
+                }
+                if heap.len() == limit {
+                    heap.pop();
+                }
+                heap.push(Worst(candidate));
+            }
+        }
+        if heap.is_empty() {
+            return Err(Error::runtime(
+                "logit distribution contains no finite values",
+            ));
+        }
+        let mut candidates: Vec<Candidate> = heap.into_iter().map(|Worst(c)| c).collect();
+        candidates.sort_unstable_by(better_first);
         self.filter_selected(&mut candidates, None);
         self.selected_distribution(candidates)
     }

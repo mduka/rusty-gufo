@@ -283,6 +283,7 @@ dependencies = [
  "gufo-gemma4",
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-loom",
  "gufo-model",
  "gufo-nemotron",
  "gufo-nemotron-asr",
@@ -509,6 +510,26 @@ dependencies = [
  "jobserver",
  "serde",
  "toml",
+]
+
+[[package]]
+name = "gufo-loom"
+version = "0.1.0"
+dependencies = [
+ "gufo-cache",
+ "gufo-core",
+ "gufo-loom-embed",
+ "gufo-model",
+ "rustix",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "gufo-loom-embed"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

@@ -27,6 +27,7 @@ gufo-serve.workspace = true
 gufo-deepseek-v4-flash = { path = "../models/deepseek_v4_flash" }
 gufo-embedding-gemma2 = { path = "../models/embedding_gemma2" }
 gufo-gemma4 = { path = "../models/gemma4" }
+gufo-loom = { path = "../models/loom" }
 gufo-nemotron = { path = "../models/nemotron" }
 gufo-nemotron-asr = { path = "../models/nemotron_asr" }
 gufo-omnivoice = { path = "../models/omnivoice" }

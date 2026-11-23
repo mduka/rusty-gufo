@@ -32,6 +32,8 @@ members = [
   "src/models/embedding_gemma2/kernels",
   "src/models/gemma4",
   "src/models/gemma4/kernels",
+  "src/models/loom",
+  "src/models/loom/embed",
   "src/models/nemotron",
   "src/models/nemotron/kernels",
   "src/models/nemotron_asr",
@@ -105,6 +107,8 @@ gufo-kernel-build = { path = "src/kernel_build" }
 # Gufo 0.36.0's demand-mapped state memory (`src/mem`): the state ledger, host
 # floors, state declarations, session accounts and the remap barrier.
 gufo-mem = { path = "src/mem" }
+# The Loom runtime (libloom_text_embed), loaded on first use.
+gufo-loom-embed = { path = "src/models/loom/embed" }
 # `gufo model`: the catalog, store and downloads of model weights.
 gufo-model = { path = "src/cli/model" }
 gufo-qwen35moe-kernels = { path = "src/models/qwen35moe/kernels" }

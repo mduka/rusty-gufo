@@ -183,6 +183,265 @@ pub enum ToolFormat {
     Gemma4,
 }
 
+/// How JSON-shaped native arguments spell JSON values (`ValueSyntax`). The
+/// default is JSON; schema semantics (types, bounds, finite values, required
+/// and closed properties) are the same in every spelling. Numbers, `true`,
+/// `false`, `null`, braces, brackets, `:` and `,` keep their JSON spelling.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ValueSyntax {
+    /// Both empty: JSON strings with escapes. Both set: a string is raw
+    /// UTF-8 text between these delimiters, without escapes, which therefore
+    /// cannot contain `string_close`.
+    pub string_open: String,
+    pub string_close: String,
+    /// Object keys are written unquoted, ending at `:`, when they are
+    /// nonempty, hold none of `:{}[],`, have no surrounding whitespace and
+    /// do not begin like a string. Other keys keep the quoted string form.
+    pub bare_keys: bool,
+    /// JSON's insignificant whitespace between tokens; without it, values
+    /// are compact.
+    pub whitespace: bool,
+    /// Object members in sorted key order instead of schema order.
+    pub sorted_keys: bool,
+    /// The root object as keyword arguments, `k='v', n=3`, without braces.
+    /// Root strings, booleans and null may also use Python's spelling;
+    /// nested values stay JSON. Property names must be identifiers.
+    pub keyword_root: bool,
+}
+
+impl Default for ValueSyntax {
+    fn default() -> Self {
+        Self {
+            string_open: String::new(),
+            string_close: String::new(),
+            bare_keys: false,
+            whitespace: true,
+            sorted_keys: false,
+            keyword_root: false,
+        }
+    }
+}
+
+/// Arguments as one tagged parameter per top-level property, in any order
+/// (`TaggedArguments`):
+/// `parameter_open KEY raw_value_open TEXT value_close parameter_separator`
+/// or `parameter_open KEY typed_value_open JSON value_close
+/// parameter_separator`. TEXT is raw and ends at the first `value_close`.
+/// When both openers are equal the tag carries no type (as Qwen's): a
+/// parameter admitting strings is raw text and the parser decides types
+/// from the schema; undeclared parameters are then not admitted. Otherwise
+/// (as DeepSeek's `string="true"` and `string="false"`) raw and JSON values
+/// are both admitted where the schema allows them. A key ends at the first
+/// byte of `raw_value_open`, which `typed_value_open` must share.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaggedArguments {
+    pub parameter_open: String,
+    pub raw_value_open: String,
+    pub typed_value_open: String,
+    pub value_close: String,
+    pub parameter_separator: String,
+}
+
+impl TaggedArguments {
+    /// The tag carries no type (both value openers are equal).
+    pub(crate) fn untyped(&self) -> bool {
+        self.raw_value_open == self.typed_value_open
+    }
+
+    fn check(&self) -> std::result::Result<(), SchemaError> {
+        if self.parameter_open.is_empty()
+            || self.raw_value_open.is_empty()
+            || self.typed_value_open.is_empty()
+            || self.value_close.is_empty()
+            || self.raw_value_open.as_bytes()[0] != self.typed_value_open.as_bytes()[0]
+        {
+            return Err(SchemaError::invalid(
+                "tagged arguments need nonempty tags whose value openers share their first byte",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A native call written as `open name_prefix NAME name_suffix ARGUMENTS
+/// close` (`ToolSyntax`). With `block_close`, calls share one block:
+/// `open`, calls joined by `call_separator`, `block_close`. ARGUMENTS is
+/// either `tagged` parameters or, without them, the tool's parameter object
+/// spelled by `values`.
+///
+/// JSON-shaped arguments: each parallel call repeats `open`, ordinary text
+/// may precede a call and, without a response format, follow it, and a
+/// required call may only be preceded by llama.cpp's bounded SPACE_RULE.
+/// Tagged arguments follow llama.cpp's native parsers: calls end the output
+/// and a required call may be preceded by whitespace. With an empty
+/// `block_close` each parallel call repeats `open` after optional
+/// SPACE_RULE whitespace, which may also follow the last call. Otherwise
+/// parallel calls share one block that `block_close` ends.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ToolSyntax {
+    pub open: String,
+    pub name_prefix: String,
+    pub name_suffix: String,
+    /// If either is set, the name is written again after `name_suffix`:
+    /// `repeat_prefix NAME repeat_suffix`.
+    pub repeat_prefix: String,
+    pub repeat_suffix: String,
+    pub close: String,
+    /// Written before each call after the first.
+    pub call_separator: String,
+    pub block_close: String,
+    /// Bytes that end a function name for the parser; a tool whose name
+    /// holds one cannot be constrained.
+    pub name_delimiters: String,
+    pub values: ValueSyntax,
+    pub tagged: Option<TaggedArguments>,
+    /// A complete call header (`open` + `name_prefix`) written inside the
+    /// reasoning phase ends it, as for the Qwen and DeepSeek grammars.
+    pub reasoning_header: bool,
+}
+
+impl ToolFormat {
+    /// The descriptor of a native format (`JsonConstraint::Syntax`); `None`
+    /// for the JSON envelope. A provider variant can copy one and change its
+    /// tag text. Qwen's and DeepSeek's follow llama.cpp
+    /// `common/parsers/qwen3-coder.cpp` and `deepseek.cpp` at 6a2743f0;
+    /// Gemma 4's is the extension's `ToolGrammarSyntax`.
+    pub fn syntax(self) -> Option<&'static ToolSyntax> {
+        static QWEN: OnceLock<ToolSyntax> = OnceLock::new();
+        static DEEPSEEK: OnceLock<ToolSyntax> = OnceLock::new();
+        static GEMMA4: OnceLock<ToolSyntax> = OnceLock::new();
+        match self {
+            Self::Json => None,
+            Self::Qwen => Some(QWEN.get_or_init(|| ToolSyntax {
+                open: "<tool_call>".into(),
+                name_prefix: "\n<function=".into(),
+                name_suffix: ">\n".into(),
+                close: "</function>\n</tool_call>".into(),
+                tagged: Some(TaggedArguments {
+                    parameter_open: "<parameter=".into(),
+                    raw_value_open: ">\n".into(),
+                    typed_value_open: ">\n".into(),
+                    value_close: "\n</parameter>\n".into(),
+                    parameter_separator: String::new(),
+                }),
+                reasoning_header: true,
+                ..ToolSyntax::default()
+            })),
+            Self::DeepSeek => Some(DEEPSEEK.get_or_init(|| ToolSyntax {
+                open: "<｜DSML｜tool_calls>".into(),
+                name_prefix: "\n<｜DSML｜invoke name=\"".into(),
+                name_suffix: "\">\n".into(),
+                close: "</｜DSML｜invoke>".into(),
+                block_close: "\n</｜DSML｜tool_calls>".into(),
+                tagged: Some(TaggedArguments {
+                    parameter_open: "<｜DSML｜parameter name=\"".into(),
+                    raw_value_open: "\" string=\"true\">".into(),
+                    typed_value_open: "\" string=\"false\">".into(),
+                    value_close: "</｜DSML｜parameter>".into(),
+                    parameter_separator: "\n".into(),
+                }),
+                reasoning_header: true,
+                ..ToolSyntax::default()
+            })),
+            Self::Gemma4 => Some(GEMMA4.get_or_init(|| ToolSyntax {
+                open: "<|tool_call>".into(),
+                name_prefix: "call:".into(),
+                close: "<tool_call|>".into(),
+                name_delimiters: "{".into(),
+                values: ValueSyntax {
+                    string_open: "<|\"|>".into(),
+                    string_close: "<|\"|>".into(),
+                    bare_keys: true,
+                    whitespace: false,
+                    sorted_keys: true,
+                    keyword_root: false,
+                },
+                ..ToolSyntax::default()
+            })),
+        }
+    }
+}
+
+/// The JSON argument grammar every tool route validates a schema with first
+/// (`ToolSchemaValidation`).
+struct ToolSchemaValidation {
+    normalized: Value,
+    grammar: Option<Arc<JsonConstraint>>,
+    best_effort: bool,
+    /// An untyped, open schema: any argument object, before route
+    /// exceptions.
+    open_untyped: bool,
+}
+
+/// `ValidateToolSchema`: the schema normalized as tool parameters and its
+/// JSON grammar, best effort when strict compilation fails.
+fn validate_tool_schema(
+    schema: &Value,
+    strict: bool,
+) -> std::result::Result<ToolSchemaValidation, SchemaError> {
+    let catchable =
+        |error: &SchemaError| matches!(error, SchemaError::Empty(_) | SchemaError::Invalid(_));
+    let properties = schema.find("properties");
+    let additional = schema.find("additionalProperties");
+    let untyped =
+        !strict && properties.is_none_or(Value::is_empty) && additional.is_none_or(Value::is_bool);
+    let mut normalized = schema.clone();
+    // A root reference already supplies the object schema: an empty, closed
+    // sibling object would intersect away its arguments.
+    if !strict && !normalized.contains("$ref") {
+        if !normalized.contains("type") {
+            normalized.set("type", "object");
+        }
+        // Finite object values supply their own fields.
+        if !normalized.contains("const") && !normalized.contains("enum") {
+            if !normalized.contains("properties") {
+                normalized.set("properties", Value::object());
+            }
+            if !normalized.contains("additionalProperties") {
+                normalized.set("additionalProperties", false);
+            }
+        }
+    }
+    let mut best_effort = false;
+    // As in llama.cpp, a required call uses the same argument grammar as an
+    // optional one; tool_choice only decides whether a call must happen.
+    // Validation only on native models; JSON models keep it.
+    let validator = || Compiler::new(&normalized, strict, true);
+    let grammar = match validator().and_then(|compiler| compiler.compile(false, false)) {
+        Ok(grammar) => Some(Arc::new(grammar)),
+        Err(error) if strict || !catchable(&error) => return Err(error),
+        Err(_) => {
+            best_effort = true;
+            // Unsupported non-strict keywords are guidance, but must not
+            // discard supported nested requirements, bounds or finite
+            // values.
+            match validator().and_then(|compiler| compiler.compile(false, true)) {
+                Ok(grammar) => Some(Arc::new(grammar)),
+                Err(error) if !catchable(&error) => return Err(error),
+                Err(_) => None,
+            }
+        }
+    };
+    let preserve_root = grammar.is_some()
+        && ["const", "enum", "anyOf", "$ref"]
+            .iter()
+            .any(|key| schema.contains(key));
+    let open = additional.is_some_and(|additional| additional.as_bool(false));
+    // Both routes take the same untyped decision: a JSON-only neighbour must
+    // not turn a best-effort tool into an empty-arguments grammar.
+    let open_untyped = grammar.is_some()
+        && untyped
+        && !preserve_root
+        && !compiler::closed_properties(schema, best_effort)
+        && (best_effort || open);
+    Ok(ToolSchemaValidation {
+        normalized,
+        grammar,
+        best_effort,
+        open_untyped,
+    })
+}
+
 /// A compiled byte grammar (`JsonConstraint`).
 #[derive(Debug, Clone)]
 pub struct JsonConstraint {
@@ -270,23 +529,75 @@ impl JsonConstraint {
     /// returned its error). Native models always keep native parameter
     /// tags: unsupported schemas take best-effort arguments, without
     /// relaxing response-format schemas. Tool choice changes the call
-    /// envelope, not this cached argument grammar.
+    /// envelope, not this cached argument grammar. A native format is
+    /// [`Self::tool_parameters_syntax`] for its [`ToolFormat::syntax`].
     pub fn tool_parameters(
         schema: &Value,
         strict: bool,
         format: ToolFormat,
     ) -> std::result::Result<Option<Arc<Self>>, SchemaError> {
-        type Key = (String, bool, ToolFormat);
+        if let Some(syntax) = format.syntax() {
+            return Self::tool_parameters_syntax(schema, strict, syntax).map(Some);
+        }
+        // Ordinary agent tools may explicitly allow extra nested properties:
+        // their requirements and types stay, without relaxing strict output
+        // schemas.
+        type Key = (String, bool);
         static CACHE: Mutex<BTreeMap<Key, Option<Arc<JsonConstraint>>>> =
             Mutex::new(BTreeMap::new());
-        let key: Key = (dump(schema)?, strict, format);
+        let key: Key = (dump(schema)?, strict);
         if key.0.len() > MAX_SCHEMA_BYTES {
             return Err(SchemaError::invalid("maximum schema size is 2 MiB"));
         }
         if let Some(found) = lock(&CACHE).get(&key) {
             return Ok(found.clone());
         }
-        let grammar = Self::build_tool_parameters(schema, strict, format)?;
+        let validation = validate_tool_schema(schema, strict)?;
+        let mut grammar = validation.grammar;
+        if validation.open_untyped || (grammar.is_none() && !strict) {
+            grammar = Some(Self::object()?);
+        }
+        let mut cache = lock(&CACHE);
+        if cache.len() >= CACHE_ENTRIES {
+            cache.pop_first();
+        }
+        Ok(cache.entry(key).or_insert(grammar).clone())
+    }
+
+    /// The same tool argument contract in a provider-described syntax
+    /// (`ToolParameters` with a `ToolSyntax`). Tagged arguments keep the
+    /// native routes; JSON-shaped arguments compile the parameter object in
+    /// `syntax.values`: a schema this cannot enforce is an error when
+    /// strict; otherwise its supported parts are kept, and a schema with no
+    /// usable object becomes any object in that syntax.
+    pub fn tool_parameters_syntax(
+        schema: &Value,
+        strict: bool,
+        syntax: &ToolSyntax,
+    ) -> std::result::Result<Arc<Self>, SchemaError> {
+        if let Some(tags) = &syntax.tagged {
+            tags.check()?;
+        }
+        // Only the argument spelling decides this grammar.
+        type Key = (String, bool, Option<TaggedArguments>, ValueSyntax);
+        static CACHE: Mutex<BTreeMap<Key, Arc<JsonConstraint>>> = Mutex::new(BTreeMap::new());
+        let key: Key = (
+            dump(schema)?,
+            strict,
+            syntax.tagged.clone(),
+            if syntax.tagged.is_some() {
+                ValueSyntax::default()
+            } else {
+                syntax.values.clone()
+            },
+        );
+        if key.0.len() > MAX_SCHEMA_BYTES {
+            return Err(SchemaError::invalid("maximum schema size is 2 MiB"));
+        }
+        if let Some(found) = lock(&CACHE).get(&key) {
+            return Ok(found.clone());
+        }
+        let grammar = Self::build_tool_parameters(schema, strict, syntax)?;
         let mut cache = lock(&CACHE);
         if cache.len() >= CACHE_ENTRIES {
             cache.pop_first();
@@ -297,85 +608,49 @@ impl JsonConstraint {
     fn build_tool_parameters(
         schema: &Value,
         strict: bool,
-        format: ToolFormat,
-    ) -> std::result::Result<Option<Arc<Self>>, SchemaError> {
+        syntax: &ToolSyntax,
+    ) -> std::result::Result<Arc<Self>, SchemaError> {
         let catchable =
             |error: &SchemaError| matches!(error, SchemaError::Empty(_) | SchemaError::Invalid(_));
-        let properties = schema.find("properties");
-        let additional = schema.find("additionalProperties");
-        let untyped = !strict
-            && properties.is_none_or(Value::is_empty)
-            && additional.is_none_or(Value::is_bool);
-        let mut normalized = schema.clone();
-        // A root reference already supplies the object schema: an empty,
-        // closed sibling object would intersect away its arguments.
-        if !strict && !normalized.contains("$ref") {
-            if !normalized.contains("type") {
-                normalized.set("type", "object");
+        let validation = validate_tool_schema(schema, strict)?;
+        let normalized = &validation.normalized;
+        let mut grammar = validation.grammar;
+        let mut best_effort = validation.best_effort;
+        let Some(tags) = &syntax.tagged else {
+            if validation.open_untyped {
+                return Self::open_tool_parameters_syntax(syntax);
             }
-            // Finite object values supply their own fields.
-            if !normalized.contains("const") && !normalized.contains("enum") {
-                if !normalized.contains("properties") {
-                    normalized.set("properties", Value::object());
-                }
-                if !normalized.contains("additionalProperties") {
-                    normalized.set("additionalProperties", false);
-                }
-            }
-        }
-        let mut best_effort = false;
-        // As in llama.cpp, a required call uses the same argument grammar as
-        // an optional one; tool_choice only decides whether a call must
-        // happen. Validation only on native models; JSON models keep it.
-        let gemma = format == ToolFormat::Gemma4;
-        let validator = || Compiler::new(&normalized, strict, true);
-        let mut grammar = match validator().and_then(|compiler| compiler.compile(false, false)) {
-            Ok(grammar) => Some(Arc::new(grammar)),
-            Err(error) if strict || !catchable(&error) => return Err(error),
-            Err(_) => {
-                best_effort = true;
-                // Unsupported non-strict keywords are guidance, but must not
-                // discard supported nested requirements, bounds or finite
-                // values.
-                match validator().and_then(|compiler| compiler.compile(false, true)) {
-                    Ok(grammar) => Some(Arc::new(grammar)),
-                    Err(error) if !catchable(&error) => return Err(error),
-                    Err(_) => None,
+            if grammar.is_some() {
+                // The JSON grammar validated the schema; spell the same
+                // contract natively.
+                match Compiler::new(normalized, strict, true)
+                    .and_then(|compiler| compiler.with_values(&syntax.values))
+                    .and_then(|compiler| compiler.compile(false, best_effort))
+                {
+                    Ok(native) => grammar = Some(Arc::new(native)),
+                    Err(error) if strict || !catchable(&error) => return Err(error),
+                    Err(_) => grammar = None,
                 }
             }
+            // A native syntax has no second call form to fall back to: a
+            // best-effort tool keeps its envelope with any argument object.
+            return match grammar {
+                Some(grammar) => Ok(grammar),
+                None if !strict => Self::open_tool_parameters_syntax(syntax),
+                None => Err(SchemaError::invalid(
+                    "tool parameters cannot be written in this tool syntax",
+                )),
+            };
         };
-        let preserve_root = grammar.is_some()
-            && ["const", "enum", "anyOf", "$ref"]
-                .iter()
-                .any(|key| schema.contains(key));
-        let open = additional.is_some_and(|additional| additional.as_bool(false));
-        // Both routes take the same untyped decision: a JSON-only neighbour
-        // must not turn a best-effort tool into an empty-arguments grammar.
-        let open_untyped = grammar.is_some()
-            && untyped
-            && !preserve_root
-            && !compiler::closed_properties(schema, best_effort)
-            && (best_effort || open)
-            && !(format == ToolFormat::Qwen && compiler::has_property_schemas(schema));
+        // Native tags keep the syntax each model's chat template teaches,
+        // unlike an injected JSON envelope.
+        let open_untyped =
+            validation.open_untyped && !(tags.untyped() && compiler::has_property_schemas(schema));
         if open_untyped {
-            grammar = Some(Self::open_tool_parameters(format)?);
-        } else if grammar.is_some() && gemma {
-            // The JSON grammar validated the schema; spell the same contract
-            // in Gemma 4's argument syntax.
-            match Compiler::new(&normalized, strict, true)
-                .and_then(Compiler::gemma4)
-                .and_then(|compiler| compiler.compile(false, best_effort))
-            {
-                Ok(native) => grammar = Some(Arc::new(native)),
-                Err(error) if strict || !catchable(&error) => return Err(error),
-                Err(_) => {
-                    grammar = None;
-                    best_effort = true;
-                }
-            }
-        } else if grammar.is_some() && format != ToolFormat::Json {
-            match Compiler::new(&normalized, strict, true)
-                .and_then(|compiler| compiler.tool_parameters(format, best_effort))
+            grammar = Some(Self::open_tool_parameters_syntax(syntax)?);
+        } else if grammar.is_some() {
+            match Compiler::new(normalized, strict, true)
+                .and_then(|compiler| compiler.tool_parameters(tags, best_effort))
             {
                 Ok(native) => grammar = native.map(Arc::new),
                 Err(error) if strict || !catchable(&error) => return Err(error),
@@ -385,66 +660,66 @@ impl JsonConstraint {
                 }
             }
         }
-        if grammar.is_none() && format == ToolFormat::Json && !strict {
-            grammar = Some(Self::object()?);
-        }
         if grammar.is_none() && best_effort && open_untyped {
-            grammar = Some(Self::open_tool_parameters(format)?);
-        }
-        // Gemma 4 has no second call syntax to fall back to: a best-effort
-        // tool keeps its native envelope with any arguments.
-        if grammar.is_none() && gemma && !strict {
-            grammar = Some(Self::open_tool_parameters(format)?);
+            grammar = Some(Self::open_tool_parameters_syntax(syntax)?);
         }
         // Never switch a native model to a JSON envelope: one tool's schema
         // would change every call's syntax and contradict the chat template
         // and history. Native tags enforce what they can carry, as in
         // llama.cpp.
-        if grammar.is_none() && matches!(format, ToolFormat::Qwen | ToolFormat::DeepSeek) {
-            grammar = Some(
-                match Compiler::new(&normalized, strict, true)
-                    .and_then(|compiler| compiler.loose_tool_parameters(format))
-                {
-                    Ok(grammar) => Arc::new(grammar),
-                    Err(error) if !catchable(&error) => return Err(error),
-                    Err(_) => Self::open_tool_parameters(format)?,
-                },
-            );
+        match grammar {
+            Some(grammar) => Ok(grammar),
+            None => match Compiler::new(normalized, strict, true)
+                .and_then(|compiler| compiler.loose_tool_parameters(tags))
+            {
+                Ok(grammar) => Ok(Arc::new(grammar)),
+                Err(error) if !catchable(&error) => Err(error),
+                Err(_) => Self::open_tool_parameters_syntax(syntax),
+            },
         }
-        Ok(grammar)
     }
 
     /// Native parameters of any name and value for a non-strict tool
     /// without declared argument types (`OpenToolParameters`); any object in
     /// JSON.
     pub fn open_tool_parameters(format: ToolFormat) -> std::result::Result<Arc<Self>, SchemaError> {
-        type Cached = OnceLock<std::result::Result<Arc<JsonConstraint>, SchemaError>>;
-        static QWEN: Cached = OnceLock::new();
-        static DEEPSEEK: Cached = OnceLock::new();
-        static GEMMA4: Cached = OnceLock::new();
-        let cell = match format {
-            ToolFormat::Json => return Self::object(),
-            ToolFormat::Qwen => &QWEN,
-            ToolFormat::DeepSeek => &DEEPSEEK,
-            // Any argument object in Gemma 4's syntax.
-            ToolFormat::Gemma4 => {
-                return GEMMA4
-                    .get_or_init(|| {
-                        Ok(Arc::new(
-                            Compiler::new(&EMPTY_SCHEMA, false, true)?
-                                .gemma4()?
-                                .compile(true, false)?,
-                        ))
-                    })
-                    .clone();
-            }
+        match format.syntax() {
+            Some(syntax) => Self::open_tool_parameters_syntax(syntax),
+            None => Self::object(),
+        }
+    }
+
+    /// [`Self::open_tool_parameters`] in a provider-described syntax: tagged
+    /// parameters of any name, or any parameter object in its value syntax.
+    pub fn open_tool_parameters_syntax(
+        syntax: &ToolSyntax,
+    ) -> std::result::Result<Arc<Self>, SchemaError> {
+        if let Some(tags) = &syntax.tagged {
+            tags.check()?;
+        }
+        type Key = (Option<TaggedArguments>, ValueSyntax);
+        static CACHE: Mutex<BTreeMap<Key, Arc<JsonConstraint>>> = Mutex::new(BTreeMap::new());
+        let key: Key = (
+            syntax.tagged.clone(),
+            if syntax.tagged.is_some() {
+                ValueSyntax::default()
+            } else {
+                syntax.values.clone()
+            },
+        );
+        if let Some(found) = lock(&CACHE).get(&key) {
+            return Ok(found.clone());
+        }
+        let grammar = match &syntax.tagged {
+            Some(tags) => Compiler::new(&EMPTY_SCHEMA, false, false)?.open_tool_parameters(tags)?,
+            None => Compiler::new(&EMPTY_SCHEMA, false, true)?
+                .with_values(&syntax.values)?
+                .compile(true, false)?,
         };
-        cell.get_or_init(|| {
-            Ok(Arc::new(
-                Compiler::new(&Value::Null, false, false)?.open_tool_parameters(format)?,
-            ))
-        })
-        .clone()
+        Ok(lock(&CACHE)
+            .entry(key)
+            .or_insert_with(|| Arc::new(grammar))
+            .clone())
     }
 
     /// Compiles `schema` (`Compile`); `strict` requires every property.
@@ -521,8 +796,8 @@ impl JsonConstraint {
     /// reasoning close), then `answer` (`WithReasoning(answer, end,
     /// start)`). A nonempty `start` makes the reasoning optional: `answer`
     /// directly, or `start` followed by the reasoning, for output that may
-    /// open its reasoning itself. A native call header ends reasoning only
-    /// for the `</think>` dialects.
+    /// open its reasoning itself. A complete native call header also ends
+    /// it in grammars whose call syntax declares `reasoning_header`.
     pub fn with_reasoning_markup(
         answer: Arc<Self>,
         end: &str,
@@ -530,9 +805,6 @@ impl JsonConstraint {
     ) -> std::result::Result<Arc<Self>, SchemaError> {
         if end.is_empty() {
             return Err(SchemaError::invalid("reasoning end marker is empty"));
-        }
-        if !answer.reasoning_tool_prefix.is_empty() && end != "</think>" {
-            return Err(SchemaError::invalid("native tool header needs </think>"));
         }
         Ok(Self::reasoning_grammar(answer, end, start))
     }
@@ -548,6 +820,7 @@ impl JsonConstraint {
         let mut grammar = (*answer).clone();
         grammar.reasoning_rules = answer.rules.len() as u32;
         grammar.reasoning_lexemes = answer.lexemes.len() as u32;
+        let close = end;
         if !answer.reasoning_tool_prefix.is_empty() {
             // A native call header may also end the reasoning: a lexeme
             // keeps quoted and fenced mentions of either boundary text.
@@ -556,6 +829,7 @@ impl JsonConstraint {
                 grammar.lexemes.push(JsonSchemaLexeme::reasoning(
                     &answer.reasoning_tool_prefix,
                     end,
+                    close,
                 ));
                 id
             };
@@ -634,10 +908,38 @@ impl JsonConstraint {
         parallel: bool,
         format: ToolFormat,
     ) -> std::result::Result<Option<Arc<Self>>, SchemaError> {
+        Self::cached_tools(answer, tools, required, parallel, format.syntax())
+    }
+
+    /// Tool choice for a provider-described call syntax (`WithTools` with a
+    /// `ToolSyntax`); argument grammars normally come from
+    /// [`Self::tool_parameters_syntax`] with the same syntax.
+    pub fn with_tools_syntax(
+        answer: Option<Arc<Self>>,
+        tools: Vec<Tool>,
+        required: bool,
+        parallel: bool,
+        syntax: &ToolSyntax,
+    ) -> std::result::Result<Option<Arc<Self>>, SchemaError> {
+        if syntax.open.is_empty() || syntax.close.is_empty() {
+            return Err(SchemaError::invalid(
+                "a tool syntax needs open and close literals",
+            ));
+        }
+        Self::cached_tools(answer, tools, required, parallel, Some(syntax))
+    }
+
+    fn cached_tools(
+        answer: Option<Arc<Self>>,
+        tools: Vec<Tool>,
+        required: bool,
+        parallel: bool,
+        syntax: Option<&ToolSyntax>,
+    ) -> std::result::Result<Option<Arc<Self>>, SchemaError> {
         if tools.is_empty() {
             return Ok(answer);
         }
-        type Key = (usize, Vec<(String, usize)>, bool, bool, ToolFormat);
+        type Key = (usize, Vec<(String, usize)>, bool, bool, Option<ToolSyntax>);
         type Entry = (Option<Arc<JsonConstraint>>, Vec<Tool>, Arc<JsonConstraint>);
         static CACHE: Mutex<BTreeMap<Key, Entry>> = Mutex::new(BTreeMap::new());
         let key: Key = (
@@ -648,12 +950,12 @@ impl JsonConstraint {
                 .collect(),
             required,
             parallel,
-            format,
+            syntax.cloned(),
         );
         if let Some((_, _, found)) = lock(&CACHE).get(&key) {
             return Ok(Some(found.clone()));
         }
-        let grammar = Self::build_tools(answer.as_ref(), &tools, required, parallel, format)?;
+        let grammar = Self::build_tools(answer.as_ref(), &tools, required, parallel, syntax)?;
         let mut cache = lock(&CACHE);
         if let Some((_, _, found)) = cache.get(&key) {
             return Ok(Some(found.clone()));
@@ -666,20 +968,15 @@ impl JsonConstraint {
         Ok(Some(grammar))
     }
 
+    /// The tool-choice grammar (`BuildTools`). Without a syntax, calls use
+    /// the JSON envelope a non-native model is instructed to write.
     fn build_tools(
         answer: Option<&Arc<Self>>,
         tools: &[Tool],
         required: bool,
         parallel: bool,
-        format: ToolFormat,
+        syntax: Option<&ToolSyntax>,
     ) -> std::result::Result<Self, SchemaError> {
-        let deepseek = format == ToolFormat::DeepSeek;
-        let gemma = format == ToolFormat::Gemma4;
-        let marker: &[u8] = match format {
-            ToolFormat::DeepSeek => "<｜DSML｜tool_calls>".as_bytes(),
-            ToolFormat::Gemma4 => b"<|tool_call>",
-            ToolFormat::Json | ToolFormat::Qwen => b"<tool_call>",
-        };
         let plain_answer = answer.is_none();
         let mut grammar = match answer {
             Some(answer) => (**answer).clone(),
@@ -693,12 +990,13 @@ impl JsonConstraint {
         {
             alternatives.push(vec![answer.root]);
         }
-        let end = grammar.tool_literal(match format {
-            ToolFormat::Json => b"}</tool_call>".as_slice(),
-            ToolFormat::DeepSeek => "</｜DSML｜invoke>".as_bytes(),
-            ToolFormat::Qwen => b"</function>\n</tool_call>".as_slice(),
-            ToolFormat::Gemma4 => b"<tool_call|>".as_slice(),
-        })?;
+        let tagged = syntax.is_some_and(|syntax| syntax.tagged.is_some());
+        // Calls in one shared block (DeepSeek's) or one block each (Qwen's).
+        let block = syntax.is_some_and(|syntax| !syntax.block_close.is_empty());
+        let separator = syntax.map_or("", |syntax| syntax.call_separator.as_str());
+        let marker: &[u8] = syntax.map_or(b"<tool_call>", |syntax| syntax.open.as_bytes());
+        let end = grammar
+            .tool_literal(syntax.map_or(b"}</tool_call>", |syntax| syntax.close.as_bytes()))?;
         let calls = grammar.rules.len() as u32;
         grammar.rules.push(Vec::new());
         // In tool-only mode ordinary text remains unconstrained until a
@@ -713,8 +1011,8 @@ impl JsonConstraint {
         // As in llama.cpp's DeepSeek V4 and Qwen3-Coder parsers, calls end
         // the output: parallel calls share one DeepSeek block, Qwen calls may
         // follow each other, and no text may follow them.
-        let qwen = format == ToolFormat::Qwen;
-        let ends_output = deepseek || qwen || !plain_answer;
+        let qwen = tagged && !block;
+        let ends_output = tagged || block || !plain_answer;
         let mut after = if ends_output {
             grammar.rules.len() as u32
         } else if parallel {
@@ -722,27 +1020,33 @@ impl JsonConstraint {
         } else {
             grammar.tool_text(marker, None)?
         };
+        let separated_marker = [separator.as_bytes(), marker].concat();
         if ends_output {
             grammar.rules.push(vec![Vec::new()]);
             if qwen {
                 let space = grammar.space_rule()?;
                 grammar.rules[after as usize] = vec![vec![space]];
                 if parallel {
-                    let begin = grammar.tool_literal(marker)?;
+                    let begin = grammar.tool_literal(&separated_marker)?;
                     grammar.rules[after as usize].push(vec![space, begin, calls]);
                 }
-            } else if parallel && !deepseek {
-                let begin = grammar.tool_literal(marker)?;
+            } else if parallel && !block {
+                let begin = grammar.tool_literal(&separated_marker)?;
                 grammar.rules[after as usize].push(vec![begin, calls]);
             }
         }
-        if deepseek {
-            let finish = grammar.tool_literal("\n</｜DSML｜tool_calls>".as_bytes())?;
+        if let Some(syntax) = syntax.filter(|_| block) {
+            let finish = grammar.tool_literal(syntax.block_close.as_bytes())?;
             grammar.check_capacity(1, 0, 0, 0)?;
             let tail = grammar.rules.len() as u32;
             grammar.rules.push(vec![vec![finish, after]]);
             if parallel {
-                grammar.rules[tail as usize].push(vec![calls]);
+                if separator.is_empty() {
+                    grammar.rules[tail as usize].push(vec![calls]);
+                } else {
+                    let joined = grammar.tool_literal(separator.as_bytes())?;
+                    grammar.rules[tail as usize].push(vec![joined, calls]);
+                }
             }
             after = tail;
         }
@@ -750,46 +1054,50 @@ impl JsonConstraint {
         if let Some(answer) = answer {
             imported.insert(address(answer), answer.root);
         }
-        // Reasoning can end in a native call header: its rule continues with
-        // the tool name (`with_reasoning`). Gemma 4 calls open after the
-        // thought channel closes.
-        let reasoning_header = matches!(format, ToolFormat::Qwen | ToolFormat::DeepSeek);
-        if reasoning_header {
-            grammar.reasoning_tool_prefix = if deepseek {
-                "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"".to_owned()
-            } else {
-                "<tool_call>\n<function=".to_owned()
-            };
+        // Native headers may end the reasoning phase: its rule continues
+        // with the tool name (`with_reasoning`).
+        let reasoning_header = syntax.filter(|syntax| syntax.reasoning_header);
+        if let Some(syntax) = reasoning_header {
+            grammar.reasoning_tool_prefix = format!("{}{}", syntax.open, syntax.name_prefix);
             grammar.check_capacity(1, 0, 0, 0)?;
             grammar.reasoning_tool_root = grammar.rules.len() as u32;
             grammar.rules.push(Vec::new());
         }
-        let named = |grammar: &mut Self, name: &str| {
-            grammar.tool_literal(
-                format!("{name}{}", if deepseek { "\">\n" } else { ">\n" }).as_bytes(),
-            )
-        };
         for (name, arguments) in tools {
-            // Gemma 4 ends a function name at its first brace.
-            if gemma && name.contains('{') {
-                return Err(SchemaError::invalid(&format!(
-                    "function name cannot be a Gemma 4 call name: {name}"
-                )));
-            }
-            let begin = match format {
-                ToolFormat::Json => format!(
-                    "{{\"name\":{},\"arguments\":",
-                    dump(&Value::from(name.as_str()))?
+            let (begin, header_tail) = match syntax {
+                Some(syntax) => {
+                    if name.contains(|c: char| syntax.name_delimiters.contains(c)) {
+                        return Err(SchemaError::invalid(&format!(
+                            "function name cannot be written in this tool syntax: {name}"
+                        )));
+                    }
+                    let repeated =
+                        if syntax.repeat_prefix.is_empty() && syntax.repeat_suffix.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}{name}{}", syntax.repeat_prefix, syntax.repeat_suffix)
+                        };
+                    (
+                        format!(
+                            "{}{name}{}{repeated}",
+                            syntax.name_prefix, syntax.name_suffix
+                        ),
+                        format!("{name}{}{repeated}", syntax.name_suffix),
+                    )
+                }
+                None => (
+                    format!(
+                        "{{\"name\":{},\"arguments\":",
+                        dump(&Value::from(name.as_str()))?
+                    ),
+                    name.clone(),
                 ),
-                ToolFormat::DeepSeek => format!("\n<｜DSML｜invoke name=\"{name}\">\n"),
-                ToolFormat::Qwen => format!("\n<function={name}>\n"),
-                ToolFormat::Gemma4 => format!("call:{name}"),
             };
             let begin = grammar.tool_literal(begin.as_bytes())?;
             if let Some(&root) = imported.get(&address(arguments)) {
                 grammar.rules[calls as usize].push(vec![begin, root, end, after]);
-                if reasoning_header {
-                    let named = named(&mut grammar, name)?;
+                if reasoning_header.is_some() {
+                    let named = grammar.tool_literal(header_tail.as_bytes())?;
                     let reasoning_root = grammar.reasoning_tool_root as usize;
                     grammar.rules[reasoning_root].push(vec![named, root, end, after]);
                 }
@@ -832,24 +1140,24 @@ impl JsonConstraint {
             let root = arguments.root + rules;
             imported.insert(address(arguments), root);
             grammar.rules[calls as usize].push(vec![begin, root, end, after]);
-            if reasoning_header {
-                let named = named(&mut grammar, name)?;
+            if reasoning_header.is_some() {
+                let named = grammar.tool_literal(header_tail.as_bytes())?;
                 let reasoning_root = grammar.reasoning_tool_root as usize;
                 grammar.rules[reasoning_root].push(vec![named, root, end, after]);
             }
         }
         if plain_answer && !required {
             alternatives.push(vec![prose]);
-        } else if format == ToolFormat::Json {
-            let begin = grammar.tool_literal(marker)?;
-            alternatives.push(vec![begin, calls]);
-        } else {
-            // A provider call starts at its marker, tagged arguments or not.
-            // Unbounded whitespace would let a model refuse a required call
-            // with newlines until its token limit.
+        } else if syntax.is_some() {
+            // A provider call starts at its marker. Unbounded whitespace
+            // would let a model refuse a required call with newlines until
+            // its token limit.
             let space = grammar.space_rule()?;
             let begin = grammar.tool_literal(marker)?;
             alternatives.push(vec![space, begin, calls]);
+        } else {
+            let begin = grammar.tool_literal(marker)?;
+            alternatives.push(vec![begin, calls]);
         }
         grammar.check_capacity(1, 0, 0, 0)?;
         grammar.root = grammar.rules.len() as u32;
@@ -1510,13 +1818,97 @@ impl ConstraintVocabulary {
     }
 }
 
-/// A grammar bound to a vocabulary, with the last 16 token masks cached by
-/// canonical state (`TokenConstraint`).
+/// A vocabulary mask packed 32 tokens per word: bit `t % 32` of word
+/// `t / 32` admits token `t` (`TokenBitmask`). `restricts` is false when
+/// every token is allowed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenBitmask {
+    pub words: Vec<u32>,
+    pub restricts: bool,
+}
+
+impl TokenBitmask {
+    fn new(mask: &[bool]) -> Self {
+        let mut bits = Self {
+            words: vec![0; mask.len().div_ceil(32)],
+            restricts: false,
+        };
+        for (token, &allowed) in mask.iter().enumerate() {
+            if allowed {
+                bits.words[token / 32] |= 1 << (token % 32);
+            } else {
+                bits.restricts = true;
+            }
+        }
+        bits
+    }
+}
+
+/// Token masks a [`TokenConstraint`] keeps (`kMaskCacheEntries`). Each holds
+/// a byte and a bit mask of the whole vocabulary (about 280 KiB for a
+/// 248K-token model); long tool calls revisit at most a few dozen canonical
+/// states.
+const MASK_CACHE_ENTRIES: usize = 128;
+
+/// A cached mask as bytes and as packed bits (`MaskEntry`).
+#[derive(Debug, Clone)]
+struct MaskEntry {
+    bytes: Arc<Vec<bool>>,
+    bits: Arc<TokenBitmask>,
+}
+
+/// The masks by canonical state, least recently used out first (`masks_`
+/// and `lru_`): each entry carries the tick of its last use, `by_use` the
+/// states by tick.
+#[derive(Debug, Default)]
+struct MaskCache {
+    entries: BTreeMap<State, (MaskEntry, u64)>,
+    by_use: BTreeMap<u64, State>,
+    tick: u64,
+}
+
+impl MaskCache {
+    /// The entry of `state`, now the most recently used.
+    fn touch(&mut self, state: &State) -> Option<MaskEntry> {
+        let (entry, used) = self.entries.get_mut(state)?;
+        self.tick += 1;
+        if let Some(key) = self.by_use.remove(used) {
+            self.by_use.insert(self.tick, key);
+        }
+        *used = self.tick;
+        Some(entry.clone())
+    }
+
+    /// Adds `state`'s entry as the most recently used. A full cache first
+    /// drops its least recently used entry, unless that is `initial`, whose
+    /// mask every request needs: the next one goes then.
+    fn insert(&mut self, state: State, entry: MaskEntry, initial: &State) -> MaskEntry {
+        if self.entries.len() >= MASK_CACHE_ENTRIES {
+            let mut oldest = self.by_use.iter();
+            let victim = match oldest.next() {
+                Some((&tick, first)) if first == initial => {
+                    oldest.next().map_or(tick, |(&next, _)| next)
+                }
+                first => first.map_or(0, |(&tick, _)| tick),
+            };
+            if let Some(key) = self.by_use.remove(&victim) {
+                self.entries.remove(&key);
+            }
+        }
+        self.tick += 1;
+        self.by_use.insert(self.tick, state.clone());
+        self.entries.insert(state, (entry.clone(), self.tick));
+        entry
+    }
+}
+
+/// A grammar bound to a vocabulary, with the 128 most recently used token
+/// masks cached by canonical state (`TokenConstraint`).
 #[derive(Debug)]
 pub struct TokenConstraint {
     grammar: Arc<JsonConstraint>,
     vocabulary: Arc<ConstraintVocabulary>,
-    masks: Mutex<BTreeMap<State, Arc<Vec<bool>>>>,
+    masks: Mutex<MaskCache>,
     /// The canonical start state, whose mask every request needs.
     initial: State,
 }
@@ -1530,7 +1922,7 @@ impl TokenConstraint {
         Self {
             grammar,
             vocabulary,
-            masks: Mutex::new(BTreeMap::new()),
+            masks: Mutex::new(MaskCache::default()),
             initial,
         }
     }
@@ -1546,26 +1938,36 @@ impl TokenConstraint {
     /// The admitted tokens from `state` (`Allowed`); states that differ only
     /// in counts the mask cannot depend on share a cached mask.
     pub fn allowed(&self, state: &State) -> Result<Arc<Vec<bool>>> {
+        Ok(self.lookup_or_build(state)?.bytes)
+    }
+
+    /// The packed mask of `state` if its mask is cached already, without
+    /// building one (`LookupCachedBitmask`).
+    pub fn lookup_cached_bitmask(&self, state: &State) -> Option<Arc<TokenBitmask>> {
         let canonical = self
             .grammar
             .canonical_mask_state(state, self.vocabulary.max_token_bytes);
-        if let Some(found) = lock(&self.masks).get(&canonical) {
-            return Ok(found.clone());
+        lock(&self.masks).touch(&canonical).map(|entry| entry.bits)
+    }
+
+    /// The cached masks of `state`, built on a miss (`LookupOrBuild`).
+    fn lookup_or_build(&self, state: &State) -> Result<MaskEntry> {
+        let canonical = self
+            .grammar
+            .canonical_mask_state(state, self.vocabulary.max_token_bytes);
+        if let Some(found) = lock(&self.masks).touch(&canonical) {
+            return Ok(found);
         }
-        let mask = Arc::new(self.vocabulary.allowed(&self.grammar, &canonical)?);
+        let bytes = self.vocabulary.allowed(&self.grammar, &canonical)?;
+        let bits = Arc::new(TokenBitmask::new(&bytes));
+        let entry = MaskEntry {
+            bytes: Arc::new(bytes),
+            bits,
+        };
         let mut masks = lock(&self.masks);
-        if let Some(found) = masks.get(&canonical) {
-            return Ok(found.clone());
+        if let Some(found) = masks.touch(&canonical) {
+            return Ok(found);
         }
-        if masks.len() >= CACHE_ENTRIES {
-            // Every request needs the initial mask, even when the model state
-            // is cached: keep it within the same budget instead of
-            // rebuilding the whole vocabulary mask after each native call.
-            let victim = masks.keys().find(|state| **state != self.initial).cloned();
-            if let Some(victim) = victim {
-                masks.remove(&victim);
-            }
-        }
-        Ok(masks.entry(canonical).or_insert(mask).clone())
+        Ok(masks.insert(canonical, entry, &self.initial))
     }
 }

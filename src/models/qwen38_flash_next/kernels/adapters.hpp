@@ -226,13 +226,15 @@ void GatherArgmaxCandidatesFlat(const float* logits, const std::uint32_t* ids,
 
 /// VerificationCandidates over penalty rows as in PenalizedArgmaxFlat,
 /// writing its 8-byte candidates to untyped memory; false unless
-/// 1 <= rows <= 7.
+/// 1 <= rows <= 7, `mask_active` names only rows below `rows` and, with
+/// `allowed_masks`, each row's `mask_stride` words cover the vocabulary.
 bool VerificationCandidatesFlat(
     const float* logits, const std::uint32_t* penalties, std::uint32_t end_0,
     std::uint32_t end_1, std::uint32_t end_2, std::uint32_t end_3,
     std::uint32_t end_4, std::uint32_t end_5, std::uint32_t end_6,
     std::uint32_t* ids, std::uint32_t* scratch_ids, void* out,
-    std::uint32_t rows, std::uint32_t vocab, hipStream_t stream);
+    std::uint32_t rows, std::uint32_t vocab, const std::uint32_t* allowed_masks,
+    std::uint32_t mask_stride, std::uint32_t mask_active, hipStream_t stream);
 
 /// MtpTopCandidates with the scores packed behind the kMtpCandidates IDs in
 /// `ids`, as the executor downloads them in one transfer.
@@ -268,6 +270,12 @@ void MmqReleaseStream(hipStream_t stream);
                                       const void* x_q8, float* out,
                                       std::uint32_t m, std::uint32_t n,
                                       std::uint32_t k, hipStream_t stream);
+
+/// Q4_K matrix-vector products (the MTP draft head) over 1-8 pre-quantized
+/// rows.
+[[nodiscard]] bool MmqQ4KDenseVec(const void* w, const void* x_q8, float* out,
+                                  std::uint32_t m, std::uint32_t n,
+                                  std::uint32_t k, hipStream_t stream);
 
 /// Routed vector projections (one or two weight sets) and the gated form.
 [[nodiscard]] bool MmqMoeVec(WeightType type, const void* w, const float* x,

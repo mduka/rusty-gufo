@@ -1,0 +1,350 @@
+//! Package probing and the shared model handle (`loom_model.hpp`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use gufo_core::json::{self, Value};
+use gufo_core::text::{Error, Result};
+use gufo_loom_embed::{Info, LogitsInfo, OpenOptions, Runtime, TextEmbed};
+use sha2::{Digest as _, Sha256};
+
+use crate::package::{self, Gpu, Override, Resolved};
+
+/// Retained row checkpoints, and host blocks naming them in Gufo's cache.
+pub(crate) const CHECKPOINTS: usize = 64;
+
+/// The manifest of a package path: `<dir>/model.json`, or the path itself
+/// when it names a model.json.
+pub(crate) fn manifest_path(model_root: &Path) -> Option<PathBuf> {
+    let path = if model_root.is_dir() {
+        model_root.join("model.json")
+    } else {
+        model_root.to_path_buf()
+    };
+    (path.file_name().is_some_and(|name| name == "model.json") && path.is_file()).then_some(path)
+}
+
+/// A Loom model card with programs and a service of kind `text`
+/// (`ProbeLoomText`).
+pub fn probe(model_root: &Path) -> bool {
+    let Some(manifest) = manifest_path(model_root) else {
+        return false;
+    };
+    if std::fs::metadata(&manifest).map_or(true, |m| m.len() > 4 << 20) {
+        return false;
+    }
+    let Some(card) = std::fs::read(&manifest)
+        .ok()
+        .and_then(|text| json::parse(&text).ok())
+    else {
+        return false;
+    };
+    let Some(services) = card.find("services").filter(|s| s.is_object()) else {
+        return false;
+    };
+    card.contains("schema_version")
+        && card.contains("programs")
+        && services
+            .members()
+            .iter()
+            .any(|(_, service)| service.is_object() && service.member_str("kind", "") == "text")
+}
+
+/// How Gufo's options size and complete a package: `sessions` rows, each
+/// able to reach `max_context` (the package's context when zero), and the
+/// files given for its vision or draft group.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoomOptions {
+    pub model_path: String,
+    pub sessions: usize,
+    /// `--context`; zero is the package's own.
+    pub max_context: u32,
+    /// A disk cache tier is configured: checkpoints travel as images.
+    pub disk_cache: bool,
+    /// `--cache-ram-bytes` when set; zero lets the runner size its images.
+    pub ram_cache_bytes: usize,
+    /// `--mmproj`: replaces the card's vision file.
+    pub vision_model_path: Option<PathBuf>,
+    /// The draft model and the option that gave it: replaces the card's
+    /// draft file.
+    pub draft_model: Option<(PathBuf, String)>,
+}
+
+/// What the model lock guards: the package handle, the checkpoints Gufo's
+/// cache names, and the runner state Gufo serializes on the same mutex.
+pub(crate) struct Inner<E: TextEmbed> {
+    pub embed: E,
+    checkpoints: HashMap<u64, E::Checkpoint>,
+    next_checkpoint: u64,
+    /// The package's reasoning close, learned from output when templates
+    /// hide it.
+    pub close_tokens: Vec<i32>,
+    /// Whether recently prepared prompts end inside reasoning, by the
+    /// SHA-256 of their chat body.
+    pub recent_reasoning: Vec<([u8; 32], bool)>,
+}
+
+impl<E: TextEmbed> Inner<E> {
+    /// Keeps a checkpoint a cache payload names; its ID.
+    pub fn keep(&mut self, checkpoint: E::Checkpoint) -> u64 {
+        let id = self.next_checkpoint;
+        self.next_checkpoint += 1;
+        self.checkpoints.insert(id, checkpoint);
+        id
+    }
+
+    /// Restores `row` from checkpoint `id`; false when it is gone or pool
+    /// capacity is short.
+    pub fn restore(&mut self, row: u32, id: u64) -> Result<bool> {
+        let Some(checkpoint) = self.checkpoints.get(&id) else {
+            return Ok(false);
+        };
+        check(self.embed.row_restore(row, checkpoint), "restore")
+    }
+
+    /// Releases the oldest retained checkpoint (its cache entry then
+    /// misses); false when none is left (`ReleaseOldest`).
+    pub fn release_oldest(&mut self) -> bool {
+        let Some(&oldest) = self.checkpoints.keys().min() else {
+            return false;
+        };
+        self.release(oldest);
+        true
+    }
+
+    pub fn release(&mut self, id: u64) {
+        if let Some(checkpoint) = self.checkpoints.remove(&id) {
+            self.embed.checkpoint_release(checkpoint);
+        }
+    }
+}
+
+impl<E: TextEmbed> Drop for Inner<E> {
+    fn drop(&mut self) {
+        let checkpoints: Vec<_> = self.checkpoints.drain().map(|(_, c)| c).collect();
+        for checkpoint in checkpoints {
+            self.embed.checkpoint_release(checkpoint);
+        }
+    }
+}
+
+/// Checkpoint IDs whose cache payloads are gone, released by the next
+/// holder of the model lock (a payload may die while the lock is held).
+#[derive(Default)]
+pub(crate) struct Releases(Mutex<Vec<u64>>);
+
+impl Releases {
+    pub fn push(&self, id: u64) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(id);
+    }
+
+    fn take(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// `what` failed: the runtime's message (`LoomModel::Check`).
+pub(crate) fn check<T>(result: gufo_loom_embed::Result<T>, what: &str) -> Result<T> {
+    result.map_err(|error| Error::runtime(format!("loom: {what}: {}", error.message())))
+}
+
+/// One opened package; every Loom call is serialized on its lock.
+pub struct LoomModel<E: TextEmbed> {
+    // Dropped first: Loom closes the package before its private directory
+    // goes.
+    inner: Mutex<Inner<E>>,
+    _package: Resolved,
+    releases: Arc<Releases>,
+    info: Info,
+    logits: LogitsInfo,
+    chat_config: Option<Value>,
+    fingerprint: String,
+}
+
+impl<E: TextEmbed> LoomModel<E> {
+    /// Opens the package of `options` on `runtime`'s default device, the
+    /// first AMD GPU, with the preset for that GPU.
+    pub fn open<R: Runtime<Embed = E>>(runtime: &R, options: &LoomOptions) -> Result<Self> {
+        let path = &options.model_path;
+        let mut overrides = BTreeMap::new();
+        if let Some(vision) = &options.vision_model_path {
+            overrides.insert(
+                "vision".to_owned(),
+                Override {
+                    file: vision.clone(),
+                    option: "--mmproj".into(),
+                },
+            );
+        }
+        if let Some((draft, option)) = &options.draft_model {
+            overrides.insert(
+                "draft".to_owned(),
+                Override {
+                    file: draft.clone(),
+                    option: option.clone(),
+                },
+            );
+        }
+        // The preset follows the GPU Loom opens by default, as its driver
+        // reports it.
+        let gpu = match runtime.query_gpu() {
+            Ok(gpu) => Gpu {
+                target: gpu.target,
+                memory_bytes: gpu.memory_bytes,
+            },
+            Err(error) => {
+                warn(&format!(
+                    "cannot read the GPU from the Loom driver ({})",
+                    error.message()
+                ));
+                Gpu::default()
+            }
+        };
+        let package = package::resolve(path, &overrides, &gpu, gufo_loom_embed::HRX_LOOM)?;
+        if !package.note.is_empty() {
+            eprintln!("loom: {}", package.note);
+        }
+        if !package.warning.is_empty() {
+            warn(&package.warning);
+        }
+        if package.overlay.is_some() {
+            eprintln!("loom: parameter files found by origin in the model directory");
+        }
+        let mut open = OpenOptions {
+            model_path: package.load_path.clone(),
+            preset: package.preset.clone(),
+            // Gufo sizes the pool in tokens (row_context), not bytes.
+            memory_bytes: 0,
+            rows: u32::try_from(options.sessions.max(1)).unwrap_or(u32::MAX),
+            checkpoints: CHECKPOINTS as u32,
+            // The logits capability whenever the package declares it.
+            logits: declares_logits(Path::new(path)),
+            // A disk tier stores checkpoint images, which need elastic state.
+            elastic: options.disk_cache,
+            // Every row's full context, committed at load: Gufo admits
+            // requests per session, so the pool never refuses one it
+            // admitted.
+            row_context: if options.max_context != 0 {
+                u64::from(options.max_context)
+            } else {
+                u64::from(u32::MAX)
+            },
+        };
+        let mut embed = match runtime.open(&open) {
+            Ok(embed) => embed,
+            Err(error) if open.logits => {
+                // A package whose state cannot return rows still serves.
+                eprintln!(
+                    "loom: logits unavailable ({}); sampling stays on the device",
+                    error.message()
+                );
+                open.logits = false;
+                runtime
+                    .open(&open)
+                    .map_err(|error| Error::runtime(format!("loom: {}", error.message())))?
+            }
+            Err(error) => return Err(Error::runtime(format!("loom: {}", error.message()))),
+        };
+        let info = embed.info().clone();
+        let logits = embed.logits_info();
+        Ok(Self {
+            inner: Mutex::new(Inner {
+                embed,
+                checkpoints: HashMap::new(),
+                next_checkpoint: 1,
+                close_tokens: Vec::new(),
+                recent_reasoning: Vec::new(),
+            }),
+            chat_config: load_chat_config(Path::new(path)),
+            fingerprint: package_fingerprint(Path::new(path), &package.preset),
+            _package: package,
+            releases: Arc::new(Releases::default()),
+            info,
+            logits,
+        })
+    }
+
+    /// The model lock; checkpoints whose payloads died are released first.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Inner<E>> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in self.releases.take() {
+            inner.release(id);
+        }
+        inner
+    }
+
+    pub(crate) fn releases(&self) -> &Arc<Releases> {
+        &self.releases
+    }
+
+    pub fn info(&self) -> &Info {
+        &self.info
+    }
+
+    /// The logits capability of this load (`enabled`: rows can be read).
+    pub fn logits(&self) -> &LogitsInfo {
+        &self.logits
+    }
+
+    /// The package's chat dialect: the "chat" object of its
+    /// llm_config.json, when it has one.
+    pub fn chat_config(&self) -> Option<&Value> {
+        self.chat_config.as_ref()
+    }
+
+    /// The package's manifest and programs (and the preset): persisted
+    /// state is only valid for the same ones.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+}
+
+/// A warning said once at load (`Host::Log` at warning level).
+pub(crate) fn warn(message: &str) {
+    eprintln!("loom: warning: {message}");
+}
+
+/// The "chat" object of the package's llm_config.json.
+fn load_chat_config(path: &Path) -> Option<Value> {
+    let manifest = manifest_path(path)?;
+    let text = std::fs::read(manifest.parent()?.join("llm_config.json")).ok()?;
+    let config = json::parse(&text).ok()?;
+    config.find("chat").filter(|chat| chat.is_object()).cloned()
+}
+
+/// The card declares `llm.logits` (the package carries the readback).
+fn declares_logits(path: &Path) -> bool {
+    manifest_path(path)
+        .and_then(|manifest| std::fs::read(manifest).ok())
+        .is_some_and(|text| text.windows(12).any(|window| window == b"\"llm.logits\""))
+}
+
+/// SHA-256 of the preset, model.json and the package's programs in path
+/// order (`PackageFingerprint`).
+fn package_fingerprint(path: &Path, preset: &str) -> String {
+    let root = package::package_root(path);
+    let mut programs: Vec<PathBuf> = std::fs::read_dir(root.join("program"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    programs.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(preset.as_bytes());
+    for file in std::iter::once(root.join("model.json")).chain(programs) {
+        hasher.update(std::fs::read(file).unwrap_or_default());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}

@@ -131,6 +131,44 @@ impl<'a> Compiler<'a> {
         self.seq(vec![byte(b'{'), self.ws, members, self.ws, byte(b'}')])
     }
 
+    /// Any keyword arguments: identifiers, `=`, any JSON value
+    /// (`GenericKeywords`).
+    pub(super) fn generic_keywords(&mut self) -> Result<u32, SchemaError> {
+        let predicate = Value::object().with("pattern", "^[A-Za-z_][A-Za-z0-9_]*$");
+        let key = self.lexeme(JsonSchemaLexeme::raw_string(&predicate, "=")?);
+        let value = self.generic_value(MAX_DEPTH)?;
+        let value = self.root_value(value)?;
+        let member = self.seq(vec![key, byte(b'='), value])?;
+        let more = self.seq(vec![self.ws, byte(b','), self.ws, member])?;
+        let more = self.repeat(more)?;
+        let members = self.seq(vec![member, more])?;
+        self.optional(members)
+    }
+
+    /// A root value in a keyword argument, which may also be written as
+    /// Python does (`RootValue`).
+    pub(super) fn root_value(&mut self, json_value: u32) -> Result<u32, SchemaError> {
+        let string = self.python_string(&Value::object())?;
+        let truth = self.literal(b"True")?;
+        let falsity = self.literal(b"False")?;
+        let none = self.literal(b"None")?;
+        self.alt(vec![json_value, string, truth, falsity, none])
+    }
+
+    /// A quoted root string as raw text, so it cannot hold its own quote
+    /// (`PythonString`).
+    pub(super) fn python_string(&mut self, predicate: &Value) -> Result<u32, SchemaError> {
+        let raw = JsonSchemaLexeme::raw_string(predicate, &self.values.string_close)?;
+        let nullable = raw.check(b"").complete;
+        let mut text = self.lexeme(raw);
+        if nullable {
+            text = self.optional(text)?;
+        }
+        let open = self.literal(self.values.string_open.clone().as_bytes())?;
+        let close = self.literal(self.values.string_close.clone().as_bytes())?;
+        self.seq(vec![open, text, close])
+    }
+
     /// Keeps a derived schema at a fixed address (`Store`).
     pub(super) fn store(&mut self, schema: Value) -> Result<Rc<Value>, SchemaError> {
         if self.derived.len() >= MAX_RULES {

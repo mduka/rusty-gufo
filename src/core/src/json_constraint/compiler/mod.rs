@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::lexeme::{self, JsonSchemaLexeme, dump};
 use super::{
     ARGUMENTS, ArgumentSet, ByteClass, JsonConstraint, LEAF, LEXEME, MAX_DEPTH, MAX_RULES, Rule,
-    SchemaError, Sequence, TERMINAL, ToolFormat,
+    SchemaError, Sequence, TERMINAL, TaggedArguments, ValueSyntax,
 };
 use crate::json::Value;
 
@@ -245,7 +245,7 @@ pub(super) struct Compiler<'a> {
     grammar: JsonConstraint,
     ws: u32,
     string: u32,
-    /// An object key of any name: a JSON string, or Gemma 4's bare key.
+    /// An object key of any name: a string, or a bare key.
     key: u32,
     integer: u32,
     number: u32,
@@ -270,9 +270,9 @@ pub(super) struct Compiler<'a> {
     open_response_objects: bool,
     /// Best-effort tool parameters: unsupported keywords are guidance.
     ignore_unknown_keys: bool,
-    /// Values in Gemma 4's call-argument syntax instead of JSON
-    /// ([`Compiler::gemma4`]).
-    gemma: bool,
+    /// How values are spelled ([`Compiler::with_values`]); JSON by
+    /// default.
+    values: ValueSyntax,
 }
 
 impl<'a> Compiler<'a> {
@@ -307,7 +307,7 @@ impl<'a> Compiler<'a> {
             open_objects: tool && !strict,
             open_response_objects: false,
             ignore_unknown_keys: false,
-            gemma: false,
+            values: ValueSyntax::default(),
         };
         let whitespace = c.lexeme(JsonSchemaLexeme::whitespace());
         c.ws = c.optional(whitespace)?;
@@ -391,16 +391,31 @@ impl<'a> Compiler<'a> {
         Ok(c)
     }
 
-    /// Spells values in Gemma 4's call-argument syntax: the same schema
-    /// semantics with the spelling its chat template renders. Strings are
-    /// raw text between `<|"|>` delimiters, keys are bare where the parser
-    /// reads them so, members follow in sorted key order and values are
-    /// compact (the extension's `ToolGrammarSyntax`).
-    pub(super) fn gemma4(mut self) -> Result<Self, SchemaError> {
-        self.gemma = true;
-        self.ws = self.seq(vec![])?;
-        self.string = self.gemma_string(&Value::object())?;
-        self.key = self.gemma_key(&BTreeSet::new())?;
+    /// Spells values in `values` instead of JSON: the same schema
+    /// semantics with another spelling, such as Gemma 4's `<|"|>` strings
+    /// and bare sorted keys or Python keyword arguments (the `values`
+    /// argument of the C++ compiler).
+    pub(super) fn with_values(mut self, values: &ValueSyntax) -> Result<Self, SchemaError> {
+        self.values = values.clone();
+        if values.string_open.is_empty() != values.string_close.is_empty() {
+            return Err(invalid(
+                "string delimiters must both be set or both be empty",
+            ));
+        }
+        if !values.whitespace {
+            self.ws = self.seq(vec![])?;
+        }
+        if !values.string_open.is_empty() && !values.keyword_root {
+            self.string = self.string_value(&Value::object(), false)?;
+        }
+        if values.bare_keys {
+            self.key = self.bare_key(&BTreeSet::new())?;
+        }
+        if values.keyword_root
+            && (values.string_open.len() != 1 || values.string_open != values.string_close)
+        {
+            return Err(invalid("keyword arguments quote strings with one byte"));
+        }
         Ok(self)
     }
 
@@ -419,7 +434,11 @@ impl<'a> Compiler<'a> {
         ignore_unknown_keys: bool,
     ) -> Result<JsonConstraint, SchemaError> {
         self.ignore_unknown_keys = ignore_unknown_keys && self.open_objects;
-        if object_only {
+        if object_only && self.values.keyword_root {
+            let keywords = self.generic_keywords()?;
+            self.grammar.root = self.seq(vec![self.ws, keywords, self.ws])?;
+            self.grammar.prompt = "Respond with keyword arguments.".to_owned();
+        } else if object_only {
             let object = self.generic_object(MAX_DEPTH)?;
             self.grammar.root = self.seq(vec![self.ws, object, self.ws])?;
             self.grammar.prompt = "Respond with a single valid JSON object.".to_owned();

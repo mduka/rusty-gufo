@@ -1,0 +1,15 @@
+[package]
+name = "gufo-loom-embed"
+version = "0.1.0"
+description = "The Loom runtime (libloom_text_embed), loaded on first use; unsafe confined to its C API calls"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+include = ["Cargo.toml", "build.rs", "layout.c", "loom_text_embed.h", "src/**/*.rs"]
+
+[dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

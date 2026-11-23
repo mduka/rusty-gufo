@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 
 mod deepseek;
 mod gemma4;
+pub(crate) mod loom;
 mod nemotron;
 mod qwen35moe;
 
@@ -1054,6 +1055,15 @@ pub fn run_prompt(args: &[String]) -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
+    // A model directory the Loom provider claims runs on the server's
+    // backend (`RunRunnerPrompt`).
+    if loom::supports(&o) {
+        resolve_sampling(&mut o);
+        return loom::run_prompt(&o, Instant::now());
+    }
+    if let Some(code) = loom::refuse_directory(&o) {
+        return code;
+    }
     if gemma4::supports(&o) {
         resolve_sampling(&mut o);
         return gemma4::run_prompt(&o, Instant::now());
@@ -1253,6 +1263,13 @@ pub fn run_chat(args: &[String]) -> ExitCode {
             "gufo chat: interactive conversation mode\n(Specify --model <PATH.gguf> to load model weights)"
         );
         return ExitCode::SUCCESS;
+    }
+    if loom::supports(&o) {
+        resolve_sampling(&mut o);
+        return loom::run_chat(&o, Instant::now());
+    }
+    if let Some(code) = loom::refuse_directory(&o) {
+        return code;
     }
     if gemma4::supports(&o) {
         resolve_sampling(&mut o);

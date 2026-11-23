@@ -25,9 +25,10 @@ C++ engine and implements the host code anew:
 
 What it buys:
 
-- **Hand-written `unsafe` lives in two crates.** It is confined to
-  `gufo-hip` (the GPU) and `gufo-ffmpeg` (the FFmpeg calls of video
-  decoding), apart from the kernel build script's jobserver handoff; kernel
+- **Hand-written `unsafe` lives in three crates.** It is confined to
+  `gufo-hip` (the GPU), `gufo-ffmpeg` (the FFmpeg calls of video
+  decoding) and `gufo-loom-embed` (the calls into the Loom runtime), apart
+  from the kernel build script's jobserver handoff; kernel
   crates allow `unsafe` only in their generated launcher module, every other
   crate forbids it, and `tools/ci/check-unsafe.py` enforces that.
 - **Kernel launches are checked before they are enqueued.** Each launcher's
@@ -71,6 +72,7 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | `gufo-formats` | `src/formats` | GGML storage formats and block geometry |
 | `gufo-hip` | `src/hip` | Streams, memory, graphs, weights, BLAS: the hand-written `unsafe` of the GPU |
 | `gufo-ffmpeg` | `src/ffmpeg` | Video decoding through FFmpeg, loaded on the first video: the `unsafe` of the FFmpeg calls |
+| `gufo-loom-embed` | `src/models/loom/embed` | The Loom runtime (`libloom_text_embed`), loaded when the first Loom package opens: the `unsafe` of its C API, behind a safe trait |
 | `gufo-kernel-build` | `src/kernel_build` | `launch.toml` to C++ shim and Rust wrappers, `hipcc` |
 | `gufo-cli-kernels` | `src/cli/kernels` | The binary's own kernels (the allocation benchmark of `gufo diagnose`) |
 | `gufo-hip-smoke` | `src/hip/smoke` | Starts the HIP runtime as a `gufo` executable does; the template for executables' build scripts |
@@ -80,7 +82,8 @@ The models are `qwen35` (the `qwen35` architecture: Qwen3.8 27B and the
 dense Qwen3.5 family), `qwen38_flash_next`, `deepseek_v4_flash`,
 `qwen35moe` (Qwen3.6 35B-A3B), `qwen3_asr`, `qwen3_tts`, `qwen_image_21`,
 `embedding_gemma2`, `gemma4`, `nemotron` (Nemotron 3.5 Bolt),
-`nemotron_asr` (Nemotron 3.5 ASR), `omnivoice` and `voxcpm` (VoxCPM2).
+`nemotron_asr` (Nemotron 3.5 ASR), `omnivoice`, `voxcpm` (VoxCPM2) and
+`loom` (loom-fun packages, on the Loom runtime instead of HIP kernels).
 `qwen`
 holds what the Qwen language models share: the chat template, the vision
 encoder and the kernel crate over Gufo's Qwen family HIP sources, which stay
@@ -99,7 +102,8 @@ or speed.
   `clippy::undocumented_unsafe_blocks = "deny"` and `clippy::unwrap_used =
   "deny"` (tests may opt out).
 - `#![forbid(unsafe_code)]` in every crate except `gufo-hip`,
-  `gufo-ffmpeg`, `gufo-kernel-build` and the kernel crates. Kernel crates
+  `gufo-ffmpeg`, `gufo-loom-embed`, `gufo-kernel-build` and the kernel
+  crates. Kernel crates
   deny it with one `#[allow(unsafe_code)]` on their generated module;
   `gufo-kernel-build` denies it except for the build-time jobserver handoff.
 - `gufo-ffmpeg` holds the FFmpeg boundary of video embeddings: `dlopen` of
@@ -108,15 +112,24 @@ or speed.
   fields go through a C shim compiled against the build's headers
   (`src/ffmpeg/shim/fields.c`), so no Rust code assumes FFmpeg's layouts, and
   libraries of another major version than the headers are refused.
-- Changes to `src/hip/` and `src/ffmpeg/` need human review: that is where a
-  mistake becomes memory corruption.
+- `gufo-loom-embed` holds the boundary of the Loom runtime: `dlopen` of
+  `libloom_text_embed` when the first package opens, and its C API (upstream's
+  `loom_text_embed.h`, copied verbatim). `layout.c`, compiled by its build
+  script against that header, asserts every structure layout and function
+  signature the Rust side declares. The crate denies `unsafe` outside its
+  three FFI modules; every call takes `&mut` of the model handle, a request,
+  decoder or checkpoint handle is accepted only by its own model and freed
+  only by it (a dropped handle waits for the model's next call), and output
+  counts are never trusted beyond the buffer passed.
+- Changes to `src/hip/`, `src/ffmpeg/` and `src/models/loom/embed/` need
+  human review: that is where a mistake becomes memory corruption.
 
 A safe launch wrapper is only as sound as its contract, so the **trusted
 base** is `gufo-hip`, `gufo-kernel-build`, every `launch.toml` (a wrong
 extent compiles and lets a kernel overrun a buffer that passed the check),
 the C++ launchers and kernels behind them, the BLAS, device-property and
-pointer-attribute shims in `src/hip/shim/`, and `gufo-ffmpeg` with its field
-shim. Changes there get the same
+pointer-attribute shims in `src/hip/shim/`, `gufo-ffmpeg` with its field
+shim, and `gufo-loom-embed` with its layout checks. Changes there get the same
 review as `unsafe` code. Every launcher declares `probes`: the generated
 test runs each with buffers of exactly the declared extent and a 4,096-element
 guard region, and fails when a kernel writes into the guard. Probes catch

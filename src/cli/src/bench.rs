@@ -621,6 +621,14 @@ pub fn run(args: &[String]) -> ExitCode {
         eprintln!("Error: --model <PATH> is required");
         return ExitCode::from(2);
     }
+    // A model directory the Loom provider claims runs on the server's
+    // backend (`RunRunnerBench`).
+    if loom::supports(&cli) {
+        return loom::run(&cli);
+    }
+    if let Some(code) = crate::prompt::loom::refuse_directory_path(&cli.model_path.borrow()) {
+        return code;
+    }
     if gemma4::supports(&cli) {
         return gemma4::run(&cli);
     }
@@ -1303,6 +1311,7 @@ fn validate_prefill(engine: &mut Engine, length: usize) -> Result<(), String> {
 
 mod deepseek;
 mod gemma4;
+mod loom;
 mod nemotron;
 mod qwen35moe;
 

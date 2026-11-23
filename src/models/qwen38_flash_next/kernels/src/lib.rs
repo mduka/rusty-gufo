@@ -93,10 +93,11 @@ pub const fn moe_vec_scratch(n_tokens: usize, k: usize) -> usize {
     round_256(q8_1_bytes(n_tokens, k))
 }
 
-/// Scratch of `mmq_moe_gated_vec`: the Q8_1 rows and the larger of both
-/// expert group layouts.
+/// Scratch of `mmq_moe_gated_vec`: the Q8_1 rows and a bound on both
+/// expert group layouts (over eight rows: two counters and two lists of
+/// 72-byte groups, one entry per slot each).
 pub const fn moe_gated_vec_scratch(n_tokens: usize, k: usize, n_used: usize) -> usize {
-    let groups = 4 + n_tokens * n_used * 72 + n_tokens * n_used * (n_tokens + 1) * 4;
+    let groups = 8 + 2 * n_tokens * n_used * 72 + n_tokens * n_used * (n_tokens + 1) * 4;
     round_256(q8_1_bytes(n_tokens, k) + groups)
 }
 
@@ -132,6 +133,8 @@ mod tests {
         assert_eq!(routed_compact_rows(20480, 512), 20480 + 7680);
         assert_eq!(mtp_candidate_workspace(248_320), 243 * 64);
         assert_eq!(mtp_candidate_workspace(50), 128);
+        // The launch contract's minimum for 12 rows of 10 experts.
+        assert_eq!(moe_gated_vec_scratch(12, 2560, 10), 58_112);
     }
 
     #[test]

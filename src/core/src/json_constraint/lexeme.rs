@@ -763,7 +763,7 @@ impl RawStringLexeme {
 /// Where native reasoning may end (`JsonSchemaLexeme::ReasoningEnd`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReasoningEnd {
-    /// At `</think>`.
+    /// At the reasoning close.
     Explicit,
     /// At a complete native call header.
     Tool,
@@ -841,36 +841,45 @@ impl Scan {
 }
 
 /// Native reasoning before a call (`ReasoningLexeme`):
-/// a native call can start before `</think>`. Literal marker mentions and
-/// Markdown code stay quoted; a complete native function header starts
-/// constrained tool decoding. Only a small scan state belongs to each
+/// a native call can start before the reasoning close. Literal marker
+/// mentions and Markdown code stay quoted; a complete native function header
+/// starts constrained tool decoding. Only a small scan state belongs to each
 /// speculative branch.
 #[derive(Debug)]
 pub(crate) struct ReasoningLexeme {
     tool_prefix: Vec<u8>,
+    close: Vec<u8>,
     end: ReasoningEnd,
-    /// The KMP failure function of `tool_prefix`.
+    /// The KMP failure functions of `tool_prefix` and `close`, so
+    /// overlapping marker prefixes survive.
     tool_failure: Vec<u32>,
+    close_failure: Vec<u32>,
+}
+
+/// Knuth-Morris-Pratt failure links of `marker` (`Failure`).
+fn failure(marker: &[u8]) -> Vec<u32> {
+    let mut failure = vec![0u32; marker.len()];
+    let mut matched = 0usize;
+    for i in 1..marker.len() {
+        while matched != 0 && marker[i] != marker[matched] {
+            matched = failure[matched - 1] as usize;
+        }
+        if marker[i] == marker[matched] {
+            matched += 1;
+        }
+        failure[i] = matched as u32;
+    }
+    failure
 }
 
 impl ReasoningLexeme {
-    fn new(tool_prefix: &str, end: ReasoningEnd) -> Self {
-        let tool_prefix = tool_prefix.as_bytes().to_vec();
-        let mut tool_failure = vec![0u32; tool_prefix.len()];
-        let mut matched = 0usize;
-        for i in 1..tool_prefix.len() {
-            while matched != 0 && tool_prefix[i] != tool_prefix[matched] {
-                matched = tool_failure[matched - 1] as usize;
-            }
-            if tool_prefix[i] == tool_prefix[matched] {
-                matched += 1;
-            }
-            tool_failure[i] = matched as u32;
-        }
+    fn new(tool_prefix: &str, end: ReasoningEnd, close: &str) -> Self {
         Self {
-            tool_prefix,
+            tool_prefix: tool_prefix.as_bytes().to_vec(),
+            close: close.as_bytes().to_vec(),
             end,
-            tool_failure,
+            tool_failure: failure(tool_prefix.as_bytes()),
+            close_failure: failure(close.as_bytes()),
         }
     }
 
@@ -952,15 +961,13 @@ impl ReasoningLexeme {
                 0
             }
         };
-        const EXPLICIT_END: &[u8] = b"</think>";
-        const EXPLICIT_FAILURE: [u32; 8] = [0; 8];
-        state.explicit_prefix = step(state.explicit_prefix, EXPLICIT_END, &EXPLICIT_FAILURE);
+        state.explicit_prefix = step(state.explicit_prefix, &self.close, &self.close_failure);
         state.tool_prefix = if state.inline_quote != 0 || state.fence != 0 {
             0
         } else {
             step(state.tool_prefix, &self.tool_prefix, &self.tool_failure)
         };
-        if state.explicit_prefix as usize == EXPLICIT_END.len() {
+        if state.explicit_prefix as usize == self.close.len() {
             return Match::new(false, self.end == ReasoningEnd::Explicit);
         }
         if state.tool_prefix as usize == self.tool_prefix.len() {
@@ -1007,9 +1014,14 @@ impl JsonSchemaLexeme {
         ))))
     }
 
-    /// Native reasoning ending at `end` (`JsonSchemaLexeme::Reasoning`).
-    pub(crate) fn reasoning(tool_prefix: &str, end: ReasoningEnd) -> Arc<Self> {
-        Arc::new(Self::Reasoning(ReasoningLexeme::new(tool_prefix, end)))
+    /// Native reasoning ending at `end`: at `close` or at a complete
+    /// `tool_prefix` (`JsonSchemaLexeme::Reasoning`).
+    pub(crate) fn reasoning(tool_prefix: &str, end: ReasoningEnd, close: &str) -> Arc<Self> {
+        Arc::new(Self::Reasoning(ReasoningLexeme::new(
+            tool_prefix,
+            end,
+            close,
+        )))
     }
 
     /// Whether native reasoning may take any nonempty token without '<'

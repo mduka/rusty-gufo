@@ -2,7 +2,11 @@
 //! `tests/models/qwen38_flash_next/mtp_ops_test.cpp`): the device bytes
 //! equal ggml's `quantize_row_q4_K_ref` on the dequantized Q8_0 values,
 //! rows stay close to those values, and a row's routed projection is the
-//! same at every batch width:
+//! same at every batch width. The dense Q4_K kernel (`mmq_q4k_dense_vec`,
+//! the C++ draft head at decode widths since Gufo 0.36) reproduces the
+//! routed projection bit for bit at two to eight rows; its one-row form,
+//! compiled apart, rounds differently and stays within a few ulps (as in
+//! the C++ build: the kernels' instructions are the same):
 //! cargo test -p gufo-qwen38-flash-next-kernels --features gpu --test draft_head
 
 #![cfg(feature = "gpu")]
@@ -307,4 +311,64 @@ fn q4k_draft_head_matches_the_reference_and_any_batch_width() {
             .all(|(a, b)| a.to_bits() == b.to_bits()),
         "Q4_K draft logits depend on the batch width"
     );
+    // The dense kernel over the caller's Q8_1 rows, at every width.
+    let mut q8_1 = stream.alloc::<u8>(k::q8_1_bytes(TOKENS, COLS)).unwrap();
+    let launched = k::mmq_quantize_q8_1(
+        &stream,
+        device_x.as_slice(),
+        q8_1.as_mut_slice(),
+        TOKENS as u32,
+        COLS as u32,
+    )
+    .unwrap();
+    assert_eq!(launched, Launch::Launched);
+    let dense = |width: usize, first: usize| -> Vec<f32> {
+        let count = width * ROWS;
+        let mut out = stream.alloc::<f32>(count + 4).unwrap();
+        stream.fill_bytes(out.as_mut_slice(), 0xA5).unwrap();
+        let launched = k::mmq_q4k_dense_vec(
+            &stream,
+            QuantSlice::new(device_q4.as_slice(), GgmlType::Q4K),
+            q8_1.slice(k::q8_1_bytes(first, COLS)..k::q8_1_bytes(first + width, COLS)),
+            out.slice_mut(0..count),
+            ROWS as u32,
+            width as u32,
+            COLS as u32,
+        )
+        .unwrap();
+        assert_eq!(
+            launched,
+            Launch::Launched,
+            "dense Q4_K draft head, width {width}"
+        );
+        let mut host = vec![0f32; count + 4];
+        stream.download(out.as_slice(), &mut host).unwrap();
+        assert!(
+            host[count..].iter().all(|v| v.to_bits() == 0xA5A5_A5A5),
+            "dense Q4_K draft head overwrote its guard at width {width}"
+        );
+        host.truncate(count);
+        host
+    };
+    let scale = rows.iter().fold(1f32, |m, v| m.max(v.abs()));
+    for t in 0..TOKENS {
+        let alone = dense(1, t);
+        for (i, (a, b)) in alone.iter().zip(&rows[t * ROWS..]).enumerate() {
+            assert!(
+                a.is_finite() && (a - b).abs() <= 1e-6 * scale,
+                "one-row dense Q4_K draft head far from the routed projection at {t}/{i}: {a} vs {b}"
+            );
+        }
+    }
+    for width in 2..=TOKENS {
+        let wide = dense(width, 0);
+        let first = wide
+            .iter()
+            .zip(&rows)
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        assert_eq!(
+            first, None,
+            "dense Q4_K draft head differs from the routed projection at width {width}"
+        );
+    }
 }
