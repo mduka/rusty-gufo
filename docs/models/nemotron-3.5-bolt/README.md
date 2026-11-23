@@ -27,6 +27,11 @@ The weights aren't part of this repository. NVIDIA publishes them under its
 own license, shown on the model pages linked above; read it before you
 download them.
 
+`gufo model install nemotron-3.5-bolt` downloads the trunk, the drafter and
+the projector at these revisions, checks their SHA-256 and prints the paths
+for `--dflash-model` and `--mmproj`; `--model nemotron-3.5-bolt` then names
+the trunk ([model files](../../CLI.md#model-files)). With the `hf` tool:
+
 ## Use
 
 ```sh

@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 # The kernels and reference programs of this model share the directory.
-include = ["Cargo.toml", "build.rs", "src/**/*.rs", "tests/*.rs", "tests/fixtures/*"]
+include = ["Cargo.toml", "build.rs", "src/**/*.rs", "tests/*.rs", "tests/fixtures/*", "models.json", "models.lock.json"]
 
 [features]
 # Tests that need a gfx1151 device: cargo test -p gufo-qwen-image-21 --features gpu

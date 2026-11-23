@@ -1,7 +1,7 @@
 //! The `gufo` command line (`run` in the C++ `src/cli/main.cpp`): the
 //! dispatch, the help, the version, `serve` (every modality), `prompt`,
-//! `chat`, `bench`, `eval`, `transcribe` (Qwen3-ASR-1.7B), `probe` and
-//! `diagnose`.
+//! `chat`, `bench`, `eval`, `transcribe` (Qwen3-ASR-1.7B), `probe`,
+//! `diagnose` and `model`, and `--model <ID>` naming an installed model.
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +12,7 @@ mod bench;
 mod diagnose;
 mod eval;
 mod gpu_queues;
+mod model;
 mod prompt;
 mod sampling_options;
 mod serve;
@@ -40,6 +41,7 @@ fn print_help(program: &str) {
          eval           Evaluate an OpenAI-compatible text server\n  \
          transcribe     Transcribe WAV audio with Qwen3-ASR-1.7B\n  \
          diagnose       Inspect system hardware, memory, and drivers\n  \
+         model          Download, list, update and remove model weights\n  \
          help           Print help for a specific command\n\n\
          Run '{program} help <COMMAND>' or '{program} <COMMAND> --help' for details on a command\n\n\
          Options:\n  \
@@ -81,6 +83,7 @@ fn help(program: &str, args: &[String]) -> ExitCode {
         }
         "probe" => diagnose::run_probe(&["--help".to_string()]),
         "diagnose" => diagnose::run(&["--help".to_string()]),
+        "model" => model::run(&["--help".to_string()]),
         _ => {
             eprintln!("Error: unknown help topic '{topic}'");
             print_help(program);
@@ -101,6 +104,14 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
+    // `--model <ID>` names an installed model; commands receive its path.
+    let args = match model::resolve_arguments(args) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            return ExitCode::from(1);
+        }
+    };
     let Some(first) = args.first() else {
         print_help(&program);
         return ExitCode::SUCCESS;
@@ -135,6 +146,7 @@ fn run_command(program: &str, args: &[String]) -> ExitCode {
         "chat" => prompt::run_chat(&args[1..]),
         "serve" => ExitCode::from(serve::run(&args[1..])),
         "arbiter" => arbiter::run(&args[1..]),
+        "model" => model::run(&args[1..]),
         // Invoked as the legacy server binary: every argument goes to serve.
         _ if program.ends_with("gufo-server") => ExitCode::from(serve::run(args)),
         _ => {

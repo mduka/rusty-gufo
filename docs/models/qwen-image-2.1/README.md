@@ -19,11 +19,16 @@ license. See the [pinned sources and model contract](../../../src/models/qwen_im
 Download about 33.1 GB and start the server:
 
 ```sh
-MODEL_DIR=$(hf download Qwen/Qwen-Image-2.1 \
-  --revision b3179ad355be050328e483a9dfdd9e60cd62adfa)
-./target/release/gufo serve image --model "$MODEL_DIR" \
+./target/release/gufo model install qwen-image-2.1
+./target/release/gufo serve image --model qwen-image-2.1 \
   --served-model-name Qwen-Image-2.1 --port 8080
 ```
+
+`gufo model install` fetches the checkpoint at the checked revision
+(`b3179ad3`) and verifies each file's SHA-256 ([model files](../../CLI.md#model-files));
+`MODEL_DIR=$(hf download Qwen/Qwen-Image-2.1 --revision
+b3179ad355be050328e483a9dfdd9e60cd62adfa)` gives the same directory to pass as
+`--model "$MODEL_DIR"`.
 
 Generate an image:
 
@@ -107,11 +112,13 @@ which replace the base model's dynamic shift. It runs on the same server, API
 and editing paths:
 
 ```sh
-MODEL_DIR=$(hf download Qwen/Qwen-Image-2.1-Turbo \
-  --revision fc13ba1986fcb905854dc8de2f52eee395f49b5b --exclude 'assets/*')
-./target/release/gufo serve image --model "$MODEL_DIR" \
+./target/release/gufo model install qwen-image-2.1-turbo
+./target/release/gufo serve image --model qwen-image-2.1-turbo \
   --served-model-name Qwen-Image-2.1-Turbo --port 8080
 ```
+
+With the `hf` tool: `hf download Qwen/Qwen-Image-2.1-Turbo --revision
+fc13ba1986fcb905854dc8de2f52eee395f49b5b --exclude 'assets/*'`.
 
 Omit `steps` or pass `8`; any other value returns HTTP 400. Its loader also
 reads a single safetensors file per component and the combined

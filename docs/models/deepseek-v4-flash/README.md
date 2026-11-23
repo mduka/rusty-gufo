@@ -13,6 +13,18 @@ which applies because the outputs are Gufo's ([verification](#verification)).
 ## Load and run
 
 ```sh
+./target/release/gufo model install deepseek4
+MODEL=deepseek4
+DSPARK=~/.local/share/gufo/models/deepseek4/DeepSeek-V4-Flash-DSpark-support-0731.gguf
+./target/release/gufo chat --model "$MODEL"
+./target/release/gufo serve llm --model "$MODEL" --context 32768 --sessions 1
+```
+
+`gufo model install` fetches both files at the revisions below, verifies their
+SHA-256 and prints the DSpark model's path
+([model files](../../CLI.md#model-files)). With the `hf` tool:
+
+```sh
 hf download antirez/deepseek-v4-gguf \
   --revision 1cd7b564460821938add0475a60b942c409295e0 \
   DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf \

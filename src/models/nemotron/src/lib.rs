@@ -28,3 +28,11 @@ pub mod vision_gemm;
 pub mod vision_image;
 pub mod vision_prompt;
 pub mod weights;
+
+/// The weights `gufo model install` downloads for this model (`models.json`):
+/// the name, version and "models" entries of the `extension.json` of the
+/// nemotron extension 0.4.0 (`e7ab2da`), and its `models.lock.json`, which pins
+/// every file's revision, size and SHA-256.
+pub const MODEL_MANIFEST: &str = include_str!("../models.json");
+/// See [`MODEL_MANIFEST`].
+pub const MODEL_LOCK: &str = include_str!("../models.lock.json");

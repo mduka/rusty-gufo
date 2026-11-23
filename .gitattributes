@@ -1,0 +1,2 @@
+# Captured multipart requests are byte-compared and keep their CRLF bytes.
+src/core/http/tests/fixtures/multipart/*.form binary

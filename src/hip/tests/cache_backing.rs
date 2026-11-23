@@ -12,12 +12,12 @@ use gufo_cache::{
     BackingClass, Error, Memory, Region, ResourceCategory, ResourceLedger, ResourceLimits,
     TransferResult,
 };
-use gufo_hip::{Stream, StreamFence};
 use gufo_hip::cache_backing::{
     CopyRuns, DeviceRows, PinnedPageProvider, PinnedPages, Settled, TransferPool,
     component_cache_resources, copy_observed_rows, flush_page_releases, pinned_staging,
 };
 use gufo_hip::{Event, Graph, LaunchError};
+use gufo_hip::{Stream, StreamFence};
 
 /// Whether `address` lies in a mapping of this process (`/proc/self/maps`).
 fn mapped(address: usize) -> bool {

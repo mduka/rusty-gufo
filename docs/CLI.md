@@ -7,6 +7,7 @@ The `gufo` executable provides terminal interfaces for:
 - Piped and scripted generation.
 - Benchmarking a model and evaluating a running OpenAI-compatible server.
 - Checking the system the engine runs on.
+- Downloading and checking model weights.
 
 Terminal generation and HTTP serving share model runtimes, tokenizers, and
 sampling. The HTTP scheduler also manages concurrent requests and persistent
@@ -278,6 +279,7 @@ These apply to every modality, before or after the subcommand:
 | `gufo eval` | The pinned DS4 capability questions against a running OpenAI-compatible server |
 | `gufo transcribe` | Speech recognition of a WAV file with Qwen3-ASR 1.7B or Nemotron 3.5 ASR, also live |
 | `gufo diagnose` | System, driver, memory and GPU checks |
+| `gufo model` | Downloads, lists, updates, verifies and removes [model weights](#model-files) |
 
 Every command takes `--help`; `gufo --version` prints the version. Unknown
 options and invalid combinations return an error instead of being ignored.
@@ -332,3 +334,36 @@ driver, the ROCm runtime the binary loads, access to `/dev/kfd` and
 `/dev/dri`, memory, and the toolchain the build pinned. `--json` writes the
 result in a fixed schema, `--section` selects a part, and `--benchmark
 bandwidth` or `allocation` measures memory bandwidth or HIP allocation.
+
+### Model files
+
+Each model of the [model index](models/README.md) pins its weights by Hugging
+Face revision, file size and SHA-256, as Gufo and its extensions pin them.
+`gufo model` downloads those weights and checks each file:
+
+```sh
+gufo model list                   # every model and what is installed
+gufo model install qwen3-asr      # download it
+gufo transcribe --model qwen3-asr --audio speech.wav
+gufo model update                 # move to the files the models pin now
+gufo model verify                 # check the installed files' SHA-256
+gufo model remove qwen3-asr
+```
+
+Pass an installed model's ID to `--model` of any command; a path still works
+for weights you download yourself, and an ID that is known but not installed
+is an error. `install` also fetches a model's default companions, such as an
+image projector or a draft model, and prints their paths for options such as
+`--dflash-model`; `--component ROLE` adds an optional one. `gufo model list
+--json` reports each model's components, sizes and installed path.
+
+Downloads run over 16 parallel connections (`--connections`), resume after an
+interruption and reuse files already in the Hugging Face cache. Models live in
+`$GUFO_MODELS_DIR`, else `$XDG_DATA_HOME/gufo/models`
+(`~/.local/share/gufo/models`), in the layout Gufo uses, so both can share
+one directory; models that share a file store it once, and `remove` deletes
+the files no other model uses.
+
+A Hugging Face token is optional. Set `HF_TOKEN`, or run `hf auth login`, for
+gated models and higher rate limits; it is sent only to Hugging Face, never to
+the download servers it redirects to. `HF_ENDPOINT` selects a mirror.

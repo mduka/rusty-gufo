@@ -1,0 +1,129 @@
+//! `gufo model` and `--model <ID>` (`src/cli/model/model.cpp` and
+//! `ResolveModelArguments` in `src/cli/main.cpp`): the manifests the model
+//! crates embed and the model sources, handed to `gufo-model`.
+
+use std::io::IsTerminal as _;
+use std::process::ExitCode;
+
+use gufo_model::{Builtins, Console, Context};
+
+/// What `gufo model` offers: every model crate's pinned weights, and the
+/// sources that resolve a Hugging Face owner's repositories at install time.
+fn builtins() -> Builtins {
+    let mut builtins = Builtins::default();
+    for (manifest, lock) in [
+        (
+            gufo_deepseek_v4_flash::MODEL_MANIFEST,
+            gufo_deepseek_v4_flash::MODEL_LOCK,
+        ),
+        (
+            gufo_embedding_gemma2::MODEL_MANIFEST,
+            gufo_embedding_gemma2::MODEL_LOCK,
+        ),
+        (gufo_nemotron::MODEL_MANIFEST, gufo_nemotron::MODEL_LOCK),
+        (
+            gufo_nemotron_asr::MODEL_MANIFEST,
+            gufo_nemotron_asr::MODEL_LOCK,
+        ),
+        (gufo_omnivoice::MODEL_MANIFEST, gufo_omnivoice::MODEL_LOCK),
+        (gufo_qwen35::MODEL_MANIFEST, gufo_qwen35::MODEL_LOCK),
+        (
+            gufo_qwen38_flash_next::MODEL_MANIFEST,
+            gufo_qwen38_flash_next::MODEL_LOCK,
+        ),
+        (gufo_qwen3_asr::MODEL_MANIFEST, gufo_qwen3_asr::MODEL_LOCK),
+        (gufo_qwen3_tts::MODEL_MANIFEST, gufo_qwen3_tts::MODEL_LOCK),
+        (
+            gufo_qwen_image_21::MODEL_MANIFEST,
+            gufo_qwen_image_21::MODEL_LOCK,
+        ),
+        (gufo_voxcpm::MODEL_MANIFEST, gufo_voxcpm::MODEL_LOCK),
+    ] {
+        builtins.add_catalog(manifest, lock);
+    }
+    // A model source (`gufo model install <OWNER>/<NAME>`) registers here:
+    // `builtins.add_source(gufo_<model>::model_source())`, a
+    // `gufo_model::source::ModelSource` for its Hugging Face owner.
+    builtins
+}
+
+/// `gufo model <args>`.
+pub fn run(args: &[String]) -> ExitCode {
+    let context = Context::from_process(builtins());
+    let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
+    let terminal = stderr.is_terminal();
+    let (mut out, mut err) = (stdout.lock(), stderr.lock());
+    let status = gufo_model::run(
+        &context,
+        args,
+        &mut Console::new(&mut out, &mut err, terminal),
+    );
+    ExitCode::from(u8::try_from(status).unwrap_or(1))
+}
+
+/// Replaces `--model <ID>` with the installed model's path, for every
+/// command but `model` and `help`; `args` follow the program name.
+pub fn resolve_arguments(args: Vec<String>) -> Result<Vec<String>, gufo_model::Error> {
+    if args.len() < 2 {
+        return Ok(args);
+    }
+    gufo_model::resolve_model_arguments(&Context::from_process(builtins()), &args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every embedded manifest parses against its lock, and each model ID
+    /// is offered once.
+    #[test]
+    fn builtin_catalog() {
+        let store = tempfile::tempdir().unwrap();
+        let mut environment = gufo_model::Environment::default();
+        environment.set("GUFO_MODELS_DIR", store.path());
+        let context = Context {
+            builtins: builtins(),
+            environment,
+            download: gufo_model::download::Options::default(),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let args = ["list".to_owned(), "--json".to_owned()];
+        let status = gufo_model::run(
+            &context,
+            &args,
+            &mut Console::new(&mut out, &mut err, false),
+        );
+        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&err));
+        let report: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(report["problems"], serde_json::json!([]));
+        let models = report["models"].as_array().unwrap();
+        let ids: Vec<&str> = models
+            .iter()
+            .map(|model| model["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "deepseek4",
+                "embeddinggemma-2",
+                "flash-next-q4",
+                "nemotron-3.5-asr",
+                "nemotron-3.5-bolt",
+                "omnivoice",
+                "qwen-image-2.1",
+                "qwen-image-2.1-turbo",
+                "qwen27-q4",
+                "qwen27-q8",
+                "qwen3-asr",
+                "qwen3-tts",
+                "voxcpm2",
+                "voxcpm2-q8",
+            ]
+        );
+        assert!(
+            models
+                .iter()
+                .all(|model| model["status"] == "available" && model["downloadable"] == true)
+        );
+    }
+}

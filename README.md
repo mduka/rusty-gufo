@@ -118,8 +118,10 @@ outputs are checked only on that release. Python, Triton, Composable Kernel
 and MIOpen are not needed to build or run.
 
 To install, copy `target/release/gufo` onto your `PATH`; a link named
-`gufo-server` starts the server directly. Model downloads use the `hf` tool
-of the `huggingface_hub` Python package.
+`gufo-server` starts the server directly. `gufo model install <id>` downloads
+a model's pinned weights and checks them ([model files](docs/CLI.md#model-files));
+the model pages also give `hf download` commands (the `huggingface_hub`
+Python package).
 
 ## Container
 

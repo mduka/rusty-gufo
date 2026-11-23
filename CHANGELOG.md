@@ -5,6 +5,11 @@ Notable user-facing changes are recorded here. Versions follow
 
 ## Unreleased
 
+* `gufo model`, as in Gufo 0.36.0: `list`, `install <ID>`, `update`,
+  `remove` and `verify` the weights every model pins by Hugging Face revision,
+  size and SHA-256, downloaded over parallel, resumable connections with the
+  Hugging Face cache reused; `--model <ID>` then names an installed model in
+  every command.
 * Nemotron 3.5 ASR Streaming 0.6B (NVIDIA) speech recognition in 40
   languages through `gufo serve asr`, from the Nemotron ASR extension for
   Gufo: language detection or a requested language, WAV, FLAC, MP3 and Ogg

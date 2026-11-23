@@ -9,12 +9,16 @@ Speed: [performance](../../PERFORMANCE.md#qwen3-asr) · Quality:
 which applies because the transcriptions are Gufo's ([verification](#verification)).
 
 ```sh
-hf download Qwen/Qwen3-ASR-1.7B \
-  --revision 7278e1e70fe206f11671096ffdd38061171dd6e5 \
-  --local-dir models/Qwen3-ASR-1.7B
-./target/release/gufo transcribe --model models/Qwen3-ASR-1.7B --audio speech.wav
-./target/release/gufo serve asr --model models/Qwen3-ASR-1.7B
+./target/release/gufo model install qwen3-asr
+./target/release/gufo transcribe --model qwen3-asr --audio speech.wav
+./target/release/gufo serve asr --model qwen3-asr
 ```
+
+`gufo model install` fetches the checkpoint at the checked revision
+(`7278e1e7`) and verifies each file's SHA-256 ([model files](../../CLI.md#model-files)).
+`hf download Qwen/Qwen3-ASR-1.7B --revision
+7278e1e70fe206f11671096ffdd38061171dd6e5 --local-dir models/Qwen3-ASR-1.7B`
+gives the same directory to pass as `--model`.
 
 ```sh
 curl -sS http://127.0.0.1:8080/v1/audio/transcriptions \

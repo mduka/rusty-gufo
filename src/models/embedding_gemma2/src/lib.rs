@@ -36,3 +36,11 @@ pub use config::ModelConfig;
 pub use encoder::{EncoderRuntime, MAX_SEQUENCE_TOKENS};
 pub use loader::looks_like_embedding_gemma2;
 pub use tokenizer::Tokenizer;
+
+/// The weights `gufo model install` downloads for this model (`models.json`):
+/// the name, version and "models" entries of Gufo v0.36.0's
+/// `src/models/embedding_gemma2/extension.json`, and its `models.lock.json`,
+/// which pins every file's revision, size and SHA-256.
+pub const MODEL_MANIFEST: &str = include_str!("../models.json");
+/// See [`MODEL_MANIFEST`].
+pub const MODEL_LOCK: &str = include_str!("../models.lock.json");

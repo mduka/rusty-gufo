@@ -15,3 +15,11 @@ pub mod probe;
 pub mod resampler;
 pub mod safetensors;
 pub mod tokenizer;
+
+/// The weights `gufo model install` downloads for this model (`models.json`):
+/// the name, version and "models" entries of the `extension.json` of the
+/// nemotron_asr extension 0.2.0 (`82f9925`), and its `models.lock.json`, which
+/// pins every file's revision, size and SHA-256.
+pub const MODEL_MANIFEST: &str = include_str!("../models.json");
+/// See [`MODEL_MANIFEST`].
+pub const MODEL_LOCK: &str = include_str!("../models.lock.json");

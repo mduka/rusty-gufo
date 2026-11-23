@@ -29,6 +29,9 @@ and other community conversions) are not supported. The weights aren't
 part of this repository: OmniVoice's weights are published under
 CC-BY-NC-4.0 and its audio tokenizer under the Boson Higgs Audio 2 Community
 License; read both before you download them.
+`gufo model install omnivoice` downloads the six files the model loads at the
+revision below (`c5fdb5cc`) and checks their SHA-256; `--model omnivoice`
+then names the installed directory ([model files](../../CLI.md#model-files)).
 
 ## Use
 

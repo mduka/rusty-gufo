@@ -7,11 +7,15 @@ Speed: [performance](../../PERFORMANCE.md#embeddinggemma-2) · Quality:
 which applies because the embeddings are Gufo's ([verification](#verification)).
 
 ```sh
-hf download google/embeddinggemma-2 \
-  --revision 914f7f89142e33e77833254d9c9b90c3cef7303b \
-  --local-dir models/embeddinggemma-2
-./target/release/gufo serve embedding --model models/embeddinggemma-2
+./target/release/gufo model install embeddinggemma-2
+./target/release/gufo serve embedding --model embeddinggemma-2
 ```
+
+`gufo model install` fetches the checkpoint at the checked revision
+(`914f7f89`) and verifies each file's SHA-256 ([model files](../../CLI.md#model-files)).
+`hf download google/embeddinggemma-2 --revision
+914f7f89142e33e77833254d9c9b90c3cef7303b --local-dir models/embeddinggemma-2`
+gives the same directory to pass as `--model models/embeddinggemma-2`.
 
 ```sh
 curl -sS http://127.0.0.1:8080/v1/embeddings \

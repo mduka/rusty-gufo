@@ -50,7 +50,7 @@ Model tests need the models' weights ([model files](TESTING.md#model-files)).
 
 | Path | Contents |
 | --- | --- |
-| `src/cli` | The `gufo` binary: commands, terminal interfaces and the server (`src/cli/serve`, crate `gufo-serve`) |
+| `src/cli` | The `gufo` binary: commands, terminal interfaces, the server (`src/cli/serve`, crate `gufo-serve`) and `gufo model` (`src/cli/model`, crate `gufo-model`) |
 | `src/core` | Shared host code: GGUF loading, tokenizers, sampling, grammars, the text runner interface, diagnostics |
 | `src/hip` | `gufo-hip`: the HIP runtime layer (memory, streams, graphs, weights, BLAS) |
 | `src/ffmpeg` | `gufo-ffmpeg`: video decoding through FFmpeg, loaded on the first video |
@@ -154,7 +154,10 @@ compiles ([`launch.toml`](DESIGN.md#launchtoml)).
 
 **A model.** Create `src/models/<model>` as a package with its kernel crate
 under `kernels/`, add both to the workspace and to the GPU aliases in
-`.cargo/config.toml`, and keep its tests and tools in the package. Document
+`.cargo/config.toml`, and keep its tests and tools in the package. Weights
+that `gufo model install` offers go to `models.json` and `models.lock.json`
+beside its `Cargo.toml` (as in Gufo's extensions), exposed as
+`MODEL_MANIFEST` and `MODEL_LOCK` and listed in `src/cli/src/model.rs`. Document
 it in `docs/models/<model>/README.md` (users: files, use, limits) with a row
 in [the model index](../models/README.md) and the README's model table, and in
 `docs/development/models/<model>/CHECKS.md` (checks against the reference)

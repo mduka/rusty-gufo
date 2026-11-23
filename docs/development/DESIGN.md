@@ -66,6 +66,7 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | `gufo-core` | `src/core` | GGUF, tokenizers, sampling, grammars, the text runner interface |
 | `gufo-audio-decode`, `gufo-base64`, `gufo-http`, `gufo-png-decode`, `gufo-resample`, `gufo-wav-decode`, `gufo-websocket` | `src/core/<component>` | Gufo's Rust components at Gufo's paths: their inner modules verbatim, a safe Rust interface instead of the C ABI |
 | `gufo-eval` | `src/eval` | `gufo eval` against an OpenAI-compatible server |
+| `gufo-model` | `src/cli/model` | `gufo model`: the catalog of pinned weights (each model crate's `models.json` and `models.lock.json`), the store, Hugging Face downloads, model sources; host-only |
 | `gufo-formats` | `src/formats` | GGML storage formats and block geometry |
 | `gufo-hip` | `src/hip` | Streams, memory, graphs, weights, BLAS: the hand-written `unsafe` of the GPU |
 | `gufo-ffmpeg` | `src/ffmpeg` | Video decoding through FFmpeg, loaded on the first video: the `unsafe` of the FFmpeg calls |

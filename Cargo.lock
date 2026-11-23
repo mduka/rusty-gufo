@@ -283,6 +283,7 @@ dependencies = [
  "gufo-gemma4",
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-model",
  "gufo-nemotron",
  "gufo-nemotron-asr",
  "gufo-omnivoice",
@@ -479,6 +480,18 @@ dependencies = [
  "jobserver",
  "serde",
  "toml",
+]
+
+[[package]]
+name = "gufo-model"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde_json",
+ "sha1_smol",
+ "sha2",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

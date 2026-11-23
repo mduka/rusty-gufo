@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "name": "omnivoice",
+  "version": "0.2.1",
+  "models": [
+    {
+      "id": "omnivoice",
+      "provider": "omnivoice",
+      "license": "cc-by-nc-4.0 (audio tokenizer: Boson Higgs Audio 2 Community License)",
+      "description": "k2-fsa OmniVoice, safetensors",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "entry": ".",
+          "source": {
+            "hf": "k2-fsa/OmniVoice",
+            "revision": "c5fdb5ccb189668d56333f77ba2629f4cd7535f4"
+          },
+          "include": [
+            "config.json",
+            "model.safetensors",
+            "tokenizer.json",
+            "audio_tokenizer/config.json",
+            "audio_tokenizer/model.safetensors",
+            "audio_tokenizer/preprocessor_config.json"
+          ]
+        }
+      ]
+    }
+  ]
+}

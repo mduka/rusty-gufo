@@ -25,8 +25,9 @@ hf download Qwen/Qwen3-TTS-12Hz-1.7B-Base \
   --voice narrator=reference.wav --voice-text narrator=reference.txt
 ```
 
-Substitute `CustomVoice` or `VoiceDesign` in the download and model directory
-for those variants; reference-voice options apply to Base. `--voice NAME=WAV`
+`gufo model install qwen3-tts` installs the Base variant's files at this
+revision ([model files](../../CLI.md#model-files)). Substitute `CustomVoice`
+or `VoiceDesign` in the download and model directory for those variants; reference-voice options apply to Base. `--voice NAME=WAV`
 registers a reusable clone. `--voice-text` supplies a transcript (text or file),
 otherwise a sibling `.txt` is used; absent text selects speaker-only cloning.
 `--voice-lang NAME=LANGUAGE` sets that voice's default language.

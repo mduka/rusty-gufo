@@ -4,6 +4,7 @@ members = [
   "src/cache",
   "src/cli",
   "src/cli/kernels",
+  "src/cli/model",
   "src/cli/serve",
   "src/core",
   "src/core/audio_decode",
@@ -83,6 +84,8 @@ gufo-ffmpeg = { path = "src/ffmpeg" }
 gufo-formats = { path = "src/formats" }
 gufo-hip = { path = "src/hip" }
 gufo-kernel-build = { path = "src/kernel_build" }
+# `gufo model`: the catalog, store and downloads of model weights.
+gufo-model = { path = "src/cli/model" }
 gufo-qwen35moe-kernels = { path = "src/models/qwen35moe/kernels" }
 gufo-serve = { path = "src/cli/serve" }
 # Local time for server log lines (`localtime_r` in C++).

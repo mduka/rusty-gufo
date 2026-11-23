@@ -38,6 +38,9 @@ quality report](https://github.com/gufo-extensions/nemotron_asr/blob/c256b69/doc
 
 The weights aren't part of this repository. NVIDIA publishes them under the
 [OpenMDW-1.1](https://openmdw.ai/license/1-1/) license.
+`gufo model install nemotron-3.5-asr` downloads these four files at the
+checked revision and checks their SHA-256; `--model nemotron-3.5-asr` then
+names the installed directory ([model files](../../CLI.md#model-files)).
 
 ## Use
 

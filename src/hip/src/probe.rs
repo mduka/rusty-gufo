@@ -48,10 +48,12 @@ impl DeviceProbe {
         let status =
             unsafe { sys::hipStreamCreateWithFlags(&mut stream, sys::HIP_STREAM_NON_BLOCKING) };
         check(status, "hipStreamCreateWithFlags")?;
+        // A plain allocation, as Gufo's probe: `hipMallocAsync` would map a
+        // chunk of the stream-ordered pool for these four bytes.
         let mut buffer = std::ptr::null_mut();
-        // SAFETY: valid out-pointer and live stream.
-        let status = unsafe { sys::hipMallocAsync(&mut buffer, PROBE_BYTES, stream) };
-        if let Err(error) = check(status, "hipMallocAsync") {
+        // SAFETY: valid out-pointer.
+        let status = unsafe { sys::hipMalloc(&mut buffer, PROBE_BYTES) };
+        if let Err(error) = check(status, "hipMalloc") {
             // SAFETY: the stream was created above and holds no work.
             unsafe { sys::hipStreamDestroy(stream) };
             return Err(error);
@@ -101,10 +103,11 @@ impl DeviceProbe {
 
 impl Drop for Probe {
     fn drop(&mut self) {
-        // SAFETY: the buffer belongs to this stream and is freed in its
-        // order; neither handle is used afterwards. Teardown errors are moot.
+        // SAFETY: both handles were created in `new` and are not used
+        // afterwards; Gufo's probe frees them the same way. Teardown errors
+        // are moot.
         unsafe {
-            sys::hipFreeAsync(self.buffer, self.stream);
+            sys::hipFree(self.buffer);
             sys::hipStreamDestroy(self.stream);
         }
     }

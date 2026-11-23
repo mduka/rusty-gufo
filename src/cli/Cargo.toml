@@ -22,6 +22,7 @@ gufo-cli-kernels.workspace = true
 gufo-hip.workspace = true
 gufo-core.workspace = true
 gufo-eval.workspace = true
+gufo-model.workspace = true
 gufo-serve.workspace = true
 gufo-deepseek-v4-flash = { path = "../models/deepseek_v4_flash" }
 gufo-embedding-gemma2 = { path = "../models/embedding_gemma2" }

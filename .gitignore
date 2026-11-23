@@ -2,6 +2,7 @@
 # temporary dot-folders need no entry. Those that belong in it are exceptions.
 .*
 !/.gitignore
+!/.gitattributes
 !/.containerignore
 !/.clang-format
 !/.clang-tidy

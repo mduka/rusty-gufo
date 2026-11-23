@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "name": "nemotron_asr",
+  "version": "0.2.0",
+  "models": [
+    {
+      "id": "nemotron-3.5-asr",
+      "provider": "nemotron-asr",
+      "license": "openmdw-1.1",
+      "description": "NVIDIA Nemotron 3.5 ASR Streaming 0.6B, safetensors",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "entry": ".",
+          "source": {
+            "hf": "nvidia/nemotron-3.5-asr-streaming-0.6b",
+            "revision": "ea30d66debe3740a08b573244286791d423d6b3e"
+          },
+          "include": [
+            "config.json",
+            "model.safetensors",
+            "processor_config.json",
+            "tokenizer.json"
+          ]
+        }
+      ]
+    }
+  ]
+}

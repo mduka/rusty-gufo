@@ -1,8 +1,9 @@
 # Models
 
 Every model runs on Linux with an AMD Strix Halo (`gfx1151`) and ROCm 10.1.
-The weights are not part of rusty-gufo: download them as each page describes
-and mind their licenses.
+The weights are not part of rusty-gufo: install them with `gufo model install
+<id>` ([model files](../CLI.md#model-files)) or download them as each page
+describes, and mind their licenses.
 
 | Model | Files | Inputs and outputs | Page |
 | --- | --- | --- | --- |

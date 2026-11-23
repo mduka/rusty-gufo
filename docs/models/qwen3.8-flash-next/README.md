@@ -23,6 +23,13 @@ MTP=models/qwen3.8-flash-next/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf
   --mtp-model "$MTP" --sessions 2 --context 32768
 ```
 
+`gufo model install flash-next-q4` installs the shards, the MTP head and the
+projector of Gufo's pin instead, with their SHA-256 checked
+([model files](../../CLI.md#model-files)): Unsloth's later Dynamic 3.1
+quantization (`d9620119`), on which rusty-gufo has not been checked
+([verification](#verification)). Pass `--model flash-next-q4` and the MTP
+path it prints.
+
 The loader discovers the remaining shards. Omit the speculative options for AR;
 AR sessions allocate no predictor state even if a shared model has MTP loaded.
 Adaptive MTP proposes 1–7 tokens per step. Besides the neural head, MTP decoding proposes copies of earlier text

@@ -11,6 +11,21 @@ which applies because the outputs are Gufo's ([verification](#verification)).
 ## Load and run
 
 ```sh
+./target/release/gufo model install qwen27-q4    # or qwen27-q8
+MODEL=qwen27-q4
+DRAFT=~/.local/share/gufo/models/qwen27-q4/Qwen3.8-27B-DFlash2-Q4_K_M.gguf
+./target/release/gufo chat --model "$MODEL"
+./target/release/gufo serve llm --model "$MODEL" --speculative dflash2 \
+  --dflash-model "$DRAFT" --sessions 2 --context 32768
+```
+
+`gufo model install` fetches the target, the BF16 image projector and the
+DFlash2 draft at the revisions below, verifies their SHA-256 and prints the
+paths of the draft and the projector ([model files](../../CLI.md#model-files)).
+`qwen27-q8` pins the UD-Q8_K_XL of revision `ce331efc`, as Gufo does; the
+checks use that of revision `4ca72078`. With the `hf` tool:
+
+```sh
 hf download unsloth/Qwen3.8-27B-GGUF \
   --revision ce331efc48d5722b4b8041f72793e530eae18d9b \
   Qwen3.8-27B-UD-Q4_K_XL.gguf mmproj-BF16.gguf \

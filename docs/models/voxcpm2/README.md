@@ -41,6 +41,11 @@ layouts and are not supported. The weights aren't part of this repository:
 OpenBMB publishes them under the Apache License 2.0; read the terms of
 audio.cpp's repository before you download its conversions.
 
+`gufo model install voxcpm2` downloads the four files of the Hugging Face
+directory, and `gufo model install voxcpm2-q8` audio.cpp's Q8_0 file at the
+revision the extension pins (`661a224e`); both check SHA-256, and either ID
+then works as `--model` ([model files](../../CLI.md#model-files)).
+
 ## Use
 
 ```sh
