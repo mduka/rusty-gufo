@@ -30,6 +30,11 @@ pub struct SysfsGpuDevice {
     pub vendor_id: String,
     pub device_id: String,
     pub power_mode: String,
+    /// Compute units from the matching KFD topology node, as `rocminfo` and
+    /// ROCr report them (`simd_count / simd_per_cu`); 0 when no node
+    /// matches. HIP's `multiProcessorCount` halves this in WGP mode, the
+    /// RDNA default.
+    pub compute_units: u32,
     /// The current core and memory clock levels (`pp_dpm_sclk`,
     /// `pp_dpm_mclk`), e.g. "sclk 2900Mhz, mclk 1000Mhz".
     pub clock_state: Option<String>,
@@ -59,6 +64,25 @@ fn parse_uint(text: &str) -> u32 {
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(text.len());
     text[..end].parse().unwrap_or(0)
+}
+
+/// `sscanf("%x")`: the leading hex digits of `text` and the rest, `None`
+/// without any.
+fn scan_hex(text: &str) -> Option<(u32, &str)> {
+    let end = text
+        .find(|c: char| !c.is_ascii_hexdigit())
+        .unwrap_or(text.len());
+    Some((u32::from_str_radix(&text[..end], 16).ok()?, &text[end..]))
+}
+
+/// A PCI slot `DDDD:BB:DD.F` as (domain, bus, device, function), as
+/// `sscanf("%x:%x:%x.%x")` reads it.
+fn parse_pci_slot(slot: &str) -> Option<(u32, u32, u32, u32)> {
+    let (domain, rest) = scan_hex(slot)?;
+    let (bus, rest) = scan_hex(rest.strip_prefix(':')?)?;
+    let (device, rest) = scan_hex(rest.strip_prefix(':')?)?;
+    let (function, _) = scan_hex(rest.strip_prefix('.')?)?;
+    Some((domain, bus, device, function))
 }
 
 /// `std::istream >> std::uint64_t`: an optional sign and digits; a negative
@@ -200,6 +224,43 @@ impl LinuxSysfs {
         })
     }
 
+    /// Compute units of the KFD topology node at PCI slot `pci_slot`
+    /// (`DDDD:BB:DD.F`), or `None` when KFD exposes no matching GPU node.
+    pub fn query_kfd_compute_units(&self, pci_slot: &str) -> Option<u32> {
+        // KFD encodes the PCI address as domain plus location_id = bus << 8 |
+        // device << 3 | function, the layout ROCr decodes for its BDF id.
+        let (domain, bus, device, function) = parse_pci_slot(pci_slot)?;
+        let location = u64::from((bus << 8) | (device << 3) | function);
+        let nodes = self.sys_root.join("class/kfd/kfd/topology/nodes");
+        for node in fs::read_dir(nodes).ok()? {
+            let Ok(node) = node else {
+                break;
+            };
+            let Some(properties) = self.read_file(&node.path().join("properties")) else {
+                continue;
+            };
+            // `stream >> key >> value` until a value fails to parse.
+            let mut values = BTreeMap::new();
+            let mut words = properties.split_whitespace();
+            while let (Some(key), Some(value)) = (words.next(), words.next()) {
+                let Some(value) = stream_u64(value) else {
+                    break;
+                };
+                values.insert(key, value);
+            }
+            let field = |name: &str| values.get(name).copied().unwrap_or(0);
+            if field("simd_count") == 0
+                || field("simd_per_cu") == 0
+                || field("location_id") != location
+                || field("domain") != u64::from(domain)
+            {
+                continue;
+            }
+            return Some((field("simd_count") / field("simd_per_cu")) as u32);
+        }
+        None
+    }
+
     /// The DRM cards (`cardN` without connector suffix) in directory order.
     pub fn query_drm_gpu_devices(&self) -> Vec<SysfsGpuDevice> {
         let mut devices = Vec::new();
@@ -235,6 +296,7 @@ impl LinuxSysfs {
                     }
                 }
             }
+            gpu.compute_units = self.query_kfd_compute_units(&gpu.pci_slot).unwrap_or(0);
             gpu.power_mode = self
                 .read_file(&device.join("power_dpm_force_performance_level"))
                 .unwrap_or_else(|| "unavailable (unreadable or not exposed)".into());
@@ -359,6 +421,55 @@ mod tests {
             LinuxSysfs::new(&root.path().join("none"), &proc)
                 .query_drm_gpu_devices()
                 .is_empty()
+        );
+    }
+
+    /// `linux_sysfs_test.cpp`: the KFD node at the GPU's PCI slot gives the
+    /// compute units rocminfo reports.
+    #[test]
+    fn kfd_compute_units_match_the_pci_slot() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let sys = root.path().join("sys");
+        let nodes = "class/kfd/kfd/topology/nodes";
+        // Strix Halo layout: a CPU node without SIMDs and the gfx1151 node at
+        // 0000:c5:00.0 (location_id 0xc500) with 80 SIMDs, two per CU.
+        write(
+            &sys,
+            &format!("{nodes}/0/properties"),
+            "cpu_cores_count 32\nsimd_count 0\nlocation_id 0\ndomain 0\n",
+        );
+        write(
+            &sys,
+            &format!("{nodes}/1/properties"),
+            "cpu_cores_count 0\nsimd_count 80\nsimd_per_cu 2\n\
+             location_id 50432\ndomain 0\n",
+        );
+        write(
+            &sys,
+            "class/drm/card1/device/uevent",
+            "DRIVER=amdgpu\nPCI_ID=1002:1586\nPCI_SLOT_NAME=0000:c5:00.0\n",
+        );
+        let sysfs = LinuxSysfs::new(&sys, &root.path().join("proc"));
+        assert_eq!(sysfs.query_kfd_compute_units("0000:c5:00.0"), Some(40));
+        assert_eq!(
+            sysfs.query_kfd_compute_units("0000:c6:00.0"),
+            None,
+            "no KFD node matches another PCI slot"
+        );
+        assert_eq!(
+            sysfs.query_kfd_compute_units("0001:c5:00.0"),
+            None,
+            "no KFD node matches another PCI domain"
+        );
+        assert_eq!(
+            sysfs.query_kfd_compute_units("not-a-slot"),
+            None,
+            "a malformed PCI slot matches nothing"
+        );
+        let gpus = sysfs.query_drm_gpu_devices();
+        assert!(
+            gpus.len() == 1 && gpus[0].compute_units == 40,
+            "the DRM card carries its KFD compute units"
         );
     }
 

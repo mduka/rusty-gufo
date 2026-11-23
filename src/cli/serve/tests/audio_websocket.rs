@@ -193,7 +193,7 @@ fn speech_websockets() {
                 if let Some(sink) = on_text
                     && !(sink("Hello") && sink(&result.text))
                 {
-                    return Err(String::new());
+                    return Err(String::new().into());
                 }
                 Ok(result)
             })),

@@ -1,5 +1,6 @@
-//! The parts of `icu::UnicodeSet` the pattern compiler uses: code point sets
-//! as sorted ranges, and the Unicode properties a `\p{...}` escape names.
+//! The parts of `icu::UnicodeSet` that resolve the sets gufo-json-schema's
+//! pattern compiler asks for (C++ asks ICU): code point sets as sorted
+//! ranges, and the Unicode properties a `\p{...}` escape names.
 //!
 //! ICU resolves every property it knows; this port resolves the General
 //! Category values and groups, the binary properties Rust's `char` answers
@@ -29,40 +30,21 @@ impl CodepointSet {
         set
     }
 
-    pub(crate) fn single(code_point: u32) -> Self {
-        Self::range(code_point, code_point)
-    }
-
-    /// Every Unicode scalar value (`Scalars`): all code points but the
-    /// surrogates.
-    pub(crate) fn scalars() -> Self {
-        let mut set = Self::range(0, MAX_CODE_POINT);
-        set.remove(0xd800, 0xdfff);
-        set
-    }
-
     pub(crate) fn ranges(&self) -> &[(u32, u32)] {
         &self.ranges
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
-    }
-
     /// The number of code points (`size`).
-    pub(crate) fn size(&self) -> u64 {
+    #[cfg(test)]
+    fn size(&self) -> u64 {
         self.ranges
             .iter()
             .map(|&(first, last)| u64::from(last - first) + 1)
             .sum()
     }
 
-    /// The smallest code point (`charAt(0)`).
-    pub(crate) fn first(&self) -> Option<u32> {
-        self.ranges.first().map(|&(first, _)| first)
-    }
-
-    pub(crate) fn contains(&self, code_point: u32) -> bool {
+    #[cfg(test)]
+    fn contains(&self, code_point: u32) -> bool {
         let index = self.ranges.partition_point(|&(_, last)| last < code_point);
         self.ranges
             .get(index)
@@ -71,7 +53,8 @@ impl CodepointSet {
 
     /// Whether any code point of `first..=last` is in the set
     /// (`containsSome`).
-    pub(crate) fn contains_some(&self, first: u32, last: u32) -> bool {
+    #[cfg(test)]
+    fn contains_some(&self, first: u32, last: u32) -> bool {
         let index = self.ranges.partition_point(|&(_, end)| end < first);
         self.ranges
             .get(index)
@@ -107,7 +90,8 @@ impl CodepointSet {
     }
 
     /// Removes `first..=last`.
-    pub(crate) fn remove(&mut self, first: u32, last: u32) {
+    #[cfg(test)]
+    fn remove(&mut self, first: u32, last: u32) {
         if first > last {
             return;
         }

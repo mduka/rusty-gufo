@@ -1,13 +1,12 @@
 //! The minimal ordered JSON value of the server and tools
 //! (`src/core/json.hpp`): object members keep their order, numbers are
-//! `f64`, parsing rejects duplicate keys, invalid UTF-8, unpaired surrogates
-//! and nesting deeper than 128, and serialisation writes numbers like
+//! `f64`, parsing (gufo-json, as in C++) rejects duplicate keys, invalid
+//! UTF-8, unpaired surrogates and nesting deeper than 128, and
+//! serialisation writes numbers like
 //! `std::to_chars` and escapes only quotes, backslashes and control bytes.
 //! Its output and error messages are part of the HTTP contract.
 
 use crate::text::{Error, Result};
-
-const MAX_DEPTH: usize = 128;
 
 /// How [`Value::dump_with`] and [`Value::tojson_with`] write numbers that
 /// [`parse`] read (`Value::Numbers`).
@@ -475,16 +474,17 @@ fn exact_integer(value: f64) -> String {
     integer.to_string()
 }
 
-/// Parses `text` (bytes, since strings are validated as UTF-8 here).
+/// Parses `text` with gufo-json, as `gufo::json::parse` does: strict UTF-8,
+/// unique keys, at most 128 nested arrays and objects, finite numbers.
 /// Errors are `runtime` with a `JSON parse error: ...` message.
 pub fn parse(text: &[u8]) -> Result<Value> {
-    let mut parser = Parser { s: text, i: 0 };
-    let value = parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.i != text.len() {
-        return Err(parse_error("trailing input"));
+    let mut builder = Builder::default();
+    match gufo_json::parse(text, &mut builder) {
+        Ok(()) => builder.root.ok_or_else(failed),
+        Err(gufo_json::Failure::Rejected(reason)) => Err(parse_error(reason)),
+        Err(gufo_json::Failure::NoMemory) => Err(Error::runtime("std::bad_alloc")),
+        Err(gufo_json::Failure::Stopped) => Err(failed()),
     }
-    Ok(value)
 }
 
 /// `parse` over text.
@@ -496,281 +496,94 @@ fn parse_error(message: &str) -> Error {
     Error::runtime(format!("JSON parse error: {message}"))
 }
 
-struct Parser<'a> {
-    s: &'a [u8],
-    i: usize,
+/// The parser reported an event sequence the builder cannot place, which a
+/// well-formed sequence never is (C++'s `std::logic_error`).
+fn failed() -> Error {
+    Error::logic("JSON parser failed")
 }
 
-impl Parser<'_> {
-    fn skip_ws(&mut self) {
-        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.s.get(self.i) {
-            self.i += 1;
-        }
-    }
+/// An open array or object, and the key of an object's next member.
+enum Open {
+    Array(Vec<Value>),
+    Object(Vec<(String, Value)>, Option<String>),
+}
 
-    fn peek(&self) -> Option<u8> {
-        self.s.get(self.i).copied()
-    }
+/// Builds the value tree from the parser's events (`detail::Parser`): open
+/// arrays and objects wait on a stack until their end event, then join
+/// their parent.
+#[derive(Default)]
+struct Builder {
+    open: Vec<Open>,
+    root: Option<Value>,
+}
 
-    fn parse_value(&mut self, depth: usize) -> Result<Value> {
-        self.skip_ws();
-        let Some(c) = self.peek() else {
-            return Err(parse_error("unexpected end of input"));
-        };
-        if (c == b'{' || c == b'[') && depth >= MAX_DEPTH {
-            return Err(parse_error("maximum nesting depth exceeded"));
+impl Builder {
+    /// Places a finished value: in the innermost array, as the innermost
+    /// object's pending member, or as the root.
+    fn place(&mut self, value: Value) -> std::result::Result<(), gufo_json::Stopped> {
+        match self.open.last_mut() {
+            None if self.root.is_none() => self.root = Some(value),
+            Some(Open::Array(items)) => items.push(value),
+            Some(Open::Object(members, key)) => {
+                members.push((key.take().ok_or(gufo_json::Stopped)?, value));
+            }
+            None => return Err(gufo_json::Stopped),
         }
-        match c {
-            b'{' => self.parse_object(depth + 1),
-            b'[' => self.parse_array(depth + 1),
-            b'"' => Ok(Value::String(self.parse_string()?)),
-            b't' | b'f' => self.parse_bool(),
-            b'n' => self.parse_null(),
-            _ => self.parse_number(),
-        }
+        Ok(())
     }
+}
 
-    fn parse_object(&mut self, depth: usize) -> Result<Value> {
-        let mut members: Vec<(String, Value)> = Vec::new();
-        let mut keys = std::collections::HashSet::new();
-        self.i += 1;
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.i += 1;
-            return Ok(Value::Object(members));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(parse_error("expected object key string"));
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(parse_error("expected ':' after key"));
-            }
-            self.i += 1;
-            if !keys.insert(key.clone()) {
-                return Err(parse_error("duplicate object key"));
-            }
-            let value = self.parse_value(depth)?;
-            members.push((key, value));
-            self.skip_ws();
-            match self.peek() {
-                None => return Err(parse_error("unterminated object")),
-                Some(b',') => self.i += 1,
-                Some(b'}') => {
-                    self.i += 1;
-                    return Ok(Value::Object(members));
-                }
-                Some(_) => return Err(parse_error("expected ',' or '}' in object")),
-            }
-        }
-    }
+/// Decoded text, which the parser has validated as UTF-8.
+fn text(bytes: &[u8]) -> std::result::Result<String, gufo_json::Stopped> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| gufo_json::Stopped)
+}
 
-    fn parse_array(&mut self, depth: usize) -> Result<Value> {
-        let mut items = Vec::new();
-        self.i += 1;
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.i += 1;
-            return Ok(Value::Array(items));
-        }
-        loop {
-            items.push(self.parse_value(depth)?);
-            self.skip_ws();
-            match self.peek() {
-                None => return Err(parse_error("unterminated array")),
-                Some(b',') => self.i += 1,
-                Some(b']') => {
-                    self.i += 1;
-                    return Ok(Value::Array(items));
-                }
-                Some(_) => return Err(parse_error("expected ',' or ']' in array")),
-            }
-        }
-    }
-
-    fn parse_hex_quad(&mut self) -> Result<u32> {
-        if self.i + 4 > self.s.len() {
-            return Err(parse_error("bad \\u"));
-        }
-        let mut code = 0;
-        for _ in 0..4 {
-            let h = self.s[self.i];
-            self.i += 1;
-            let digit = match h {
-                b'0'..=b'9' => h - b'0',
-                b'a'..=b'f' => h - b'a' + 10,
-                b'A'..=b'F' => h - b'A' + 10,
-                _ => return Err(parse_error("bad hex")),
-            };
-            code = (code << 4) | u32::from(digit);
-        }
-        Ok(code)
-    }
-
-    fn parse_string(&mut self) -> Result<String> {
-        self.i += 1;
-        let mut out: Vec<u8> = Vec::new();
-        while self.i < self.s.len() {
-            let c = self.s[self.i];
-            self.i += 1;
-            if c == b'"' {
-                // Every byte appended was validated as UTF-8 or encoded
-                // from a scalar value.
-                return String::from_utf8(out).map_err(|_| parse_error("invalid UTF-8"));
-            }
-            if c == b'\\' {
-                let Some(e) = self.peek() else {
-                    return Err(parse_error("bad escape"));
+impl gufo_json::Sink for Builder {
+    fn event(
+        &mut self,
+        event: gufo_json::Event<'_>,
+    ) -> std::result::Result<(), gufo_json::Stopped> {
+        use gufo_json::Event;
+        match event {
+            Event::Null => self.place(Value::Null),
+            Event::Bool(value) => self.place(Value::Bool(value)),
+            Event::Number(value, token) => {
+                // Integers of at most 15 digits are exact and spelled
+                // canonically as read; only other tokens are kept, so arrays
+                // of token IDs allocate nothing per number.
+                let digits = token.strip_prefix(b"-").unwrap_or(token);
+                let canonical = digits.len() <= 15 && digits.iter().all(u8::is_ascii_digit);
+                let spelled = if canonical {
+                    None
+                } else {
+                    Some(text(token)?.into_boxed_str())
                 };
-                self.i += 1;
-                match e {
-                    b'"' => out.push(b'"'),
-                    b'\\' => out.push(b'\\'),
-                    b'/' => out.push(b'/'),
-                    b'b' => out.push(8),
-                    b'f' => out.push(12),
-                    b'n' => out.push(b'\n'),
-                    b'r' => out.push(b'\r'),
-                    b't' => out.push(b'\t'),
-                    b'u' => {
-                        let mut code = self.parse_hex_quad()?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if self.i + 2 > self.s.len()
-                                || self.s[self.i] != b'\\'
-                                || self.s[self.i + 1] != b'u'
-                            {
-                                return Err(parse_error("unpaired high surrogate"));
-                            }
-                            self.i += 2;
-                            let low = self.parse_hex_quad()?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err(parse_error("invalid low surrogate"));
-                            }
-                            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-                        } else if (0xDC00..=0xDFFF).contains(&code) {
-                            return Err(parse_error("unpaired low surrogate"));
-                        }
-                        let scalar = char::from_u32(code).ok_or_else(|| parse_error("bad \\u"))?;
-                        let mut buffer = [0; 4];
-                        out.extend_from_slice(scalar.encode_utf8(&mut buffer).as_bytes());
-                    }
-                    _ => return Err(parse_error("bad escape")),
+                self.place(Value::Number(value, spelled))
+            }
+            Event::String(bytes) => self.place(Value::String(text(bytes)?)),
+            Event::Key(bytes) => match self.open.last_mut() {
+                Some(Open::Object(_, key)) => {
+                    *key = Some(text(bytes)?);
+                    Ok(())
                 }
-                continue;
+                _ => Err(gufo_json::Stopped),
+            },
+            Event::BeginArray => {
+                self.open.push(Open::Array(Vec::new()));
+                Ok(())
             }
-            if c < 0x20 {
-                return Err(parse_error("unescaped control character"));
+            Event::BeginObject => {
+                self.open.push(Open::Object(Vec::new(), None));
+                Ok(())
             }
-            if c < 0x80 {
-                out.push(c);
-                continue;
-            }
-            let length = match c {
-                0xC2..=0xDF => 2,
-                0xE0..=0xEF => 3,
-                0xF0..=0xF4 => 4,
-                _ => 0,
-            };
-            if length == 0 || length - 1 > self.s.len() - self.i {
-                return Err(parse_error("invalid UTF-8"));
-            }
-            for j in 1..length {
-                let byte = self.s[self.i + j - 1];
-                let bad_first = j == 1
-                    && ((c == 0xE0 && byte < 0xA0)
-                        || (c == 0xED && byte > 0x9F)
-                        || (c == 0xF0 && byte < 0x90)
-                        || (c == 0xF4 && byte > 0x8F));
-                if !(0x80..=0xBF).contains(&byte) || bad_first {
-                    return Err(parse_error("invalid UTF-8"));
-                }
-            }
-            out.extend_from_slice(&self.s[self.i - 1..self.i - 1 + length]);
-            self.i += length - 1;
+            Event::End => match self.open.pop() {
+                Some(Open::Array(items)) => self.place(Value::Array(items)),
+                Some(Open::Object(members, None)) => self.place(Value::Object(members)),
+                _ => Err(gufo_json::Stopped),
+            },
         }
-        Err(parse_error("unterminated string"))
-    }
-
-    fn parse_bool(&mut self) -> Result<Value> {
-        if self.s[self.i..].starts_with(b"true") {
-            self.i += 4;
-            return Ok(Value::Bool(true));
-        }
-        if self.s[self.i..].starts_with(b"false") {
-            self.i += 5;
-            return Ok(Value::Bool(false));
-        }
-        Err(parse_error("bad literal"))
-    }
-
-    fn parse_null(&mut self) -> Result<Value> {
-        if self.s[self.i..].starts_with(b"null") {
-            self.i += 4;
-            return Ok(Value::Null);
-        }
-        Err(parse_error("bad literal"))
-    }
-
-    fn skip_digits(&mut self) {
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.i += 1;
-        }
-    }
-
-    fn parse_number(&mut self) -> Result<Value> {
-        let start = self.i;
-        if self.peek() == Some(b'-') {
-            self.i += 1;
-        }
-        match self.peek() {
-            None => return Err(parse_error("bad number")),
-            Some(b'0') => {
-                self.i += 1;
-                if self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                    return Err(parse_error("bad number"));
-                }
-            }
-            Some(b'1'..=b'9') => self.skip_digits(),
-            Some(_) => return Err(parse_error("bad number")),
-        }
-        if self.peek() == Some(b'.') {
-            self.i += 1;
-            if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                return Err(parse_error("bad number"));
-            }
-            self.skip_digits();
-        }
-        let mantissa_end = self.i;
-        if let Some(b'e' | b'E') = self.peek() {
-            self.i += 1;
-            if let Some(b'-' | b'+') = self.peek() {
-                self.i += 1;
-            }
-            if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                return Err(parse_error("bad number"));
-            }
-            self.skip_digits();
-        }
-        let token =
-            std::str::from_utf8(&self.s[start..self.i]).map_err(|_| parse_error("bad number"))?;
-        let value: f64 = token.parse().map_err(|_| parse_error("bad number"))?;
-        // `std::from_chars` reports overflow and underflow to zero as out
-        // of range.
-        let nonzero_mantissa = self.s[start..mantissa_end]
-            .iter()
-            .any(|c| (b'1'..=b'9').contains(c));
-        if !value.is_finite() || (value == 0.0 && nonzero_mantissa) {
-            return Err(parse_error("bad number"));
-        }
-        // Integers of at most 15 digits are exact and spelled canonically
-        // as read; only other tokens are kept, so arrays of token IDs
-        // allocate nothing per number.
-        let digits = token.strip_prefix('-').unwrap_or(token);
-        let canonical = digits.len() <= 15 && digits.bytes().all(|c| c.is_ascii_digit());
-        Ok(Value::Number(value, (!canonical).then(|| token.into())))
     }
 }
 

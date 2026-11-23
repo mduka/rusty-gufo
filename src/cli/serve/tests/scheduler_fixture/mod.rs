@@ -156,6 +156,8 @@ pub struct FakeControl {
     pub device_lost: AtomicBool,
     pub device_pending: AtomicBool,
     pub device_probes: AtomicUsize,
+    /// Calls of the runner's idle hook.
+    pub idle_calls: AtomicUsize,
     pub first_request_advance_ns: AtomicI64,
     /// Between the layer groups of a pass.
     pub yielding: AtomicBool,
@@ -709,6 +711,14 @@ impl TextModelRunner for FakeRunner {
         self.select_next(state, sampler).map(Some)
     }
 
+    fn idle(&self) {
+        {
+            let _gate = self.control.gate();
+            self.control.idle_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        self.control.condition.notify_all();
+    }
+
     fn poll_device(&self) -> DeviceStatus {
         {
             let _gate = self.control.gate();
@@ -859,6 +869,12 @@ pub fn try_make_scheduler(
     }
     let runner = Arc::new(FakeRunner::new(control.clone()));
     let pool = Arc::new(TextRunnerPool::new(runner, capacity, None).expect("pool"));
+    // A host with room, without reading /proc on every submission: the
+    // tests' timing does not depend on the machine's memory.
+    pool.set_host_sampler(Arc::new(|| gufo_core::text::HostMemorySample {
+        available: 64 << 30,
+        ..gufo_core::text::HostMemorySample::default()
+    }));
     TextGenerationScheduler::new(pool, scheduler_policy)
 }
 

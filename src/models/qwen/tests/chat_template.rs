@@ -948,8 +948,6 @@ fn image_offsets_off_a_character_boundary_are_rejected() {
 mod hugging_face_tokens {
     use std::path::PathBuf;
 
-    use gufo_core::gguf::read_header;
-
     use super::*;
 
     fn model() -> PathBuf {
@@ -992,8 +990,8 @@ mod hugging_face_tokens {
 
     #[test]
     fn prompts_tokenize_like_hugging_face() {
-        let (header, len) = read_header(&model()).unwrap();
-        let gguf = Gguf::parse_prefix(&header, len).unwrap();
+        let file = gufo_hip::MappedFile::open(model()).unwrap();
+        let gguf = Gguf::parse(file.bytes()).unwrap();
         assert_eq!(gguf.string("tokenizer.ggml.pre"), Some(&b"qwen35"[..]));
         ChatTemplate::validate_gguf(&gguf, is_qwen38_named(&gguf)).unwrap();
         let template = ChatTemplate::from_gguf(&gguf, is_qwen38_named(&gguf)).unwrap();

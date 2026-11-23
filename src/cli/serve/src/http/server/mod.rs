@@ -1,10 +1,11 @@
 //! The bounded HTTP/1.1 server for trusted-LAN model serving
 //! (`src/cli/serve/http_server.cpp`): one blocking thread per connection up
-//! to `max_connections` (503 beyond), exactly one request per connection,
-//! API-key authentication on every route except `OPTIONS` and the health
-//! probes, `Content-Length` framing only (`Transfer-Encoding` is rejected),
-//! chunked streaming for HTTP/1.1 and close-delimited streaming for
-//! HTTP/1.0.
+//! to `max_connections` serving a request (503 beyond), sequential requests
+//! on a kept-alive connection when the options enable it (else one request
+//! per connection), API-key authentication on every route except `OPTIONS`
+//! and the health probes, `Content-Length` framing only
+//! (`Transfer-Encoding` is rejected), chunked streaming for HTTP/1.1 and
+//! close-delimited streaming for HTTP/1.0.
 
 use std::io::{Read, Write};
 use std::net::{
@@ -13,7 +14,7 @@ use std::net::{
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,7 @@ use rustix::net::RecvFlags;
 use sha2::{Digest, Sha256};
 
 use super::websocket::{WebSocket, is_websocket_upgrade};
-use super::{Handler, HttpRequest, HttpResponse, HttpServerOptions, StreamLog};
+use super::{Handler, HttpRequest, HttpResponse, HttpServerOptions, StreamLog, has_token};
 use crate::arbiter::ArbiterService;
 use crate::asr_service::AsrService;
 use crate::audio_asr_api::{handle_audio_asr_api_request, is_audio_asr_api_path};
@@ -116,13 +117,42 @@ fn send_all(stream: &mut TcpStream, data: &[u8]) -> bool {
     stream.write_all(data).is_ok()
 }
 
-fn send_chunk(stream: &mut TcpStream, data: &[u8]) -> bool {
+/// A payload above this size already fills segments: it is sent without
+/// copying it into a frame.
+const COALESCE_LIMIT: usize = 16 * 1024;
+
+/// Sends `prefix` (deferred headers, or nothing) and `data` as one chunk of
+/// a chunked body (`SendChunk`); an empty `data` sends only the prefix.
+fn send_chunk(stream: &mut TcpStream, prefix: &[u8], data: &[u8]) -> bool {
     if data.is_empty() {
-        return true;
+        return prefix.is_empty() || send_all(stream, prefix);
     }
-    send_all(stream, format!("{:x}\r\n", data.len()).as_bytes())
-        && send_all(stream, data)
-        && send_all(stream, b"\r\n")
+    let header = format!("{:x}\r\n", data.len());
+    if data.len() > COALESCE_LIMIT {
+        // Copying a large payload (audio, images) into a frame would only
+        // cost a memcpy and keep the buffer's high-water size for the life
+        // of the connection.
+        let mut lead = Vec::with_capacity(prefix.len() + header.len());
+        lead.extend_from_slice(prefix);
+        lead.extend_from_slice(header.as_bytes());
+        return send_all(stream, &lead) && send_all(stream, data) && send_all(stream, b"\r\n");
+    }
+    // One frame, one send: headers, chunk header, payload and terminator as
+    // separate writes would make one SSE event three segments and three
+    // syscalls.
+    thread_local! {
+        static FRAME: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    FRAME.with(|frame| {
+        let mut frame = frame.borrow_mut();
+        frame.clear();
+        frame.reserve(prefix.len() + header.len() + data.len() + 2);
+        frame.extend_from_slice(prefix);
+        frame.extend_from_slice(header.as_bytes());
+        frame.extend_from_slice(data);
+        frame.extend_from_slice(b"\r\n");
+        send_all(stream, &frame)
+    })
 }
 
 /// Records SIGINT and SIGTERM in `signal` (a second one exits with
@@ -237,7 +267,13 @@ fn is_authorized(request: &HttpRequest, key_hash: &str) -> bool {
             .is_some_and(matches)
 }
 
-fn build_response_head(response: &HttpResponse, content_length: Option<usize>) -> Vec<u8> {
+/// The status line and headers; `keep_alive` promises the connection for
+/// another request unless the response names its own `Connection`.
+fn build_response_head(
+    response: &HttpResponse,
+    content_length: Option<usize>,
+    keep_alive: bool,
+) -> Vec<u8> {
     let mut out = format!("HTTP/1.1 {} {}\r\n", response.status, response.reason);
     if response.status != 101 && !response.has_header("content-type") {
         out.push_str("Content-Type: application/json\r\n");
@@ -255,14 +291,27 @@ fn build_response_head(response: &HttpResponse, content_length: Option<usize>) -
         out.push_str("\r\n");
     }
     if !response.has_header("connection") {
-        out.push_str("Connection: close\r\n");
+        out.push_str(if keep_alive {
+            "Connection: keep-alive\r\n"
+        } else {
+            "Connection: close\r\n"
+        });
     }
     out.push_str("\r\n");
     out.into_bytes()
 }
 
-fn build_response(response: &HttpResponse) -> Vec<u8> {
-    let mut out = build_response_head(response, Some(response.body.len()));
+/// Whether `status` forbids a body and `Content-Length`, even zero (RFC
+/// 9110 section 8.6): 1xx and 204.
+fn bodiless_status(status: u16) -> bool {
+    (100..200).contains(&status) || status == 204
+}
+
+fn build_response(response: &HttpResponse, keep_alive: bool) -> Vec<u8> {
+    if bodiless_status(response.status) {
+        return build_response_head(response, None, keep_alive);
+    }
+    let mut out = build_response_head(response, Some(response.body.len()), keep_alive);
     out.extend_from_slice(&response.body);
     out
 }
@@ -323,14 +372,36 @@ fn with_timing(mut response: HttpResponse, result: &GenerationResult) -> HttpRes
     response
 }
 
+/// What the listener and a connection's thread share about its state.
+pub(super) struct ConnectionState {
+    /// Set after the final response is written, or while the connection
+    /// waits parked for its next request: the server reads nothing for a
+    /// request, so the connection no longer counts toward the limit.
+    pub(super) response_sent: AtomicBool,
+    /// Set while a kept-alive connection waits for its next request. It
+    /// holds no request, so it does not count toward the limit, and the
+    /// listener may close it to admit a new connection. Changed only under
+    /// the workers lock.
+    pub(super) parked: AtomicBool,
+    /// When `parked` was last set; written under the workers lock.
+    pub(super) parked_since: Mutex<Instant>,
+}
+
+impl Default for ConnectionState {
+    fn default() -> Self {
+        Self {
+            response_sent: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
+            parked_since: Mutex::new(Instant::now()),
+        }
+    }
+}
+
 struct Worker {
     /// A clone of the connection for shutdown; the connection thread drops
     /// it when done, so the socket closes when the response ends.
     stream: Arc<Mutex<Option<TcpStream>>>,
-    /// Set after the final response is written. The server reads nothing
-    /// more, so the connection only logs and closes and no longer counts
-    /// toward the limit.
-    response_sent: Arc<AtomicBool>,
+    state: Arc<ConnectionState>,
     done: Arc<AtomicBool>,
     thread: JoinHandle<()>,
 }
@@ -660,10 +731,32 @@ impl HttpServer {
         let mut workers = lock(&self.shared.workers);
         let serving = workers
             .iter()
-            .filter(|existing| !existing.response_sent.load(Ordering::Acquire))
+            .filter(|existing| !existing.state.response_sent.load(Ordering::Acquire))
             .count();
-        let overloaded = self.shared.stopped.load(Ordering::Acquire)
-            || serving >= self.shared.options.max_connections;
+        let parked = workers
+            .iter()
+            .filter(|existing| existing.state.parked.load(Ordering::Acquire))
+            .count();
+        let limit = self.shared.options.max_connections;
+        let overloaded = self.shared.stopped.load(Ordering::Acquire) || serving >= limit;
+        // Parked keep-alive connections are bounded by the same limit, but
+        // they never refuse a new client: the one idle longest is closed to
+        // make room. Its thread sees the shutdown as an idle close.
+        if !overloaded && serving + parked >= limit {
+            let idlest = workers
+                .iter()
+                .filter(|existing| {
+                    existing.state.parked.load(Ordering::Acquire)
+                        && lock(&existing.stream).is_some()
+                })
+                .min_by_key(|existing| *lock(&existing.state.parked_since));
+            if let Some(idlest) = idlest {
+                idlest.state.parked.store(false, Ordering::Release);
+                if let Some(stream) = lock(&idlest.stream).as_ref() {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+            }
+        }
         let clone = if overloaded {
             None
         } else {
@@ -679,27 +772,34 @@ impl HttpServer {
                 "overloaded",
             )
             .with_header("Retry-After", "1");
-            let _ = stream.write_all(&build_response(&response));
+            let _ = stream.write_all(&build_response(&response, false));
             return;
         };
         let handle = Arc::new(Mutex::new(Some(clone)));
-        let response_sent = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(ConnectionState::default());
         let done = Arc::new(AtomicBool::new(false));
         let shared = self.shared.clone();
         let thread_handle = handle.clone();
-        let thread_response_sent = response_sent.clone();
+        let thread_state = state.clone();
         let thread_done = done.clone();
         let spawned = std::thread::Builder::new()
             .name("gufo-http".into())
             .spawn(move || {
-                handle_connection(&shared, stream, &thread_response_sent);
-                lock(&thread_handle).take();
+                handle_connection(&shared, stream, &thread_state);
+                // Under the workers lock, as the listener reads the stream
+                // there to evict a parked connection.
+                {
+                    let _workers = lock(&shared.workers);
+                    thread_state.parked.store(false, Ordering::Release);
+                    lock(&thread_handle).take();
+                }
+                thread_state.response_sent.store(true, Ordering::Release);
                 thread_done.store(true, Ordering::Release);
             });
         if let Ok(thread) = spawned {
             workers.push(Worker {
                 stream: handle,
-                response_sent,
+                state,
                 done,
                 thread,
             });

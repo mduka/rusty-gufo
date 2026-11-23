@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use gufo_websocket::{Event, Reader};
 use sha1_smol::Sha1;
 
-use super::{HttpRequest, HttpResponse, WebSocketHandler};
+use super::{HttpRequest, HttpResponse, WebSocketHandler, has_token};
 use crate::audio_stream::{decode_audio_base64, encode_audio_base64};
 
 const MAXIMUM_MESSAGE: usize = 4 << 20;
@@ -23,10 +23,6 @@ const MAXIMUM_QUEUED_MESSAGES: usize = 128;
 
 /// Whether the comma-separated header `value` lists `token` (lowercase),
 /// ignoring ASCII case and the blanks around each item.
-fn has_token(value: &str, token: &str) -> bool {
-    gufo_http::request::has_token(value.as_bytes(), token.as_bytes())
-}
-
 pub fn is_websocket_upgrade(request: &HttpRequest) -> bool {
     has_token(&request.header("Upgrade"), "websocket")
 }

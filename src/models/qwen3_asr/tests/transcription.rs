@@ -73,7 +73,7 @@ fn transcript_and_token_ids_match_the_reference() {
 #[test]
 fn parity_boundaries_are_bit_identical_to_the_cpp_engine() {
     let wav = common::fixture_wav();
-    let waveform = audio::resample_mono_16k(&audio::decode_wav(&wav).unwrap()).unwrap();
+    let waveform = audio::resample_mono_16k(&audio::decode_recording(&wav).unwrap()).unwrap();
     let features = audio::log_mel_features(&waveform).unwrap();
     let model = transcriber();
     let tokens = audio::audio_embedding_token_count(features.frames).unwrap();
@@ -113,7 +113,7 @@ fn partial_transcripts_stream_and_cancellation_stops_the_request() {
     let error = model
         .transcribe(&request(&wav), &|| false, Some(&mut stop_after_three))
         .unwrap_err();
-    assert!(error.contains("cancelled"), "{error}");
+    assert!(error.message.contains("cancelled"), "{error}");
 
     // Two admissions (frontend and device) and four phase checks precede
     // the encoder.
@@ -125,11 +125,28 @@ fn partial_transcripts_stream_and_cancellation_stops_the_request() {
     let error = model
         .transcribe(&request(&wav), &cancel_in_encoder, None)
         .unwrap_err();
-    assert!(error.contains("cancelled"), "{error}");
+    assert!(error.message.contains("cancelled"), "{error}");
 
     // The model recovers from both cancellations.
     let recovered = model.transcribe(&request(&wav), &|| false, None).unwrap();
     assert_eq!(recovered.generated_ids, result.generated_ids);
+
+    // Only undecodable audio is reported as invalid audio.
+    let rejected = model
+        .transcribe(&request(&[b'x'; 9]), &|| false, None)
+        .unwrap_err();
+    assert!(rejected.invalid_audio, "{rejected}");
+    let failed = model
+        .transcribe(
+            &Request {
+                max_new_tokens: 0,
+                ..request(&wav)
+            },
+            &|| false,
+            None,
+        )
+        .unwrap_err();
+    assert!(!failed.invalid_audio, "{failed}");
 }
 
 #[test]
@@ -155,13 +172,13 @@ fn a_forced_language_and_context_change_the_prompt_only() {
             None,
         )
         .unwrap_err();
-    assert!(error.contains("unsupported"), "{error}");
+    assert!(error.message.contains("unsupported"), "{error}");
 }
 
 #[test]
 fn long_audio_is_split_into_chunks_within_the_context() {
     let wav = common::fixture_wav();
-    let waveform = audio::resample_mono_16k(&audio::decode_wav(&wav).unwrap()).unwrap();
+    let waveform = audio::resample_mono_16k(&audio::decode_recording(&wav).unwrap()).unwrap();
     // Four copies (60 s) with a 256-token capacity need several chunks.
     let long: Vec<f32> = waveform
         .iter()

@@ -1,6 +1,9 @@
 //! The model-independent sampling options (`src/cli/sampling_options.hpp`).
 
-use gufo_core::sampling::{SamplingConfig, SamplingOverrides};
+use std::path::Path;
+
+use gufo_core::gguf::Gguf;
+use gufo_core::sampling::{SamplingConfig, SamplingOverrides, TextModelPreset, text_preset};
 
 use crate::arg_parser::ArgParser;
 
@@ -148,6 +151,18 @@ pub fn register_sampling_options<'a>(
             group,
             presence_penalty,
         );
+}
+
+/// The preset of the text model artifact at `path` (`TextPreset` of the
+/// header `prompt` and `serve` map, as `GgufReader::OpenFile` does); an
+/// unreadable file has none.
+pub fn text_preset_of(path: &Path) -> TextModelPreset {
+    let Ok(file) = gufo_hip::MappedFile::open(path) else {
+        return TextModelPreset::default();
+    };
+    Gguf::parse(file.bytes())
+        .map(|gguf| text_preset(&gguf))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

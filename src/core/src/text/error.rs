@@ -22,6 +22,9 @@ pub enum GenerationErrorCode {
     /// The scheduler thread panicked: no work runs any more, and only a new
     /// process recovers (the C++ server terminates in this case).
     SchedulerFailed,
+    /// The host lacks the memory to admit the request now, for example while
+    /// other processes leave it short of its reserve; retryable.
+    InsufficientMemory,
 }
 
 /// The client-facing message of [`GenerationErrorCode::DeviceLost`].
@@ -39,7 +42,8 @@ impl GenerationErrorCode {
             | Self::OutputBackpressure
             | Self::SchedulerStopping
             | Self::DeviceLost
-            | Self::SchedulerFailed => 503,
+            | Self::SchedulerFailed
+            | Self::InsufficientMemory => 503,
             Self::ToolChoiceUnsatisfied => 502,
         }
     }
@@ -55,6 +59,7 @@ impl GenerationErrorCode {
             Self::ToolChoiceUnsatisfied => "tool_choice_unsatisfied",
             Self::DeviceLost => "device_lost",
             Self::SchedulerFailed => "scheduler_failed",
+            Self::InsufficientMemory => "insufficient_memory",
         }
     }
 
@@ -102,6 +107,10 @@ pub enum ErrorKind {
 pub struct Error {
     kind: ErrorKind,
     message: String,
+    /// A memory refusal's bytes (`TextGenerationError::required_bytes`,
+    /// `remaining_bytes`), reported in the error and `usage.gufo`.
+    required_bytes: Option<u64>,
+    remaining_bytes: Option<u64>,
 }
 
 impl Error {
@@ -109,7 +118,24 @@ impl Error {
         Self {
             kind,
             message: message.into(),
+            required_bytes: None,
+            remaining_bytes: None,
         }
+    }
+
+    /// The error with a memory refusal's required and remaining bytes.
+    pub fn with_memory(mut self, required: Option<u64>, remaining: Option<u64>) -> Self {
+        self.required_bytes = required;
+        self.remaining_bytes = remaining;
+        self
+    }
+
+    pub fn required_bytes(&self) -> Option<u64> {
+        self.required_bytes
+    }
+
+    pub fn remaining_bytes(&self) -> Option<u64> {
+        self.remaining_bytes
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {

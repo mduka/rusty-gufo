@@ -8,9 +8,10 @@
 #![cfg(feature = "models")]
 #![allow(clippy::unwrap_used)]
 
+use std::io::Read;
 use std::path::PathBuf;
 
-use gufo_core::gguf::{Gguf, read_header};
+use gufo_core::gguf::Gguf;
 use gufo_core::qwen_tokenizer::QwenTokenizer;
 
 fn model() -> PathBuf {
@@ -24,9 +25,18 @@ fn model() -> PathBuf {
         })
 }
 
+/// The model's metadata, which holds the tokenizer, without mapping the
+/// file (gufo-core cannot): its first 64 MiB as a tensorless GGUF.
 fn tokenizer() -> QwenTokenizer {
-    let (header, len) = read_header(&model()).unwrap();
-    let gguf = Gguf::parse_prefix(&header, len).unwrap();
+    let mut bytes = Vec::new();
+    std::fs::File::open(model())
+        .unwrap()
+        .take(64 << 20)
+        .read_to_end(&mut bytes)
+        .unwrap();
+    // The tensor count follows the magic and the version.
+    bytes[8..16].fill(0);
+    let gguf = Gguf::parse(&bytes).unwrap();
     QwenTokenizer::from_gguf(&gguf).unwrap()
 }
 

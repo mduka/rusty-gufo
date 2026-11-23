@@ -1486,6 +1486,185 @@ fn first_pending_anchor_survives_coalescing() {
     assert_eq!(latest.adapter.recurrent_hash(&destination), latest.hash);
 }
 
+/// A queue whose writer yields until `idle` is set and which records every
+/// superseded checkpoint.
+fn recording_queue(
+    ledger: &ResourceLedger,
+    streams: &Arc<StreamedStore>,
+    depth: usize,
+    idle: &Arc<AtomicBool>,
+    started: &Arc<AtomicBool>,
+    superseded: &Arc<Mutex<Vec<CheckpointId>>>,
+) -> PersistenceQueue {
+    let mut config = {
+        let (idle, started) = (idle.clone(), started.clone());
+        PersistenceQueueConfig::new(
+            depth,
+            8192,
+            Arc::new(move || {
+                started.store(true, Ordering::Relaxed);
+                idle.load(Ordering::Relaxed)
+            }),
+        )
+    };
+    config.yield_limit = Duration::from_secs(3600);
+    config.completed = {
+        let superseded = superseded.clone();
+        Some(Arc::new(
+            move |checkpoint: CheckpointId, succeeded: bool| {
+                if !succeeded {
+                    superseded.lock().expect("superseded").push(checkpoint);
+                }
+            },
+        ))
+    };
+    PersistenceQueue::new(ledger, streams.clone(), config).expect("queue")
+}
+
+/// A slow writer must not decide which turn ends reach disk. Each generated
+/// frontier is a branch point; it coalesces into newer turn ends only when
+/// the queue has no room for the next one.
+#[test]
+fn turn_ends_survive_while_queue_has_room() {
+    for full in [false, true] {
+        let dir = directory();
+        let ledger = ledger(1 << 22, 1 << 21, 16, 8192);
+        let disk = disk(&ledger, dir.path());
+        let streams = streams(&ledger, &disk, 16);
+        let mut fixtures = [
+            Fixture::new(&ledger),
+            Fixture::with(&ledger, 2, 100, 48),
+            Fixture::with(&ledger, 3, 200, 56),
+            Fixture::with(&ledger, 4, 300, 64),
+        ];
+        for fixture in &mut fixtures {
+            fixture.manifest.purpose = CheckpointPurpose::Generated;
+        }
+        let idle = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let superseded = Arc::new(Mutex::new(Vec::new()));
+        let depth = if full { 3 } else { 4 };
+        let queue = recording_queue(&ledger, &streams, depth, &idle, &started, &superseded);
+        let active = &fixtures[0];
+        assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
+        wait_started(&started);
+        for fixture in &fixtures[1..] {
+            let file = 1000 + fixture.manifest.checkpoint.0 as u32;
+            assert!(queue.try_submit(job(&ledger, file, &fixture.manifest, fixture.sources())));
+        }
+        let stats = queue.stats();
+        assert_eq!(stats.superseded, u64::from(full));
+        assert_eq!(stats.coalesced, u64::from(full));
+        assert_eq!(stats.pending, depth);
+        idle.store(true, Ordering::Relaxed);
+        queue.drain();
+        let superseded = superseded.lock().expect("superseded").clone();
+        assert_eq!(superseded.len(), usize::from(full));
+        if full {
+            assert_eq!(superseded[0], CheckpointId(2));
+        }
+        for checkpoint in [1, 3, 4] {
+            assert!(open(&disk, CheckpointId(checkpoint)).is_some());
+        }
+        assert_eq!(open(&disk, CheckpointId(2)).is_some(), !full);
+        assert_eq!(ledger.snapshot().persistence_pinned_bytes, 0);
+    }
+}
+
+/// One conversation's queued turn ends must not leave a full queue without
+/// room for another conversation's newest turn end: the oldest one with two
+/// newer queued turn ends coalesces instead.
+#[test]
+fn turn_end_backlog_leaves_room_for_other_conversations() {
+    let dir = directory();
+    let ledger = ledger(1 << 22, 1 << 21, 16, 8192);
+    let disk = disk(&ledger, dir.path());
+    let streams = streams(&ledger, &disk, 16);
+    let mut fixtures = [
+        Fixture::new(&ledger),
+        Fixture::with(&ledger, 2, 100, 48),
+        Fixture::with(&ledger, 3, 200, 56),
+        Fixture::with(&ledger, 4, 300, 64),
+        Fixture::with(&ledger, 5, 400, 48),
+    ];
+    for fixture in &mut fixtures {
+        fixture.manifest.purpose = CheckpointPurpose::Generated;
+    }
+    fixtures[4].manifest.lineage = LineageId(2);
+    fixtures[4].manifest.compatibility[0] = 43;
+    let idle = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let superseded = Arc::new(Mutex::new(Vec::new()));
+    let queue = recording_queue(&ledger, &streams, 4, &idle, &started, &superseded);
+    let active = &fixtures[0];
+    assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
+    wait_started(&started);
+    for fixture in &fixtures[1..] {
+        let file = 1000 + fixture.manifest.checkpoint.0 as u32;
+        assert!(queue.try_submit(job(&ledger, file, &fixture.manifest, fixture.sources())));
+    }
+    let stats = queue.stats();
+    assert!(stats.superseded == 1 && stats.coalesced == 1 && stats.pending == 4);
+    idle.store(true, Ordering::Relaxed);
+    queue.drain();
+    assert_eq!(*superseded.lock().expect("superseded"), [CheckpointId(2)]);
+    for checkpoint in [1, 3, 4, 5] {
+        assert!(open(&disk, CheckpointId(checkpoint)).is_some());
+    }
+    assert!(open(&disk, CheckpointId(2)).is_none());
+    assert_eq!(ledger.snapshot().persistence_pinned_bytes, 0);
+}
+
+/// Under pressure a larger, newer turn end may need more than one covered
+/// turn end to coalesce before it fits the generated half of the pinned
+/// budget. Coalescing only one would skip the newest turn end, the one the
+/// next request continues from, while older ones stay queued.
+#[test]
+fn newest_turn_end_coalesces_enough_to_fit() {
+    let dir = directory();
+    let ledger = ledger(1 << 24, 1 << 23, 64, 1 << 16);
+    let disk = Arc::new(DiskStore::open(&ledger, dir.path(), 1 << 22).expect("disk store"));
+    let streams = streams(&ledger, &disk, 16);
+    let turns: Vec<Fixture> = (0..9u32)
+        .map(|i| {
+            let mut turn = Fixture::with(
+                &ledger,
+                u64::from(i) + 1,
+                100 * (i + 1),
+                40 + 8 * i as usize,
+            );
+            turn.manifest.purpose = CheckpointPurpose::Generated;
+            turn
+        })
+        .collect();
+    let idle = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let superseded = Arc::new(Mutex::new(Vec::new()));
+    let queue = recording_queue(&ledger, &streams, 8, &idle, &started, &superseded);
+    for turn in &turns {
+        let file = 5000 + turn.manifest.checkpoint.0 as u32;
+        assert!(queue.try_submit(job(&ledger, file, &turn.manifest, turn.sources())));
+        wait_started(&started);
+    }
+    // Turn 8 fits after coalescing turn 2; turn 9 needs turns 3 and 4.
+    let stats = queue.stats();
+    assert!(stats.skipped == 0 && stats.coalesced == 3 && stats.pending == 6);
+    idle.store(true, Ordering::Relaxed);
+    queue.drain();
+    assert_eq!(
+        *superseded.lock().expect("superseded"),
+        [CheckpointId(2), CheckpointId(3), CheckpointId(4)]
+    );
+    for i in 1..=9 {
+        assert_eq!(
+            open(&disk, CheckpointId(i)).is_some(),
+            i == 1 || i > 4,
+            "checkpoint {i}"
+        );
+    }
+    assert_eq!(ledger.snapshot().persistence_pinned_bytes, 0);
+}
+
 /// Staging whose release asserts that its admission is still charged:
 /// physical storage drops before its accounting.
 struct CheckedStaging {

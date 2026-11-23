@@ -184,18 +184,6 @@ pub fn text_preset(gguf: &crate::gguf::Gguf<'_>) -> TextModelPreset {
     }
 }
 
-/// [`text_preset`] of the GGUF at `path`; unreadable files have none.
-pub fn text_preset_of(path: &std::path::Path) -> TextModelPreset {
-    crate::gguf::read_header(path)
-        .ok()
-        .and_then(|(header, len)| {
-            crate::gguf::Gguf::parse_prefix(&header, len)
-                .ok()
-                .map(|gguf| text_preset(&gguf))
-        })
-        .unwrap_or_default()
-}
-
 /// The model's recommended sampling for the thinking mode (`None`: the
 /// model default, thinking on), with the `supplied` fields of `configured`
 /// on top (`ResolveTextSampling`). Qwen3.8 thinks at temperature 1.0,

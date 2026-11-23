@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use gufo_cache::disk::{
-    CompatibilityDigest, DiskCatalog, DiskComponent, DiskDescription, DiskFileId, DiskManifest,
-    DiskPayload, DiskPublicationStep, DiskRetireResult, DiskStore, DiskWriteBuffer, disk_checksum,
-    disk_file_name,
+    CompatibilityDigest, DiskCatalog, DiskComponent, DiskDescription, DiskEviction, DiskFileId,
+    DiskManifest, DiskPayload, DiskPublicationStep, DiskRetireResult, DiskStore, DiskWriteBuffer,
+    disk_checksum, disk_file_name,
 };
 use gufo_cache::prefix_index::{
     ComponentAvailability, IndexEntryId, PrefixIndex, PrefixQuery, SelectionReason,
@@ -571,9 +571,22 @@ fn corruption_invalidates_all_dependents() {
     assert_eq!(f.catalog().size(), 0);
 }
 
-fn evict_one(f: &Tiered) -> bool {
+fn eviction(f: &Tiered) -> Option<DiskEviction> {
     let mut index = lock(&f.index);
     f.catalog().evict_one(&mut index).expect("evict")
+}
+
+fn evict_one(f: &Tiered) -> bool {
+    eviction(f).is_some()
+}
+
+/// The checkpoint one eviction retired.
+fn evicted(f: &Tiered) -> CheckpointId {
+    eviction(f)
+        .expect("an eviction")
+        .description
+        .manifest()
+        .checkpoint
 }
 
 #[test]
@@ -641,7 +654,10 @@ fn superseded_disk_turns_leave_before_another_conversation() {
         active.push(checkpoint.id());
         f.publish(&checkpoint, true, None);
     }
-    assert!(evict_one(&f));
+    // The result names the retired entry and why it was chosen.
+    let evicted = eviction(&f).expect("an eviction");
+    assert!(evicted.superseded && !evicted.reused);
+    assert_eq!(evicted.description.manifest().checkpoint, active[0]);
     assert!(!f.open(active[0]));
     assert!(f.open(idle.id()));
     for &id in &active[1..] {
@@ -669,7 +685,9 @@ fn prompt_anchor_outlives_covered_and_leaf_generated_frontiers() {
     // Turns 1 and 2 are covered intermediates. Turn 2 has a private tail
     // while turn 1 ends on a chunk boundary, so turn 2 frees more unique
     // bytes and leaves first.
-    assert!(evict_one(&f));
+    let covered = eviction(&f).expect("an eviction");
+    assert!(!covered.superseded && !covered.reused);
+    assert_eq!(covered.description.manifest().checkpoint, active[2]);
     assert!(!f.open(active[2]));
     assert!(f.open(active[1]) && f.open(active[3]) && f.open(prompt.id()));
     assert!(evict_one(&f));
@@ -683,6 +701,78 @@ fn prompt_anchor_outlives_covered_and_leaf_generated_frontiers() {
     assert!(evict_one(&f));
     assert!(!f.open(prompt.id()));
     assert_eq!(f.catalog().size(), 0);
+}
+
+/// Appends `tokens` to the fixture slot, captures them as an independent
+/// conversation and leaves the slot fresh again.
+fn capture_cold_turn(f: &mut Tiered, tokens: &[Token]) -> (ExecutionHistory, Arc<Checkpoint>) {
+    f.adapter
+        .append(&mut f.slot, tokens, tokens)
+        .expect("append");
+    let captured = f.capture_cold(tokens, CheckpointPurpose::Prompt);
+    assert!(f.adapter.invalidate(&mut f.slot));
+    captured
+}
+
+/// A prefix published after its leaf must not outlive it. The
+/// conversation's covered prefix leaves first, then its leaf, then the root
+/// anchor. Restoring the prefix instead means the client did not match the
+/// leaf, so the restore keeps the prefix and lends the leaf nothing.
+#[test]
+fn leaf_outlives_its_later_prefix() {
+    for restored in [false, true] {
+        let mut f = Tiered::new();
+        f.append(8, 4);
+        let root = f.capture();
+        f.append(4, 4);
+        let prefix = f.capture();
+        f.append(4, 4);
+        let leaf = f.capture();
+        f.publish(&root, true, None);
+        if restored {
+            f.publish(&prefix, true, None);
+            f.publish(&leaf, true, None);
+            f.catalog().touch(prefix.id()).expect("touch");
+            assert_eq!(evicted(&f), leaf.id());
+            assert_eq!(evicted(&f), prefix.id());
+        } else {
+            f.publish(&leaf, true, None);
+            f.publish(&prefix, true, None);
+            assert_eq!(evicted(&f), prefix.id());
+            assert!(f.open(leaf.id()) && f.open(root.id()));
+            assert_eq!(evicted(&f), leaf.id());
+        }
+        assert_eq!(evicted(&f), root.id());
+    }
+}
+
+/// A prefix two branches share lends its admission to neither leaf:
+/// publishing it after both keeps no older leaf ahead of a newer
+/// conversation.
+#[test]
+fn shared_prefix_lends_nothing_to_its_branches() {
+    let mut f = Tiered::new();
+    let mut sibling_tokens: Vec<Token> = (7..15).chain(15..19).collect();
+    sibling_tokens.extend([500, 501, 502, 503]);
+    let (_other, sibling) = capture_cold_turn(&mut f, &sibling_tokens);
+    let (_unrelated_history, unrelated) = capture_cold_turn(&mut f, &[99; 8]);
+    f.append(8, 4);
+    let root = f.capture();
+    f.append(4, 4);
+    let shared = f.capture();
+    assert_eq!(f.tokens[..], sibling_tokens[..f.tokens.len()]);
+    f.append(4, 4);
+    let leaf = f.capture();
+    for checkpoint in [&root, &leaf, &sibling, &unrelated, &shared] {
+        f.publish(checkpoint, true, None);
+    }
+    assert_eq!(evicted(&f), leaf.id());
+    // Without the leaf, the prefix belongs to the sibling's conversation
+    // alone.
+    assert_eq!(evicted(&f), unrelated.id());
+    assert_eq!(evicted(&f), shared.id());
+    assert_eq!(evicted(&f), sibling.id());
+    assert_eq!(evicted(&f), root.id());
 }
 
 #[test]
@@ -702,9 +792,19 @@ fn disk_use_history_survives_catalog_restart() {
     assert!(f.disk.last_use(first.id()) > f.disk.last_use(second.id()));
     let mut recovered =
         DiskCatalog::new(&f.ledger, f.disk.clone(), &mut f.index(), u64::MAX).expect("catalog");
-    assert!(recovered.evict_one(&mut f.index()).expect("evict"));
+    assert!(
+        recovered
+            .evict_one(&mut f.index())
+            .expect("evict")
+            .is_some()
+    );
     assert!(f.open(first.id()) && !f.open(second.id()));
-    assert!(recovered.evict_one(&mut f.index()).expect("evict"));
+    assert!(
+        recovered
+            .evict_one(&mut f.index())
+            .expect("evict")
+            .is_some()
+    );
     assert_eq!(f.disk.stats().managed_bytes, 0);
 }
 
@@ -742,7 +842,12 @@ fn disk_reuse_expires_after_a_byte_turnover_and_survives_restart() {
         }
         let mut recovered =
             DiskCatalog::new(&f.ledger, f.disk.clone(), &mut f.index(), turnover).expect("catalog");
-        assert!(recovered.evict_one(&mut f.index()).expect("evict"));
+        assert!(
+            recovered
+                .evict_one(&mut f.index())
+                .expect("evict")
+                .is_some()
+        );
         // A recently reused conversation outlives newer untouched
         // admissions, but loses that protection after one budget of newly
         // admitted unique bytes.
@@ -1406,7 +1511,10 @@ fn eviction_does_not_wait_for_yielding_writer() {
         let (index, catalog) = (f.index.clone(), f.catalog.clone());
         within(Duration::from_secs(2), move || {
             let mut index = lock(&index);
-            lock(&catalog).evict_one(&mut index).expect("evict")
+            lock(&catalog)
+                .evict_one(&mut index)
+                .expect("evict")
+                .is_some()
         })
     };
     assert_eq!(eviction, Some(false));

@@ -1,0 +1,357 @@
+//! When a remapped device address reaches its new memory
+//! (`src/mem/remap_barrier.{hpp,cpp}`).
+//!
+//! hipMemUnmap followed by hipMemMap with another handle returns at once,
+//! but the device keeps the translation it cached for an address it has
+//! used: kernels, runtime copies and copy-engine copies through that address
+//! go on reading and writing the OLD page, with no error. The cached
+//! translation goes only when the process's device work has been idle for a
+//! moment; nothing else drops it (measured upstream on gfx1151, ROCm 10.1,
+//! Linux 7.3.3 with the MES scheduler: idle 150 us, every address new in
+//! 3,000 remaps; no idle, 15% new; another thread running kernels back to
+//! back, still old after 200 ms. A second unmap, an access change,
+//! hipDeviceSynchronize, or freeing and reserving the address change
+//! nothing).
+//!
+//! So an address that lost a mapping is *dirty* until the device has been
+//! idle, and mapping memory at a dirty address needs
+//! [`RemapBarrier::settle`] before the device uses the address again. An
+//! address keeps the stamp of the moment it lost its mapping; a settle that
+//! began after that moment makes it clean, and a clean address can be
+//! mapped and used at once, as one that was never mapped can.
+
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering, fence};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+/// The process's barrier state. Statics are never destroyed: regions and
+/// leases may still call during exit.
+struct State {
+    /// Stamps handed out now, and the last stamp a finished settle covers.
+    epoch: AtomicU64,
+    clean: AtomicU64,
+    /// `note_remap` calls, and how many of them a finished settle answered.
+    notes: AtomicU64,
+    answered: AtomicU64,
+    /// Device work other threads bracket: scopes open now, and scopes ever
+    /// opened (to tell whether one opened during an idle wait).
+    open: AtomicI64,
+    entered: AtomicU64,
+    settling: AtomicBool,
+    /// When the gate opens whatever happens, in nanoseconds since
+    /// [`base`]: a hold nobody follows with a settle must not stop other
+    /// threads.
+    gate_until: AtomicU64,
+    /// The thread holding the gate ([`thread_token`]); 0 for none.
+    settler: AtomicU64,
+    drain: Mutex<Option<fn()>>,
+    settles: AtomicU64,
+    unquiet: AtomicU64,
+    micros: AtomicU64,
+    /// One settle at a time; `gate` wakes the threads `enter` held back.
+    settle_mutex: Mutex<()>,
+    gate_mutex: Mutex<()>,
+    gate: Condvar,
+}
+
+static STATE: State = State {
+    epoch: AtomicU64::new(1),
+    clean: AtomicU64::new(0),
+    notes: AtomicU64::new(0),
+    answered: AtomicU64::new(0),
+    open: AtomicI64::new(0),
+    entered: AtomicU64::new(0),
+    settling: AtomicBool::new(false),
+    gate_until: AtomicU64::new(0),
+    settler: AtomicU64::new(0),
+    drain: Mutex::new(None),
+    settles: AtomicU64::new(0),
+    unquiet: AtomicU64::new(0),
+    micros: AtomicU64::new(0),
+    settle_mutex: Mutex::new(()),
+    gate_mutex: Mutex::new(()),
+    gate: Condvar::new(),
+};
+
+/// The steady clock's origin for `gate_until`.
+fn base() -> Instant {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    *BASE.get_or_init(Instant::now)
+}
+
+fn now_ns() -> u64 {
+    u64::try_from(base().elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn hold_limit_ns() -> u64 {
+    u64::try_from(RemapBarrier::HOLD_LIMIT.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// A process-unique id of the calling thread, never 0 (C++ compares
+/// `std::thread::id`).
+fn thread_token() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static TOKEN: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    TOKEN.with(|token| *token)
+}
+
+/// Whether another thread holds the gate against this one now.
+fn gated(s: &State) -> bool {
+    s.settling.load(Ordering::Acquire)
+        && s.settler.load(Ordering::Relaxed) != thread_token()
+        && now_ns() < s.gate_until.load(Ordering::Acquire)
+}
+
+fn wait_for_others(s: &State, patience: Duration) {
+    let end = Instant::now() + patience;
+    while s.open.load(Ordering::Acquire) > 0 && Instant::now() < end {
+        std::thread::yield_now();
+    }
+}
+
+fn spin_for(time: Duration) {
+    // A sleep would round up by the timer slack, and a yield is enough to
+    // let the threads that were held back reach their wait.
+    let end = Instant::now() + time;
+    while Instant::now() < end {
+        std::thread::yield_now();
+    }
+}
+
+fn open_gate(s: &State) {
+    {
+        let _gate = s.gate_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        s.settling.store(false, Ordering::Release);
+    }
+    s.gate.notify_all();
+}
+
+/// Closes the gate for `kHoldLimit` from now, held by this thread.
+fn close_gate(s: &State) {
+    s.gate_until
+        .store(now_ns().saturating_add(hold_limit_ns()), Ordering::Release);
+    s.settler.store(thread_token(), Ordering::Relaxed);
+    s.settling.store(true, Ordering::Release);
+    // Pairs with the fence in enter(): either this thread sees the scope's
+    // count or that thread sees the gate. Release/acquire alone lets both
+    // loads run before the other thread's store is visible.
+    fence(Ordering::SeqCst);
+}
+
+/// Settle calls, those that gave up waiting for a quiet device, and the
+/// time all of them took (`RemapBarrier::Counts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemapCounts {
+    pub settles: u64,
+    pub unquiet: u64,
+    pub micros: u64,
+}
+
+/// The process's remap barrier (`RemapBarrier`); see the module
+/// documentation.
+#[derive(Debug)]
+pub struct RemapBarrier;
+
+impl RemapBarrier {
+    /// Idle time that drops the cached translations (`kIdleMicros`): the
+    /// largest time any remap needed was under 200 us (copy engine: 2 of 30
+    /// old at 100 us, 0 of 400 at 200 us).
+    pub const IDLE_MICROS: u64 = 400;
+    /// The longest a hold or a settle keeps other threads waiting
+    /// (`kHoldLimit`).
+    pub const HOLD_LIMIT: Duration = Duration::from_millis(25);
+
+    /// The stamp for an address that loses its mapping now; never 0.
+    pub fn stamp() -> u64 {
+        STATE.epoch.load(Ordering::Acquire)
+    }
+
+    /// Whether an address with this stamp (0: never mapped) can be mapped
+    /// and used without a settle.
+    pub fn clean(stamp: u64) -> bool {
+        stamp <= STATE.clean.load(Ordering::Acquire)
+    }
+
+    /// Memory was mapped at an address that is not clean:
+    /// [`RemapBarrier::settle`] must run before the device uses the
+    /// address.
+    pub fn note_remap() {
+        STATE.notes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Whether a [`RemapBarrier::note_remap`] still waits for its settle.
+    pub fn pending() -> bool {
+        STATE.notes.load(Ordering::Acquire) > STATE.answered.load(Ordering::Acquire)
+    }
+
+    /// Waits for the device's work and keeps the device idle for
+    /// [`RemapBarrier::IDLE_MICROS`]: every address stamped before the call
+    /// is clean afterwards, and every note before it is answered. Call it on
+    /// the thread that runs the model, between its launches: nothing it
+    /// launched may be relied on to be still running. Threads that submit
+    /// device work on their own bracket it with [`RemapBarrier::enter`] and
+    /// [`RemapBarrier::leave`]; settle waits for them and holds new ones
+    /// back, for a bounded time. Device work this cannot see (another
+    /// model's thread in the same process) is detected only when it is still
+    /// running at the end of the idle time.
+    pub fn settle() {
+        let s = &STATE;
+        let _settle = s
+            .settle_mutex
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        close_gate(s);
+        // What this call covers: addresses stamped and remaps noted before
+        // it. A thread that unmaps or maps during the idle time gets the next
+        // stamp and waits for the next call.
+        let covered = s.epoch.fetch_add(1, Ordering::AcqRel);
+        let noted = s.notes.load(Ordering::Acquire);
+        // Bounded: a scope this thread opened itself, or one that never
+        // closes, must not hang the model. The drain below still covers
+        // their kernels.
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(20);
+        let drain = *s.drain.lock().unwrap_or_else(PoisonError::into_inner);
+        let quiet = loop {
+            wait_for_others(s, Duration::from_millis(2));
+            let mark = s.entered.load(Ordering::Acquire);
+            if let Some(drain) = drain {
+                drain();
+            }
+            spin_for(Duration::from_micros(Self::IDLE_MICROS));
+            // Work nobody bracketed shows only while it runs: a wait that
+            // does not return at once found some.
+            let before = Instant::now();
+            if let Some(drain) = drain {
+                drain();
+            }
+            let quiet = before.elapsed() < Duration::from_micros(100)
+                && s.entered.load(Ordering::Acquire) == mark
+                && s.open.load(Ordering::Acquire) <= 0;
+            if quiet || Instant::now() >= deadline {
+                break quiet;
+            }
+        };
+        s.settles.fetch_add(1, Ordering::Relaxed);
+        if !quiet {
+            s.unquiet.fetch_add(1, Ordering::Relaxed);
+        }
+        let micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        s.micros.fetch_add(micros, Ordering::Relaxed);
+        s.clean.store(covered, Ordering::Release);
+        s.answered.store(noted, Ordering::Release);
+        open_gate(s);
+    }
+
+    /// Before a batch of unmaps on the thread that will settle: holds other
+    /// threads' device work back from now on, after a short wait for what
+    /// they have in flight. An unmap waits for device work in flight, and a
+    /// disk write's copies running beside a request that replaced one page
+    /// per buffer stalled it for 290 ms. A settle or
+    /// [`RemapBarrier::release`] on this thread ends the hold; without
+    /// either it ends after [`RemapBarrier::HOLD_LIMIT`].
+    pub fn hold() {
+        let s = &STATE;
+        if s.settling.load(Ordering::Acquire) && s.settler.load(Ordering::Relaxed) == thread_token()
+        {
+            s.gate_until
+                .store(now_ns().saturating_add(hold_limit_ns()), Ordering::Release);
+            return;
+        }
+        close_gate(s);
+        // Their work in flight ends within a piece; an unmap behind it would
+        // wait for all of it.
+        wait_for_others(s, Duration::from_millis(2));
+    }
+
+    /// Ends this thread's [`RemapBarrier::hold`]; no effect on another
+    /// thread's.
+    pub fn release() {
+        let s = &STATE;
+        if s.settler.load(Ordering::Relaxed) != thread_token() {
+            return;
+        }
+        open_gate(s);
+    }
+
+    /// Before device work a thread submits and waits for on its own (a disk
+    /// write's staging copy, a restore's copies beside decoders, a page
+    /// clear on the page pool's thread). Waits while a settle or another
+    /// thread's hold runs, at most until its limit.
+    pub fn enter() {
+        let s = &STATE;
+        loop {
+            if gated(s) {
+                let gate = s.gate_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+                let left = s
+                    .gate_until
+                    .load(Ordering::Acquire)
+                    .saturating_sub(now_ns());
+                let _ = s
+                    .gate
+                    .wait_timeout_while(gate, Duration::from_nanos(left), |_| {
+                        s.settling.load(Ordering::Acquire)
+                    })
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            s.open.fetch_add(1, Ordering::AcqRel);
+            fence(Ordering::SeqCst);
+            // A hold or settle that began between the check and the count
+            // has not seen this scope: step back and wait for it.
+            if !gated(s) {
+                break;
+            }
+            s.open.fetch_sub(1, Ordering::AcqRel);
+        }
+        s.entered.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// After device work [`RemapBarrier::enter`] bracketed has finished.
+    pub fn leave() {
+        STATE.open.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub fn stats() -> RemapCounts {
+        RemapCounts {
+            settles: STATE.settles.load(Ordering::Relaxed),
+            unquiet: STATE.unquiet.load(Ordering::Relaxed),
+            micros: STATE.micros.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The device backend installs how to wait for all device work
+    /// (hipDeviceSynchronize); `None` removes it. Without one a settle only
+    /// keeps the idle time.
+    pub fn set_device_drain(drain: Option<fn()>) {
+        *STATE.drain.lock().unwrap_or_else(PoisonError::into_inner) = drain;
+    }
+}
+
+/// [`RemapBarrier::enter`] and [`RemapBarrier::leave`] for a scope
+/// (`DeviceWorkScope`).
+#[derive(Debug)]
+#[must_use = "the scope ends when the guard drops"]
+pub struct DeviceWorkScope {
+    _private: (),
+}
+
+impl DeviceWorkScope {
+    pub fn new() -> Self {
+        RemapBarrier::enter();
+        Self { _private: () }
+    }
+}
+
+impl Default for DeviceWorkScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for DeviceWorkScope {
+    fn drop(&mut self) {
+        RemapBarrier::leave();
+    }
+}

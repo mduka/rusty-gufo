@@ -15,9 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gufo_core::qwen_tokenizer::QwenTokenizer;
-use gufo_core::sampling::{
-    SamplingConfig, SamplingOverrides, resolve_text_sampling, text_preset_of,
-};
+use gufo_core::sampling::{SamplingConfig, SamplingOverrides, resolve_text_sampling};
 use gufo_core::text::{ChatMessage, ChatRole, ImagePart, ReasoningEffort, ReasoningOptions};
 use gufo_hip::Stream;
 use gufo_qwen::chat_template::{encode_rendered, render, resolve_options};
@@ -38,7 +36,9 @@ mod qwen35moe;
 
 use crate::arg_parser::ArgParser;
 use crate::bench::cpp_double;
-use crate::sampling_options::{register_sampling_options, sampling_options_supplied};
+use crate::sampling_options::{
+    register_sampling_options, sampling_options_supplied, text_preset_of,
+};
 use crate::serve_cli::DEPRECATED_DRAFT_OPTIONS;
 
 /// `kDefaultContext`, the context `QwenGpuExecutor::CreateFromGguf` takes.
@@ -685,8 +685,10 @@ fn load_flash_next(
 
 /// The artifact's chat template is the pinned Qwen3.8 one.
 fn flash_next_template(path: &str) -> Result<(), String> {
-    let (header, len) = gufo_core::gguf::read_header(Path::new(path))?;
-    let gguf = gufo_core::gguf::Gguf::parse_prefix(&header, len).map_err(|e| e.to_string())?;
+    let path = Path::new(path);
+    let file =
+        gufo_hip::MappedFile::open(path).map_err(|e| gufo_core::gguf::open_error(path, &e))?;
+    let gguf = gufo_core::gguf::Gguf::parse(file.bytes())?;
     let qwen38 = gufo_qwen::chat_template::is_qwen38_named(&gguf);
     gufo_qwen::chat_template::ChatTemplate::validate_gguf(&gguf, qwen38)
 }

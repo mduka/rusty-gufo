@@ -184,6 +184,18 @@ fn requests_are_validated_like_cpp() {
         ..Request::default()
     })
     .unwrap();
+    // Every recommended Qwen-Image-2.1 size is accepted (#1324).
+    for (width, height) in [(2048, 2048), (2400, 1792), (2528, 1696), (2752, 1536)] {
+        for (width, height) in [(width, height), (height, width)] {
+            validate_request(&Request {
+                prompt: "a red cube".into(),
+                width,
+                height,
+                ..Request::default()
+            })
+            .unwrap();
+        }
+    }
     for invalid in [
         Request {
             width: 31,
@@ -195,6 +207,11 @@ fn requests_are_validated_like_cpp() {
         },
         Request {
             height: 8192,
+            ..Request::default()
+        },
+        Request {
+            width: 2432,
+            height: 1952,
             ..Request::default()
         },
     ] {

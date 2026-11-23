@@ -113,7 +113,7 @@ python3 tools/ci/check-format.py
 step "unsafe policy"
 python3 tools/ci/check-unsafe.py
 
-step "tool tests (A/B harness, gate scope, runner and durations, kernel resources, docs and dependency checks, profiler, serving bench, corpus, DS4 dataset, CLI parser)"
+step "tool tests (A/B harness, gate scope, runner and durations, kernel resources, docs and dependency checks, profiler, serving and interface bench, corpus, DS4 dataset, CLI parser)"
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 for test in tests/tools/ab_test.py tests/tools/gate_scope_test.py \
@@ -128,7 +128,7 @@ for test in tests/tools/ab_test.py tests/tools/gate_scope_test.py \
   grep -E '^(Ran|OK)' "$log" | paste -sd ' '
 done
 for test in tests/tools/prof_test.py tests/tools/serving_bench_test.py \
-  tests/tools/speculative_corpus_test.py; do
+  tests/tools/interface_bench_test.py tests/tools/speculative_corpus_test.py; do
   if ! PYTHONDONTWRITEBYTECODE=1 python3 "$test" >"$log" 2>&1; then
     cat "$log"
     exit 1

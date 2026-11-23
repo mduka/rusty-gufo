@@ -209,6 +209,8 @@ pub struct ThroughPass {
 /// creates its resources.
 pub struct FakeRunner {
     pub adapter: Mutex<Option<Arc<FakeAdapter>>>,
+    /// The ledger the pool's resources charge, once created.
+    pub ledger: Mutex<Option<ResourceLedger>>,
     pub captures: Arc<AtomicUsize>,
     pub defer_idle: Arc<AtomicBool>,
     pub in_pass: bool,
@@ -243,6 +245,7 @@ impl Default for FakeRunner {
     fn default() -> Self {
         Self {
             adapter: Mutex::new(None),
+            ledger: Mutex::new(None),
             captures: Arc::new(AtomicUsize::new(0)),
             defer_idle: Arc::new(AtomicBool::new(false)),
             in_pass: false,
@@ -279,6 +282,13 @@ impl FakeRunner {
         lock(&self.adapter)
             .clone()
             .expect("the pool created the fake adapter")
+    }
+
+    /// The ledger the pool's resources charge, once created.
+    pub fn ledger(&self) -> ResourceLedger {
+        lock(&self.ledger)
+            .clone()
+            .expect("the pool created the cache resources")
     }
 
     pub fn has_adapter(&self) -> bool {
@@ -563,6 +573,7 @@ impl TextModelRunner for FakeRunner {
             FakeAdapter::new(self.rows_per_chunk)
         });
         *lock(&self.adapter) = Some(adapter.clone());
+        *lock(&self.ledger) = Some(ledger.clone());
         let mut resources = make_fake_cache_resources(
             ledger,
             adapter,

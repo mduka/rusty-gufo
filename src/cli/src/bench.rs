@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gufo_core::gguf::{Gguf, read_header};
+use gufo_core::gguf::{Gguf, open_error};
 use gufo_core::sampling::SamplingConfig;
 use gufo_hip::GgmlType;
 use gufo_qwen35::dflash::DFlash;
@@ -706,8 +706,9 @@ fn bench(o: &Options) -> Result<(), String> {
         eprintln!("Error loading GGUF model '{}': {error}", o.model.display());
         failed(String::new())
     };
-    let (header, file_len) = read_header(&o.model).map_err(load_failed)?;
-    let gguf = Gguf::parse_prefix(&header, file_len).map_err(load_failed)?;
+    let file =
+        gufo_hip::MappedFile::open(&o.model).map_err(|e| load_failed(open_error(&o.model, &e)))?;
+    let gguf = Gguf::parse(file.bytes()).map_err(load_failed)?;
     let devices = gufo_hip::device_count().unwrap_or(0);
     if devices == 0 {
         eprintln!("Error: No HIP GPU devices available for benchmarking.");
@@ -763,7 +764,7 @@ fn bench(o: &Options) -> Result<(), String> {
             engine.config().model_name,
             quantization_label(&gguf)
         ),
-        size: format!("{:.2} GiB", file_len as f64 / (1u64 << 30) as f64),
+        size: format!("{:.2} GiB", file.len() as f64 / (1u64 << 30) as f64),
         params: format!("{:.2} B", parameters as f64 / 1e9),
     };
     if o.validate_prefill > 0 {

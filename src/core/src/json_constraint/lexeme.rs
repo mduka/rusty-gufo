@@ -138,230 +138,55 @@ fn invalid(reason: &str) -> SchemaError {
     SchemaError::invalid(reason)
 }
 
-/// Exact finite-decimal arithmetic (`Decimal`). JSON Schema `multipleOf`
-/// must not rely on a floating-point remainder (0.3 is a multiple of 0.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Decimal {
-    /// ASCII digits without leading zeros; `0` for zero.
-    digits: Vec<u8>,
-    scale: i32,
-    negative: bool,
+/// A schema keyword's value as gufo-json-schema reads it
+/// (`JsonSchemaKeywords`): a number with its canonical spelling when it is
+/// finite, a string's text, or another kind.
+enum Keyword<'a> {
+    Absent,
+    Number(f64, String),
+    String(&'a str),
+    Other,
 }
 
-impl Decimal {
-    fn new(digits: &[u8], scale: i32) -> Self {
-        Self {
-            digits: digits.to_vec(),
-            scale,
-            negative: false,
-        }
-    }
-
-    fn is_zero(&self) -> bool {
-        self.digits == b"0"
-    }
-
-    fn parse(text: &[u8]) -> Result<Self, SchemaError> {
-        let mut value = Self::new(b"", 0);
-        let mut text = text;
-        if let [b'-', rest @ ..] = text {
-            value.negative = true;
-            text = rest;
-        }
-        let mut fraction = false;
-        let mut i = 0;
-        while i < text.len() && text[i] != b'e' && text[i] != b'E' {
-            if text[i] == b'.' {
-                fraction = true;
-            } else {
-                value.digits.push(text[i]);
-                value.scale += i32::from(fraction);
+impl<'a> Keyword<'a> {
+    fn of(value: Option<&'a Value>) -> Result<Self, SchemaError> {
+        Ok(match value {
+            None => Self::Absent,
+            Some(value) if value.is_number() => {
+                let number = value.as_double(0.0);
+                let text = if number.is_finite() {
+                    dump(value)?
+                } else {
+                    String::new()
+                };
+                Self::Number(number, text)
             }
-            i += 1;
-        }
-        if i < text.len() {
-            i += 1;
-            if text.get(i) == Some(&b'+') {
-                i += 1;
-            }
-            value.scale = parse_exponent(&text[i..])
-                .and_then(|exponent| value.scale.checked_sub(exponent))
-                .ok_or_else(|| invalid("numeric exponent is outside the supported range"))?;
-        }
-        value.normalize();
-        Ok(value)
+            Some(value) if value.is_string() => Self::String(value.str()),
+            Some(_) => Self::Other,
+        })
     }
 
-    fn normalize(&mut self) {
-        let Some(first) = self.digits.iter().position(|&d| d != b'0') else {
-            self.digits = b"0".to_vec();
-            self.scale = 0;
-            self.negative = false;
-            return;
-        };
-        self.digits.drain(..first);
-        while self.digits.len() > 1 && self.digits.last() == Some(&b'0') {
-            self.digits.pop();
-            self.scale -= 1;
+    fn value(&self) -> gufo_json_schema::Value<'_> {
+        match self {
+            Self::Absent => gufo_json_schema::Value::Absent,
+            Self::Number(value, text) => gufo_json_schema::Value::Number {
+                value: *value,
+                text: text.as_bytes(),
+            },
+            Self::String(text) => gufo_json_schema::Value::String(text.as_bytes()),
+            Self::Other => gufo_json_schema::Value::Other,
         }
     }
 }
 
-/// The leading `[-]digits` of `text` as an `int` (`std::from_chars`).
-fn parse_exponent(text: &[u8]) -> Option<i32> {
-    let (negative, digits) = match text {
-        [b'-', rest @ ..] => (true, rest),
-        _ => (false, text),
-    };
-    let length = digits.iter().take_while(|d| d.is_ascii_digit()).count();
-    if length == 0 {
-        return None;
-    }
-    let mut value: i64 = 0;
-    for &digit in &digits[..length] {
-        value = value * 10 + i64::from(digit - b'0');
-        if value > i64::from(i32::MAX) + 1 {
-            return None;
-        }
-    }
-    i32::try_from(if negative { -value } else { value }).ok()
-}
-
-fn magnitude(a: &Decimal, b: &Decimal) -> i32 {
-    if a.is_zero() || b.is_zero() {
-        return i32::from(!a.is_zero()) - i32::from(!b.is_zero());
-    }
-    let ae = a.digits.len() as i64 - i64::from(a.scale);
-    let be = b.digits.len() as i64 - i64::from(b.scale);
-    if ae != be {
-        return if ae < be { -1 } else { 1 };
-    }
-    for i in 0..a.digits.len().max(b.digits.len()) {
-        let x = a.digits.get(i).copied().unwrap_or(b'0');
-        let y = b.digits.get(i).copied().unwrap_or(b'0');
-        if x != y {
-            return if x < y { -1 } else { 1 };
-        }
-    }
-    0
-}
-
-fn compare(a: &Decimal, b: &Decimal) -> i32 {
-    if a.negative != b.negative {
-        return if a.negative { -1 } else { 1 };
-    }
-    (if a.negative { -1 } else { 1 }) * magnitude(a, b)
-}
-
-/// Compares nonnegative integers without leading zeros.
-fn natural_compare(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-}
-
-fn subtract(a: &mut Vec<u8>, b: &[u8]) {
-    let mut borrow = 0i32;
-    for i in 0..a.len() {
-        let index = a.len() - 1 - i;
-        let mut digit = i32::from(a[index] - b'0') - borrow;
-        if i < b.len() {
-            digit -= i32::from(b[b.len() - 1 - i] - b'0');
-        }
-        borrow = i32::from(digit < 0);
-        a[index] = b'0' + (digit + 10 * borrow) as u8;
-    }
-    match a.iter().position(|&d| d != b'0') {
-        Some(first) => {
-            a.drain(..first);
-        }
-        None => *a = b"0".to_vec(),
-    }
-}
-
-/// The integer quotient and remainder of `value / divisor` on their common
-/// scale (`Divide`).
-fn divide(value: &Decimal, divisor: &Decimal) -> (Vec<u8>, Vec<u8>) {
-    let scale = value.scale.max(divisor.scale);
-    let mut numerator = value.digits.clone();
-    numerator.resize(numerator.len() + (scale - value.scale) as usize, b'0');
-    let mut denominator = divisor.digits.clone();
-    denominator.resize(denominator.len() + (scale - divisor.scale) as usize, b'0');
-    let mut remainder = b"0".to_vec();
-    let mut quotient = Vec::new();
-    for digit in numerator {
-        if remainder == b"0" {
-            remainder.clear();
-        }
-        remainder.push(digit);
-        let mut count = 0u8;
-        while natural_compare(&remainder, &denominator).is_ge() {
-            subtract(&mut remainder, &denominator);
-            count += 1;
-        }
-        if count != 0 || !quotient.is_empty() {
-            quotient.push(b'0' + count);
-        }
-    }
-    if quotient.is_empty() {
-        quotient = b"0".to_vec();
-    }
-    (quotient, remainder)
-}
-
-fn multiple(value: &Decimal, divisor: &Decimal) -> bool {
-    value.is_zero() || divide(value, divisor).1 == b"0"
-}
-
-fn increment(mut value: Vec<u8>) -> Vec<u8> {
-    for i in (0..value.len()).rev() {
-        if value[i] != b'9' {
-            value[i] += 1;
-            return value;
-        }
-        value[i] = b'0';
-    }
-    value.insert(0, b'1');
-    value
-}
-
-fn product(value: &Decimal, factor: &[u8]) -> Decimal {
-    let mut digits = vec![0u32; value.digits.len() + factor.len()];
-    for (i, &a) in value.digits.iter().enumerate() {
-        for (j, &b) in factor.iter().enumerate() {
-            digits[i + j + 1] += u32::from(a - b'0') * u32::from(b - b'0');
-        }
-    }
-    for i in (1..digits.len()).rev() {
-        digits[i - 1] += digits[i] / 10;
-        digits[i] %= 10;
-    }
-    let mut result = Decimal::new(b"", value.scale);
-    result.digits = digits.iter().map(|&d| b'0' + d as u8).collect();
-    result.normalize();
-    result
-}
-
-fn add_unit(value: &Decimal, scale: i32) -> Decimal {
-    let mut next = value.clone();
-    next.negative = false;
-    if next.is_zero() {
-        return Decimal::new(b"1", scale);
-    }
-    next.digits
-        .resize(next.digits.len() + (scale - next.scale) as usize, b'0');
-    next.scale = scale;
-    let mut carry = true;
-    for digit in next.digits.iter_mut().rev() {
-        if !carry {
-            break;
-        }
-        carry = *digit == b'9';
-        *digit = if carry { b'0' } else { *digit + 1 };
-    }
-    if carry {
-        next.digits.insert(0, b'1');
-    }
-    next.normalize();
-    next
+/// The values of `keys` in `schema`, in order.
+fn keywords<'a, const N: usize>(
+    schema: &'a Value,
+    keys: &[&str; N],
+) -> Result<Vec<Keyword<'a>>, SchemaError> {
+    keys.iter()
+        .map(|key| Keyword::of(schema.find(key)))
+        .collect()
 }
 
 /// Bounded whitespace between tokens (`WhitespaceLexeme`): at most 32 bytes
@@ -376,329 +201,37 @@ fn whitespace_advance(state: &mut LexemeState, byte: u8) -> Match {
     Match::new(count + 1 < 32, true)
 }
 
-#[derive(Debug, Clone)]
-struct Bound {
-    value: Decimal,
-    exclusive: bool,
-}
-
 /// llama.cpp's integral and decimal parts: at most 16 digits each, so a
 /// number cannot grow until the token limit (`kMaxJsonNumberDigits`).
 pub(crate) const MAX_JSON_NUMBER_DIGITS: usize = 16;
 
 /// A number under bounds and `multipleOf` (`NumberLexeme`); the state is the
-/// number's text.
+/// number's text. gufo-json-schema checks it exactly: the bounds and
+/// `multipleOf` are decimal, never floating point, so 0.3 is a multiple of
+/// 0.1.
 #[derive(Debug)]
-pub(crate) struct NumberLexeme {
-    integer: bool,
-    lower: Option<Bound>,
-    upper: Option<Bound>,
-    multiple: Option<Decimal>,
-    /// The digit caps, widened for schema numbers that need longer values.
-    integral_digits: i32,
-    fraction_digits: i32,
-}
+pub(crate) struct NumberLexeme(gufo_json_schema::Number);
 
 impl NumberLexeme {
     fn new(schema: &Value, integer: bool) -> Result<Self, SchemaError> {
-        let mut lexeme = Self {
-            integer,
-            lower: None,
-            upper: None,
-            multiple: None,
-            integral_digits: MAX_JSON_NUMBER_DIGITS as i32,
-            fraction_digits: MAX_JSON_NUMBER_DIGITS as i32,
-        };
-        for key in [
-            "minimum",
-            "maximum",
-            "exclusiveMinimum",
-            "exclusiveMaximum",
-            "multipleOf",
-        ] {
-            let Some(entry) = schema.find(key) else {
-                continue;
-            };
-            if !entry.is_number() || !entry.as_double(0.0).is_finite() {
-                return Err(invalid(&format!("{key} must be a finite number")));
-            }
-            let value = Decimal::parse(dump(entry)?.as_bytes())?;
-            if key == "multipleOf" {
-                if value.negative || value.is_zero() {
-                    return Err(invalid("multipleOf must be positive"));
-                }
-                lexeme.multiple = Some(value);
-                continue;
-            }
-            let lower = key == "minimum" || key == "exclusiveMinimum";
-            let bound = if lower {
-                &mut lexeme.lower
-            } else {
-                &mut lexeme.upper
-            };
-            let exclusive = key.starts_with("exclusive");
-            let comparison = bound.as_ref().map_or(0, |b| compare(&value, &b.value));
-            if bound.is_none()
-                || (if lower {
-                    comparison > 0
-                } else {
-                    comparison < 0
-                })
-                || (comparison == 0 && exclusive)
-            {
-                *bound = Some(Bound { value, exclusive });
-            }
-        }
-        if let (Some(lower), Some(upper)) = (&lexeme.lower, &lexeme.upper) {
-            let comparison = compare(&lower.value, &upper.value);
-            if comparison > 0
-                || (comparison == 0
-                    && (lower.exclusive || upper.exclusive || !lexeme.valid(&lower.value)))
-            {
-                return Err(SchemaError::empty(
-                    "JSON Schema: numeric constraints describe an empty interval",
-                ));
-            }
-        }
-        if lexeme.integer {
-            let multiple = lexeme.multiple.get_or_insert_with(|| Decimal::new(b"1", 0));
-            if multiple.scale > 0 {
-                let scale = multiple.scale;
-                multiple.scale = 0;
-                for factor in [b"2", b"5"] {
-                    for _ in 0..scale {
-                        let (quotient, remainder) = divide(multiple, &Decimal::new(factor, 0));
-                        if remainder != b"0" {
-                            break;
-                        }
-                        multiple.digits = quotient;
-                    }
-                }
-                multiple.normalize();
-            }
-        }
-        if let (Some(lower), Some(upper), Some(_)) =
-            (&lexeme.lower, &lexeme.upper, &lexeme.multiple)
-            && !lexeme.grid_point(lower.clone(), upper.clone())
-        {
-            return Err(SchemaError::empty(
-                "JSON Schema: numeric constraints contain no multipleOf value",
-            ));
-        }
-        // Widen the digit caps only for schema numbers that need longer
-        // values.
-        let numbers = [
-            lexeme.lower.as_ref().map(|bound| &bound.value),
-            lexeme.upper.as_ref().map(|bound| &bound.value),
-            lexeme.multiple.as_ref(),
-        ];
-        let (mut integral_digits, mut fraction_digits) =
-            (lexeme.integral_digits, lexeme.fraction_digits);
-        for value in numbers.into_iter().flatten() {
-            let integral = value.digits.len() as i32 - value.scale;
-            if integral >= integral_digits {
-                integral_digits = integral + 1;
-            }
-            if value.scale >= fraction_digits {
-                fraction_digits = value.scale + 1;
-            }
-        }
-        lexeme.integral_digits = integral_digits;
-        lexeme.fraction_digits = fraction_digits;
-        Ok(lexeme)
+        let keywords = keywords(schema, &gufo_json_schema::NUMBER_KEYWORDS)?;
+        let values = std::array::from_fn(|i| keywords[i].value());
+        let number =
+            gufo_json_schema::Number::new(&values, integer, MAX_JSON_NUMBER_DIGITS as i64)?;
+        Ok(Self(number))
     }
 
     fn accept_value(&self, value: &Value) -> Result<bool, SchemaError> {
-        Ok(value.is_number() && self.valid(&Decimal::parse(dump(value)?.as_bytes())?))
+        if !value.is_number() {
+            return Ok(false);
+        }
+        Ok(self.0.accept(dump(value)?.as_bytes())?)
     }
 
     fn check(&self, bytes: &[u8]) -> Match {
-        if bytes.is_empty() {
-            return Match::new(true, false);
-        }
-        if bytes.len() > 4096 {
-            return Match::REJECT;
-        }
-        let negative = bytes[0] == b'-';
-        let text = if negative { &bytes[1..] } else { bytes };
-        if text.is_empty() {
-            return Match::new(
-                self.lower.as_ref().is_none_or(|lower| {
-                    lower.value.negative || (lower.value.is_zero() && !lower.exclusive)
-                }),
-                false,
-            );
-        }
-        let dot = text.iter().position(|&b| b == b'.');
-        if dot == Some(0) || (self.integer && dot.is_some()) {
-            return Match::REJECT;
-        }
-        if text[0] == b'0' && text.len() > 1 && text[1] != b'.' {
-            return Match::REJECT;
-        }
-        if text
-            .iter()
-            .enumerate()
-            .any(|(i, &b)| !b.is_ascii_digit() && (b != b'.' || Some(i) != dot))
-        {
-            return Match::REJECT;
-        }
-        let integral = dot.unwrap_or(text.len()) as i32;
-        let places = dot.map_or(0, |dot| (text.len() - dot - 1) as i32);
-        if integral > self.integral_digits || places > self.fraction_digits {
-            return Match::REJECT;
-        }
-        // Digits, one inner dot and a sign parse without an exponent.
-        let Ok(value) = Decimal::parse(bytes) else {
-            return Match::REJECT;
-        };
-        let complete = text.last() != Some(&b'.') && self.valid(&value);
-        // At the scalar budget or the decimal cap there is no room for
-        // another digit. Do not admit an unfinished prefix which would fail
-        // on the next step.
-        if bytes.len() == 4096 || places == self.fraction_digits {
-            return Match::new(complete, complete);
-        }
-        // Decimal prefixes cover an interval. Before the decimal point,
-        // appending integer digits also shifts that interval by powers of
-        // ten.
-        let mut low = value;
-        low.negative = false;
-        let mut high = add_unit(&low, places);
-        let extend_integer = dot.is_none() && text[0] != b'0';
-        for shift in 0..=1024 {
-            let mut first = if negative { high.clone() } else { low.clone() };
-            let mut last = if negative { low.clone() } else { high.clone() };
-            first.negative = negative && !first.is_zero();
-            last.negative = negative && !last.is_zero();
-            let intersects_lower = self.lower.as_ref().is_none_or(|lower| {
-                compare(&last, &lower.value) > 0
-                    || (negative && !lower.exclusive && compare(&last, &lower.value) == 0)
-            });
-            let intersects_upper = self.upper.as_ref().is_none_or(|upper| {
-                compare(&first, &upper.value) < 0
-                    || (!negative && !upper.exclusive && compare(&first, &upper.value) == 0)
-            });
-            if intersects_lower && intersects_upper {
-                let mut lower = Bound {
-                    value: first,
-                    exclusive: negative,
-                };
-                let mut upper = Bound {
-                    value: last,
-                    exclusive: !negative,
-                };
-                if let Some(bound) = &self.lower {
-                    let comparison = compare(&bound.value, &lower.value);
-                    if comparison > 0 || (comparison == 0 && bound.exclusive) {
-                        lower = bound.clone();
-                    }
-                }
-                if let Some(bound) = &self.upper {
-                    let comparison = compare(&bound.value, &upper.value);
-                    if comparison < 0 || (comparison == 0 && bound.exclusive) {
-                        upper = bound.clone();
-                    }
-                }
-                if self.multiple.is_none() || self.grid_point(lower, upper) {
-                    return Match::new(true, complete);
-                }
-            }
-            if !extend_integer
-                || integral + shift + 1 > self.integral_digits
-                || (negative && !intersects_lower)
-                || (!negative && !intersects_upper)
-            {
-                break;
-            }
-            low.scale -= 1;
-            high.scale -= 1;
-        }
-        Match::new(complete, complete)
+        let found = self.0.check(bytes);
+        Match::new(found.prefix, found.complete)
     }
-
-    /// Whether a multiple lies between the bounds (`GridPoint`).
-    fn grid_point(&self, mut low: Bound, mut high: Bound) -> bool {
-        let Some(multiple) = &self.multiple else {
-            return true;
-        };
-        if low.value.negative && !high.value.negative && !high.value.is_zero() {
-            return true; // Zero is inside.
-        }
-        if low.value.negative {
-            std::mem::swap(&mut low, &mut high);
-            low.value.negative = false;
-            high.value.negative = false;
-        }
-        let (mut quotient, remainder) = divide(&low.value, multiple);
-        if remainder != b"0" || low.exclusive {
-            quotient = increment(quotient);
-        }
-        let candidate = product(multiple, &quotient);
-        let comparison = compare(&candidate, &high.value);
-        comparison < 0 || (comparison == 0 && !high.exclusive)
-    }
-
-    fn valid(&self, value: &Decimal) -> bool {
-        if self.integer && value.scale > 0 {
-            return false;
-        }
-        if let Some(lower) = &self.lower
-            && compare(value, &lower.value) < i32::from(lower.exclusive)
-        {
-            return false;
-        }
-        if let Some(upper) = &self.upper
-            && compare(value, &upper.value) > -i32::from(upper.exclusive)
-        {
-            return false;
-        }
-        self.multiple
-            .as_ref()
-            .is_none_or(|multiple| self::multiple(value, multiple))
-    }
-}
-
-/// The pattern of a JSON Schema string format (`FormatPattern`). Formats
-/// follow the RFC-backed definitions; the grammar validates decoded strings,
-/// so an escaped character means the same as its UTF-8 spelling.
-fn format_pattern(format: &str) -> Result<String, SchemaError> {
-    let leap = r"(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26])|(?:[02468][048]|[13579][26])00)";
-    let date = format!(
-        r"(?:[0-9]{{4}}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|3[01])|(?:0[469]|11)-(?:0[1-9]|[12][0-9]|30)|02-(?:0[1-9]|1[0-9]|2[0-8]))|{leap}-02-29)"
-    );
-    let time = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:(?:[0-5][0-9]|60)(?:\.[0-9]+)?(?:[zZ]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])";
-    Ok(match format {
-        "date" => format!("^{date}$"),
-        "time" => format!("^{time}$"),
-        "date-time" => format!("^{date}[tT]{time}$"),
-        "uuid" => r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$".to_owned(),
-        "ipv4" => r"^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$".to_owned(),
-        "hostname" => r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.?$".to_owned(),
-        "email" => r"^[^@\s]+@[^@\s]+$".to_owned(),
-        "duration" => r"^P(?:[0-9]+W|(?=[0-9]|T[0-9])(?:[0-9]+Y)?(?:[0-9]+M)?(?:[0-9]+D)?(?:T(?=[0-9])(?:[0-9]+H)?(?:[0-9]+M)?(?:[0-9]+(?:\.[0-9]+)?S)?)?)$".to_owned(),
-        "ipv6" => {
-            let group = "[0-9a-fA-F]{1,4}";
-            let groups = |count: usize| vec![group; count].join(":");
-            let mut result = format!("^(?:{}", groups(8));
-            for left in 0..8 {
-                for right in 0..8 - left {
-                    result += &format!("|{}::{}", groups(left), groups(right));
-                }
-            }
-            let ipv4 = format_pattern("ipv4")?;
-            let ipv4 = &ipv4[1..ipv4.len() - 1];
-            result += &format!("|{}:{ipv4}", groups(6));
-            for left in 0..6 {
-                for right in 0..6 - left {
-                    let separator = if right != 0 { ":" } else { "" };
-                    result += &format!("|{}::{}{separator}{ipv4}", groups(left), groups(right));
-                }
-            }
-            result + ")$"
-        }
-        _ => return Err(invalid("unsupported string format")),
-    })
 }
 
 /// A string lexeme's decoding phase.
@@ -755,50 +288,17 @@ pub(crate) struct StringLexeme {
 
 impl StringLexeme {
     fn new(schema: &Value) -> Result<Self, SchemaError> {
-        let (mut minimum, mut maximum) = (0u32, u32::MAX);
-        for key in ["minLength", "maxLength"] {
-            if let Some(value) = schema.find(key) {
-                let number = value.as_double(0.0);
-                if !value.is_number()
-                    || number < 0.0
-                    || number > 1_048_576.0
-                    || number.floor() != number
-                {
-                    return Err(invalid(
-                        "string lengths must be nonnegative integers up to 1048576",
-                    ));
-                }
-                let length = value.as_size(0) as u32;
-                if key == "minLength" {
-                    minimum = length;
-                } else {
-                    maximum = length;
-                }
-            }
-        }
-        if minimum > maximum {
-            return Err(SchemaError::empty(
-                "JSON Schema: minLength exceeds maxLength",
-            ));
-        }
-        let mut patterns = Vec::new();
-        for key in ["pattern", "format"] {
-            let Some(value) = schema.find(key) else {
-                continue;
-            };
-            if !value.is_string() {
-                return Err(invalid(&format!("{key} must be a string")));
-            }
-            let expression = if key == "format" {
-                if value.str() == "hostname" {
-                    maximum = maximum.min(253);
-                }
-                format_pattern(value.str())?
-            } else {
-                value.str().to_owned()
-            };
-            patterns.push(expression);
-        }
+        // Lengths, pattern and format, checked by gufo-json-schema. Formats
+        // follow JSON Schema's RFC-backed string formats. The grammar
+        // validates decoded strings, so an escaped character has exactly the
+        // same meaning as its UTF-8 spelling.
+        let keywords = keywords(schema, &gufo_json_schema::STRING_KEYWORDS)?;
+        let values = std::array::from_fn(|i| keywords[i].value());
+        let gufo_json_schema::StringPlan {
+            minimum,
+            maximum,
+            patterns,
+        } = gufo_json_schema::string_plan(&values)?;
         let scalar_only = patterns.is_empty();
         let regex = if scalar_only {
             static UNCONSTRAINED: OnceLock<Result<Arc<JsonSchemaRegex>, SchemaError>> =
@@ -1597,44 +1097,17 @@ pub(crate) fn dump(value: &Value) -> Result<String, SchemaError> {
 }
 
 /// The least common multiple of two `multipleOf` steps
-/// (`IntersectMultipleOf`).
+/// (`IntersectMultipleOf`), exact in gufo-json-schema.
 pub(crate) fn intersect_multiple_of(a: &Value, b: &Value) -> Result<Value, SchemaError> {
-    for value in [a, b] {
-        if !value.is_number() || !value.as_double(0.0).is_finite() || value.as_double(0.0) <= 0.0 {
-            return Err(invalid("multipleOf must be a positive finite number"));
-        }
-    }
-    let mut left = Decimal::parse(dump(a)?.as_bytes())?;
-    let mut right = Decimal::parse(dump(b)?.as_bytes())?;
-    // Put both steps on the same integer grid, then compute the exact LCM.
-    let scale = left.scale.max(right.scale);
-    left.digits
-        .resize(left.digits.len() + (scale - left.scale) as usize, b'0');
-    right
-        .digits
-        .resize(right.digits.len() + (scale - right.scale) as usize, b'0');
-    left.scale = 0;
-    right.scale = 0;
-    let (mut x, mut y) = (left.clone(), right.clone());
-    while !y.is_zero() {
-        let remainder = divide(&x, &y).1;
-        x = y;
-        y = Decimal::new(&remainder, 0);
-    }
-    let mut common = product(&Decimal::new(&divide(&left, &x).0, 0), &right.digits);
-    common.scale += scale;
-    common.normalize();
-    let text = format!(
-        "{}e{}",
-        String::from_utf8_lossy(&common.digits),
-        -common.scale
-    );
+    let (a, b) = (Keyword::of(Some(a))?, Keyword::of(Some(b))?);
+    let common = gufo_json_schema::intersect_multiple_of(&a.value(), &b.value())?;
     // A parse failure is a `std::runtime_error` in C++.
-    let result = json::parse_str(&text).map_err(|error| SchemaError::runtime(error.message()))?;
-    if !result.is_number()
-        || !result.as_double(0.0).is_finite()
-        || compare(&Decimal::parse(dump(&result)?.as_bytes())?, &common) != 0
-    {
+    let result = json::parse(&common).map_err(|error| SchemaError::runtime(error.message()))?;
+    // A double must hold the exact least common multiple.
+    let equal = result.is_number()
+        && result.as_double(0.0).is_finite()
+        && gufo_json_schema::number_equal(dump(&result)?.as_bytes(), &common)?;
+    if !equal {
         return Err(invalid(
             "combined multipleOf exceeds the exact schema-number range",
         ));
@@ -1644,10 +1117,11 @@ pub(crate) fn intersect_multiple_of(a: &Value, b: &Value) -> Result<Value, Schem
 
 /// The schema a string format denotes (`JsonSchemaLexeme::Format`).
 pub(crate) fn format(format: &str) -> Result<Value, SchemaError> {
+    let (pattern, cap) = gufo_json_schema::format(format.as_bytes())?;
     let mut schema = Value::object();
-    schema.set("pattern", format_pattern(format)?);
-    if format == "hostname" {
-        schema.set("maxLength", 253);
+    schema.set("pattern", pattern);
+    if cap != u32::MAX {
+        schema.set("maxLength", f64::from(cap));
     }
     Ok(schema)
 }

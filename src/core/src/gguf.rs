@@ -1,16 +1,28 @@
 //! GGUF (versions 2 and 3): header, typed metadata and the tensor index, read
-//! without copying from the mapped file. The checks are those of the C++
-//! `GgufReader` (`src/core/gguf_reader.cpp`): descriptor counts bounded by
-//! the file and a 128 MiB host budget, known value and tensor types, whole
-//! blocks along the first dimension, aligned tensor data inside the file.
+//! without copying from the mapped file. gufo-gguf parses them, Gufo 0.36.0's
+//! reader (`GgufReader::ParseHeaders` calls the same Rust code): descriptor
+//! counts bounded by the file and a 128 MiB host budget, known value and
+//! tensor types, whole blocks along the first dimension, aligned tensor data
+//! inside the file, and the C++ messages. This keeps the values and the
+//! index.
 
 use std::collections::HashMap;
 
 use gufo_formats::GgmlType;
 
-const MAGIC: &[u8; 4] = b"GGUF";
-const HOST_BUDGET: usize = 128 << 20;
-const DEFAULT_ALIGNMENT: u64 = 32;
+/// What the C++ reader's descriptors may take and what it charges for each
+/// (`kDescriptorBudget`; `sizeof(GgufMetadataValue) + 64`,
+/// `sizeof(GgufTensorInfo) + 128` and `sizeof(std::string_view)` per string
+/// of a string array). Every tensor must be sized: C++ also opens files
+/// whose tensors an extension would size, then refuses them with the same
+/// message when no extension takes the model.
+const LIMITS: gufo_gguf::Limits = gufo_gguf::Limits {
+    budget: 128 << 20,
+    metadata_entry_bytes: 40 + 64,
+    tensor_entry_bytes: 80 + 128,
+    string_item_bytes: 16,
+    allow_unsized: false,
+};
 
 /// A metadata value. Integers and booleans in arrays widen to 64 bits and
 /// floats to `f64`, as in the C++ reader.
@@ -48,312 +60,181 @@ impl Tensor<'_> {
 pub struct Gguf<'a> {
     pub version: u32,
     pub alignment: u64,
-    metadata: HashMap<&'a str, Value<'a>>,
+    metadata: HashMap<&'a [u8], Value<'a>>,
     tensors: Vec<Tensor<'a>>,
     index: HashMap<&'a str, usize>,
 }
 
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    at: usize,
-    budget: usize,
+/// Collects what gufo-gguf reports: the metadata in file order, each
+/// array's items before its entry, then the checked tensors.
+#[derive(Default)]
+struct Builder<'a> {
+    metadata: HashMap<&'a [u8], Value<'a>>,
+    /// The array the blocks so far hold.
+    array: Option<Value<'a>>,
+    tensor_count: usize,
+    tensors: Vec<Tensor<'a>>,
+    index: HashMap<&'a str, usize>,
+    /// Why the builder stopped the parse.
+    failure: Option<String>,
 }
 
-impl<'a> Cursor<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let end = self
-            .at
-            .checked_add(n)
-            .filter(|&end| end <= self.bytes.len())
-            .ok_or("GGUF file is truncated")?;
-        let slice = &self.bytes[self.at..end];
-        self.at = end;
-        Ok(slice)
+impl<'a> gufo_gguf::Sink<'a> for Builder<'a> {
+    type Str = &'a [u8];
+
+    fn string(bytes: &'a [u8]) -> &'a [u8] {
+        bytes
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], String> {
-        let mut out = [0u8; N];
-        out.copy_from_slice(self.take(N)?);
-        Ok(out)
+    /// `QuantizedBlockElements` and `EncodedSizeBytes`: 0 for an unknown
+    /// type, a partial block along the first dimension or no elements.
+    fn tensor_bytes(&mut self, ggml_type: u32, elements: u64, first_dimension: u64) -> usize {
+        let Some(ty) = GgmlType::from_id(ggml_type) else {
+            return 0;
+        };
+        if !first_dimension.is_multiple_of(ty.block().0 as u64) {
+            return 0;
+        }
+        ty.encoded_bytes(elements)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .unwrap_or(0)
     }
 
-    fn u8(&mut self) -> Result<u8, String> {
-        Ok(self.array::<1>()?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, String> {
-        Ok(u16::from_le_bytes(self.array()?))
-    }
-
-    fn u32(&mut self) -> Result<u32, String> {
-        Ok(u32::from_le_bytes(self.array()?))
-    }
-
-    fn u64(&mut self) -> Result<u64, String> {
-        Ok(u64::from_le_bytes(self.array()?))
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.at
-    }
-
-    /// Accounts host memory for `count` descriptors of `item` bytes.
-    fn charge(&mut self, count: u64, item: usize) -> Result<(), String> {
-        let bytes = usize::try_from(count)
-            .ok()
-            .and_then(|c| c.checked_mul(item))
-            .filter(|&b| b <= self.budget)
-            .ok_or("GGUF descriptors exceed the host memory budget")?;
-        self.budget -= bytes;
+    fn counts(&mut self, metadata: usize, tensors: usize) -> Result<(), gufo_gguf::Stopped> {
+        self.metadata.reserve(metadata);
+        self.tensor_count = tensors;
         Ok(())
     }
 
-    fn string(&mut self) -> Result<&'a [u8], String> {
-        let len = usize::try_from(self.u64()?).map_err(|_| "GGUF string is too long")?;
-        let s = self.take(len)?;
-        self.charge(len as u64, 1)?;
-        Ok(s)
+    fn items(
+        &mut self,
+        items: gufo_gguf::Items<'_, &'a [u8]>,
+        first: usize,
+        len: usize,
+    ) -> Result<(), gufo_gguf::Stopped> {
+        use gufo_gguf::Items;
+        // A block at 0 starts an array and reserves all its items.
+        if first == 0 {
+            self.array = Some(match items {
+                Items::Strings(_) => Value::StrArray(Vec::with_capacity(len)),
+                Items::Unsigneds(_) => Value::UIntArray(Vec::with_capacity(len)),
+                Items::Signeds(_) => Value::IntArray(Vec::with_capacity(len)),
+                Items::Floats(_) => Value::FloatArray(Vec::with_capacity(len)),
+            });
+        }
+        match (self.array.as_mut(), items) {
+            (Some(Value::StrArray(all)), Items::Strings(new)) => all.extend_from_slice(new),
+            (Some(Value::UIntArray(all)), Items::Unsigneds(new)) => all.extend_from_slice(new),
+            (Some(Value::IntArray(all)), Items::Signeds(new)) => all.extend_from_slice(new),
+            (Some(Value::FloatArray(all)), Items::Floats(new)) => all.extend_from_slice(new),
+            _ => return Err(gufo_gguf::Stopped),
+        }
+        Ok(())
     }
 
-    fn value(&mut self, ty: u32) -> Result<Value<'a>, String> {
-        Ok(match ty {
-            0 => Value::UInt(u64::from(self.u8()?)),
-            1 => Value::Int(i64::from(self.u8()? as i8)),
-            2 => Value::UInt(u64::from(self.u16()?)),
-            3 => Value::Int(i64::from(self.u16()? as i16)),
-            4 => Value::UInt(u64::from(self.u32()?)),
-            5 => Value::Int(i64::from(self.u32()? as i32)),
-            6 => Value::Float(f64::from(f32::from_bits(self.u32()?))),
-            7 => match self.u8()? {
-                0 => Value::Bool(false),
-                1 => Value::Bool(true),
-                _ => return Err("invalid GGUF boolean".into()),
-            },
-            8 => Value::Str(self.string()?),
-            9 => self.array_value()?,
-            10 => Value::UInt(self.u64()?),
-            11 => Value::Int(self.u64()? as i64),
-            12 => Value::Float(f64::from_bits(self.u64()?)),
-            _ => return Err(format!("unknown GGUF value type {ty}")),
-        })
+    fn metadata(
+        &mut self,
+        key: &'a [u8],
+        _: u32,
+        value: gufo_gguf::Value<'a>,
+    ) -> Result<(), gufo_gguf::Stopped> {
+        use gufo_gguf::Value as Parsed;
+        let value = match value {
+            Parsed::Unsigned(value) => Value::UInt(value),
+            Parsed::Signed(value) => Value::Int(value),
+            Parsed::Float(value) => Value::Float(value),
+            Parsed::Bool(value) => Value::Bool(value),
+            Parsed::String(value) => Value::Str(value),
+            Parsed::Array(..) => self.array.take().ok_or(gufo_gguf::Stopped)?,
+        };
+        self.metadata.insert(key, value);
+        Ok(())
     }
 
-    fn array_value(&mut self) -> Result<Value<'a>, String> {
-        const ITEM_BYTES: [usize; 13] = [1, 1, 2, 2, 4, 4, 4, 1, 8, 0, 8, 8, 8];
-        let item = self.u32()?;
-        let len = self.u64()?;
-        if item > 12 || item == 9 {
-            return Err(format!("invalid GGUF array item type {item}"));
+    fn tensor(&mut self, tensor: &gufo_gguf::Tensor<'a>) -> Result<(), gufo_gguf::Stopped> {
+        // Model loaders find tensors by name, so a name must be text.
+        let Ok(name) = std::str::from_utf8(tensor.name) else {
+            self.failure = Some(format!(
+                "GGUF tensor name is not UTF-8: {}",
+                String::from_utf8_lossy(tensor.name)
+            ));
+            return Err(gufo_gguf::Stopped);
+        };
+        // Sized, so the storage type is known.
+        let ty = GgmlType::from_id(tensor.ggml_type).ok_or(gufo_gguf::Stopped)?;
+        if self.tensors.is_empty() {
+            self.tensors.reserve_exact(self.tensor_count);
+            self.index.reserve(self.tensor_count);
         }
-        let fits = usize::try_from(len)
-            .ok()
-            .is_some_and(|l| l <= self.remaining() / ITEM_BYTES[item as usize]);
-        if !fits {
-            return Err("GGUF array exceeds the file".into());
-        }
-        self.charge(len, if item == 8 { 16 } else { 8 })?;
-        let len = len as usize;
-        // Writers pick the narrowest integer type; every width widens.
-        Ok(match item {
-            8 => Value::StrArray((0..len).map(|_| self.string()).collect::<Result<_, _>>()?),
-            0 => Value::UIntArray(
-                (0..len)
-                    .map(|_| self.u8().map(u64::from))
-                    .collect::<Result<_, _>>()?,
-            ),
-            2 => Value::UIntArray(
-                (0..len)
-                    .map(|_| self.u16().map(u64::from))
-                    .collect::<Result<_, _>>()?,
-            ),
-            4 => Value::UIntArray(
-                (0..len)
-                    .map(|_| self.u32().map(u64::from))
-                    .collect::<Result<_, _>>()?,
-            ),
-            10 => Value::UIntArray((0..len).map(|_| self.u64()).collect::<Result<_, _>>()?),
-            // Booleans widen to 0 and 1, as in the C++ reader.
-            7 => Value::UIntArray(
-                (0..len)
-                    .map(|_| match self.u8()? {
-                        value @ 0..=1 => Ok(u64::from(value)),
-                        _ => Err("invalid GGUF boolean".to_string()),
-                    })
-                    .collect::<Result<_, _>>()?,
-            ),
-            1 => Value::IntArray(
-                (0..len)
-                    .map(|_| self.u8().map(|v| i64::from(v as i8)))
-                    .collect::<Result<_, _>>()?,
-            ),
-            3 => Value::IntArray(
-                (0..len)
-                    .map(|_| self.u16().map(|v| i64::from(v as i16)))
-                    .collect::<Result<_, _>>()?,
-            ),
-            5 => Value::IntArray(
-                (0..len)
-                    .map(|_| self.u32().map(|v| i64::from(v as i32)))
-                    .collect::<Result<_, _>>()?,
-            ),
-            11 => Value::IntArray(
-                (0..len)
-                    .map(|_| self.u64().map(|v| v as i64))
-                    .collect::<Result<_, _>>()?,
-            ),
-            6 => Value::FloatArray(
-                (0..len)
-                    .map(|_| self.u32().map(|v| f64::from(f32::from_bits(v))))
-                    .collect::<Result<_, _>>()?,
-            ),
-            12 => Value::FloatArray(
-                (0..len)
-                    .map(|_| self.u64().map(f64::from_bits))
-                    .collect::<Result<_, _>>()?,
-            ),
-            _ => return Err(format!("invalid GGUF array item type {item}")),
-        })
+        self.index.insert(name, self.tensors.len());
+        self.tensors.push(Tensor {
+            name,
+            dims: tensor.dimensions().to_vec(),
+            ty,
+            offset: tensor.start,
+            bytes: tensor.size,
+        });
+        Ok(())
     }
 }
 
-fn utf8<'a>(bytes: &'a [u8], what: &str) -> Result<&'a str, String> {
-    std::str::from_utf8(bytes).map_err(|_| format!("GGUF {what} is not UTF-8"))
+/// The message of a file the reader cannot open or map
+/// (`OpenSingleFile`): the step that failed, as C++ names opening, and the
+/// system's description.
+pub fn open_error(path: &std::path::Path, error: &std::io::Error) -> String {
+    // Without Rust's "(os error N)".
+    let text = error.to_string();
+    let reason = text
+        .rsplit_once(" (os error ")
+        .map_or(text.as_str(), |(reason, _)| reason);
+    let step = if std::fs::File::open(path).is_err() {
+        "cannot open: "
+    } else {
+        ""
+    };
+    format!(
+        "Failed to open or map file: {}: {step}{reason}",
+        path.display()
+    )
 }
 
 impl<'a> Gguf<'a> {
-    /// Parses the header, metadata and tensor index of a whole GGUF file.
+    /// Parses the header, metadata and tensor index of a whole GGUF file
+    /// (`GgufReader::ParseHeaders`); the error is the C++ reader's message.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, String> {
-        Self::parse_prefix(bytes, bytes.len())
-    }
-
-    /// Parses from the first bytes of a file of `file_len` bytes; tensor
-    /// extents are checked against `file_len`. Fails as truncated when the
-    /// prefix ends inside the header.
-    pub fn parse_prefix(bytes: &'a [u8], file_len: usize) -> Result<Self, String> {
-        if bytes.len() < 24 {
-            return Err("file too small for a GGUF header".into());
-        }
-        if &bytes[..4] != MAGIC {
-            return Err("invalid GGUF magic".into());
-        }
-        let mut c = Cursor {
-            bytes,
-            at: 4,
-            budget: HOST_BUDGET,
+        const NO_MEMORY: &str = "Insufficient memory for GGUF descriptors";
+        let mut builder = Builder::default();
+        let header = match gufo_gguf::parse(bytes, &LIMITS, &mut builder) {
+            Ok(header) => header,
+            Err(gufo_gguf::Failure::Rejected(rejection)) => {
+                return Err(match rejection.message() {
+                    Ok(Some(message)) => String::from_utf8_lossy(&message).into_owned(),
+                    Ok(None) => "Malformed or truncated GGUF".into(),
+                    Err(_) => NO_MEMORY.into(),
+                });
+            }
+            Err(gufo_gguf::Failure::NoMemory) => return Err(NO_MEMORY.into()),
+            Err(gufo_gguf::Failure::Stopped) => {
+                return Err(builder
+                    .failure
+                    .unwrap_or_else(|| "Rust GGUF header parser failed internally".into()));
+            }
         };
-        let version = c.u32()?;
-        if version != 2 && version != 3 {
-            return Err(format!("unsupported GGUF version {version}"));
-        }
-        let tensor_count = c.u64()?;
-        let metadata_count = c.u64()?;
-        if metadata_count > (c.remaining() / 13) as u64
-            || tensor_count > (c.remaining() / 32) as u64
-        {
-            return Err("GGUF descriptor counts exceed the file".into());
-        }
-        c.charge(metadata_count, 128)?;
-        c.charge(tensor_count, 192)?;
-
-        let mut alignment = DEFAULT_ALIGNMENT;
-        let mut metadata = HashMap::with_capacity(metadata_count as usize);
-        for _ in 0..metadata_count {
-            let key = c.string()?;
-            if key.is_empty() || key.len() > 65535 {
-                return Err("GGUF metadata key exceeds limits".into());
-            }
-            let key = utf8(key, "metadata key")?;
-            let ty = c.u32()?;
-            let value = c.value(ty)?;
-            if key == "general.alignment" {
-                alignment = match value {
-                    Value::UInt(a) if a.is_power_of_two() && a <= u64::from(u32::MAX) => a,
-                    _ => return Err("invalid GGUF alignment".into()),
-                };
-            }
-            if metadata.insert(key, value).is_some() {
-                return Err(format!("duplicate GGUF metadata key {key}"));
-            }
-        }
-
-        let mut tensors = Vec::with_capacity(tensor_count as usize);
-        let mut index = HashMap::with_capacity(tensor_count as usize);
-        let mut relative = Vec::with_capacity(tensor_count as usize);
-        for _ in 0..tensor_count {
-            let name = c.string()?;
-            if name.is_empty() || name.len() > 65535 {
-                return Err("invalid GGUF tensor name".into());
-            }
-            let name = utf8(name, "tensor name")?;
-            let n_dims = c.u32()?;
-            if n_dims == 0 || n_dims > 8 {
-                return Err(format!("invalid dimension count of {name}"));
-            }
-            let dims: Vec<u64> = (0..n_dims).map(|_| c.u64()).collect::<Result<_, _>>()?;
-            let raw_type = c.u32()?;
-            let ty = GgmlType::from_id(raw_type)
-                .ok_or_else(|| format!("unsupported storage type {raw_type} of {name}"))?;
-            let elements = dims.iter().try_fold(1u64, |acc, &d| {
-                (d != 0).then(|| acc.checked_mul(d)).flatten()
-            });
-            let bytes = elements
-                .and_then(|e| ty.encoded_bytes(e))
-                .filter(|&b| b > 0)
-                .and_then(|b| usize::try_from(b).ok());
-            let block = ty.block().0 as u64;
-            let (Some(bytes), true) = (bytes, dims[0].is_multiple_of(block)) else {
-                return Err(format!("invalid GGUF tensor shape of {name}"));
-            };
-            let offset = c.u64()?;
-            if index.insert(name, tensors.len()).is_some() {
-                return Err(format!("duplicate GGUF tensor {name}"));
-            }
-            relative.push(offset);
-            tensors.push(Tensor {
-                name,
-                dims,
-                ty,
-                offset: 0,
-                bytes,
-            });
-        }
-
-        // The data payload starts at the alignment boundary. A tensorless
-        // file, such as a metadata-only first split shard, may end unpadded
-        // after its header.
-        if !tensors.is_empty() {
-            let data_base = (c.at as u64).next_multiple_of(alignment);
-            let data_base = usize::try_from(data_base)
-                .ok()
-                .filter(|&b| b <= file_len)
-                .ok_or("GGUF data section is truncated before its alignment")?;
-            for (tensor, offset) in tensors.iter_mut().zip(relative) {
-                let start = usize::try_from(offset)
-                    .ok()
-                    .filter(|_| offset % alignment == 0)
-                    .and_then(|o| o.checked_add(data_base))
-                    .filter(|&s| s <= file_len && tensor.bytes <= file_len - s)
-                    .ok_or_else(|| {
-                        format!("tensor extent or alignment is invalid: {}", tensor.name)
-                    })?;
-                tensor.offset = start;
-            }
-        }
         Ok(Self {
-            version,
-            alignment,
-            metadata,
-            tensors,
-            index,
+            version: header.version,
+            alignment: header.alignment,
+            metadata: builder.metadata,
+            tensors: builder.tensors,
+            index: builder.index,
         })
     }
 
     pub fn metadata(&self, key: &str) -> Option<&Value<'a>> {
-        self.metadata.get(key)
+        self.metadata.get(key.as_bytes())
     }
 
     pub fn string(&self, key: &str) -> Option<&'a [u8]> {
-        match self.metadata.get(key)? {
+        match self.metadata(key)? {
             Value::Str(s) => Some(s),
             _ => None,
         }
@@ -361,7 +242,7 @@ impl<'a> Gguf<'a> {
 
     /// An unsigned or signed integer that fits in `u32`.
     pub fn u32(&self, key: &str) -> Option<u32> {
-        match self.metadata.get(key)? {
+        match self.metadata(key)? {
             Value::UInt(v) => u32::try_from(*v).ok(),
             Value::Int(v) => u32::try_from(*v).ok(),
             _ => None,
@@ -369,7 +250,7 @@ impl<'a> Gguf<'a> {
     }
 
     pub fn u64(&self, key: &str) -> Option<u64> {
-        match self.metadata.get(key)? {
+        match self.metadata(key)? {
             Value::UInt(v) => Some(*v),
             Value::Int(v) => u64::try_from(*v).ok(),
             _ => None,
@@ -377,21 +258,21 @@ impl<'a> Gguf<'a> {
     }
 
     pub fn f32(&self, key: &str) -> Option<f32> {
-        match self.metadata.get(key)? {
+        match self.metadata(key)? {
             Value::Float(v) => Some(*v as f32),
             _ => None,
         }
     }
 
     pub fn bool(&self, key: &str) -> Option<bool> {
-        match self.metadata.get(key)? {
+        match self.metadata(key)? {
             Value::Bool(v) => Some(*v),
             _ => None,
         }
     }
 
     pub fn strings(&self, key: &str) -> Option<&[&'a [u8]]> {
-        match self.metadata.get(key)? {
+        match self.metadata(key)? {
             Value::StrArray(items) => Some(items),
             _ => None,
         }
@@ -406,30 +287,6 @@ impl<'a> Gguf<'a> {
     }
 }
 
-/// Reads just the header of the file at `path`: the bytes to pass to
-/// [`Gguf::parse_prefix`], and the file length.
-pub fn read_header(path: &std::path::Path) -> Result<(Vec<u8>, usize), String> {
-    use std::io::Read;
-    let error = |e: std::io::Error| format!("{}: {e}", path.display());
-    let mut file = std::fs::File::open(path).map_err(error)?;
-    let len = usize::try_from(file.metadata().map_err(error)?.len())
-        .map_err(|_| "GGUF file is too large")?;
-    let mut bytes = Vec::new();
-    let mut want = 16usize << 20;
-    loop {
-        let target = want.min(len);
-        (&mut file)
-            .take((target - bytes.len()) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(error)?;
-        match Gguf::parse_prefix(&bytes, len).map(|_| ()) {
-            Err(e) if e.contains("truncated") && target < len => want *= 2,
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-            Ok(_) => return Ok((bytes, len)),
-        }
-    }
-}
-
 /// The files of a GGUF set, in shard order, given any one of them and its
 /// parsed header: the file alone when it is not split, else every
 /// `<name>-<i>-of-<n>.gguf` beside it (`GgufReader::OpenFile` and
@@ -438,14 +295,16 @@ pub fn split_paths(
     path: &std::path::Path,
     header: &Gguf<'_>,
 ) -> Result<Vec<std::path::PathBuf>, String> {
+    // `split.count` is optional; some writers emit 0 for a single file,
+    // which llama.cpp also reads as not split.
     let count = match header.metadata("split.count") {
-        None => return Ok(vec![path.to_path_buf()]),
+        None => 1,
         Some(_) => match header.u32("split.count") {
-            Some(count) if (1..=65535).contains(&count) => count,
+            Some(count) if count <= 65535 => count,
             _ => return Err("Invalid GGUF split count".into()),
         },
     };
-    if count == 1 {
+    if count <= 1 {
         return Ok(vec![path.to_path_buf()]);
     }
     let invalid = || format!("Invalid split GGUF metadata in {}", path.display());
@@ -487,7 +346,8 @@ pub fn check_split(shards: &[Gguf<'_>]) -> Result<(), String> {
     let Some(first) = shards.first() else {
         return Err("empty GGUF shard set".into());
     };
-    if shards.len() == 1 && first.metadata("split.count").is_none() {
+    // One file, unless `split.count` names more (see [`split_paths`]).
+    if shards.len() == 1 && first.u32("split.count").is_none_or(|count| count <= 1) {
         return Ok(());
     }
     let architecture = first.string("general.architecture");
@@ -645,7 +505,10 @@ pub(crate) mod tests {
         let unknown = image(&[], &[("w", &[32], 4, 0)], 64);
         assert!(Gguf::parse(&unknown).unwrap_err().contains("storage type"));
         let duplicate = image(&[("k", 0, vec![1]), ("k", 0, vec![2])], &[], 0);
-        assert!(Gguf::parse(&duplicate).unwrap_err().contains("duplicate"));
+        assert_eq!(
+            Gguf::parse(&duplicate).unwrap_err(),
+            "Duplicate GGUF metadata key"
+        );
         let alignment = image(
             &[("general.alignment", 4, 24u32.to_le_bytes().to_vec())],
             &[],
@@ -654,7 +517,10 @@ pub(crate) mod tests {
         assert!(Gguf::parse(&alignment).unwrap_err().contains("alignment"));
         let flag = [&7u32.to_le_bytes()[..], &1u64.to_le_bytes(), &[2]].concat();
         let boolean = image(&[("flags", 9, flag)], &[], 0);
-        assert!(Gguf::parse(&boolean).unwrap_err().contains("boolean"));
+        assert_eq!(
+            Gguf::parse(&boolean).unwrap_err(),
+            "Malformed or truncated GGUF"
+        );
         let truncated = &good()[..40];
         assert!(Gguf::parse(truncated).is_err());
         // A file with tensors needs its data section, alignment included:
@@ -788,5 +654,85 @@ pub(crate) mod tests {
         let short = [shard(0, 2, 3, "a"), shard(1, 2, 3, "b")];
         let parsed: Vec<_> = short.iter().map(|b| Gguf::parse(b).unwrap()).collect();
         assert!(check_split(&parsed).unwrap_err().contains("count mismatch"));
+    }
+
+    #[test]
+    fn messages_are_the_cpp_readers() {
+        let good = image(&[], &[("w", &[32], 8, 0)], 34);
+        let mut magic = good.clone();
+        magic[0] = b'X';
+        assert_eq!(
+            Gguf::parse(&magic).unwrap_err(),
+            "Invalid GGUF magic header"
+        );
+        assert_eq!(
+            Gguf::parse(&good[..20]).unwrap_err(),
+            "File too small for GGUF header"
+        );
+        let mut version = good.clone();
+        version[4] = 4;
+        assert_eq!(
+            Gguf::parse(&version).unwrap_err(),
+            "Unsupported GGUF version: 4"
+        );
+        let partial = image(&[], &[("w", &[31], 8, 0)], 34);
+        assert_eq!(
+            Gguf::parse(&partial).unwrap_err(),
+            "Invalid GGUF tensor shape or unsupported storage type: w"
+        );
+        let outside = image(&[], &[("w", &[32], 8, 0)], 20);
+        assert_eq!(
+            Gguf::parse(&outside).unwrap_err(),
+            "Tensor extent or alignment is invalid: w"
+        );
+        // A header whose descriptors exceed the 128 MiB budget names it
+        // (Gufo #1266): 1.3 million entries charge 104 bytes each.
+        let entries = 1_300_000;
+        let mut wide = b"GGUF".to_vec();
+        wide.extend_from_slice(&3u32.to_le_bytes());
+        wide.extend_from_slice(&0u64.to_le_bytes());
+        wide.extend_from_slice(&(entries as u64).to_le_bytes());
+        wide.resize(24 + 13 * entries, 0);
+        assert_eq!(
+            Gguf::parse(&wide).unwrap_err(),
+            "GGUF metadata and tensor index exceed the header limit of 128 MiB"
+        );
+    }
+
+    #[test]
+    fn open_errors_name_the_step() {
+        let path = std::path::Path::new("/nonexistent/model.gguf");
+        let error = std::fs::File::open(path).unwrap_err();
+        assert_eq!(
+            open_error(path, &error),
+            "Failed to open or map file: /nonexistent/model.gguf: cannot open: No such file \
+             or directory"
+        );
+    }
+
+    #[test]
+    fn a_split_count_of_zero_or_one_is_one_file() {
+        // Some writers emit split.count = 0 for a single file (Gufo #1313).
+        for count in [0u32, 1] {
+            let single = image(
+                &[("split.count", 4, count.to_le_bytes().to_vec())],
+                &[("w", &[32], 8, 0)],
+                34,
+            );
+            let path = std::path::Path::new("/m/model.gguf");
+            let g = Gguf::parse(&single).unwrap();
+            assert_eq!(split_paths(path, &g).unwrap(), [path]);
+            check_split(&[g]).unwrap();
+        }
+        let negative = image(
+            &[("split.count", 5, (-1i32).to_le_bytes().to_vec())],
+            &[("w", &[32], 8, 0)],
+            34,
+        );
+        let g = Gguf::parse(&negative).unwrap();
+        assert_eq!(
+            split_paths(std::path::Path::new("/m/model.gguf"), &g).unwrap_err(),
+            "Invalid GGUF split count"
+        );
     }
 }

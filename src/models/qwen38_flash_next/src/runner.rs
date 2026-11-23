@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use gufo_core::gguf::{Gguf, read_header};
+use gufo_core::gguf::{Gguf, open_error};
 use gufo_core::gguf_identity;
 use gufo_core::json_constraint::{ConstraintVocabulary, ToolFormat};
 use gufo_core::qwen_tokenizer::QwenTokenizer;
@@ -59,10 +59,10 @@ pub struct RunnerOptions {
 /// The native context of the Flash-Next artifact at `path`, read from its
 /// header before any weights load; 0 when unknown.
 pub fn native_context(path: &Path) -> u32 {
-    let Ok((header, len)) = read_header(path) else {
+    let Ok(file) = gufo_hip::MappedFile::open(path) else {
         return 0;
     };
-    Gguf::parse_prefix(&header, len)
+    Gguf::parse(file.bytes())
         .ok()
         .and_then(|gguf| gguf.u32("qwen4exp.context_length"))
         .unwrap_or(0)
@@ -78,10 +78,10 @@ pub struct MtpOptions {
 /// Whether the model at `path` is a Flash-Next (`qwen4exp`) artifact; its
 /// chat template is checked when the runner loads.
 pub fn supports(path: &Path) -> bool {
-    let Ok((header, len)) = read_header(path) else {
+    let Ok(file) = gufo_hip::MappedFile::open(path) else {
         return false;
     };
-    Gguf::parse_prefix(&header, len)
+    Gguf::parse(file.bytes())
         .is_ok_and(|gguf| gguf.string("general.architecture") == Some(b"qwen4exp"))
 }
 
@@ -322,8 +322,10 @@ impl FlashNextRunner {
             return Err(Error::invalid("HTTP session count must be at least one"));
         }
         {
-            let (header, len) = read_header(&options.model_path).map_err(engine)?;
-            let gguf = Gguf::parse_prefix(&header, len).map_err(|e| engine(e.to_string()))?;
+            let path = &options.model_path;
+            let file =
+                gufo_hip::MappedFile::open(path).map_err(|e| engine(open_error(path, &e)))?;
+            let gguf = Gguf::parse(file.bytes()).map_err(engine)?;
             ChatTemplate::validate_gguf(&gguf, is_qwen38_named(&gguf)).map_err(|e| {
                 Error::invalid(format!("Unsupported Qwen3.8-Flash-Next chat template: {e}"))
             })?;

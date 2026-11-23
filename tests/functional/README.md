@@ -3,6 +3,8 @@
 The runner starts an isolated local server and checks real responses with the
 OpenAI SDK. Use production binaries (`cargo build --release -p gufo`, then
 `target/release/gufo`) and local weights; no models are downloaded.
+[AGENTS.md](AGENTS.md) holds the rules for writing and changing suites: cheap,
+deterministic and independent of their order.
 
 Contents: [Embedding, ASR, TTS and image service checks](#embedding-asr-tts-and-image-service-checks) · [Qwen 27B deep histories and cancellation](#qwen-27b-deep-histories-and-cancellation) · [Prompt lookup and generation quality](#prompt-lookup-and-generation-quality) · [Embeddings and Flash-Next startup identity](#embeddings-and-flash-next-startup-identity) · [Selecting suites and running plans](#selecting-suites-and-running-plans) · [Startup loading and device loss](#startup-loading-and-device-loss) · [The text API suites (`run.py`)](#the-text-api-suites-runpy) · [Coding-agent replays](#coding-agent-replays) · [Cache checks](#cache-checks) · [Timing comparison](#timing-comparison) · [Embedding image and audio checks](#embedding-image-and-audio-checks)
 
@@ -83,9 +85,8 @@ TTS requests use checkpoint sampling, fixed seeds and a 180-codec-step cap.
 TTS intelligibility requires an explicitly selected ASR evaluator binary. Pin its
 revision and checkpoint independently when changing ASR or TTS runtime behavior;
 using the same candidate as its own evaluator does not qualify those changes.
-The current ASR malformed-WAV path returns `500 transcription_failed` rather than
-400. The suite records this known limitation and checks its exact error and
-subsequent recovery; it does not claim correct client-error classification.
+A malformed ASR WAV must return `400 invalid_audio_input`, and the server must
+recover for the next request.
 
 Every invocation requires a new output directory. `report.json` retains status,
 per-case results, request timings and headers (including available server phase
@@ -105,7 +106,8 @@ and VAE decoding with the size and step count (a first image, which loads the
 weights, and a warm replay), and embedding request duration and token/input
 counts. Client latency and first-output observations remain
 separate. Each request and phase retains every paired repeat at the existing
-5% and 10 ms thresholds; mismatched work stays inconclusive.
+5% and 10 ms thresholds, with the first revision alternating per repeat;
+mismatched work stays inconclusive.
 
 ```sh
 python3 tests/functional/service_phases.py tts --variant base \
@@ -276,11 +278,14 @@ python3 tests/functional/impact.py --model flash-next-q4 \
 `--repo PATH --base SHA --head SHA` reads a Git diff instead. Renames retain both
 old and new ownership. Rules with the highest explicit priority apply; equal
 priority rules contribute a union. Unknown paths expand to all compatible
-coverage. Suite metadata must cover every name in `run.py`; dependencies are
+coverage. Suite metadata must cover every name in `suites.py`; dependencies are
 deliberately conservative, so even narrow source rules can select many suites.
 
-`impact.py` selects every suite a changed path can reach, with every
-transport combination.
+`impact.py` selects every suite a changed path can reach. Cases that vary a
+transport (endpoint, stream, tool choice) cover every option, not every
+combination: `transports.py` rotates one option per case, and parse checks use
+the streamed mode, which must end in the same final parse a buffered reply
+returns.
 
 The literal-closer cases from Gufo #786 (a lone `</invoke>` and a closer before or
 between calls) use the deterministic HTTP fixtures in
@@ -301,8 +306,9 @@ python3 tests/functional/cluster.py --plan /tmp/functional-plan.json \
 ```
 
 `phases.py` alternates base and candidate servers (two arms each, after GPU
-cool-down) through startup and a cold, long and follow-up MTP request; a phase
-is slower or faster only when every repeat moves by more than 5% and 10 ms. These
+cool-down, the first revision alternating per repeat so an order effect reads as
+noise) through startup and a cold, long and follow-up MTP request; a phase is
+slower or faster only when every repeat moves by more than 5% and 10 ms. These
 are observations, not qualified timing regressions.
 
 Install the client from the pinned `requirements.txt`, because newer
@@ -330,7 +336,8 @@ python3 -m unittest discover -s tests/functional -p test_cache_workloads.py
 
 The startup-loading runner polls health, readiness and generation from process
 start. Every answer during the load must be 503 `Loading model`, `/health`
-included, and the real server must answer all three after the listener handoff:
+included, with a non-decreasing `progress` and a stage `message`, and the real
+server must answer all three after the listener handoff:
 
 ```sh
 python3 tests/functional/startup_loading.py \
@@ -520,10 +527,19 @@ cache these two boundaries can make a later unchanged retry prefill its
 assistant opening again. Select `image-detail` after `image-count`, whose
 unchanged retries expect full reuse.
 
+Suites must not depend on their order: `--order-seed N` shuffles the selected
+suites, and `report.json` records the seed and the order, so an order-dependent
+failure reproduces from them.
+
 Repeat `--suite` to select affected tests; `--suite all` explicitly runs all. For long
 contexts, use server `--context 32768`; actual prompt depth is recorded. `cache`
-uses its own 8 GiB disk budget and 1 GiB staging area inside the output directory;
-the runner removes that disk cache when the run ends, keeping reports and logs.
+uses its own disk budget (`--cache-disk-bytes`, 8 GiB by default) and 1 GiB
+staging area inside the output directory; the runner removes that disk cache when
+the run ends, keeping reports and logs. Its restart checks replay every case after
+the whole suite, and disk retention evicts checkpoints unused for a budget of newer
+writes, so the budget must hold what the suite publishes before the restart: about
+6 GiB of 130–300 MB checkpoints on Flash-Next, but 15 GiB of 256–676 MB
+checkpoints on Qwen27, which takes `--cache-disk-bytes` 24 GiB.
 Staging bounds queued captures, writes and each read; it allocates nothing
 upfront, and a checkpoint is staged whole.
 For timing controls on revisions predating progress, use `--allow-missing-progress`
@@ -692,6 +708,21 @@ Background requests fill the budget first; a larger budget fails as unqualified.
 requests sharing a long prefix must wait for one prefill and then prefill only
 their own tail; groups sharing little or nothing must not wait. With
 `--sessions 1` no request may wait.
+
+A second question about the same long document has a focused disk check.
+The first question seeds `--cache-disk`; after a restart, the second question
+must restore at least `--min-cached` tokens of the document from disk. Its
+greedy reply must equal the same request on a fresh server without a cache:
+
+```sh
+python3 tests/functional/cache_document_qwen38.py \
+  --output /tmp/cache-document --min-cached 12288 -- \
+  /path/to/production/gufo serve llm --model /path/to/flash-next.gguf \
+  --context 65536
+```
+
+The test owns its servers, cache directory and loopback listener, and retains
+each request's usage, timings and server log.
 
 `cache-compaction` measures a small tool result to size a larger append for the
 loaded tokenizer. The measured history must reach 75–95% of the configured

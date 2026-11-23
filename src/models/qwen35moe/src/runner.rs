@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use gufo_core::gguf::{Gguf, read_header};
+use gufo_core::gguf::Gguf;
 use gufo_core::gguf_identity;
 use gufo_core::json_constraint::{ConstraintVocabulary, ToolFormat};
 use gufo_core::qwen_tokenizer::{QwenTokenizer, StopTokens};
@@ -299,20 +299,20 @@ pub struct MtpOptions {
 /// Whether `path` is a `qwen35moe` artifact (`ProbeQwenGguf`), which this
 /// runner claims; its loader reports what it cannot run.
 pub fn is_qwen35moe(path: &Path) -> bool {
-    let Ok((header, len)) = read_header(path) else {
+    let Ok(file) = gufo_hip::MappedFile::open(path) else {
         return false;
     };
-    Gguf::parse_prefix(&header, len)
+    Gguf::parse(file.bytes())
         .is_ok_and(|gguf| gguf.string("general.architecture") == Some(b"qwen35moe"))
 }
 
 /// Whether the runner takes the model at `path`: a `qwen35moe` artifact of
 /// a shape and formats the Rust kernels carry, with a valid template.
 pub fn supports(path: &Path) -> bool {
-    let Ok((header, len)) = read_header(path) else {
+    let Ok(file) = gufo_hip::MappedFile::open(path) else {
         return false;
     };
-    let Ok(gguf) = Gguf::parse_prefix(&header, len) else {
+    let Ok(gguf) = Gguf::parse(file.bytes()) else {
         return false;
     };
     let architecture = gguf.string("general.architecture");
@@ -1110,10 +1110,10 @@ impl<D: ServeDraft> QwenRunner<D> {
 
     pub fn load(options: &RunnerOptions) -> Result<Self> {
         D::check(options)?;
-        let dialect = read_header(&options.model_path)
+        let dialect = gufo_hip::MappedFile::open(&options.model_path)
             .ok()
-            .and_then(|(header, len)| {
-                Gguf::parse_prefix(&header, len)
+            .and_then(|file| {
+                Gguf::parse(file.bytes())
                     .ok()
                     .map(|gguf| Dialect::of_gguf(&gguf))
             })

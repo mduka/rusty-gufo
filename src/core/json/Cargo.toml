@@ -1,0 +1,18 @@
+[package]
+name = "gufo-json"
+version = "0.1.0"
+description = "JSON text (RFC 8259) to events in document order, as gufo::json::parse reads it (Gufo 0.36.0's src/core/json: parse.rs verbatim)"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The workspace lints, and an allowance: the verbatim module stays Gufo
+# 0.36.0's, whose clippy predates the lint.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+chunks_exact_to_as_chunks = "allow"

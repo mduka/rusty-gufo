@@ -1,4 +1,4 @@
-//! End-to-end transcription, a port of `hip/transcription_runtime.cpp`: WAV
+//! End-to-end transcription, a port of `hip/transcription_runtime.cpp`: audio
 //! decoding, chunking by the context budget, log-mel features, the audio
 //! encoder and greedy text decoding per chunk, admitted per chunk so that
 //! several requests share the device.
@@ -20,7 +20,8 @@ use crate::tokenizer::Tokenizer;
 use crate::weights::{SHARDS, Weights};
 use gufo_core::utf8::{Utf8Decoder, lossy};
 
-/// The audio of a request: a WAV file, or mono samples at 16 kHz.
+/// The audio of a request: a recorded file (WAV, FLAC, MP3 or Ogg Vorbis),
+/// or mono samples at 16 kHz.
 pub enum Audio<'a> {
     Wav(&'a [u8]),
     Pcm16k(&'a [f32]),
@@ -61,6 +62,44 @@ pub struct Transcription {
     pub chunks: usize,
     pub timings: Timings,
 }
+
+/// A failed transcription: a human-readable message, and whether the
+/// request's audio could not be decoded (`TranscriptionResult::invalid_audio`):
+/// then the caller's input, not the model, is at fault.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TranscribeError {
+    pub message: String,
+    pub invalid_audio: bool,
+}
+
+impl From<String> for TranscribeError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            invalid_audio: false,
+        }
+    }
+}
+
+impl From<&str> for TranscribeError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl From<TranscribeError> for String {
+    fn from(error: TranscribeError) -> Self {
+        error.message
+    }
+}
+
+impl std::fmt::Display for TranscribeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TranscribeError {}
 
 /// Device weights, encoder and decoder state on one stream.
 struct Device {
@@ -222,7 +261,7 @@ impl Transcriber {
         request: &Request<'_>,
         cancelled: &dyn Fn() -> bool,
         mut on_text: Option<&mut dyn FnMut(&str) -> bool>,
-    ) -> Result<Transcription, String> {
+    ) -> Result<Transcription, TranscribeError> {
         let total = Instant::now();
         let _admission = self.frontend_gate.acquire(cancelled)?;
         let check = || {
@@ -243,7 +282,12 @@ impl Transcriber {
         let decoded_waveform;
         let waveform: &[f32] = match request.audio {
             Audio::Wav(bytes) => {
-                decoded_waveform = audio::resample_mono_16k(&audio::decode_wav(bytes)?)?;
+                let decoded =
+                    audio::decode_recording(bytes).map_err(|message| TranscribeError {
+                        message,
+                        invalid_audio: true,
+                    })?;
+                decoded_waveform = audio::resample_mono_16k(&decoded)?;
                 &decoded_waveform
             }
             Audio::Pcm16k(samples) => samples,

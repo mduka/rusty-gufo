@@ -172,14 +172,15 @@ def main():
     model = args.model.resolve()
     args.logs.mkdir(parents=True, exist_ok=False)
     arms = []
-    started = time.monotonic()
+    started = time.perf_counter()
     idle = gpu_temperature()
     # Same thermal control as Flash-Next, with every reading retained.
     if idle is not None:
         time.sleep(30)
         idle = gpu_temperature()
     for repeat in range(args.repeats):
-        for side in ('base', 'head'):
+        # Alternate which revision goes first, as phases.py does.
+        for side in ('base', 'head') if repeat % 2 == 0 else ('head', 'base'):
             temperature = cool_down(idle + 3) if idle is not None else None
             arm = measure_arm(args.service, args.variant, getattr(args, side + '_binary').resolve(),
                               model, args.logs / f'{side}-{repeat}', args.audio_root.resolve())
@@ -193,7 +194,7 @@ def main():
               'settings': {'repeats': args.repeats, 'slowdown': SLOWDOWN, 'noise_ms': NOISE_MS,
                            'requests': IMAGE_REQUESTS if args.service == 'image' else REQUESTS,
                            'idle_temp_c': idle},
-              'wall_s': time.monotonic() - started, 'arms': arms,
+              'wall_s': time.perf_counter() - started, 'arms': arms,
               'phases': phases, 'diverged': diverged}
     args.output.write_text(json.dumps(result, indent=2) + '\n')
 

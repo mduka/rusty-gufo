@@ -776,7 +776,7 @@ impl<'a> AsrSession<'a> {
                 result.chunks
             }
             Err(failure) => {
-                completed.set("error", transcription_failed(failure));
+                completed.set("error", transcription_failed(&failure.message));
                 0
             }
         };

@@ -9,7 +9,12 @@ members = [
   "src/core",
   "src/core/audio_decode",
   "src/core/base64",
+  "src/core/cache_manifest",
+  "src/core/gguf",
   "src/core/http",
+  "src/core/jpeg_decode",
+  "src/core/json",
+  "src/core/json_schema",
   "src/core/png_decode",
   "src/core/resample",
   "src/core/wav_decode",
@@ -20,6 +25,7 @@ members = [
   "src/hip",
   "src/hip/smoke",
   "src/kernel_build",
+  "src/mem",
   "src/models/deepseek_v4_flash",
   "src/models/deepseek_v4_flash/kernels",
   "src/models/embedding_gemma2",
@@ -78,12 +84,27 @@ gufo-http = { path = "src/core/http" }
 gufo-png-decode = { path = "src/core/png_decode" }
 # Gufo 0.35.0's WebSocket frame reader, verbatim.
 gufo-websocket = { path = "src/core/websocket" }
+# Gufo 0.36.0's disk manifest codec and CRC-64 of the component cache.
+gufo-cache-manifest = { path = "src/core/cache_manifest" }
+# Gufo 0.36.0's GGUF header reader, verbatim.
+gufo-gguf = { path = "src/core/gguf" }
+# Gufo 0.36.0's JPEG decoder and EXIF orientation, verbatim: chat and
+# image-edit inputs.
+gufo-jpeg-decode = { path = "src/core/jpeg_decode" }
+# Gufo 0.36.0's JSON parser, verbatim: requests, tool calls and model files.
+gufo-json = { path = "src/core/json" }
+# Gufo 0.36.0's JSON Schema compiler (patterns, string keywords and formats,
+# the number lexeme), verbatim: constrained decoding.
+gufo-json-schema = { path = "src/core/json_schema" }
 gufo-deepseek-v4-flash-kernels = { path = "src/models/deepseek_v4_flash/kernels" }
 gufo-eval = { path = "src/eval" }
 gufo-ffmpeg = { path = "src/ffmpeg" }
 gufo-formats = { path = "src/formats" }
 gufo-hip = { path = "src/hip" }
 gufo-kernel-build = { path = "src/kernel_build" }
+# Gufo 0.36.0's demand-mapped state memory (`src/mem`): the state ledger, host
+# floors, state declarations, session accounts and the remap barrier.
+gufo-mem = { path = "src/mem" }
 # `gufo model`: the catalog, store and downloads of model weights.
 gufo-model = { path = "src/cli/model" }
 gufo-qwen35moe-kernels = { path = "src/models/qwen35moe/kernels" }
@@ -124,10 +145,10 @@ unicode-normalization = "0.1.25"
 # with the platform's trust store. The image guard uses
 # the resolver of `ureq::unversioned`, outside ureq's semver promise.
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
-# JPEG decoding of chat images (libjpeg-turbo in C++); strict mode, may
-# differ from libjpeg-turbo by a few levels (docs/development/PARITY.md).
-zune-core = "0.5"
-zune-jpeg = "0.5"
+# JPEG decoding of chat images (gufo-jpeg-decode, as Gufo 0.36.0), pinned
+# and with the features as upstream sets them.
+zune-core = { version = "=0.5.3", default-features = false }
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std", "x86"] }
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 
 [workspace.lints.rust]

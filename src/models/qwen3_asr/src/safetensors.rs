@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use gufo_core::json::{self, Value};
 use gufo_hip::MappedFile;
-use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DType {
@@ -70,42 +70,32 @@ pub fn parse_header(bytes: &[u8], file: usize) -> Result<Vec<(String, TensorInfo
         .and_then(|l| l.checked_add(8))
         .filter(|&end| length > 0 && end <= bytes.len())
         .ok_or("safetensors header length is invalid")?;
-    let header: Value = serde_json::from_slice(&bytes[8..payload])
+    let header = json::parse(&bytes[8..payload])
         .map_err(|e| format!("safetensors header is not JSON: {e}"))?;
-    let header = header
-        .as_object()
-        .ok_or("safetensors header is not an object")?;
+    if !header.is_object() {
+        return Err("safetensors header is not an object".into());
+    }
     let available = bytes.len() - payload;
     let mut tensors = Vec::with_capacity(header.len());
-    for (name, spec) in header {
-        if name == "__metadata__" {
+    for (name, spec) in header.members() {
+        if name == "__metadata__" || !spec.is_object() {
             continue;
         }
-        let Some(spec) = spec.as_object() else {
+        let Some(dtype) = DType::parse(&spec.member_str("dtype", "")) else {
             continue;
         };
-        let Some(dtype) = spec
-            .get("dtype")
-            .and_then(Value::as_str)
-            .and_then(DType::parse)
-        else {
+        // A dimension or offset that is no index reads as 0 (`as_size`), as
+        // in C++.
+        let shape: Vec<u64> = spec
+            .find("shape")
+            .map_or(&[][..], Value::items)
+            .iter()
+            .map(|dimension| dimension.as_size(0) as u64)
+            .collect();
+        let [begin, end] = spec.find("data_offsets").map_or(&[][..], Value::items) else {
             continue;
         };
-        let Some(shape) = shape_of(spec) else {
-            continue;
-        };
-        let offsets = spec
-            .get("data_offsets")
-            .and_then(Value::as_array)
-            .and_then(|o| match o.as_slice() {
-                [begin, end] => Some((begin.as_u64()?, end.as_u64()?)),
-                _ => None,
-            });
-        let Some((Ok(begin), Ok(end))) =
-            offsets.map(|(b, e)| (usize::try_from(b), usize::try_from(e)))
-        else {
-            continue;
-        };
+        let (begin, end) = (begin.as_size(0), end.as_size(0));
         let elements = shape
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?));
@@ -125,13 +115,6 @@ pub fn parse_header(bytes: &[u8], file: usize) -> Result<Vec<(String, TensorInfo
         ));
     }
     Ok(tensors)
-}
-
-fn shape_of(spec: &serde_json::Map<String, Value>) -> Option<Vec<u64>> {
-    match spec.get("shape") {
-        None => Some(Vec::new()),
-        Some(dims) => dims.as_array()?.iter().map(Value::as_u64).collect(),
-    }
 }
 
 /// The mapped shards of a checkpoint and every tensor in them.

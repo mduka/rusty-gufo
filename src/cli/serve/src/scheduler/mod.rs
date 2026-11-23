@@ -89,6 +89,10 @@ pub struct TextSchedulerPolicy {
     /// ([`sched::PREFILL_UNIT_TOKENS`]); tests shrink it to keep prompts
     /// small.
     pub prefill_unit_tokens: usize,
+    /// How often an idle scheduler lets the pool return memory only running
+    /// work holds ([`TextRunnerPool::idle`]): a `/proc/meminfo` read when
+    /// nothing is held.
+    pub idle_interval: Duration,
 }
 
 /// Two policies are equal with the same limits and the same grant (by
@@ -108,6 +112,7 @@ impl PartialEq for TextSchedulerPolicy {
             stall_timeout,
             gpu_share,
             prefill_unit_tokens,
+            idle_interval,
         } = self;
         *max_pending_requests == other.max_pending_requests
             && *max_pending_requests_per_client == other.max_pending_requests_per_client
@@ -120,6 +125,7 @@ impl PartialEq for TextSchedulerPolicy {
             && *stream_start_delay == other.stream_start_delay
             && *stall_timeout == other.stall_timeout
             && *prefill_unit_tokens == other.prefill_unit_tokens
+            && *idle_interval == other.idle_interval
             && match (gpu_share, &other.gpu_share) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -145,6 +151,7 @@ impl Default for TextSchedulerPolicy {
             stall_timeout: Duration::ZERO,
             gpu_share: None,
             prefill_unit_tokens: sched::PREFILL_UNIT_TOKENS,
+            idle_interval: Duration::from_secs(1),
         }
     }
 }

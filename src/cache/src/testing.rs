@@ -914,10 +914,11 @@ impl Adapter for FakeAdapter {
     ) -> Vec<ComponentPosition> {
         let data = slot.data();
         let target = data.target.len() as Rows;
-        assert!(
-            data.valid && !data.busy() && boundary > target,
-            "invalid fake in-pass boundary"
-        );
+        // No positions for a boundary the fake cannot take in place, as the
+        // trait's default: callers treat that as unsupported, not an error.
+        if !data.valid || data.busy() || boundary <= target {
+            return Vec::new();
+        }
         // The serving fixture advances target and draft by the same tail.
         let mut positions = vec![
             ComponentPosition {

@@ -27,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from metrics import NOISE_MS, SLOWDOWN  # noqa: E402
+from run import interrupt_server  # noqa: E402
 
 GENERATED_TOKENS = 128
 CONTEXT = 32768
@@ -82,9 +83,9 @@ def gpu_temperature():
 
 def cool_down(target):
     """Wait until the GPU is back near its idle temperature; return the reading."""
-    deadline = time.monotonic() + COOL_TIMEOUT_S
+    deadline = time.perf_counter() + COOL_TIMEOUT_S
     temperature = gpu_temperature()
-    while temperature is not None and temperature > target and time.monotonic() < deadline:
+    while temperature is not None and temperature > target and time.perf_counter() < deadline:
         time.sleep(5)
         temperature = gpu_temperature()
     return temperature
@@ -113,7 +114,7 @@ class Server:
 
     def _read(self, stream, log):
         for line in stream:
-            stamp = time.monotonic()
+            stamp = time.perf_counter()
             log.write(line)
             if "[loader]" in line or "event=listening " in line:
                 self.events.append((stamp, line))
@@ -122,21 +123,21 @@ class Server:
                     self.listener_recorded.set()
 
     def start(self, timeout):
-        self.log = self.log_path.open("w")
-        self.spawned = time.monotonic()
-        self.process = subprocess.Popen(self.command, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, text=True, errors="replace")
+        self.log = self.log_path.open("w", encoding="utf-8")
+        self.spawned = time.perf_counter()
+        self.process = subprocess.Popen(self.command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        text=True, encoding="utf-8", errors="replace")
         self.reader = threading.Thread(target=self._read, args=(self.process.stdout, self.log))
         self.reader.start()
         deadline = self.spawned + timeout
-        while time.monotonic() < deadline:
+        while time.perf_counter() < deadline:
             if self.process.poll() is not None:
                 raise RuntimeError(f"server exited {self.process.returncode}; see {self.log_path}")
             connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=1)
             try:
                 connection.request("GET", "/health")
                 if connection.getresponse().status == 200:
-                    self.ready = time.monotonic()
+                    self.ready = time.perf_counter()
                     # Let the log reader retain readiness even if the health response wins the race.
                     if not self.listener_recorded.wait(1):
                         raise RuntimeError("listener marker missing; see " + str(self.log_path))
@@ -150,7 +151,7 @@ class Server:
 
     def stop(self):
         if self.process.poll() is None:
-            self.process.send_signal(2)
+            interrupt_server(self.process)
             try:
                 self.process.wait(timeout=60)
             except subprocess.TimeoutExpired:
@@ -312,17 +313,20 @@ def main():
         time.sleep(30)
         idle = gpu_temperature()
     target = None if idle is None else idle + 3
-    started = time.monotonic()
+    started = time.perf_counter()
     arms = []
     for repeat in range(args.repeats):
-        for revision in ("base", "head"):
+        # Alternate which revision goes first: an order effect (the page cache,
+        # memory the previous arm is still returning) then moves the repeats in
+        # opposite directions and reads as noise, never as a slowdown.
+        for revision in ("base", "head") if repeat % 2 == 0 else ("head", "base"):
             temperature = cool_down(target) if target is not None else None
             print(f"Arm {revision} #{repeat + 1}: GPU {temperature} °C", flush=True)
-            arm_started = time.monotonic()
+            arm_started = time.perf_counter()
             arm = run_arm(revision, binaries[revision], weights, args.logs, repeat,
                           args.startup_timeout)
             arms.append({"revision": revision, "repeat": repeat, "gpu_temp_c": temperature,
-                         "wall_s": time.monotonic() - arm_started, **arm})
+                         "wall_s": time.perf_counter() - arm_started, **arm})
     phases, diverged = summarize(arms)
     for arm in arms:
         for request in arm['requests'].values():
@@ -348,7 +352,7 @@ def main():
                      "speculative": "mtp", "generated_tokens": GENERATED_TOKENS,
                      "slowdown": SLOWDOWN, "noise_ms": NOISE_MS,
                      "idle_temp_c": idle, "requests": {key: label for key, label, *_ in REQUESTS}},
-        "wall_s": time.monotonic() - started,
+        "wall_s": time.perf_counter() - started,
         "arms": arms, "phases": phases, "diverged": diverged,
     }
     args.output.write_text(json.dumps(result, indent=2) + "\n")

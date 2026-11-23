@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 
-use gufo_core::gguf::{Gguf, read_header};
+use gufo_core::gguf::Gguf;
 use gufo_core::qwen_tokenizer::QwenTokenizer;
 use gufo_qwen35::Engine;
 
@@ -63,8 +63,8 @@ fn filler(sentences: usize) -> String {
 #[test]
 fn a_fact_at_the_start_of_23k_tokens_is_recalled() {
     let path = model();
-    let (header, len) = read_header(&path).unwrap();
-    let tokenizer = QwenTokenizer::from_gguf(&Gguf::parse_prefix(&header, len).unwrap()).unwrap();
+    let file = gufo_hip::MappedFile::open(&path).unwrap();
+    let tokenizer = QwenTokenizer::from_gguf(&Gguf::parse(file.bytes()).unwrap()).unwrap();
     let text = format!(
         "Remember this fact: the access code of the blue vault is 7319-KESTREL.\n\n{}\n\nWhat is \
          the access code of the blue vault? Answer with the code only.",

@@ -13,7 +13,7 @@ use gufo_qwen3_asr::{audio, prompt, tokenizer::Tokenizer};
 
 #[test]
 fn stages_are_bit_identical_to_the_cpp_frontend() {
-    let decoded = audio::decode_wav(&common::fixture_wav()).unwrap();
+    let decoded = audio::decode_recording(&common::fixture_wav()).unwrap();
     assert_eq!((decoded.sample_rate, decoded.channels), (48_000, 1));
     let waveform = audio::resample_mono_16k(&decoded).unwrap();
     assert_eq!(waveform.len(), 240_820);

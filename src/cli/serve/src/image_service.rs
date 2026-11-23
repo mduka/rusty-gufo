@@ -274,16 +274,18 @@ pub fn validate_image_request(request: &ImageRequest) -> Result<()> {
     if request.prompt.len() > 64 << 10 {
         return Err(Error::invalid("image prompt exceeds 64 KiB"));
     }
+    // 4.5 MiP admits every Qwen-Image-2.1 recommended size; the largest,
+    // 2400 x 1792, is 4.1 MiP (#1324).
     if request.width < 32
         || request.height < 32
         || request.width % 32 != 0
         || request.height % 32 != 0
         || request.width > 4096
         || request.height > 4096
-        || i64::from(request.width) * i64::from(request.height) > 4_194_304
+        || i64::from(request.width) * i64::from(request.height) > 4_718_592
     {
         return Err(Error::invalid(
-            "image size must be multiples of 32, at most 4096 per side and 4 megapixels",
+            "image size must be multiples of 32, at most 4096 per side and 4.5 megapixels",
         ));
     }
     if request.steps != 0 && !(2..=100).contains(&request.steps) {

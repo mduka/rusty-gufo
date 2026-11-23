@@ -25,10 +25,15 @@ curl -sS http://127.0.0.1:8080/v1/audio/transcriptions \
   -F file=@speech.wav -F model=qwen3-asr-1.7b -F response_format=json
 ```
 
-Inputs: PCM16/24/32 or float32 WAV, up to eight channels and 192 kHz. The
-frontend mixes to mono and uses windowed-sinc resampling to 16 kHz.
-The WAV loader accepts recordings up to 30 minutes; HTTP request-byte limits
-and the CLI's 256-MiB input limit still apply.
+Inputs: WAV, FLAC, MP3 and Ogg Vorbis files, up to eight channels and
+192 kHz. Ogg Opus, which Gufo 0.36.0 decodes through libopus, and M4A/AAC
+are refused. PCM16/24/32 and float32 WAV go through Gufo's strict WAV reader
+exactly as before the other formats were accepted; the other inputs through
+the shared audio decoder, mixed to mono while decoding. The frontend mixes to
+mono and uses windowed-sinc resampling to 16 kHz. A recording can be up to
+30 minutes long; HTTP request-byte limits and the CLI's 256-MiB input limit
+still apply. The server answers an upload it cannot decode with 400
+`invalid_audio_input`.
 HTTP supports `json`, `text`, `verbose_json`, optional `language` and `prompt`,
 and temperature zero. Long recordings are split at low-energy boundaries
 within the configured context capacity, then transcribed and merged. CLI

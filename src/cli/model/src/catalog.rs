@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use serde_json::Value;
+use gufo_core::json::{self, Value};
 
 use crate::{Error, Result};
 
@@ -194,37 +194,35 @@ pub fn safe_relative_path(path: &str) -> bool {
 /// The string member `key` of `value`, empty when it is missing or not a
 /// string (`member_str`).
 pub(crate) fn text(value: &Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
+    value.member_str(key, "")
 }
 
 /// The array of strings `key`, empty when it is missing.
 fn strings(object: &Value, key: &str) -> Result<Vec<String>> {
-    let Some(array) = object.get(key) else {
+    let Some(array) = object.find(key) else {
         return Ok(Vec::new());
     };
     let invalid = || Error::new(format!("{key} must be an array of strings"));
+    if !array.is_array() {
+        return Err(invalid());
+    }
     array
-        .as_array()
-        .ok_or_else(invalid)?
+        .items()
         .iter()
-        .map(|item| item.as_str().map(str::to_owned).ok_or_else(invalid))
+        .map(|item| match item {
+            Value::String(item) => Ok(item.clone()),
+            _ => Err(invalid()),
+        })
         .collect()
 }
 
 /// A JSON number as a byte count: a non-negative number, rounded down like
 /// the C++ conversion from double.
 pub(crate) fn size(value: &Value) -> Option<u64> {
-    if let Some(size) = value.as_u64() {
-        return Some(size);
+    match value {
+        Value::Number(size, _) if *size >= 0.0 => Some(*size as u64),
+        _ => None,
     }
-    value
-        .as_f64()
-        .filter(|size| *size >= 0.0)
-        .map(|size| size as u64)
 }
 
 fn parse_component(declared: &Value, lock: Option<&Value>) -> Result<Component> {
@@ -238,7 +236,7 @@ fn parse_component(declared: &Value, lock: Option<&Value>) -> Result<Component> 
         return Err(Error::new(format!("{at}invalid option '{option}'")));
     }
     let install = Install::parse(&text(declared, "install"))?;
-    let Some(source) = declared.get("source").filter(|source| source.is_object()) else {
+    let Some(source) = declared.find("source").filter(|source| source.is_object()) else {
         return Err(Error::new(format!("{at}missing source")));
     };
     let repo = text(source, "hf");
@@ -257,7 +255,7 @@ fn parse_component(declared: &Value, lock: Option<&Value>) -> Result<Component> 
         )));
     };
     // The lock must describe exactly this source and selection.
-    let stale = match lock.get("source") {
+    let stale = match lock.find("source") {
         None => true,
         Some(locked) => {
             text(locked, "hf") != repo
@@ -272,9 +270,9 @@ fn parse_component(declared: &Value, lock: Option<&Value>) -> Result<Component> 
         )));
     }
     let items = lock
-        .get("files")
-        .and_then(Value::as_array)
-        .filter(|files| !files.is_empty())
+        .find("files")
+        .filter(|files| files.is_array() && !files.is_empty())
+        .map(Value::items)
         .ok_or_else(|| Error::new(format!("{at}the lock lists no files")))?;
     let mut files = Vec::with_capacity(items.len());
     for item in items {
@@ -286,7 +284,7 @@ fn parse_component(declared: &Value, lock: Option<&Value>) -> Result<Component> 
         if !is_sha256(&sha256) {
             return Err(Error::new(format!("{at}{path} has no SHA-256")));
         }
-        let Some(size) = item.get("size").and_then(size) else {
+        let Some(size) = item.find("size").and_then(size) else {
             return Err(Error::new(format!("{at}{path} has no size")));
         };
         files.push(File { path, size, sha256 });
@@ -334,19 +332,16 @@ fn parse_model(declared: &Value, lock: &Value) -> Result<Model> {
         return Err(Error::new(format!("model {}: missing provider", model.id)));
     }
     let Some(components) = declared
-        .get("components")
-        .and_then(Value::as_array)
-        .filter(|components| !components.is_empty())
+        .find("components")
+        .filter(|components| components.is_array() && !components.is_empty())
+        .map(Value::items)
     else {
         return Err(Error::new(format!("model {}: no components", model.id)));
     };
-    let locked = lock
-        .as_object()
-        .and_then(|lock| lock.get(&model.id))
-        .filter(|locked| locked.is_object());
+    let locked = lock.find(&model.id).filter(|locked| locked.is_object());
     let mut primary = 0;
     for item in components {
-        let role_lock = locked.and_then(|locked| locked.get(text(item, "role")));
+        let role_lock = locked.and_then(|locked| locked.find(&text(item, "role")));
         let added = parse_component(item, role_lock).and_then(|component| {
             if model.find(&component.role).is_some() {
                 return Err(Error::new(format!(
@@ -395,9 +390,10 @@ fn parse_model(declared: &Value, lock: &Value) -> Result<Model> {
 
 /// Validates one extension's models against its lock (`Parse`).
 pub fn parse(models: &Value, lock: &Value, extension: &str, version: &str) -> Result<Vec<Model>> {
-    let Some(items) = models.as_array() else {
+    if !models.is_array() {
         return Err(Error::new("models must be an array"));
-    };
+    }
+    let items = models.items();
     let mut parsed: Vec<Model> = Vec::with_capacity(items.len());
     for item in items {
         let mut model = parse_model(item, lock)?;
@@ -435,7 +431,7 @@ fn add(catalog: &mut Catalog, models: &Value, lock: &Value, extension: &str, ver
 pub fn load(builtins: &[Builtin]) -> Catalog {
     let mut catalog = Catalog::default();
     for builtin in builtins {
-        let manifest: Value = match serde_json::from_str(&builtin.manifest) {
+        let manifest = match json::parse_str(&builtin.manifest) {
             Ok(manifest) => manifest,
             Err(error) => {
                 catalog
@@ -445,7 +441,7 @@ pub fn load(builtins: &[Builtin]) -> Catalog {
             }
         };
         let name = text(&manifest, "name");
-        let lock: Value = match serde_json::from_str(&builtin.lock) {
+        let lock = match json::parse_str(&builtin.lock) {
             Ok(lock) => lock,
             Err(error) => {
                 catalog
@@ -454,11 +450,11 @@ pub fn load(builtins: &[Builtin]) -> Catalog {
                 continue;
             }
         };
-        let empty_models = Value::Array(Vec::new());
-        let empty_lock = Value::Object(serde_json::Map::new());
-        let models = manifest.get("models").unwrap_or(&empty_models);
+        let empty_models = Value::array();
+        let empty_lock = Value::object();
+        let models = manifest.find("models").unwrap_or(&empty_models);
         let locked = lock
-            .get("models")
+            .find("models")
             .filter(|locked| locked.is_object())
             .unwrap_or(&empty_lock);
         add(
@@ -479,15 +475,20 @@ mod tests {
 
     use super::*;
 
+    /// A manifest or lock written with `json!`, as the catalog reads it.
+    fn value(written: serde_json::Value) -> Value {
+        json::parse_str(&written.to_string()).unwrap()
+    }
+
     const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
     const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    fn component(role: &str, option: &str, install: &str, include: &[&str]) -> Value {
+    fn component(role: &str, option: &str, install: &str, include: &[&str]) -> serde_json::Value {
         json!({"role": role, "option": option, "install": install,
                "source": {"hf": "owner/repo", "revision": REVISION}, "include": include})
     }
 
-    fn lock_entry(include: &[&str], files: &[(&str, u64)]) -> Value {
+    fn lock_entry(include: &[&str], files: &[(&str, u64)]) -> serde_json::Value {
         json!({"source": {"hf": "owner/repo", "revision": REVISION}, "include": include,
                "exclude": [],
                "files": files.iter().map(|(path, size)| json!({"path": path, "size": size,
@@ -495,8 +496,8 @@ mod tests {
                              .collect::<Vec<_>>()})
     }
 
-    fn error(models: Value, lock: Value) -> String {
-        match parse(&models, &lock, "fixture", "1.0.0") {
+    fn error(models: serde_json::Value, lock: serde_json::Value) -> String {
+        match parse(&value(models), &value(lock), "fixture", "1.0.0") {
             Ok(_) => String::from("parsed"),
             Err(error) => error.to_string(),
         }
@@ -536,7 +537,7 @@ mod tests {
         let models = json!([{"id": "m", "provider": "p",
                              "components": [component("weights", "--model", "required", &["w.gguf"])]}]);
         let lock = json!({"m": {"weights": lock_entry(&["w.gguf"], &[("w.gguf", 3)])}});
-        let parsed = parse(&models, &lock, "fixture", "1.0.0").unwrap();
+        let parsed = parse(&value(models), &value(lock), "fixture", "1.0.0").unwrap();
         assert_eq!(parsed[0].components[0].entry, "w.gguf");
         assert_eq!(parsed[0].extension, "fixture");
         assert_eq!(parsed[0].components[0].files[0].size, 3);
@@ -546,8 +547,7 @@ mod tests {
     fn invalid_manifests() {
         let weights = component("weights", "--model", "required", &["a", "b"]);
         let lock = json!({"m": {"weights": lock_entry(&["a", "b"], &[("a", 1), ("b", 2)])}});
-        let model =
-            |components: Value| json!([{"id": "m", "provider": "p", "components": components}]);
+        let model = |components: serde_json::Value| json!([{"id": "m", "provider": "p", "components": components}]);
         assert_eq!(
             error(model(json!([weights])), lock.clone()),
             "model m: component weights: several files: name the entry, or \".\" for the model directory"

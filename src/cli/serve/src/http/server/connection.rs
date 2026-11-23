@@ -11,9 +11,63 @@ use super::*;
 /// serve it. Best effort: when the address cannot be bound, or for port 0,
 /// nothing listens and the caller proceeds as without it. Stopping (or
 /// dropping) releases the port for [`HttpServer::start`].
+///
+/// Beside the `error` object the body reports the load stage as top-level
+/// `progress` (0 to 1) and `message`, which llama-swap v269 and later show
+/// and use to restart `healthCheckTimeout` whenever `progress` changes.
 pub struct LoadingResponder {
     pub(super) stopped: Arc<AtomicBool>,
     pub(super) worker: Option<JoinHandle<()>>,
+    stage: LoadStage,
+}
+
+/// The load stage a [`LoadingResponder`] reports: progress and message,
+/// shared with its thread.
+#[derive(Clone)]
+pub struct LoadStage(Arc<Mutex<(f64, String)>>);
+
+impl Default for LoadStage {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new((0.0, "Loading model".into()))))
+    }
+}
+
+impl LoadStage {
+    /// Reports a stage in later replies (`SetProgress`). `progress` is
+    /// clamped to [0, 1]; NaN, which would serialise as invalid JSON, reads
+    /// as 0.
+    pub fn set(&self, progress: f64, message: &str) {
+        let progress = if progress.is_nan() {
+            0.0
+        } else {
+            progress.clamp(0.0, 1.0)
+        };
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = (progress, message.to_owned());
+    }
+
+    /// The loading reply with the current stage (`Reply`).
+    fn reply(&self) -> Vec<u8> {
+        let (progress, message) = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let body = Value::object()
+            .with(
+                "error",
+                Value::object()
+                    .with("message", "Loading model")
+                    .with("type", "unavailable_error")
+                    .with("code", "loading"),
+            )
+            .with("progress", progress)
+            .with("message", message);
+        build_response(
+            &HttpResponse::new(503, "Service Unavailable", dump(&body))
+                .with_header("Retry-After", "1"),
+            false,
+        )
+    }
 }
 
 impl LoadingResponder {
@@ -35,21 +89,40 @@ impl LoadingResponder {
                 return Self {
                     stopped,
                     worker: None,
+                    stage: LoadStage::default(),
                 };
             }
             None => {
                 return Self {
                     stopped,
                     worker: None,
+                    stage: LoadStage::default(),
                 };
             }
         };
         let flag = stopped.clone();
+        let stage = LoadStage::default();
+        let reported = stage.clone();
         let worker = std::thread::Builder::new()
             .name("gufo-loading".into())
-            .spawn(move || serve_loading(&listener, &flag))
+            .spawn(move || serve_loading(&listener, &flag, &reported))
             .ok();
-        Self { stopped, worker }
+        Self {
+            stopped,
+            worker,
+            stage,
+        }
+    }
+
+    /// Reports a load stage in later replies; see [`LoadStage::set`]. Safe
+    /// from any thread, before or after `stop`.
+    pub fn set_progress(&self, progress: f64, message: &str) {
+        self.stage.set(progress, message);
+    }
+
+    /// A handle that reports stages to this responder from elsewhere.
+    pub fn stage(&self) -> LoadStage {
+        self.stage.clone()
     }
 
     /// Whether the responder owns the listen socket.
@@ -107,18 +180,8 @@ fn receive_until(
 /// closes: closing with unread data resets the connection, and the client
 /// can lose the reply. Both waits are bounded: a client that connects and
 /// sends nothing must not delay `stop`.
-pub(super) fn serve_loading(listener: &TcpListener, stopped: &AtomicBool) {
+pub(super) fn serve_loading(listener: &TcpListener, stopped: &AtomicBool, stage: &LoadStage) {
     const REQUEST_WAIT: Duration = Duration::from_millis(500);
-    let reply = build_response(
-        &err(
-            503,
-            "Service Unavailable",
-            "Loading model",
-            "unavailable_error",
-            "loading",
-        )
-        .with_header("Retry-After", "1"),
-    );
     while !stopped.load(Ordering::Acquire) {
         let mut fds = [PollFd::new(listener, PollFlags::IN)];
         let timeout = rustix::event::Timespec {
@@ -137,7 +200,7 @@ pub(super) fn serve_loading(listener: &TcpListener, stopped: &AtomicBool) {
             && head.len() < 8192
             && receive_until(&mut client, stopped, head_deadline, Some(&mut head))
         {}
-        let _ = client.write_all(&reply);
+        let _ = client.write_all(&stage.reply());
         let _ = client.shutdown(Shutdown::Write);
         let drain_deadline = Instant::now() + REQUEST_WAIT;
         while receive_until(&mut client, stopped, drain_deadline, None) {}
@@ -217,6 +280,9 @@ pub(super) fn client_address(peer: IpAddr) -> String {
 /// What reading the request produced.
 pub(super) enum Parsed {
     Complete,
+    /// The connection ended or timed out before any byte of a request: it
+    /// closes quietly instead of answering 400 to nobody.
+    Idle,
     Malformed,
     /// More than [`MAXIMUM_FIELDS`] header fields (431, as llama-server).
     TooManyFields,
@@ -226,48 +292,61 @@ pub(super) enum Parsed {
 }
 
 /// Reads and parses one request into `request`: the head per RFC 9112 by
-/// httparse, then the body its Content-Length declares.
+/// httparse, then the body its Content-Length declares. `pending` holds the
+/// bytes a previous request read past its own, which already belong to this
+/// one; on return it holds what this request read past its body (a
+/// pipelined next request).
 pub(super) fn read_request(
     shared: &Shared,
     stream: &mut TcpStream,
     request: &mut HttpRequest,
     http11: &mut bool,
+    pending: &mut Vec<u8>,
 ) -> Parsed {
-    let mut buffer: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 4096];
+    let mut buffer: Vec<u8> = std::mem::take(pending);
+    let mut chunk = vec![0u8; 64 * 1024];
     let mut known_partial = 0;
     let (len, content_length, expect_continue) = loop {
+        // A pipelined request already read with the previous body needs no
+        // new read before parsing.
+        if !buffer.is_empty() {
+            match parse_head(&buffer, known_partial) {
+                HeadParse::Partial => known_partial = buffer.len(),
+                HeadParse::Malformed => return Parsed::Malformed,
+                HeadParse::TooManyFields => return Parsed::TooManyFields,
+                HeadParse::NoMemory => return Parsed::NoMemory,
+                HeadParse::Complete(head) => {
+                    request.method = head.method.to_owned();
+                    request.path = head.path.to_owned();
+                    request.query = head.query.to_owned();
+                    request.headers = head
+                        .headers
+                        .iter()
+                        .map(|field| {
+                            (
+                                field.name.to_owned(),
+                                String::from_utf8_lossy(field.value).into_owned(),
+                            )
+                        })
+                        .collect();
+                    *http11 = head.http11;
+                    break (head.len, head.content_length, head.expect_continue);
+                }
+            }
+        }
         match stream.read(&mut chunk) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) | Err(_) if buffer.is_empty() => return Parsed::Idle,
             Ok(0) | Err(_) => return Parsed::Malformed,
             Ok(count) => buffer.extend_from_slice(&chunk[..count]),
         }
         if buffer.len() > MAX_HEADER_BYTES {
             return Parsed::Malformed;
         }
-        match parse_head(&buffer, known_partial) {
-            HeadParse::Partial => known_partial = buffer.len(),
-            HeadParse::Malformed => return Parsed::Malformed,
-            HeadParse::TooManyFields => return Parsed::TooManyFields,
-            HeadParse::NoMemory => return Parsed::NoMemory,
-            HeadParse::Complete(head) => {
-                request.method = head.method.to_owned();
-                request.path = head.path.to_owned();
-                request.query = head.query.to_owned();
-                request.headers = head
-                    .headers
-                    .iter()
-                    .map(|field| {
-                        (
-                            field.name.to_owned(),
-                            String::from_utf8_lossy(field.value).into_owned(),
-                        )
-                    })
-                    .collect();
-                *http11 = head.http11;
-                break (head.len, head.content_length, head.expect_continue);
-            }
-        }
     };
+    // The head is in: the body and the response get the request timeout,
+    // not a kept-alive connection's idle one.
+    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
     let mut body = buffer.split_off(len);
     let Some(content_length) = content_length.and_then(|length| usize::try_from(length).ok())
     else {
@@ -294,9 +373,12 @@ pub(super) fn read_request(
                 return Parsed::Malformed;
             }
         }
-        body.truncate(content_length);
+        // Bytes past Content-Length belong to the next pipelined request.
+        *pending = body.split_off(content_length);
     } else if !is_websocket_upgrade(request) {
-        body.clear();
+        // Everything after the head is the next pipelined request; an
+        // upgrade keeps its trailing bytes for the WebSocket.
+        *pending = std::mem::take(&mut body);
     }
     request.body = body;
     Parsed::Complete
@@ -320,17 +402,12 @@ impl StreamLink<'_> {
         }
         self.connected = match self.head.take() {
             // The headers and the first piece travel in one send.
+            Some(head) if self.chunked => send_chunk(self.stream, &head, piece),
             Some(mut first) => {
-                if self.chunked && !piece.is_empty() {
-                    first.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
-                    first.extend_from_slice(piece);
-                    first.extend_from_slice(b"\r\n");
-                } else {
-                    first.extend_from_slice(piece);
-                }
+                first.extend_from_slice(piece);
                 send_all(self.stream, &first)
             }
-            None if self.chunked => send_chunk(self.stream, piece),
+            None if self.chunked => send_chunk(self.stream, &[], piece),
             None => send_all(self.stream, piece),
         };
         if self.connected && !piece.is_empty() {
@@ -347,16 +424,62 @@ pub(super) fn is_event_stream(response: &HttpResponse) -> bool {
     })
 }
 
-pub(super) fn handle_connection(shared: &Shared, stream: TcpStream, response_sent: &AtomicBool) {
-    serve_connection(shared, stream, response_sent);
-    // Act on a failure this request found now, not at the next poll.
+pub(super) fn handle_connection(shared: &Shared, stream: TcpStream, state: &ConnectionState) {
+    serve_connection(shared, stream, state);
+    // Act on a failure this connection found now, not at the next poll.
     fatal_failure(shared);
 }
 
-/// `response_sent` is set once the final response is written.
-pub(super) fn serve_connection(shared: &Shared, mut stream: TcpStream, response_sent: &AtomicBool) {
+/// Serves the requests of one connection: one, or with keep-alive the
+/// sequential (and pipelined) requests a client sends until it closes, an
+/// answer says close, the idle timeout passes or the listener evicts the
+/// parked connection.
+pub(super) fn serve_connection(shared: &Shared, mut stream: TcpStream, state: &ConnectionState) {
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
+    // SSE events are small writes, and the WebSocket path disables Nagle
+    // for the same reason: waiting for a delayed acknowledgement turns token
+    // arrivals into 40 ms bursts on some clients.
+    let _ = stream.set_nodelay(true);
+    let mut connection = Connection {
+        pending: Vec::new(),
+        served: 0,
+        was_parked: false,
+    };
+    loop {
+        if connection.served > 0 {
+            let idle = shared
+                .options
+                .keep_alive_idle_timeout
+                .max(Duration::from_millis(1));
+            let _ = stream.set_read_timeout(Some(idle));
+        }
+        if !serve_request(shared, &mut stream, state, &mut connection) {
+            break;
+        }
+        connection.served += 1;
+    }
+}
+
+/// What one connection carries from request to request.
+struct Connection {
+    /// Bytes a previous request read past its body, which already belong
+    /// to the next request on a reused connection.
+    pending: Vec<u8>,
+    /// Requests answered on this connection.
+    served: usize,
+    /// The previous response parked this connection: a parked flag cleared
+    /// by someone else then means the listener evicted it.
+    was_parked: bool,
+}
+
+/// Serves one request; true when the connection stays open for another.
+fn serve_request(
+    shared: &Shared,
+    stream: &mut TcpStream,
+    state: &ConnectionState,
+    connection: &mut Connection,
+) -> bool {
     let start = Instant::now();
     let elapsed_ms = || start.elapsed().as_secs_f64() * 1e3;
     let mut request = HttpRequest {
@@ -371,13 +494,50 @@ pub(super) fn serve_connection(shared: &Shared, mut stream: TcpStream, response_
         ..HttpRequest::default()
     };
     let mut http11 = false;
-    let parsed = read_request(shared, &mut stream, &mut request, &mut http11);
-    if matches!(parsed, Parsed::Complete)
-        && let Ok(peer) = stream.try_clone()
-    {
+    let parsed = read_request(
+        shared,
+        stream,
+        &mut request,
+        &mut http11,
+        &mut connection.pending,
+    );
+    let mut idle_close = matches!(parsed, Parsed::Idle);
+    if connection.served > 0 {
+        // Leave the parked state under the lock the listener evicts with,
+        // so an evicted connection never serves the request it raced in,
+        // and a served one is counted again before it does any work.
+        let _workers = lock(&shared.workers);
+        if connection.was_parked && !state.parked.load(Ordering::Acquire) {
+            idle_close = true;
+        } else {
+            state.parked.store(false, Ordering::Release);
+            if !idle_close {
+                state.response_sent.store(false, Ordering::Release);
+            }
+        }
+    }
+    if idle_close {
+        return false;
+    }
+    let complete = matches!(parsed, Parsed::Complete);
+    if complete && let Ok(peer) = stream.try_clone() {
         let check: CancellationCheck = Arc::new(move || is_peer_disconnected(&peer));
         request.is_cancelled = Some(check);
     }
+    // HTTP/1.1 keeps the connection unless it says close; HTTP/1.0 only when
+    // it asks for keep-alive. A framing failure may leave unread bytes on
+    // the socket, so it closes.
+    let connection_header = request.header("connection");
+    let keep_request = complete
+        && shared.options.keep_alive
+        && if http11 {
+            !has_token(&connection_header, "close")
+        } else {
+            has_token(&connection_header, "keep-alive")
+        };
+    // An upgrade request keeps its trailing bytes for the WebSocket, so a
+    // route that declines the upgrade cannot hand them to a next request.
+    let upgrade_request = complete && is_websocket_upgrade(&request);
     // Successful health, metrics and video status polling stay quiet at the
     // default level; debug shows them, to tell whether anything arrives.
     let log_request = matches!(request.method.as_str(), "POST" | "DELETE")
@@ -390,7 +550,6 @@ pub(super) fn serve_connection(shared: &Shared, mut stream: TcpStream, response_
     } else {
         LogLevel::Debug
     };
-    let complete = matches!(parsed, Parsed::Complete);
     if complete && logging::enabled(request_level) {
         logging::log(
             request_level,
@@ -412,7 +571,7 @@ pub(super) fn serve_connection(shared: &Shared, mut stream: TcpStream, response_
             "invalid_request_error",
             "payload_too_large",
         )),
-        Parsed::Malformed => Ok(err(
+        Parsed::Malformed | Parsed::Idle => Ok(err(
             400,
             "Bad Request",
             "malformed request",
@@ -436,18 +595,29 @@ pub(super) fn serve_connection(shared: &Shared, mut stream: TcpStream, response_
     let mut response = match outcome {
         Ok(response) => response,
         Err(error) => {
-            fail(&mut stream, &request, &error, false, 0, elapsed_ms());
-            response_sent.store(true, Ordering::Release);
-            return;
+            fail(stream, &request, &error, false, 0, elapsed_ms());
+            state.response_sent.store(true, Ordering::Release);
+            return false;
         }
     };
     response
         .headers
         .push(("X-Request-ID".into(), request.request_id.clone()));
     let status = response.status;
+    // A HEAD response carries no body, so a streamed one cannot be framed
+    // for reuse. The response that reaches the request limit says close, so
+    // a pooled client does not send a request the server already decided to
+    // drop.
+    let head_request = request.method == "HEAD";
+    let mut keep_alive = keep_request
+        && response.websocket.is_none()
+        && !upgrade_request
+        && !(head_request && response.streaming_body.is_some())
+        && connection.served + 1 < shared.options.max_requests_per_connection;
+    let mut response_started = false;
     let mut connected: bool;
     if let Some(handler) = response.websocket.take() {
-        connected = send_all(&mut stream, &build_response_head(&response, None));
+        connected = send_all(stream, &build_response_head(&response, None, false));
         if connected
             && let Ok(socket_stream) = stream.try_clone()
             && let Ok(socket) = WebSocket::new(socket_stream, std::mem::take(&mut request.body))
@@ -456,6 +626,8 @@ pub(super) fn serve_connection(shared: &Shared, mut stream: TcpStream, response_
         }
     } else if let Some(body) = response.streaming_body.take() {
         let chunked = http11 && !response.has_header("content-length");
+        // Without chunked framing only the connection close marks the end.
+        keep_alive = keep_alive && chunked;
         if chunked {
             response
                 .headers
@@ -463,14 +635,14 @@ pub(super) fn serve_connection(shared: &Shared, mut stream: TcpStream, response_
         }
         // Text streams commit their headers when generation starts, so an
         // earlier failure still answers with a real status.
-        let head = build_response_head(&response, None);
+        let head = build_response_head(&response, None, keep_alive);
         let deferred = response.defer_stream_headers;
-        connected = deferred || send_all(&mut stream, &head);
+        connected = deferred || send_all(stream, &head);
         if connected {
             let heartbeat = Some(shared.options.sse_heartbeat_interval)
                 .filter(|interval| !interval.is_zero() && is_event_stream(&response));
             let link = Mutex::new(StreamLink {
-                stream: &mut stream,
+                stream: &mut *stream,
                 chunked,
                 connected,
                 last_write: Instant::now(),
@@ -524,29 +696,66 @@ pub(super) fn serve_connection(shared: &Shared, mut stream: TcpStream, response_
             let (started, pending_head) = (link.head.is_none(), link.head);
             connected = link.connected;
             if let Err(error) = streamed {
-                fail(&mut stream, &request, &error, started, status, elapsed_ms());
-                response_sent.store(true, Ordering::Release);
-                return;
+                fail(stream, &request, &error, started, status, elapsed_ms());
+                state.response_sent.store(true, Ordering::Release);
+                return false;
             }
             // A stream that ended without writing still commits a valid,
             // empty response.
             if let Some(head) = pending_head {
-                connected = connected && send_all(&mut stream, &head);
+                connected = connected && send_all(stream, &head);
             }
+            response_started = true;
             // An SSE error is a complete protocol response; a failed raw PCM
             // stream must stay incomplete, or it looks like shorter audio.
             let stream_failed = response.stream_log.as_ref().is_some_and(|log| {
                 let log = lock(log);
                 !log.error_code.is_empty() && !log.error_event_sent
             });
+            let mut terminated = false;
             if connected && chunked && !stream_failed {
-                connected = send_all(&mut stream, b"0\r\n\r\n");
+                connected = send_all(stream, b"0\r\n\r\n");
+                terminated = connected;
             }
+            // An unterminated body ends only when the connection closes, so
+            // a reused connection would leave the client waiting for the
+            // idle timeout before it sees the failure.
+            keep_alive = keep_alive && terminated;
         }
     } else {
-        connected = send_all(&mut stream, &build_response(&response));
+        // HEAD gets the headers, the body's Content-Length included, but
+        // never the body: on a reused connection those bytes would read as
+        // the start of the next response.
+        let payload = if head_request {
+            build_response_head(
+                &response,
+                (!bodiless_status(status)).then_some(response.body.len()),
+                keep_alive,
+            )
+        } else {
+            build_response(&response, keep_alive)
+        };
+        response_started = true;
+        connected = send_all(stream, &payload);
     }
-    response_sent.store(true, Ordering::Release);
+    // The response is on the wire. Mark it before logging, which can block
+    // this thread while another connection waits for a slot. A connection
+    // kept for another request is parked from here: it holds no request, so
+    // it does not count toward the limit, and the listener may close it to
+    // admit a new client. A pipelined request already read is not idle: it
+    // stays counted as serving and is never evicted.
+    let continues = connected && response_started && keep_alive;
+    {
+        let _workers = lock(&shared.workers);
+        connection.was_parked = continues && connection.pending.is_empty();
+        if connection.was_parked {
+            *lock(&state.parked_since) = Instant::now();
+        }
+        state.parked.store(connection.was_parked, Ordering::Release);
+        state
+            .response_sent
+            .store(!continues || connection.was_parked, Ordering::Release);
+    }
     let mut outcome = if connected {
         "completed"
     } else {
@@ -576,6 +785,7 @@ pub(super) fn serve_connection(shared: &Shared, mut stream: TcpStream, response_
         outcome,
         request_level,
     );
+    continues
 }
 
 /// A failure of the handler or of a started stream (a C++ exception at the
@@ -603,6 +813,27 @@ pub(super) fn fail(
                 _ => "Service Unavailable",
             };
             let mut response = err(status, reason, message, "server_error", code.stable_code());
+            // A memory refusal names its bytes in the error and under
+            // `usage.gufo` (`TextGenerationErrorResponse`).
+            let (required, remaining) = (error.required_bytes(), error.remaining_bytes());
+            if required.is_some() || remaining.is_some() {
+                let mut detail = Value::object()
+                    .with("message", message)
+                    .with("type", "server_error")
+                    .with("code", code.stable_code());
+                let mut gufo = Value::object().with("code", code.stable_code());
+                for (name, bytes) in [("required_bytes", required), ("remaining_bytes", remaining)]
+                {
+                    if let Some(bytes) = bytes {
+                        detail.set(name, bytes);
+                        gufo.set(name, bytes);
+                    }
+                }
+                let body = Value::object()
+                    .with("error", detail)
+                    .with("usage", Value::object().with("gufo", gufo));
+                response.body = dump(&body);
+            }
             if code.retryable() {
                 response = response.with_header("Retry-After", "1");
             }
@@ -649,6 +880,6 @@ pub(super) fn fail(
         LogLevel::Info,
     );
     if !response_started {
-        let _ = send_all(stream, &build_response(&response));
+        let _ = send_all(stream, &build_response(&response, false));
     }
 }

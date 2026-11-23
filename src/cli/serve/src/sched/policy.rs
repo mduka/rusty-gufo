@@ -8,7 +8,9 @@ use super::PrefillRate;
 /// The policy's prompt granularity (`kPrefillUnitTokens`). A prompt within
 /// it runs unsplit beside decoders, a layered pass gets at most one group
 /// per unit of its tokens (arXiv 2510.08055, section 4.4), and a long prompt
-/// alone stops after each unit while a short peer or a capture waits.
+/// alone stops after each unit while a short peer or a capture waits. While a
+/// session is free, a lone prompt keeps the profile's pass width, so an
+/// arrival waits at most one such pass.
 pub const PREFILL_UNIT_TOKENS: usize = 512;
 
 /// Longest a decoder should wait for one layer group of a prompt pass, in
@@ -63,6 +65,8 @@ pub struct WorkQueues<'a> {
     pub forming_batch: bool,
     /// No prefill unit has run beside decoders since the last decode.
     pub after_decode: bool,
+    /// A free session would admit a request arriving during this unit.
+    pub admission_open: bool,
 }
 
 impl Default for WorkQueues<'_> {
@@ -73,6 +77,7 @@ impl Default for WorkQueues<'_> {
             capturing: false,
             forming_batch: false,
             after_decode: true,
+            admission_open: false,
         }
     }
 }
@@ -205,14 +210,23 @@ impl Policy {
         }
 
         // Bound work for short waiting prefills and captures as well as
-        // decoders. Long prefills alone retain the model's efficient chunk
-        // size.
+        // decoders. A long prefill alone keeps the profile's pass width while
+        // a free session could admit an arrival, which then waits for one
+        // such pass, not a wider one the runner takes when nobody can join
+        // (Gufo #470). Otherwise it retains the runner's own widest pass.
         let peer_waiting =
             queues.capturing || queues.prefilling[1..].iter().any(|peer| self.short(peer));
+        let incremental = self.options.incremental_prefill;
+        let max_tokens = if incremental && peer_waiting {
+            Some(self.options.unit_tokens)
+        } else if incremental && queues.admission_open {
+            Some(self.options.profile.pass_tokens)
+        } else {
+            None
+        };
         Some(Work::Prefill(PrefillWork {
             peer_waiting,
-            max_tokens: (self.options.incremental_prefill && peer_waiting)
-                .then_some(self.options.unit_tokens),
+            max_tokens,
             ..PrefillWork::default()
         }))
     }
@@ -377,6 +391,47 @@ mod tests {
             },
         ));
         assert!(!work.beside_decoders && !work.peer_waiting && work.max_tokens.is_none());
+    }
+
+    /// While another session could admit an arrival, a lone prompt keeps the
+    /// profile's pass width, so the arrival waits for one such pass (Gufo
+    /// #470, `FreeSessionBoundsLonePasses`).
+    #[test]
+    fn a_free_session_bounds_lone_passes() {
+        let policy = profiled(4096, 8, 1);
+        let queue = prefilling(&[12000]);
+        let open = |queue| WorkQueues {
+            prefilling: queue,
+            admission_open: true,
+            ..WorkQueues::default()
+        };
+        let work = prefill(next(&policy, open(&queue)));
+        assert!(
+            !work.beside_decoders
+                && !work.peer_waiting
+                && work.max_tokens == Some(4096)
+                && work.layer_groups == 1
+        );
+        // Every session taken: nobody can join, so the runner's widest pass.
+        let work = prefill(next(
+            &policy,
+            with_prefilling(WorkQueues::default(), &queue),
+        ));
+        assert_eq!(work.max_tokens, None);
+        // A waiting short peer still bounds it to one unit.
+        let short_peer = prefilling(&[12000, 25]);
+        let work = prefill(next(&policy, open(&short_peer)));
+        assert!(work.peer_waiting && work.max_tokens == Some(PREFILL_UNIT_TOKENS));
+        // A runner that prefills whole prompts is not bounded.
+        let whole = Policy::new(PolicyOptions {
+            profile: TextSchedulingProfile {
+                pass_tokens: 4096,
+                ..UNIT
+            },
+            ..PolicyOptions::default()
+        })
+        .unwrap();
+        assert_eq!(prefill(next(&whole, open(&queue))).max_tokens, None);
     }
 
     #[test]

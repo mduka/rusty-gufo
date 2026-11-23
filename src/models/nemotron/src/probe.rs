@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use gufo_core::gguf::{Gguf, read_header};
+use gufo_core::gguf::Gguf;
 
 use crate::config::Config;
 
@@ -19,8 +19,8 @@ pub fn probe_bolt(model_root: &Path) -> bool {
     if !model_root.is_file() {
         return false;
     }
-    let Ok((header, len)) = read_header(model_root) else {
+    let Ok(file) = gufo_hip::MappedFile::open(model_root) else {
         return false;
     };
-    Gguf::parse_prefix(&header, len).is_ok_and(|gguf| probe_bolt_gguf(&gguf))
+    Gguf::parse(file.bytes()).is_ok_and(|gguf| probe_bolt_gguf(&gguf))
 }

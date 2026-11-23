@@ -194,6 +194,31 @@ fn grouped_backing() {
     empty(&foreign);
 }
 
+/// A private state as large as 15.7 GB of 64 KiB blocks (240k blocks)
+/// reserves its run in linear time. The pairwise duplicate check took 20 s
+/// for it; this bound is far above the linear cost, even in a debug build.
+#[test]
+fn large_backing_group() {
+    const COUNT: usize = 1 << 18;
+    let ledger = ResourceLedger::new(limits(COUNT * 64, COUNT * 64, 0, COUNT * 64));
+    let mut pages: Vec<ResourceCharge> = (0..COUNT).map(|_| charge(&ledger, FREE, 64)).collect();
+    let started = std::time::Instant::now();
+    let mut group = ResourceCharge::reserve_backing_group(&pages, PRIVATE).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(group.info().unwrap().bytes == COUNT * 64 && group.info().unwrap().reserved);
+    group = ResourceReservation::default();
+    // A repeat anywhere in a large run is still refused, leaving it free.
+    let free = ledger.snapshot();
+    let mut repeated = pages.clone();
+    *repeated.last_mut().unwrap() = pages[COUNT / 2].clone();
+    invalid(ResourceCharge::reserve_backing_group(&repeated, SPILL));
+    assert_eq!(ledger.snapshot(), free);
+    repeated.clear();
+    pages.clear();
+    let _ = group;
+    empty(&ledger);
+}
+
 #[test]
 fn free_backing_search() {
     const COUNT: usize = 9;

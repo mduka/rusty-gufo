@@ -346,6 +346,50 @@ fn reserve_survives_idle_release() {
     assert_eq!(f.pool.release_free(), 0, "the reserve stays");
 }
 
+/// Under host memory pressure the pool gives back whole free segments from
+/// the top, the reserve included, up to about the bytes asked for; a held
+/// block keeps its segment, and released backing grows back as captures need
+/// it (Gufo #932, `CommittedBackingPool::Surrender` of pinned segments).
+#[test]
+fn surrender_releases_free_segments() {
+    let f = fixture(LONG);
+    f.pool.reserve(2 * SEGMENT);
+    f.pool.grow_ahead(4 * SEGMENT);
+    f.pool.wait_for_growth();
+    assert_eq!(f.pool.committed_bytes(), 4 * SEGMENT);
+    let held = f
+        .pool
+        .try_acquire(Category::PrivateState, BLOCK)
+        .expect("acquire")
+        .expect("block");
+    assert_eq!(f.pool.surrender(0), 0, "nothing asked, nothing released");
+    // A little more than one segment asked: whole segments go.
+    assert_eq!(f.pool.surrender(SEGMENT + 1), 2 * SEGMENT);
+    assert_eq!(f.pool.committed_bytes(), 2 * SEGMENT);
+    // Below the reserve, but not the segment the held block keeps.
+    assert_eq!(f.pool.surrender(usize::MAX), SEGMENT);
+    assert_eq!(f.pool.committed_bytes(), SEGMENT);
+    assert_eq!(free(&f.ledger), SEGMENT - BLOCK);
+    assert!(
+        f.events
+            .lock()
+            .expect("events")
+            .iter()
+            .any(|line| line.contains("event=backing_released reason=host_pressure"))
+    );
+    drop(held);
+    assert_eq!(f.pool.surrender(usize::MAX), SEGMENT);
+    assert_eq!(f.pool.committed_bytes(), 0);
+    // Captures grow it back.
+    let block = f
+        .pool
+        .try_acquire(Category::PrivateState, BLOCK)
+        .expect("acquire")
+        .expect("block");
+    assert_eq!(f.pool.committed_bytes(), SEGMENT);
+    drop(block);
+}
+
 /// Activity before the deadline postpones the idle release.
 #[test]
 fn activity_postpones_release() {

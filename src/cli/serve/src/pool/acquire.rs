@@ -99,7 +99,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             let common =
                 self.cache
                     .cached_prefix_tokens(request.prompt(), context.as_deref(), true);
-            if common >= request.prefill_position() + SHARED_PREFIX_MIN_TOKENS
+            if common >= request.prefill_position() + SHARED_BRANCH_MIN_TOKENS
                 && (common + SHARED_CHECKPOINT_SLACK < request.prompt_tokens()
                     || (self.shared_prefix_max_boundaries != 0
                         && common >= self.shared_prefix_min_tokens

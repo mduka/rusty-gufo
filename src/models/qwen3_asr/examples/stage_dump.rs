@@ -21,7 +21,7 @@ fn main() -> Result<(), String> {
     };
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let bytes = std::fs::read(wav).map_err(|e| e.to_string())?;
-    let waveform = audio::resample_mono_16k(&audio::decode_wav(&bytes)?)?;
+    let waveform = audio::resample_mono_16k(&audio::decode_recording(&bytes)?)?;
     let features = audio::log_mel_features(&waveform)?;
     write(out, "waveform.f32", &waveform, f32::to_le_bytes);
     write(out, "features.f32", &features.values, f32::to_le_bytes);

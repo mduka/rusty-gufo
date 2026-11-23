@@ -75,19 +75,49 @@ impl Default for TranscriptionResult {
     }
 }
 
+/// A failed transcription: a human-readable message, and
+/// `TranscriptionResult::invalid_audio`: the request's audio could not be
+/// decoded, so the caller's input, not the model, is at fault.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TranscriptionError {
+    pub message: String,
+    pub invalid_audio: bool,
+}
+
+impl From<String> for TranscriptionError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            invalid_audio: false,
+        }
+    }
+}
+
+impl From<&str> for TranscriptionError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl std::fmt::Display for TranscriptionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Receives the cumulative transcript during generation; returning false
 /// cancels.
 pub type TextSink<'a> = &'a mut dyn FnMut(&str) -> bool;
 
 /// The transcription entry point (`AsrServiceOptions::Runner`): the request,
 /// an optional progress sink and a cancellation check polled during
-/// generation. The error is a human-readable message.
+/// generation.
 pub type AsrRunner = Box<
     dyn Fn(
             &TranscriptionRequest,
             Option<TextSink<'_>>,
             &dyn Fn() -> bool,
-        ) -> Result<TranscriptionResult, String>
+        ) -> Result<TranscriptionResult, TranscriptionError>
         + Send
         + Sync,
 >;

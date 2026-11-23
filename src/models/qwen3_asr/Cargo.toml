@@ -18,10 +18,13 @@ gufo-audio-decode.workspace = true
 gufo-core.workspace = true
 gufo-hip.workspace = true
 gufo-qwen3-asr-kernels = { path = "kernels" }
-serde_json.workspace = true
 
 [build-dependencies]
 gufo-kernel-build.workspace = true
+
+[dev-dependencies]
+# The transcription test's expected-output fixture.
+serde_json.workspace = true
 
 [lints]
 workspace = true

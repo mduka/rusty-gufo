@@ -19,15 +19,17 @@ cache-testing = ["gufo-cache/testing"]
 [dependencies]
 gufo-cache.workspace = true
 gufo-formats.workspace = true
+gufo-gguf.workspace = true
+gufo-json.workspace = true
+gufo-json-schema.workspace = true
 memchr.workspace = true
 unicode-normalization.workspace = true
 unicode-properties.workspace = true
 rustix.workspace = true
 sha2.workspace = true
 gufo-png-decode.workspace = true
+gufo-jpeg-decode.workspace = true
 image-webp.workspace = true
-zune-core.workspace = true
-zune-jpeg.workspace = true
 
 [dev-dependencies]
 # Writes the fixtures of the PNG decoding tests.

@@ -124,7 +124,8 @@ privacy-safe scheduler and stage metrics used by
 `tools/serving/gufo-serving-bench.py`: queue, prefill, decode, TTFT and ITL timing;
 actual prefill work; cache use; logical concurrency; physical execution width;
 and the executed plan. Prompts, generated text, local paths, request IDs, and
-token IDs are excluded.
+token IDs are excluded. `tools/serving/gufo-interface-bench.py` reads the same
+metrics to separate connection, framing and token-arrival cost from generation.
 
 DeepSeek V4 Flash batches up to eight active requests. Each request owns its
 attention caches, compressor state, position, and sampling state. Dense and
@@ -173,8 +174,10 @@ groups take about 250 ms each, from the measured prefill rate, and a prompt
 within 512 tokens runs unsplit. Gemma 4 and Qwen3.6 35B-A3B run unsplit
 passes of 512 tokens beside decoders, as their extensions declare. A prompt
 that one pass finishes goes before longer ones. A lone request keeps the
-model's own pass width; beside a waiting short prompt or a pending capture it
-stops after 512 tokens. `--prefill-chunk` is ignored with a warning.
+profile's pass width while another session is free, so a request arriving
+during it waits for one such pass, and the model's own, possibly wider, pass
+when every session is taken; beside a waiting short prompt or a pending
+capture it stops after 512 tokens. `--prefill-chunk` is ignored with a warning.
 `usage.gufo` reports `max_prefill_layer_groups` and `prefill_yield_rounds`
 (the decode rounds other requests ran inside this prompt's passes, whose time
 `prefill_ms` excludes).
@@ -199,9 +202,11 @@ at 32 GiB and half the available host RAM after model/state allocation, respecti
 container limits. Available RAM is `MemAvailable` minus `CmaFree`: free CMA
 pages, such as the kernel's KHO scratch area on Ubuntu 26.04, only hold
 movable pages, not GPU allocations. 27B also checks HIP free memory. A
-positive value sets a byte cap that may exceed the automatic budget, up to the
-available host RAM minus 4 GiB; the startup line reports both as
-`automatic_bytes` and `max_bytes`.
+positive value sets a byte cap that may exceed the automatic budget, up to
+`MemAvailable` minus the larger of `CmaFree` and a 4 GiB host reserve (within
+a container, its limit minus 4 GiB). The OS keeps its reserve in the free CMA
+pages, which the cache cannot pin, so the two are not subtracted together. The
+startup line reports both as `automatic_bytes` and `max_bytes`.
 The pinned disk staging buffer comes out of that ceiling, and `max_bytes`
 excludes it.
 The 128 checkpoint records are independent of `--sessions`; more than one can
@@ -659,6 +664,10 @@ and supports `json`, `text`, and `verbose_json`. `stream=true` with JSON emits
 OpenAI transcript delta/done events. Long uploads are split within model
 capacity; `max_tokens` applies per chunk. Timestamp (`timestamp_granularities[]`)
 and logprobs (`include[]`) requests are rejected; unknown fields are ignored.
+Qwen3-ASR takes WAV, FLAC, MP3 and Ogg Vorbis uploads (Ogg Opus is refused).
+A `file` it cannot decode returns 400 `invalid_audio_input` (an
+`invalid_audio_input` error event when streaming); other failures return 500
+`transcription_failed`.
 
 `GET /v1/realtime?intent=transcription` upgrades to OpenAI's realtime
 transcription WebSocket interface. [ASR streaming examples](models/qwen3-asr/README.md#streaming)
@@ -715,7 +724,7 @@ processing defaults; `null` counts as omitted.
 | `cfg_scale` | Forwarded as given (A1111 clients send 7), 0 to 100. Omitted uses the model default (1, unguided, for Qwen-Image-2.1 and Turbo, so a negative prompt alone has no effect) |
 | `steps` | 2 to 100; omitted uses the checkpoint default (40; Turbo accepts only 8) |
 | `seed` | Integer; negative or omitted is random. Batch images use consecutive seeds |
-| `width`, `height` | Positive; multiples of 32, at most 4096 per side and 4 megapixels. `txt2img` default 1024 × 1024 |
+| `width`, `height` | Positive; multiples of 32, at most 4096 per side and 4.5 megapixels. `txt2img` default 1024 × 1024 |
 | `batch_size` | Image count, 1 to 10 (default 1). `n_iter` is ignored |
 | `lora` | Adapter list; see below |
 | `init_images` | `img2img` only, required: the first entry, as base64 or a base64 data URL; URLs are not fetched |
@@ -1083,6 +1092,9 @@ Streaming objects use `chat.completion.chunk` and end with the compatibility
 sentinel expected by common clients. `usage` reports
 `completion_tokens_details.reasoning_tokens`, the generated reasoning tokens
 the completion count includes, beside `prompt_tokens_details.cached_tokens`.
+They are counted in the text the response parsers read, without the
+reasoning delimiters: from the reasoning the prompt opened, or a block the
+output opens itself after blank text, to the close (or the end).
 
 Generated tool-call arguments keep each number as the model wrote it, as
 llama.cpp returns them: `1.0`, `1e5` and integers above 2^53 reach the client
@@ -1384,6 +1396,11 @@ models:
 `--served-model-name` with them, or set `useModelName` so llama-swap sends the
 primary ID instead.
 
+While `gufo serve llm` loads, its 503 body reports the load stage, which
+llama-swap v269 and later show; each new stage restarts the
+`healthCheckTimeout` countdown. Set `healthCheckTimeout` to cover the longest
+stage, usually loading the weights or walking the disk cache.
+
 ## Errors
 
 Return an OpenAI-style error object:
@@ -1410,8 +1427,15 @@ Use appropriate HTTP status codes:
 - `429` admission queue full or rate limit exceeded
 - `499` internally recorded client cancellation
 - `500` internal failure
-- `503` model or backend unavailable, GPU context lost (`device_lost`), or
-  scheduler failed (`scheduler_failed`)
+- `503` model or backend unavailable, GPU context lost (`device_lost`),
+  scheduler failed (`scheduler_failed`), or a host that other processes left
+  more than 2 GiB short of its 4 GiB memory reserve (`insufficient_memory`,
+  retryable, with the shortfall as `error.required_bytes`,
+  `error.remaining_bytes` 0 and the same values under `usage.gufo`). While
+  the server is idle and the host is short of its reserve, the RAM cache
+  gives memory back until `MemAvailable` is 2 GiB above it, evicting
+  checkpoints as needed (`event=host_pressure_release`); retry, or close the
+  other program.
 
 Generation stops at the request budget or context capacity and reports a
 length finish reason when either limit is reached.
@@ -1455,6 +1479,13 @@ Qwen image inputs have no fixed image-count cap. Their expanded tokens must fit
 the model context; image-byte, pixel, request-body and read-time budgets still
 apply to the submitted history, including base64 images.
 
+The server keeps HTTP/1.1 connections open for sequential requests, so a
+reverse proxy can reuse upstream connections. An HTTP/1.0 request without
+`Connection: keep-alive`, or `Connection: close`, closes the connection after
+its response. An idle connection closes after 5 seconds, after 100 requests,
+or earlier when a new client needs its slot, so a pooled client should retry
+a request that fails on a reused connection before any response arrives.
+
 The HTTP transport bounds connection count and request-body size. The scheduler
 bounds admission and output buffering and propagates client cancellation to
 model runners. An in-flight GPU operation may finish before its request retires.
@@ -1478,9 +1509,17 @@ recorded device state without performing GPU work on each poll. HTTP model repla
 conversations are not implemented.
 
 While `gufo serve llm` loads its model and walks the disk cache tier, the port
-already answers every request, `/health` included, with 503
-`{"error":{"message":"Loading model","type":"unavailable_error","code":"loading"}}`
-and `Retry-After: 1`, as llama-server does. A refused connection therefore
+already answers every request, `/health` included, with 503 and
+`Retry-After: 1`, as llama-server does. The body carries llama-server's error
+object plus the load stage as top-level `progress` (0 to 1) and `message`:
+
+```json
+{"error":{"message":"Loading model","type":"unavailable_error","code":"loading"},"progress":0.05,"message":"Loading weights"}
+```
+
+The stages are `Opening model` (0), `Loading weights` (0.05) and
+`Preparing sessions and cache` (0.9), which includes the disk-tier walk.
+`progress` marks the stage, not a share of the remaining time. A refused connection therefore
 means the process is not running; supervisors such as llama-swap, which treat
 only a 200 health check as ready, keep waiting until the model is loaded. If
 the address cannot be bound early, the port stays closed until the load ends.
@@ -1491,7 +1530,10 @@ seconds of continuous idle time, then every five seconds while idle. The probe
 uses a preallocated four-byte buffer and private stream. Submission and polling
 never wait for completion; an outstanding probe is reused. Arriving requests
 interrupt the idle wait and execute without waiting for that probe. Active
-inference performs no periodic device checks.
+inference performs no periodic device checks. On going idle and about once a
+second while idle, the scheduler also lets the model return memory only
+running work holds and checks the host's available memory (a
+`/proc/meminfo` read).
 
 After a generation failure the scheduler also runs a bounded device probe
 (at most 5 s), before invalidating request state.

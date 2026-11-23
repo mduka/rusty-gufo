@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gufo_serve::asr_model::{
-    TextSink, TranscriptionRequest, TranscriptionResult, TranscriptionTimings,
+    TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult, TranscriptionTimings,
 };
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
 use gufo_serve::audio_asr_api::handle_audio_asr_api_request;
@@ -15,6 +15,8 @@ use gufo_serve::http::{HttpRequest, HttpResponse};
 
 #[derive(Default)]
 struct FakeRunner {
+    fail: bool,
+    invalid_audio: bool,
     calls: usize,
     wav_bytes: usize,
     context: String,
@@ -28,7 +30,7 @@ fn run(
     fake: &Fake,
     request: &TranscriptionRequest,
     on_text: Option<TextSink<'_>>,
-) -> Result<TranscriptionResult, String> {
+) -> Result<TranscriptionResult, TranscriptionError> {
     {
         let mut fake = fake.lock().expect("fake");
         fake.calls += 1;
@@ -36,6 +38,12 @@ fn run(
         fake.context = request.context.clone();
         fake.language = request.language.clone();
         fake.maximum_tokens = request.max_new_tokens;
+        if fake.fail {
+            return Err(TranscriptionError {
+                message: "Qwen3-ASR audio is truncated".into(),
+                invalid_audio: fake.invalid_audio,
+            });
+        }
     }
     let result = TranscriptionResult {
         language: "English".into(),
@@ -226,6 +234,45 @@ fn formats_and_validation() {
     );
 }
 
+/// `TestFailures`: undecodable audio is the client's error, buffered and
+/// streamed; other runner failures stay server errors.
+#[test]
+fn failures() {
+    let fake = Fake::default();
+    let service = make_service(&fake);
+    {
+        let mut fake = fake.lock().expect("fake");
+        fake.fail = true;
+        fake.invalid_audio = true;
+    }
+    let malformed = send(&service, multipart("json", "", ""));
+    assert!(
+        malformed.status == 400
+            && body_text(&malformed).contains("\"code\":\"invalid_audio_input\"")
+            && body_text(&malformed).contains("audio is truncated"),
+        "undecodable audio is a client error"
+    );
+    let stream = send(&service, multipart("json", "", "true"));
+    let log = stream.stream_log.clone().expect("stream log");
+    let mut events = Vec::new();
+    (stream.streaming_body.expect("streaming body"))(&mut |part: &[u8]| {
+        events.extend_from_slice(part);
+        true
+    })
+    .expect("stream");
+    assert!(
+        log.lock().expect("log").error_code == "invalid_audio_input"
+            && String::from_utf8_lossy(&events).contains("\"code\":\"invalid_audio_input\""),
+        "streaming reports undecodable audio as invalid input"
+    );
+    fake.lock().expect("fake").invalid_audio = false;
+    let failed = send(&service, multipart("json", "", ""));
+    assert!(
+        failed.status == 500 && body_text(&failed).contains("\"code\":\"transcription_failed\""),
+        "other runner failures stay server errors"
+    );
+}
+
 #[test]
 fn streaming() {
     let fake = Fake::default();
@@ -331,7 +378,8 @@ fn the_native_runtime_is_created_after_validation_and_admits_per_chunk() {
     assert_eq!(
         failed
             .transcribe(&TranscriptionRequest::default(), None, &|| false)
-            .expect_err("unready"),
+            .expect_err("unready")
+            .message,
         "load failed"
     );
 

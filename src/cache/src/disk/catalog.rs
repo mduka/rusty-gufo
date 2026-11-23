@@ -8,9 +8,10 @@
 //! successful use; startup ties and untouched publications order by
 //! checkpoint ID. Eviction takes superseded generated history first, then
 //! conversations not reused within one turnover of the disk budget, least
-//! recently used first (recency includes descendants), keeping leaves, then
-//! shared forks; ties free the most unique payload. Use history persists
-//! through the store's advisory records.
+//! recently used first (recency includes descendants and the admission of a
+//! prefix no other branch shares), keeping leaves, then shared forks; ties
+//! free the most unique payload. Use history persists through the store's
+//! advisory records.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -54,7 +55,23 @@ struct Record {
     use_dirty: bool,
     /// Kept with the record, so eviction needs no candidate table.
     eviction_order: [u64; 5],
+    /// Valid peers on this record's branch: its prefixes, its descendants
+    /// and checkpoints of the same tokens. `evict_one` counts them before
+    /// ranking.
+    branch: usize,
+    /// Admission tick; startup discovery uses the persisted last use.
+    published: u64,
     _metadata: ResourceCharge,
+}
+
+/// The entry one [`DiskCatalog::evict_one`] retired, and the eviction class
+/// that selected it.
+pub struct DiskEviction {
+    pub description: Arc<DiskDescription>,
+    /// Superseded generated history.
+    pub superseded: bool,
+    /// Reused within one disk turnover.
+    pub reused: bool,
 }
 
 /// `a` is a strict prefix of `b` in one conversation.
@@ -63,6 +80,16 @@ fn below(a: &DiskManifest, b: &DiskManifest) -> bool {
         && (a.input == b.input || a.lineage == b.lineage)
         && a.tokens.len() < b.tokens.len()
         && b.tokens[..a.tokens.len()] == a.tokens[..]
+}
+
+/// `a` and `b` lie on one branch: one is a prefix of the other, or both hold
+/// the same tokens.
+fn same_branch(a: &DiskManifest, b: &DiskManifest) -> bool {
+    match a.tokens.len().cmp(&b.tokens.len()) {
+        std::cmp::Ordering::Equal => a.compatibility == b.compatibility && a.tokens == b.tokens,
+        std::cmp::Ordering::Less => below(a, b),
+        std::cmp::Ordering::Greater => below(b, a),
+    }
 }
 
 struct Bucket {
@@ -183,6 +210,21 @@ impl DiskCatalog {
             let peer_manifest = peer.description.manifest();
             if below(peer_manifest, manifest) {
                 rooted = true;
+                // Every checkpoint on this record's branch is also on its
+                // prefix's branch. Equal counts mean no other branch shares
+                // the prefix, so it belongs to this conversation, and the
+                // record takes its admission: a prefix published after its
+                // leaf (spacing and write order decide that) then cannot
+                // outlive the leaf, and the role order below retires the
+                // covered prefix first. A restore lends nothing: a client
+                // that resumed at the prefix did not match the leaf. Shared
+                // prefixes and learned branch points lend nothing either, so
+                // one conversation never keeps another's leaves.
+                if peer_manifest.purpose != CheckpointPurpose::Learned
+                    && peer.branch == record.branch
+                {
+                    recency = recency.max(peer.published);
+                }
             }
             if !below(manifest, peer_manifest) {
                 continue;
@@ -223,6 +265,22 @@ impl DiskCatalog {
             u64::MAX - self.unique_bytes(manifest),
             manifest.checkpoint.0,
         ]
+    }
+
+    /// The valid peers on `record`'s branch; zero for an invalid record.
+    fn branch(&self, record: &Record) -> usize {
+        if record.invalid {
+            return 0;
+        }
+        let manifest = record.description.manifest();
+        self.records
+            .values()
+            .filter(|peer| {
+                !peer.invalid
+                    && !std::ptr::eq(*peer, record)
+                    && same_branch(manifest, peer.description.manifest())
+            })
+            .count()
     }
 
     fn tick(&mut self) -> Result<u64> {
@@ -328,7 +386,8 @@ impl DiskCatalog {
             &self.ledger,
             std::mem::size_of::<(u64, Record)>() + std::mem::size_of::<((u64, u64), u64)>() + 128,
         )?;
-        let manifest = description.manifest().clone();
+        let held = description.clone();
+        let manifest = held.manifest();
         self.records.insert(
             id.0,
             Record {
@@ -338,18 +397,20 @@ impl DiskCatalog {
                 invalid: false,
                 use_dirty: false,
                 eviction_order: [0; 5],
+                branch: 0,
+                published: used,
                 _metadata: metadata,
             },
         );
         self.lru.insert((used, id.0), id.0);
-        let added = dependencies(&manifest, |private, file| {
+        let added = dependencies(manifest, |private, file| {
             self.add_dependency((private, file), id.0)
         })
         .and_then(|()| {
             if loading {
                 return Ok(());
             }
-            let bytes = self.unique_bytes(&manifest);
+            let bytes = self.unique_bytes(manifest);
             self.admitted_bytes = self
                 .admitted_bytes
                 .checked_add(bytes)
@@ -400,9 +461,18 @@ impl DiskCatalog {
 
     /// Evicts an unpinned entry, superseded history before conversation
     /// frontiers. A busy writer ends the attempt at once; capacity is
-    /// credited only after the store's durable retirement succeeds.
-    pub fn evict_one(&mut self, index: &mut PrefixIndex) -> Result<bool> {
+    /// credited only after the store's durable retirement succeeds. Returns
+    /// the retired entry, or `None` when nothing was retired.
+    pub fn evict_one(&mut self, index: &mut PrefixIndex) -> Result<Option<DiskEviction>> {
         self.reconcile(index);
+        let branches: Vec<usize> = self
+            .records
+            .values()
+            .map(|record| self.branch(record))
+            .collect();
+        for (record, branch) in self.records.values_mut().zip(branches) {
+            record.branch = branch;
+        }
         let orders: Vec<(u64, [u64; 5])> = self
             .records
             .iter()
@@ -421,11 +491,12 @@ impl DiskCatalog {
                 .min_by_key(|(_, record)| record.eviction_order)
                 .map(|(&id, _)| id)
             else {
-                return Ok(false);
+                return Ok(None);
             };
             let Some(record) = self.records.get_mut(&id) else {
-                return Ok(false);
+                return Ok(None);
             };
+            let tier = record.eviction_order[0];
             // Marks a reader-pinned candidate as tried.
             record.eviction_order = [u64::MAX; 5];
             let description = record.description.clone();
@@ -433,13 +504,17 @@ impl DiskCatalog {
                 .store
                 .try_retire(description.manifest().checkpoint, description.epoch())?;
             match result {
-                DiskRetireResult::Busy => return Ok(false),
+                DiskRetireResult::Busy => return Ok(None),
                 DiskRetireResult::Pinned => continue,
                 DiskRetireResult::Retired | DiskRetireResult::Missing => {
                     index.remove_durable(&description, false);
                     self.erase(id);
                     if result == DiskRetireResult::Retired {
-                        return Ok(true);
+                        return Ok(Some(DiskEviction {
+                            description,
+                            superseded: tier == 0,
+                            reused: tier == 2,
+                        }));
                     }
                 }
             }

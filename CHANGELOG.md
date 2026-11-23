@@ -189,6 +189,21 @@ Notable user-facing changes are recorded here. Versions follow
   the close delimiter's line is ignored.
 * A server whose port is taken says so: `bind() failed on HOST:PORT (error
   98): the port is already in use, another server (gufo?) listens on it`.
+* JPEG inputs decode through Gufo 0.36.0's decoder, so their pixels, and the
+  outputs on them, are Gufo's. A JPEG that ends before its EOI marker is
+  refused with 400 `invalid JPEG image`, as arithmetic-coded and lossless
+  JPEG files already were.
+* GGUF headers, JSON, JSON Schema patterns and disk cache manifests are read
+  by Gufo 0.36.0's Rust components, with Gufo's limits and messages: a GGUF
+  header beyond the 128 MiB descriptor limit names that limit, and a
+  `split.count` of 0 reads as one file, as llama.cpp reads it.
+* The prompt cache keeps what Gufo 0.36.0 keeps: a system prompt shared by
+  short requests is learned as a branch point from 192 common tokens, one
+  grid checkpoint of a long document reaches disk so another question about
+  it restores it after a restart, a new short conversation keeps its
+  checkpoint for a sixteenth of the RAM budget, queued turn ends reach disk
+  unless the write queue is full, and a full cache ledger no longer fails the
+  reply.
 
 ## 0.1.0 (2026-11-12)
 

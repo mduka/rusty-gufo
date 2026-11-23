@@ -8,6 +8,57 @@ pub(crate) fn sse(value: &Value) -> Vec<u8> {
     format!("data: {}\n\n", value.dump().unwrap_or_default()).into_bytes()
 }
 
+/// `text` as a JSON string, quotes included, exactly as [`Value::dump`]
+/// writes it.
+fn json_string(text: &str) -> String {
+    Value::from(text).dump().unwrap_or_default()
+}
+
+/// The SSE frames of one streamed Chat Completion (`StreamingResponse`):
+/// the id/object/created/model/choices envelope is identical for every
+/// token, so it is serialized once; only the delta changes. Each frame is
+/// the bytes [`sse`] writes for [`choice_chunk`] with that delta, without a
+/// JSON DOM per token.
+struct ChunkFrames {
+    prefix: String,
+}
+
+impl ChunkFrames {
+    const SUFFIX: &'static str = ",\"finish_reason\":null}]}\n\n";
+
+    fn new(id: &str, created: u64, model: &str) -> Self {
+        Self {
+            prefix: format!(
+                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\
+                 \"model\":{},\"choices\":[{{\"index\":0,\"delta\":",
+                json_string(id),
+                json_string(model)
+            ),
+        }
+    }
+
+    /// The frame of `delta`, a serialized JSON object, with the token's log
+    /// probabilities when given.
+    fn frame(&self, delta: &str, logprobs: Option<&str>) -> Vec<u8> {
+        let mut frame = String::with_capacity(
+            self.prefix.len() + delta.len() + logprobs.map_or(0, str::len) + 64,
+        );
+        frame.push_str(&self.prefix);
+        frame.push_str(delta);
+        if let Some(logprobs) = logprobs {
+            frame.push_str(",\"logprobs\":");
+            frame.push_str(logprobs);
+        }
+        frame.push_str(Self::SUFFIX);
+        frame.into_bytes()
+    }
+
+    /// The frame of a delta with one text member, `field`.
+    fn text(&self, field: &str, text: &str, logprobs: Option<&str>) -> Vec<u8> {
+        self.frame(&format!("{{\"{field}\":{}}}", json_string(text)), logprobs)
+    }
+}
+
 pub(super) fn base_chunk(id: &str, created: u64, model: &str) -> Value {
     Value::object()
         .with("id", id)
@@ -649,14 +700,12 @@ pub(super) fn streaming_response(
         let started = std::cell::Cell::new(false);
         let writer = std::cell::RefCell::new(writer);
         let write = |bytes: &[u8]| (writer.borrow_mut())(bytes);
+        let frames = ChunkFrames::new(&id, created, &model);
         // The role chunk commits the deferred headers, once the request
         // starts or produces anything; failures before it are HTTP errors.
         let begin = || {
             if !started.replace(true) {
-                let role_delta = Value::object().with("role", "assistant");
-                connected.set(write(&sse(&choice_chunk(
-                    &id, created, &model, role_delta, None, None,
-                ))));
+                connected.set(write(&frames.frame(r#"{"role":"assistant"}"#, None)));
             }
             connected.get()
         };
@@ -665,13 +714,12 @@ pub(super) fn streaming_response(
             return Ok(());
         }
         // The log probabilities of the current token go with its first
-        // delta, or with an empty one when its text is held back.
-        let pending_logprobs = std::cell::RefCell::new(None::<Value>);
+        // delta, or with an empty one when its text is held back; kept
+        // serialized.
+        let pending_logprobs = std::cell::RefCell::new(None::<String>);
         let write_choice = |delta: Value| {
             let logprobs = pending_logprobs.borrow_mut().take();
-            write(&sse(&choice_chunk(
-                &id, created, &model, delta, None, logprobs,
-            )))
+            write(&frames.frame(&delta.dump().unwrap_or_default(), logprobs.as_deref()))
         };
         let mut filter = StreamingTextFilter::structured(
             initial,
@@ -679,12 +727,13 @@ pub(super) fn streaming_response(
                 if text.is_empty() {
                     return true;
                 }
-                let delta = if reasoning {
-                    Value::object().with("reasoning_content", text)
+                let field = if reasoning {
+                    "reasoning_content"
                 } else {
-                    Value::object().with("content", text)
+                    "content"
                 };
-                let sent = write_choice(delta);
+                let logprobs = pending_logprobs.borrow_mut().take();
+                let sent = write(&frames.text(field, text, logprobs.as_deref()));
                 connected.set(sent);
                 sent
             },
@@ -726,8 +775,11 @@ pub(super) fn streaming_response(
                 on_token: Some(&mut |piece| {
                     if let (Some(values), Some(count)) = (piece.logprobs, request.sampling.logprobs)
                     {
-                        *pending_logprobs.borrow_mut() =
-                            Some(chat_logprobs(std::slice::from_ref(values), count));
+                        *pending_logprobs.borrow_mut() = Some(
+                            chat_logprobs(std::slice::from_ref(values), count)
+                                .dump()
+                                .unwrap_or_default(),
+                        );
                     }
                     if !begin() || !filter.push(piece, false) {
                         return false;

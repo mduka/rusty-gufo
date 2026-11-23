@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use gufo_core::gguf::{Gguf, read_header};
+use gufo_core::gguf::{Gguf, open_error};
 use gufo_core::gguf_identity;
 use gufo_core::json;
 use gufo_core::json_constraint::{ConstraintVocabulary, Piece, ToolFormat};
@@ -55,10 +55,10 @@ pub struct RunnerOptions {
 /// Whether the model at `path` is a DeepSeek V4 Flash (`deepseek4`)
 /// artifact; its chat template is checked when the runner loads.
 pub fn supports(path: &Path) -> bool {
-    let Ok((header, len)) = read_header(path) else {
+    let Ok(file) = gufo_hip::MappedFile::open(path) else {
         return false;
     };
-    Gguf::parse_prefix(&header, len)
+    Gguf::parse(file.bytes())
         .is_ok_and(|gguf| gguf.string("general.architecture") == Some(b"deepseek4"))
 }
 
@@ -66,10 +66,9 @@ pub fn supports(path: &Path) -> bool {
 /// `deepseek4.context_length`, which must lie in [2, `u32::MAX`].
 fn native_context(path: &Path) -> Result<u32> {
     const INVALID: &str = "GGUF has no valid native context length; specify --context";
-    let (header, len) =
-        read_header(path).map_err(|e| Error::invalid(format!("Failed to open GGUF: {e}")))?;
-    let gguf = Gguf::parse_prefix(&header, len)
-        .map_err(|e| Error::invalid(format!("Failed to open GGUF: {e}")))?;
+    let failed = |e: String| Error::invalid(format!("Failed to open GGUF: {e}"));
+    let file = gufo_hip::MappedFile::open(path).map_err(|e| failed(open_error(path, &e)))?;
+    let gguf = Gguf::parse(file.bytes()).map_err(failed)?;
     let native = gguf.u64("deepseek4.context_length").unwrap_or(0);
     match u32::try_from(native) {
         Ok(context) if context >= 2 => Ok(context),

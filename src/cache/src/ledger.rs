@@ -545,11 +545,19 @@ impl ResourceCharge {
             allocations.push(token.allocation.clone());
         }
         let first = allocations[0].clone();
-        for (i, allocation) in allocations.iter().enumerate().skip(1) {
-            if !Arc::ptr_eq(&allocation.ledger, &first.ledger) {
-                return Err(Error::InvalidArgument("backing assignment spans ledgers"));
-            }
-            if allocations[..i].iter().any(|a| Arc::ptr_eq(a, allocation)) {
+        if allocations
+            .iter()
+            .skip(1)
+            .any(|allocation| !Arc::ptr_eq(&allocation.ledger, &first.ledger))
+        {
+            return Err(Error::InvalidArgument("backing assignment spans ledgers"));
+        }
+        // Sorted, not pairwise: a 15.7 GB private state is 240k blocks, and
+        // comparing each with every earlier one held its capture for 20 s.
+        if allocations.len() > 1 {
+            let mut seen: Vec<*const Allocation> = allocations.iter().map(Arc::as_ptr).collect();
+            seen.sort_unstable();
+            if seen.windows(2).any(|pair| pair[0] == pair[1]) {
                 return Err(Error::InvalidArgument("duplicate backing block"));
             }
         }

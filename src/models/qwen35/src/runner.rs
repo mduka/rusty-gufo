@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use gufo_core::gguf::{Gguf, read_header};
+use gufo_core::gguf::Gguf;
 use gufo_core::gguf_identity;
 use gufo_core::json_constraint::{ConstraintVocabulary, ToolFormat};
 use gufo_core::qwen_tokenizer::{QwenTokenizer, StopTokens};
@@ -207,10 +207,10 @@ pub struct DFlashOptions {
 /// artifact of a shape and formats the Rust kernels carry, with a pinned
 /// template.
 pub fn supports(path: &Path) -> bool {
-    let Ok((header, len)) = read_header(path) else {
+    let Ok(file) = gufo_hip::MappedFile::open(path) else {
         return false;
     };
-    let Ok(gguf) = Gguf::parse_prefix(&header, len) else {
+    let Ok(gguf) = Gguf::parse(file.bytes()) else {
         return false;
     };
     let architecture = gguf.string("general.architecture");

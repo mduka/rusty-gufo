@@ -82,6 +82,21 @@ impl fmt::Display for SchemaError {
 
 impl std::error::Error for SchemaError {}
 
+/// A failed call into gufo-json-schema (`detail::JsonSchemaCall::Check`):
+/// its reasons come without the `JSON Schema: ` prefix.
+impl From<gufo_json_schema::Failure> for SchemaError {
+    fn from(failure: gufo_json_schema::Failure) -> Self {
+        match failure {
+            gufo_json_schema::Failure::Rejected(reason) => Self::invalid(&reason),
+            gufo_json_schema::Failure::Empty(reason) => {
+                Self::Empty(format!("JSON Schema: {reason}"))
+            }
+            gufo_json_schema::Failure::NoMemory => Self::runtime("std::bad_alloc"),
+            gufo_json_schema::Failure::Stopped => Self::runtime("JSON Schema compiler failed"),
+        }
+    }
+}
+
 impl From<SchemaError> for Error {
     fn from(error: SchemaError) -> Self {
         match error {
@@ -828,26 +843,13 @@ impl JsonConstraint {
         } else if format == ToolFormat::Json {
             let begin = grammar.tool_literal(marker)?;
             alternatives.push(vec![begin, calls]);
-        } else if gemma {
-            // Gemma 4 writes its call marker directly: unbounded whitespace
-            // would let a model refuse a required call with spaces until its
-            // token limit.
+        } else {
+            // A provider call starts at its marker, tagged arguments or not.
+            // Unbounded whitespace would let a model refuse a required call
+            // with newlines until its token limit.
             let space = grammar.space_rule()?;
             let begin = grammar.tool_literal(marker)?;
             alternatives.push(vec![space, begin, calls]);
-        } else {
-            // Native calls may follow whitespace the template leaves.
-            let mut whitespace = ByteClass::default();
-            for &byte in b" \t\r\n" {
-                whitespace.set(byte);
-            }
-            grammar.check_capacity(1, 1, 0, 0)?;
-            let terminal = TERMINAL | grammar.classes.len() as u32;
-            grammar.classes.push(whitespace);
-            let ws = grammar.rules.len() as u32;
-            grammar.rules.push(vec![Vec::new(), vec![terminal, ws]]);
-            let begin = grammar.tool_literal(marker)?;
-            alternatives.push(vec![ws, begin, calls]);
         }
         grammar.check_capacity(1, 0, 0, 0)?;
         grammar.root = grammar.rules.len() as u32;

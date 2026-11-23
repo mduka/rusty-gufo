@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from gufo.control_tokens import kEndOfText, kImEnd, kImStart  # noqa: E402
 
 from metrics import validate_tool_events
+from transports import streaming_modes
 
 
 OLD_TEXT = '    """Fixture notes."""}}]}}</tool_call>\n\n<tool_call>(\'tool\', \'{\''
@@ -348,7 +349,7 @@ def check_unfinished_lookalike(client, model, checks, chat_result):
         "parameters": {"type": "object",
                        "properties": {"text": {"type": "string"}},
                        "required": ["text"]}}}]
-    for streaming in (False, True):
+    for streaming in streaming_modes():
         mode = "stream" if streaming else "buffered"
         label = f"unfinished_lookalike_tail_{mode}"
         request = dict(model=model,
@@ -385,7 +386,7 @@ def check_tail_lookalike_content(client, model, checks, chat_result):
                        "properties": {"text": {"type": "string"}},
                        "required": ["text"]}}}]
     for name, (prompt, literal) in TAIL_LOOKALIKE_CASES.items():
-        for streaming in (False, True):
+        for streaming in streaming_modes():
             mode = "stream" if streaming else "buffered"
             label = f"tail_lookalike_{name}_{mode}"
             request = dict(model=model,
@@ -451,7 +452,7 @@ def check_envelope_closer_framing(client, model, checks, chat_result, deepseek=F
         # A shape may override the documented call format: the model can only
         # name the markup it was handed, so testing a family means handing it.
         system = SHAPE_SYSTEM.get(name, ENVELOPE_SYSTEM)
-        for streaming in (False, True):
+        for streaming in streaming_modes():
             mode = "stream" if streaming else "buffered"
             label = f"envelope_closer_{name}_{mode}"
             messages = [{"role": "user", "content": prompt}]
@@ -474,10 +475,11 @@ def check_envelope_closer_framing(client, model, checks, chat_result, deepseek=F
                     "markup the model wrote instead of a call stays visible", result)
             elif name in commands:
                 assert_terminal_call(result, commands[name])
-            elif not deepseek and result["tools"]:
+            elif result["tools"]:
                 # A literal <tool_call> in Qwen prose triggers the call grammar,
                 # and calls end the output, exactly as in llama.cpp (Gufo #438), and a
-                # model asked to write markup may print it with terminal instead.
+                # model asked to write markup may print it with terminal instead;
+                # DeepSeek does that through its native block (Gufo #670).
                 # Either call must still be native and leak no framing; the
                 # documented shapes can keep calling until the token limit.
                 assert result["finish"] in ("tool_calls", "length"), result
@@ -552,7 +554,7 @@ def check_envelope_closer_framing(client, model, checks, chat_result, deepseek=F
                 assert_no_envelope_framing(result)
 
     # No tools: the envelope is prose, so nothing about it is framing.
-    for streaming in (False, True):
+    for streaming in streaming_modes():
         mode = "stream" if streaming else "buffered"
         label = f"envelope_closer_no_tools_{mode}"
         request = dict(model=model,
@@ -571,7 +573,7 @@ def check_envelope_closer_framing(client, model, checks, chat_result, deepseek=F
 
     # Reuse an actual warm turn, then contaminate its replay as the old client
     # did. Vocabulary spellings in assistant/tool data must remain literal text.
-    for streaming in (False, True):
+    for streaming in streaming_modes():
         mode = "stream" if streaming else "buffered"
         label = f"envelope_closer_replayed_history_{mode}"
         request = dict(model=model,
@@ -609,7 +611,7 @@ def check_literal_protocol_data(client, model, checks, chat_result):
         "comparison": "3 < 5 and x < y.",
     }
     for name, literal in literals.items():
-        for streaming in (False, True):
+        for streaming in streaming_modes():
             label = f"literal_protocol_{name}_{'stream' if streaming else 'buffered'}"
             # The Qwen preset's presence penalty covers the prompt window, so
             # an exact echo is penalized; llama.cpp declines this one too.
@@ -641,7 +643,7 @@ def check_html_content(client, model, checks, chat_result):
                        "required": ["text"]}}}]
     prompt = ("Write a minimal HTML page with a heading that says Hello and one "
               "paragraph. Reply with the HTML only, no explanation.")
-    for streaming in (False, True):
+    for streaming in streaming_modes():
         mode = "stream" if streaming else "buffered"
         label = f"html_content_{mode}"
         request = dict(model=model,
@@ -710,7 +712,7 @@ def check_quoted_then_real_call(client, model, checks, chat_result, deepseek=Fal
         "command": {"type": "string"}}, "required": ["command"]}}
     for name, (system, prompt, opener) in QUOTED_THEN_CALL_CASES.items():
         documented = 0
-        for streaming in (False, True):
+        for streaming in streaming_modes():
             mode = "stream" if streaming else "buffered"
             label = f"quoted_then_call_{name}_{mode}"
             request = dict(model=model,
@@ -756,7 +758,7 @@ def check_unfinished_inline_then_call(client, model, checks, chat_result):
     """A stray backtick followed by one newline must not swallow a real call."""
     for name, prefix in (("filename", "I'll update `config.py"),
                          ("apostrophe", "Let`s write it.")):
-        for streaming in (False, True):
+        for streaming in streaming_modes():
             mode = "stream" if streaming else "buffered"
             label = f"unfinished_inline_then_call_{name}_{mode}"
             request = dict(model=model, messages=[{"role": "system", "content":

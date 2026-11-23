@@ -1,4 +1,5 @@
-//! CPU audio frontend: WAV decoding (Gufo's strict WAV reader), mono 16 kHz
+//! CPU audio frontend: decoding (Gufo's strict WAV reader, then the shared
+//! decoder for FLAC, MP3, Ogg Vorbis and other WAV), mono 16 kHz
 //! resampling, log-mel features and chunking. Every floating-point operation
 //! keeps the order and precision of the C++ frontend (`audio.cpp`), so
 //! features are bit-identical.
@@ -44,7 +45,9 @@ pub struct AudioChunk {
     pub samples: usize,
 }
 
-/// What the strict WAV reader accepts for uploads (`kWavLimits`).
+/// What the strict WAV reader accepts for uploads (`kWavLimits`). PCM and
+/// float WAV keep this reader, so their samples, and therefore transcripts,
+/// do not change.
 const WAV_LIMITS: AudioLimits = AudioLimits {
     formats: Formats::PcmWav,
     max_channels: MAXIMUM_CHANNELS,
@@ -55,31 +58,54 @@ const WAV_LIMITS: AudioLimits = AudioLimits {
     downmix_mono: false,
 };
 
-/// The message of a rejected upload (`WavMessage`).
-fn wav_message(error: Error) -> &'static str {
+/// Everything else the shared decoder reads (`kEncodedLimits`): FLAC, MP3,
+/// Ogg Vorbis, and 8-bit, float64, A-law, mu-law and ADPCM WAV. ASR only
+/// needs mono, so the channels are mixed down while decoding instead of
+/// being held until resampling.
+const ENCODED_LIMITS: AudioLimits = AudioLimits {
+    formats: Formats::All,
+    downmix_mono: true,
+    ..WAV_LIMITS
+};
+
+/// The message of a rejected upload (`AudioMessage`). Gufo also names Ogg
+/// Opus, which this build refuses (no libopus).
+fn audio_message(error: Error) -> &'static str {
     match error {
-        Error::Unrecognized => "Qwen3-ASR input must be a RIFF WAV",
-        Error::MalformedHeader => "Qwen3-ASR WAV fmt chunk is invalid",
-        Error::UnsupportedCodec | Error::OutOfBounds | Error::NoAudio => {
-            "Qwen3-ASR WAV format is unsupported"
+        Error::Unrecognized | Error::UnsupportedCodec | Error::UnsupportedLayout => {
+            "Qwen3-ASR input must be WAV, FLAC, MP3 or Ogg Vorbis"
         }
-        Error::UnsupportedLayout => "Qwen3-ASR supports PCM16/24/32 or float32 interleaved WAV",
-        Error::TooLong => "Qwen3-ASR WAV must be at most 30 minutes",
-        Error::Truncated => "Qwen3-ASR WAV is truncated",
-        Error::NonFinite => "Qwen3-ASR WAV contains non-finite samples",
-        Error::Stopped => "Qwen3-ASR WAV could not be decoded",
+        Error::MalformedHeader => "Qwen3-ASR audio header is invalid",
+        Error::OutOfBounds => "Qwen3-ASR audio must have 1 to 8 channels and at most 192 kHz",
+        Error::NoAudio => "Qwen3-ASR audio contains no samples",
+        Error::TooLong => "Qwen3-ASR audio must be at most 30 minutes",
+        Error::Truncated => "Qwen3-ASR audio is truncated",
+        Error::NonFinite => "Qwen3-ASR audio contains non-finite samples",
+        Error::Stopped => "Qwen3-ASR audio could not be decoded",
     }
 }
 
-/// Decodes a RIFF WAV with PCM16/24/32 or float32 interleaved samples
-/// through Gufo's strict WAV reader; floats are clamped to [-1, 1].
-pub fn decode_wav(bytes: &[u8]) -> Result<AudioBuffer, String> {
-    let wav = decode_audio(bytes, &WAV_LIMITS, &mut || false)
-        .map_err(|error| wav_message(error).to_string())?;
+/// Decodes a recorded file (`DecodeWav`): WAV, FLAC, MP3 or Ogg Vorbis, at
+/// most 8 channels, 192 kHz and 30 minutes. PCM16/24/32 and float32 WAV go
+/// through Gufo's strict WAV reader (floats clamped to [-1, 1], channels kept
+/// for [`resample_mono_16k`] to mix); every other input through the shared
+/// decoder, mixed to mono.
+pub fn decode_recording(bytes: &[u8]) -> Result<AudioBuffer, String> {
+    let decoded = match decode_audio(bytes, &WAV_LIMITS, &mut || false) {
+        Ok(wav) => wav,
+        // Only a container, codec or sample width the strict reader does not
+        // take goes on to the shared decoder; a WAV it rejected for any other
+        // reason, such as its length, would be rejected there too.
+        Err(Error::Unrecognized | Error::UnsupportedCodec | Error::UnsupportedLayout) => {
+            decode_audio(bytes, &ENCODED_LIMITS, &mut || false)
+                .map_err(|error| audio_message(error).to_string())?
+        }
+        Err(error) => return Err(audio_message(error).to_string()),
+    };
     Ok(AudioBuffer {
-        sample_rate: wav.sample_rate,
-        channels: wav.channels,
-        samples: wav.samples,
+        sample_rate: decoded.sample_rate,
+        channels: decoded.channels,
+        samples: decoded.samples,
     })
 }
 
@@ -496,17 +522,23 @@ mod tests {
 
     #[test]
     fn pcm_formats_scale_like_the_cpp_decoder() {
-        let pcm16 = decode_wav(&wav(1, 1, 16_000, 16, &[0x00, 0x80, 0xFF, 0x7F])).unwrap();
+        let pcm16 = decode_recording(&wav(1, 1, 16_000, 16, &[0x00, 0x80, 0xFF, 0x7F])).unwrap();
         assert_eq!(pcm16.samples, [-1.0, 32767.0 / 32768.0]);
-        let pcm24 = decode_wav(&wav(1, 2, 48_000, 24, &[0, 0, 0x80, 0xFF, 0xFF, 0x7F])).unwrap();
+        let pcm24 =
+            decode_recording(&wav(1, 2, 48_000, 24, &[0, 0, 0x80, 0xFF, 0xFF, 0x7F])).unwrap();
         assert_eq!(pcm24.channels, 2);
         assert_eq!(pcm24.samples, [-1.0, 8_388_607.0f32 / 8_388_608.0]);
-        let float = decode_wav(&wav(3, 1, 8_000, 32, &2.5f32.to_le_bytes())).unwrap();
+        let float = decode_recording(&wav(3, 1, 8_000, 32, &2.5f32.to_le_bytes())).unwrap();
         assert_eq!(float.samples, [1.0]);
         let nan = wav(3, 1, 8_000, 32, &f32::NAN.to_le_bytes());
-        assert!(decode_wav(&nan).unwrap_err().contains("non-finite"));
-        assert!(decode_wav(&wav(1, 1, 16_000, 8, &[1, 2])).is_err());
-        assert!(decode_wav(b"RIFF").is_err());
+        assert!(decode_recording(&nan).unwrap_err().contains("non-finite"));
+        // Sample widths the strict reader refuses go to the shared decoder,
+        // which mixes them to mono.
+        let pcm8 = decode_recording(&wav(1, 2, 22_050, 8, &[0, 128, 255, 64])).unwrap();
+        assert_eq!((pcm8.sample_rate, pcm8.channels), (22_050, 1));
+        assert_eq!(pcm8.samples.len(), 2);
+        assert_eq!(pcm8.samples[0], -0.5);
+        assert!(decode_recording(b"RIFF").is_err());
     }
 
     #[test]

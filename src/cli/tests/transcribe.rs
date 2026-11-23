@@ -34,7 +34,7 @@ fn usage_errors_exit_with_two() {
     assert!(help.status.success());
     // The C++ help text (ArgParser appends its own usage suffix).
     let text = String::from_utf8_lossy(&help.stdout).into_owned();
-    assert!(text.starts_with("Usage: gufo transcribe [OPTIONS] [WAV] [OPTIONS] [ARGS...]"));
+    assert!(text.starts_with("Usage: gufo transcribe [OPTIONS] [AUDIO] [OPTIONS] [ARGS...]"));
     assert!(text.contains("-n, --max-tokens <N>"), "{text}");
     let missing = gufo(&["transcribe", "--model", "m", "/nonexistent.wav"]);
     assert_eq!(missing.status.code(), Some(1));

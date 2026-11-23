@@ -78,6 +78,10 @@ pub struct GenerationResult {
     pub completion_tokens: usize,
     /// Generated reasoning tokens, without the closing delimiter.
     pub reasoning_tokens: usize,
+    /// With exact incremental text: the byte length of the runner's pieces
+    /// after each generated token, so per-token accounting reads the text
+    /// the response parsers read rather than re-decoding tokens.
+    pub piece_ends: Vec<usize>,
     /// Speculative verification rounds actually executed.
     pub draft_rounds: usize,
     pub draft_tokens: usize,
@@ -151,6 +155,7 @@ impl Default for GenerationResult {
             component_cache: None,
             completion_tokens: 0,
             reasoning_tokens: 0,
+            piece_ends: Vec::new(),
             draft_rounds: 0,
             draft_tokens: 0,
             draft_accepted_tokens: 0,

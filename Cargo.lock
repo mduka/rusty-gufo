@@ -323,9 +323,16 @@ name = "gufo-cache"
 version = "0.1.0"
 dependencies = [
  "gufo-cache",
+ "gufo-cache-manifest",
  "rustix",
- "safe_arch",
  "tempfile",
+]
+
+[[package]]
+name = "gufo-cache-manifest"
+version = "0.1.0"
+dependencies = [
+ "safe_arch",
 ]
 
 [[package]]
@@ -342,6 +349,10 @@ version = "0.1.0"
 dependencies = [
  "gufo-cache",
  "gufo-formats",
+ "gufo-gguf",
+ "gufo-jpeg-decode",
+ "gufo-json",
+ "gufo-json-schema",
  "gufo-png-decode",
  "image-webp",
  "memchr",
@@ -351,8 +362,6 @@ dependencies = [
  "sha2",
  "unicode-normalization",
  "unicode-properties",
- "zune-core",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -448,6 +457,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gufo-gguf"
+version = "0.1.0"
+
+[[package]]
 name = "gufo-hip"
 version = "0.1.0"
 dependencies = [
@@ -473,6 +486,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gufo-jpeg-decode"
+version = "0.1.0"
+dependencies = [
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "gufo-json"
+version = "0.1.0"
+
+[[package]]
+name = "gufo-json-schema"
+version = "0.1.0"
+
+[[package]]
 name = "gufo-kernel-build"
 version = "0.1.0"
 dependencies = [
@@ -483,9 +512,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gufo-mem"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+]
+
+[[package]]
 name = "gufo-model"
 version = "0.1.0"
 dependencies = [
+ "gufo-core",
  "rustix",
  "serde_json",
  "sha1_smol",

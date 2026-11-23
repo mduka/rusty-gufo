@@ -597,9 +597,10 @@ fn conversation(first: Token, size: usize) -> Vec<Token> {
 
 #[test]
 fn cheap_checkpoints_give_way_first() {
-    // An idle deep conversation outlives newer short requests. Retry copies
-    // still go before any cheap checkpoint.
-    let mut f = PressureFixture::new(1 << 30);
+    // An idle deep conversation outlives newer short requests once a
+    // sixteenth of the budget was admitted after them: here under one
+    // checkpoint. Retry copies still go before any cheap checkpoint.
+    let mut f = PressureFixture::new(16 * 4096);
     let idle = f.add_plain(&conversation(1, 16));
     let first = f.add_plain(&conversation(2, 7));
     let second = f.add_plain(&conversation(3, 7));
@@ -621,6 +622,22 @@ fn cheap_checkpoints_give_way_first() {
     assert_eq!(f.reclaim(), first);
     assert_eq!(f.reclaim(), second);
     assert_eq!(f.reclaim(), idle);
+}
+
+/// A new short conversation keeps its recency until a sixteenth of the
+/// budget is admitted after it. The next unrelated request then evicts a
+/// stale deep conversation instead, and the short one's follow-up still
+/// reuses its checkpoint.
+#[test]
+fn new_short_conversation_keeps_recency() {
+    let mut f = PressureFixture::new(1 << 30);
+    let idle = f.add_plain(&conversation(1, 16));
+    let other = f.add_plain(&conversation(2, 16));
+    let fresh = f.add_plain(&conversation(3, 7));
+    assert_eq!(f.reclaim(), idle);
+    assert_eq!(f.cached(&conversation(3, 7)), 7);
+    assert_eq!(f.reclaim(), other);
+    assert_eq!(f.reclaim(), fresh);
 }
 
 /// Committed opaque payloads, as the C++ tests' `make_shared<int>(0)` owners.
@@ -664,7 +681,10 @@ fn short_window_checkpoints_are_cheap() {
         ComponentDescriptor::window(2, 1, 1024, 4, 32),
         ComponentDescriptor::private(3, 1, 4),
     ];
-    let ledger = ResourceLedger::new(ResourceLimits::new(1 << 30, 1 << 30, 0, 1 << 30));
+    // A sixteenth of this budget is under one short checkpoint, so each one
+    // ages out of its grace window when the next is admitted.
+    const RAM: usize = 16 * 16384;
+    let ledger = ResourceLedger::new(ResourceLimits::new(RAM, RAM, 0, RAM));
     {
         let log = Arc::new(Log::default());
         let mut index = PrefixIndex::new(&ledger).expect("index");
@@ -693,6 +713,7 @@ fn short_window_checkpoints_are_cheap() {
         let idle = add(&conversation(1, 80));
         let first = add(&conversation(2, 16));
         let second = add(&conversation(3, 16));
+        let newest = add(&conversation(4, 16));
         let mut reclaim = || {
             let incoming = [99; 9];
             assert!(policy.reclaim(&request(&incoming, Continuation)));
@@ -701,6 +722,7 @@ fn short_window_checkpoints_are_cheap() {
         assert_eq!(reclaim(), first);
         assert_eq!(reclaim(), second);
         assert_eq!(reclaim(), idle);
+        assert_eq!(reclaim(), newest);
     }
     assert_eq!(ledger.snapshot().total_bytes, 0);
 }
@@ -708,10 +730,11 @@ fn short_window_checkpoints_are_cheap() {
 #[test]
 fn reused_cheap_checkpoint_keeps_recency() {
     // A short checkpoint restored one request ago is not cheap any more.
-    let mut f = PressureFixture::new(1 << 30);
+    // The other short conversation is older than its grace window.
+    let mut f = PressureFixture::new(16 * 4096);
     let idle = f.add_plain(&conversation(1, 16));
-    let restored = f.add_plain(&conversation(2, 7));
     let other = f.add_plain(&conversation(3, 7));
+    let restored = f.add_plain(&conversation(2, 7));
     f.policy.touch(restored).expect("touch");
     assert_eq!(f.reclaim(), other);
     assert_eq!(f.reclaim(), idle);
@@ -849,6 +872,41 @@ fn resumed_retry_reclaims_covered_history() {
     // Last copies, branching prefixes and the current turn's edit
     // boundaries remain protected.
     assert!(!f.policy.reclaim(&r));
+}
+
+/// An unchanged retry resumed from its stable boundary would save only the
+/// framing with a full-prompt copy. It must not evict the conversation's own
+/// grid below that boundary: an edit of the last turn resumes there. Its
+/// source may still advance.
+#[test]
+fn short_retry_keeps_its_own_edit_history() {
+    for source_protected in [true, false] {
+        let mut f = PressureFixture::new(1 << 30);
+        let other = conversation(1, 16);
+        f.add_plain(&other);
+        let current = conversation(2, 16);
+        let _grid = f.add(&current[..8], History, false);
+        let stable = f.add_plain(&current);
+        let mut prompt = current.clone();
+        prompt.push(5);
+        let mut r = request(&prompt, Retry);
+        r.stable = 16;
+        r.reused = true;
+        r.reused_tokens = current.len() as Rows;
+        r.source = stable;
+        let protected_ids = [stable];
+        if source_protected {
+            r.protected_checkpoints = &protected_ids;
+        }
+        assert_eq!(f.policy.reclaim(&r), !source_protected);
+        if !source_protected {
+            assert_eq!(f.log.last().checkpoint, stable);
+        }
+        let mut edited = current.clone();
+        *edited.last_mut().expect("tokens") = 999;
+        assert_eq!(f.cached(&edited), 8);
+        assert_eq!(f.cached(&other), other.len() as Rows);
+    }
 }
 
 #[test]

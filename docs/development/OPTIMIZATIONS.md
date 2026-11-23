@@ -48,8 +48,8 @@ plus SSE4.1, SSSE3 and PCLMULQDQ only (0.93) gain less.
   up to 2 GiB of freed pool memory mapped, set after the pool's first
   allocation (HIP 7.15 ignores it before).
 - **Host CPU target x86-64-v3 plus PCLMULQDQ** (`.cargo/config.toml`,
-  November 2026; outputs unchanged). With PCLMULQDQ, gufo-cache folds the
-  disk checksum as C++ does (`disk/format.rs`, through `safe_arch`): 64 MiB in
+  November 2026; outputs unchanged). With PCLMULQDQ, gufo-cache-manifest
+  folds the disk checksum as C++ does (`crc.rs`, through `safe_arch`): 64 MiB in
   3.4 ms instead of 10.4 ms with the tables, about 18 ms less per 177 MB
   restore. A host benchmark outside the repository ran 63 CPU workloads,
   built from the same sources with and without the flags: every output hash

@@ -19,6 +19,12 @@ import urllib.request
 import numpy as np
 from PIL import Image
 
+# Gufo decodes JPEG with zune-jpeg, whose IDCT and chroma upsampling round
+# unlike Pillow's libjpeg-turbo. Against libjpeg-turbo's default IDCT, its
+# own fast IDCT measured 0.99974 on this fixture and 0.99915 on photos, and
+# zune-jpeg 0.99982 (0.99970 under --npu).
+JPEG_DECODER_COSINE = 0.9995
+
 
 def picture(spec, mode="RGB", encoding="PNG"):
     y, x, c = np.indices((spec["height"], spec["width"], 3), dtype=np.int64)
@@ -185,7 +191,7 @@ def main():
             assert len(body["data"][0]["embedding"]) == 768
             assert cosine(body["data"][0]["embedding"], fixture["cases"][0]["embedding"]) >= 0.9999
         # Compare the HTTP JPEG decoder with an independently Pillow-decoded
-        # lossless copy of exactly the same JPEG pixels.
+        # lossless copy of the same JPEG, within IDCT rounding.
         jpeg_url = picture(fixture["cases"][0]["images"][0], encoding="JPEG")
         decoded = Image.open(io.BytesIO(base64.b64decode(jpeg_url.split(",", 1)[1]))).convert("RGB")
         output = io.BytesIO()
@@ -194,12 +200,9 @@ def main():
         status, body = post([{"content": [{"type": "image_url", "image_url": {"url": url}}]}
                              for url in (jpeg_url, png_url)])
         assert status == 200, body
-        # zune-jpeg and Pillow's libjpeg differ by a few levels
-        # (docs/development/PARITY.md, "JPEG decoding"), so the two embeddings
-        # are close, not equal.
         agreement = cosine(body["data"][0]["embedding"], body["data"][1]["embedding"])
         print("jpeg_png", agreement, flush=True)
-        assert agreement >= 0.999
+        assert agreement >= JPEG_DECODER_COSINE
         for url in ["file:///etc/passwd", "http://127.0.0.1/test.png", "https://127.0.0.1/test.png", "data:image/png;base64,AAAA"]:
             status, body = post([{"content": [{"type": "image_url", "image_url": {"url": url}}]}])
             assert status == 400 and body["error"]["code"] == "invalid_image_input", body

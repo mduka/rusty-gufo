@@ -628,9 +628,10 @@ mod tests {
 
     use super::*;
 
-    /// A GGUF header of a four-layer `qwen35moe` model (2048 wide, eight
-    /// experts of 512) with an MTP block after it: its router and expert
-    /// tensors, the formats `overrides` give by name, no data.
+    /// A GGUF of a four-layer `qwen35moe` model (2048 wide, eight experts of
+    /// 512) with an MTP block after it: its router and expert tensors, the
+    /// formats `overrides` give by name, all at offset 0 of zeroed data as
+    /// long as the largest of them.
     fn header(overrides: &[(&str, GgmlType)]) -> Vec<u8> {
         fn string(out: &mut Vec<u8>, value: &str) {
             out.extend_from_slice(&(value.len() as u64).to_le_bytes());
@@ -685,12 +686,18 @@ mod tests {
             out.extend_from_slice(&ty.id().to_le_bytes());
             out.extend_from_slice(&0u64.to_le_bytes());
         }
+        let data = tensors
+            .iter()
+            .filter_map(|(_, ty, dims)| ty.encoded_bytes(dims.iter().product()))
+            .max()
+            .unwrap_or(0);
+        out.resize(out.len().next_multiple_of(32) + data as usize, 0);
         out
     }
 
     fn check(overrides: &[(&str, GgmlType)]) -> Result<(), String> {
         let bytes = header(overrides);
-        let gguf = Gguf::parse_prefix(&bytes, 1 << 40).unwrap();
+        let gguf = Gguf::parse(&bytes).unwrap();
         let config = ModelConfig::from_gguf(&gguf).unwrap();
         assert_eq!(config.num_layers, 4);
         check_expert_formats(&gguf, &config)
@@ -737,14 +744,8 @@ mod tests {
         assert!(q51.contains("down Q4_K, Q5_K, Q6_K or Q8_0"), "{q51}");
         // `supports` sees the same refusal through the header check.
         let bytes = header(&[("blk.3.ffn_down_exps.weight", GgmlType::Bf16)]);
-        assert!(!formats_supported(
-            &Gguf::parse_prefix(&bytes, 1 << 40).unwrap(),
-            4
-        ));
+        assert!(!formats_supported(&Gguf::parse(&bytes).unwrap(), 4));
         let bytes = header(&[]);
-        assert!(formats_supported(
-            &Gguf::parse_prefix(&bytes, 1 << 40).unwrap(),
-            4
-        ));
+        assert!(formats_supported(&Gguf::parse(&bytes).unwrap(), 4));
     }
 }

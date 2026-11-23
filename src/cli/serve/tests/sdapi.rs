@@ -313,6 +313,15 @@ fn txt2img() {
         "multiples of 32",
     );
     require_error(
+        &post(
+            &service,
+            "txt2img",
+            r#"{"prompt":"p","width":2432,"height":1952}"#,
+        ),
+        400,
+        "4.5 megapixels",
+    );
+    require_error(
         &post(&service, "txt2img", r#"{"prompt":"p","steps":1}"#),
         400,
         "steps",
@@ -439,6 +448,18 @@ fn img2img() {
         response.status == 200 && request.width == 256 && request.height == 512,
         "explicit size"
     );
+    // Qwen-Image-2.1's largest recommended size fits the limits (#1324).
+    let response = post(
+        &service,
+        "txt2img",
+        r#"{"prompt":"p","width":2400,"height":1792}"#,
+    );
+    let request = last(&recorder);
+    assert!(
+        response.status == 200 && request.width == 2400 && request.height == 1792,
+        "recommended size {}",
+        text(&response)
+    );
     // A canvas over the size limits scales down to fit.
     let response = post(
         &service,
@@ -465,7 +486,7 @@ fn img2img() {
             ),
         ),
         400,
-        "image size must be multiples of 32, at most 4096 per side and 4 megapixels",
+        "image size must be multiples of 32, at most 4096 per side and 4.5 megapixels",
     );
 
     require_error(

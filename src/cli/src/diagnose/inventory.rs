@@ -154,7 +154,9 @@ pub fn collect(sysfs: &LinuxSysfs) -> SystemInventory {
     inventory.toolchain.kernel_release = sysfs.kernel_release().unwrap_or_else(|| "unknown".into());
     inventory.toolchain.amdgpu_status = sysfs.module_state("amdgpu");
 
+    let mut kfd_compute_units = 0;
     if let Some(primary) = sysfs.query_drm_gpu_devices().into_iter().next() {
+        kfd_compute_units = primary.compute_units;
         let gpu = &mut inventory.gpu;
         gpu.driver_name = if primary.driver.is_empty() {
             "amdgpu".into()
@@ -168,6 +170,9 @@ pub fn collect(sysfs: &LinuxSysfs) -> SystemInventory {
             gpu.clock_state = clock_state;
         }
         gpu.temperatures = primary.hwmon_sensors;
+        if primary.compute_units != 0 {
+            gpu.compute_units = primary.compute_units;
+        }
         if ["1002:1586", "1002:1587", "1002:1588"]
             .iter()
             .any(|id| primary.pci_id.contains(id))
@@ -188,7 +193,12 @@ pub fn collect(sysfs: &LinuxSysfs) -> SystemInventory {
                 let gpu = &mut inventory.gpu;
                 gpu.name = properties.name;
                 gpu.total_memory_bytes = properties.total_global_memory;
-                gpu.compute_units = properties.multiprocessor_count as u32;
+                // multiProcessorCount counts WGPs (two CUs each) when HIP
+                // runs in WGP mode, the RDNA default; prefer the KFD CU count
+                // rocminfo reports.
+                if kfd_compute_units == 0 {
+                    gpu.compute_units = properties.multiprocessor_count as u32;
+                }
                 if properties.arch_name.contains("gfx1151") {
                     gpu.architecture = "gfx1151".into();
                     gpu.availability = "available".into();

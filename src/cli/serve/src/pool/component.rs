@@ -328,14 +328,15 @@ impl<R: TextModelRunner> ComponentRequest<R> {
                 if aligned > prefill_offset && aligned < count {
                     // A disabled cache (or a refused disk-only capture) must
                     // not split a pass for a fallback it cannot keep.
-                    let bytes = lease.capture_bytes_at(aligned)?;
-                    if lease.try_reserve_snapshot(
-                        bytes,
-                        aligned,
-                        request.retain_fallback,
-                        SnapshotPurpose::Continuation,
-                        &request.prompt[..aligned],
-                    ) {
+                    if let Some(bytes) = lease.capture_bytes_at(aligned)?
+                        && lease.try_reserve_snapshot(
+                            bytes,
+                            aligned,
+                            request.retain_fallback,
+                            SnapshotPurpose::Continuation,
+                            &request.prompt[..aligned],
+                        )
+                    {
                         count = aligned;
                     }
                 }
@@ -372,6 +373,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
             checkpoints.sort_unstable();
             checkpoints.dedup();
         }
+        lease.persist_grid(&checkpoints, request.snapshot_tokens.len());
         request.checkpoints = checkpoints;
         request.lease = Some(lease);
         Ok(request)
@@ -980,14 +982,15 @@ impl<R: TextModelRunner> ComponentRequest<R> {
             )?;
             if bytes.is_some() && candidate.position == snapshot_position {
                 // Later targets are admitted when captured.
-                let claim = lease.capture_bytes_at(snapshot_position)?;
-                if lease.try_reserve_snapshot(
-                    claim,
-                    snapshot_position,
-                    self.retain_fallback && self.fallback_position == 0,
-                    SnapshotPurpose::Continuation,
-                    &self.snapshot_tokens,
-                ) {
+                if let Some(claim) = lease.capture_bytes_at(snapshot_position)?
+                    && lease.try_reserve_snapshot(
+                        claim,
+                        snapshot_position,
+                        self.retain_fallback && self.fallback_position == 0,
+                        SnapshotPurpose::Continuation,
+                        &self.snapshot_tokens,
+                    )
+                {
                     self.snapshot_bytes = claim;
                     self.retain_snapshot = true;
                     self.prompt_snapshot_attempted = true;
@@ -1610,7 +1613,10 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         // An upper bound: providers commit backing only as captures need
         // it. Slots allocate under the ceiling; what they pin is charged on
         // top. The cache's own metadata still needs a little room, or the
-        // load fails before it can serve with the RAM cache off.
+        // load fails before it can serve with the RAM cache off. Sample the
+        // host before the slots allocate: a refusal judged that state, and
+        // the failed construction frees them before it is logged.
+        let host = gufo_core::text::sample_host_memory();
         let cache = ComponentTextCache::new(
             runner.clone(),
             state_count,
@@ -1623,6 +1629,15 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         .map_err(|error| {
             // Exhaustion has no message of its own; name the budget.
             if error.message() == gufo_cache::Error::Exhausted.to_string() {
+                logging::warn(
+                    "cache",
+                    &format!(
+                        "schema=component-cache-v1 event=ram_cache_refused \
+                         sessions={state_count} budget_bytes={} {}",
+                        requested.min(ceiling),
+                        host.describe()
+                    ),
+                );
                 Error::runtime(format!(
                     "the RAM cache budget was exhausted while preparing {state_count} \
                      sessions; use fewer --sessions, a smaller --context, or \

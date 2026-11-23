@@ -37,17 +37,24 @@ impl<R: TextModelRunner> Worker<R> {
         let mut layer_groups = prefill.layer_groups;
         // While a GPU grant limits the share, realtime servers get the
         // device between steps. A runner whose profile splits passes keeps
-        // the pass the policy chose and pauses between its layer groups,
-        // which changes no output; one whose passes run unsplit stops after
-        // each prompt unit, as for a waiting peer.
-        if max_tokens.is_none() && self.incremental_prefill_supported && self.gpu_limited() {
+        // the pass the policy chose for a lone prompt (its widest, or the
+        // profile's while a session is free) and pauses between its layer
+        // groups, which changes no output; one whose passes run unsplit
+        // stops after each prompt unit, as for a waiting peer.
+        if !decoder_runnable
+            && !peer_waiting
+            && self.incremental_prefill_supported
+            && self.gpu_limited()
+        {
             let options = self.policy.options();
             if options.profile.max_layer_groups > 1 {
                 layer_groups = self
                     .policy
                     .layer_groups(self.publication_estimate.rate(), work.prefill_remaining());
             } else {
-                max_tokens = Some(options.unit_tokens);
+                max_tokens = Some(max_tokens.map_or(options.unit_tokens, |tokens| {
+                    tokens.min(options.unit_tokens)
+                }));
             }
         }
         let budget = match max_tokens {
@@ -134,9 +141,7 @@ impl<R: TextModelRunner> Worker<R> {
                     return Ok(None);
                 }
                 work.advance_pending = false;
-                if !self.final_token_advance_required
-                    && work.result.tokens.len() >= work.token_limit
-                {
+                if self.skip_final_advance && work.result.tokens.len() >= work.token_limit {
                     self.complete_success(work, FinishReason::Length)?;
                     return Ok(None);
                 }
@@ -205,6 +210,10 @@ impl<R: TextModelRunner> Worker<R> {
             }
         };
         work.result.tokens.push(selection.token);
+        if self.incremental_text_is_exact {
+            let ends = &mut work.result.piece_ends;
+            ends.push(ends.last().copied().unwrap_or(0) + selection.piece.len());
+        }
         work.shared
             .live_generated_tokens
             .store(work.result.tokens.len(), Ordering::Relaxed);

@@ -54,6 +54,34 @@ fn with_tools(
 const NATIVE: [ToolFormat; 2] = [ToolFormat::Qwen, ToolFormat::DeepSeek];
 const ALL: [ToolFormat; 3] = [ToolFormat::Qwen, ToolFormat::DeepSeek, ToolFormat::Json];
 
+/// A required call in a tagged syntax (Qwen XML) may follow a short gap, not
+/// unbounded whitespace: a model that would rather answer in prose must not
+/// be able to emit newlines until its token limit
+/// (`TestRequiredTaggedCallLeadingSpace`).
+#[test]
+fn required_tagged_call_leading_space() {
+    let schema = parse(
+        r#"{"type":"object","properties":{
+        "city":{"type":"string"}},"required":["city"],"additionalProperties":false}"#,
+    );
+    let parameters = tool(&schema, false, ToolFormat::Qwen).unwrap();
+    let required = with_tools(
+        None,
+        "get_weather",
+        parameters,
+        true,
+        false,
+        ToolFormat::Qwen,
+    );
+    let call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n\
+                </parameter>\n</function>\n</tool_call>";
+    for gap in ["", " ", "\n", "\n\n", "\n  "] {
+        assert!(accepts(&required, format!("{gap}{call}")), "{gap:?}");
+    }
+    assert!(!accepts(&required, format!("\n\n\n{call}")));
+    assert!(!accepts(&required, format!("{}{call}", "\n".repeat(200))));
+}
+
 #[test]
 fn native_tools() {
     let schema = parse(

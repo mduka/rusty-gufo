@@ -555,6 +555,52 @@ impl CommittedBackingPool {
         self.shared.release_idle()
     }
 
+    /// Gives up to about `bytes` of committed backing whose blocks are all
+    /// free back to the host, whole segments from the top, the reserve
+    /// included, and returns the bytes released (`Surrender`, host memory
+    /// pressure). Nothing is evicted here. Released backing comes back as
+    /// captures need it, under the usual growth rules.
+    pub fn surrender(&self, bytes: usize) -> usize {
+        if bytes == 0 {
+            return 0;
+        }
+        let shared = &self.shared;
+        let before = shared.segment_count();
+        let released = {
+            let _growth = lock(&shared.growth);
+            let mut taken = Vec::new();
+            {
+                let mut segments = lock(&shared.segments);
+                let mut released = 0;
+                for slot in segments.iter_mut().rev() {
+                    if released >= bytes {
+                        break;
+                    }
+                    if slot
+                        .as_ref()
+                        .is_some_and(|segment| Arc::strong_count(segment) == 1)
+                        && let Some(segment) = slot.take()
+                    {
+                        released += segment.bytes;
+                        taken.push(segment);
+                    }
+                }
+            }
+            // Pages drop before their block charges.
+            let released: usize = taken.iter().map(|segment| segment.bytes).sum();
+            drop(taken);
+            released
+        };
+        if released != 0 {
+            shared.event(&format!(
+                "schema=component-cache-v1 event=backing_released reason=host_pressure segments={} released_bytes={released} committed_bytes={}",
+                before - shared.segment_count(),
+                shared.block_count() * shared.block_bytes
+            ));
+        }
+        released
+    }
+
     /// Rejects a whole capture only when its rounded payloads exceed free
     /// plus uncommitted capacity. Allocates nothing; fragmentation, growth
     /// limits and races still need [`CommittedBackingPool::try_acquire`].

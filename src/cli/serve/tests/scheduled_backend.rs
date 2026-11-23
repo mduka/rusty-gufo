@@ -46,6 +46,11 @@ struct EchoRunner {
     /// ([`InitialOutputState::ContentAfterReasoning`]), with the control
     /// tokens of `reasoning`.
     after_reasoning: bool,
+    /// Pieces normalize a native reasoning markup, as Loom's output reader
+    /// does: the tokens `[` and `]` emit `<think>` and `</think>`, while
+    /// decoding them gives the raw bytes; the pieces are exact incremental
+    /// text.
+    normalize: bool,
     /// The reasoning budget of the last sampler created.
     budget: Mutex<Option<Arc<ReasoningBudget>>>,
     /// The grammar of the last sampler created.
@@ -59,6 +64,7 @@ impl Default for EchoRunner {
             reasoning: false,
             opens: false,
             after_reasoning: false,
+            normalize: false,
             budget: Mutex::new(None),
             constraint: Mutex::new(None),
         }
@@ -113,12 +119,14 @@ impl TextModelRunner for EchoRunner {
     }
 
     fn descriptor(&self) -> TextRunnerDescriptor {
-        TextRunnerDescriptor {
+        let mut descriptor = TextRunnerDescriptor {
             model_id: "echo".into(),
             state_abi: "echo-v1".into(),
             max_context: 1024,
             ..TextRunnerDescriptor::default()
-        }
+        };
+        descriptor.capabilities.incremental_text_is_exact = self.normalize;
+        descriptor
     }
 
     /// The component cache needs a RAM budget for its slots' metadata.
@@ -257,10 +265,15 @@ impl TextModelRunner for EchoRunner {
                 ..TextDecodeSelection::default()
             });
         };
+        let piece = match token as u8 {
+            b'[' if self.normalize => b"<think>".to_vec(),
+            b']' if self.normalize => b"</think>".to_vec(),
+            byte => vec![byte],
+        };
         Ok(TextDecodeSelection {
             stop: false,
             token,
-            piece: vec![token as u8],
+            piece,
             logprobs: None,
         })
     }
@@ -785,6 +798,50 @@ fn output_that_opens_its_reasoning() {
             "budget: {enabled:?}"
         );
     }
+}
+
+/// Reasoning tokens are counted in the text the response parsers read,
+/// without the delimiters (Gufo #1008, #1302): in decoded tokens, or, for a
+/// runner whose exact pieces normalize its native markup, in those pieces,
+/// which its raw tokens never spell.
+#[test]
+fn reasoning_is_counted_in_emitted_text() {
+    let count = |runner: EchoRunner, text: &str| {
+        let backend = backend_over(runner);
+        let request = chat(text);
+        let sampling = SamplingConfig::default();
+        let buffered = backend
+            .chat(&request, 64, &sampling, None, None)
+            .expect("chat")
+            .reasoning_tokens;
+        let streamed = backend
+            .start_chat(&request, 64, &sampling, None, true)
+            .expect("start")
+            .expect("request")
+            .wait(None)
+            .expect("wait")
+            .reasoning_tokens;
+        assert_eq!(buffered, streamed, "{text:?}");
+        buffered
+    };
+    let opens = || EchoRunner {
+        opens: true,
+        ..EchoRunner::default()
+    };
+    assert_eq!(count(opens(), "<think>xy</think>z"), 2, "decoded tokens");
+    assert_eq!(count(opens(), "z<think>x</think>"), 0, "answered first");
+    let normalized = || EchoRunner {
+        opens: true,
+        normalize: true,
+        ..EchoRunner::default()
+    };
+    assert_eq!(count(normalized(), "[xy]z"), 2, "normalized pieces");
+    assert_eq!(count(normalized(), "xy]z"), 0, "no block opened");
+    let reasoning = EchoRunner {
+        reasoning: true,
+        ..EchoRunner::default()
+    };
+    assert_eq!(count(reasoning, "xyz</think>a"), 3, "the prompt opened it");
 }
 
 /// Output after reasoning the prompt closed is content: no reasoning budget,

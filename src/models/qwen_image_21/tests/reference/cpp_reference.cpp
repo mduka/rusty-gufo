@@ -7,7 +7,7 @@
 // (`image.rgba`). The Rust parity test
 // records its fixture from this directory.
 //
-// Build against a built Gufo v0.35.0 tree (its release preset, with the
+// Build against a built Gufo v0.36.0 tree (its release preset, with the
 // qwen_image_21 extension):
 //   R=/opt/rocm/core-10.1 S=<sources> B=$S/build/release
 //   X=$B/extensions/build/qwen_image_21/build
@@ -15,9 +15,17 @@
 //     -D__HIP_PLATFORM_AMD__ -I$S -I$S/include -isystem $R/include \
 //     --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 cpp_reference.cpp \
 //     -o cpp_reference -Wl,--start-group $X/libgufo_qwen_image_21.a \
-//     $X/libgufo_qwen_image_21_hip.a $B/libgufo_core.a ... -Wl,--end-group \
-//     -L$R/lib -Wl,-rpath,$R/lib -lhipblaslt -lhipblas -lamdhip64 ...
-//   (the other libraries as for the local C++ v0.35.0 dump tools)
+//     $X/libgufo_qwen_image_21_hip.a \
+//     $B/src/families/qwen/text/libgufo_qwen_text.a $B/libgufo_core.a \
+//     $B/libgufo_cache_hip.a $B/src/cache/libgufo_cache.a \
+//     $B/src/ext/libgufo_ext_runtime.a $B/src/ext/libgufo_logging.a \
+//     $B/src/sched/libgufo_sched.a $B/libgufo_hip_host.a \
+//     $B/libgufo_mem_hip.a $B/src/mem/libgufo_mem.a $B/libgufo_json.a \
+//     $B/src/core/platform/libgufo_platform.a \
+//     $B/src/core/rust/cargo/relwithdebinfo/libgufo_rust.a -Wl,--end-group \
+//     -L$R/lib -Wl,-rpath,$R/lib -lhipblaslt -lhipblas -lrocblas \
+//     -lamdhip64 -licuuc -licui18n -lcrypto -lpng -lz -ljpeg -lwebp -lcurl \
+//     -lgomp -lpthread -ldl -lm
 //   ./cpp_reference MODEL CASES OUTDIR
 //   ./cpp_reference decode OUTDIR FILE...   (tests/decode.rs)
 #include <cstdint>

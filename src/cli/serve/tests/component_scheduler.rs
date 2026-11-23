@@ -162,7 +162,9 @@ fn concurrent_shared_prefixes_prefill_once() {
 }
 
 /// Every finished request carries the component cache's report, and a
-/// follow-up reuses the conversation's live frontier.
+/// follow-up reuses the conversation's live frontier. A capped reply whose
+/// state is retained executes its final token, so the frontier covers the
+/// whole reply (Gufo #1248).
 #[test]
 fn results_carry_the_component_report() {
     let (_runner, scheduler) = scheduler(FakeRunner::default(), 2);
@@ -172,13 +174,13 @@ fn results_carry_the_component_report() {
     assert_eq!(report.prefilled, 40);
     assert!(report.captures >= 1, "the prompt was checkpointed");
     let mut follow_up = prompt.clone();
-    follow_up.extend_from_slice(&first.tokens[..3]);
+    follow_up.extend_from_slice(&first.tokens);
     follow_up.extend_from_slice(&[500, 501]);
     let second = wait(&mut submit(&scheduler, &follow_up, 2));
     assert!(second.cache_hit, "the follow-up reuses the conversation");
     assert_eq!(
-        second.cached_prompt_tokens, 43,
-        "the live frontier holds the advanced decode tokens"
+        second.cached_prompt_tokens, 44,
+        "the live frontier holds every generated token of the capped reply"
     );
     let report = second.component_cache.as_ref().expect("component report");
     assert_eq!(report.prefilled, 2, "only the new turn is prefilled");
@@ -234,12 +236,14 @@ fn retokenized_answer_continues_the_live_frontier() {
     let (_runner, scheduler) = scheduler(FakeRunner::with_hooks(ExactText(spelling.clone())), 2);
     let prompt: Vec<Token> = (1..=40).collect();
     let first = wait(&mut submit(&scheduler, &prompt, 3));
-    // The live frontier holds the prompt and the two advanced tokens; spell
-    // those two as one token in the replay.
+    // The live frontier holds the prompt and the three generated tokens (a
+    // retained capped reply executes its final token); spell the first two
+    // as one token in the replay.
     let merged: Token = 999_999;
     lock(&spelling.merged).insert(merged, first.tokens[..2].to_vec());
     let mut replay = prompt.clone();
     replay.push(merged);
+    replay.push(first.tokens[2]);
     replay.extend_from_slice(&[600, 601, 602]);
     let request = scheduler
         .submit(
@@ -255,11 +259,11 @@ fn retokenized_answer_continues_the_live_frontier() {
     let second = wait(&mut request);
     assert!(second.cache_hit, "the replay reuses the conversation");
     assert_eq!(
-        second.cached_prompt_tokens, 42,
+        second.cached_prompt_tokens, 43,
         "the replayed answer continues the live frontier, not the prompt checkpoint"
     );
     assert_eq!(
-        second.prompt_tokens, 45,
+        second.prompt_tokens, 46,
         "the replay took the frontier's two tokens for its one"
     );
 }

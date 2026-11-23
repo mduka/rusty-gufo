@@ -9,7 +9,6 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use gufo_core::sampling::text_preset_of;
 use gufo_core::text::{ChatRequest, Error, GenerationErrorCode, Result, TextModelRunner};
 use gufo_qwen_image_21 as qwen_image;
 use gufo_qwen3_asr::{Audio, Request as AsrRequest, Transcriber};
@@ -19,12 +18,14 @@ use gufo_qwen35::runner::{
     DFlashOptions as QwenDFlashOptions, QwenRunner, RunnerOptions as QwenRunnerOptions,
 };
 use gufo_serve::arbiter::{ArbiterClient, Identity, PlaybackBuffer, Presence, StatusSource};
-use gufo_serve::asr_model::{AsrRunner, TranscriptionResult, TranscriptionTimings};
+use gufo_serve::asr_model::{
+    AsrRunner, TranscriptionError, TranscriptionResult, TranscriptionTimings,
+};
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
 use gufo_serve::backend::TextGenerationBackend;
 use gufo_serve::gpu_share::GpuShare;
 use gufo_serve::http::HttpServerOptions;
-use gufo_serve::http::server::{HttpServer, HttpServices, LoadingResponder};
+use gufo_serve::http::server::{HttpServer, HttpServices, LoadStage, LoadingResponder};
 use gufo_serve::image_api::{
     DeviceLostProbe, Image as ServeImage, ImageCapabilities, ImageCodec, ImageError, ImageLora,
     ImageLoraInfo, ImageLoraOptions, ImageLoras, ImageMetrics, ImageResult, ImageRunner,
@@ -41,6 +42,7 @@ use gufo_serve::tts_service::{TtsRuntimeFactory, TtsService, TtsServiceOptions};
 use crate::gpu_queues::{
     QueueProfile, describe_queue_plan, describe_queue_pressure, plan_queues, query_queue_census,
 };
+use crate::sampling_options::text_preset_of;
 use crate::serve_cli::{self, LlmOptions, Modality, ServeParse, SpeechOptions};
 
 mod embedding;
@@ -235,7 +237,7 @@ pub fn run(args: &[String]) -> u8 {
             // llama-server's does, so supervisors see a loading server
             // rather than a refused connection.
             let mut loading = LoadingResponder::start(&server_options.host, server_options.port);
-            let loaded = load_text(&options, server_options.session_count);
+            let loaded = load_text(&options, server_options.session_count, loading.stage());
             loading.stop();
             match loaded {
                 Ok(loaded) => backend = Some(loaded),
@@ -268,6 +270,8 @@ pub fn run(args: &[String]) -> u8 {
             ),
             responses_reasoning_target,
             api_compat,
+            keep_alive: true,
+            ..HttpServerOptions::default()
         },
     ) {
         Ok(server) => server,
@@ -776,16 +780,21 @@ pub(crate) fn asr_runtime(
             (true, false) => Audio::Pcm16k(&request.pcm16k),
             _ => return Err("Qwen3-ASR requires exactly one audio source".into()),
         };
-        let transcription = transcriber.transcribe(
-            &AsrRequest {
-                audio,
-                context: &request.context,
-                language: request.language.as_deref(),
-                max_new_tokens: request.max_new_tokens,
-            },
-            cancelled,
-            on_text,
-        )?;
+        let transcription = transcriber
+            .transcribe(
+                &AsrRequest {
+                    audio,
+                    context: &request.context,
+                    language: request.language.as_deref(),
+                    max_new_tokens: request.max_new_tokens,
+                },
+                cancelled,
+                on_text,
+            )
+            .map_err(|error| TranscriptionError {
+                message: error.message,
+                invalid_audio: error.invalid_audio,
+            })?;
         let timings = transcription.timings;
         Ok(TranscriptionResult {
             language: transcription.language,
@@ -816,6 +825,7 @@ fn start_backend<R: TextModelRunner>(
     options: &LlmOptions,
     session_count: usize,
 ) -> Result<ScheduledBackend<R>> {
+    report_load_stage(0.9, "Preparing sessions and cache");
     let pool = TextRunnerPool::with_ram_cache(
         Arc::new(runner),
         session_count,
@@ -848,6 +858,7 @@ fn start_text(
     options: &LlmOptions,
     session_count: usize,
 ) -> Result<Arc<dyn TextGenerationBackend>> {
+    report_load_stage(0.05, "Loading weights");
     let model = Path::new(&options.model);
     if gufo_gemma4::runner::supports(model) {
         return start_gemma4(options, session_count);
@@ -1338,10 +1349,10 @@ fn resolve_context(options: &LlmOptions) -> Result<u32> {
         return Ok(options.max_context);
     }
     // An unreadable file fails in the loader, with its message.
-    let Ok((header, len)) = gufo_core::gguf::read_header(Path::new(&options.model)) else {
+    let Ok(file) = gufo_hip::MappedFile::open(Path::new(&options.model)) else {
         return Ok(0);
     };
-    let Ok(gguf) = gufo_core::gguf::Gguf::parse_prefix(&header, len) else {
+    let Ok(gguf) = gufo_core::gguf::Gguf::parse(file.bytes()) else {
         return Ok(0);
     };
     let architecture =
@@ -1352,7 +1363,40 @@ fn resolve_context(options: &LlmOptions) -> Result<u32> {
         .ok_or_else(|| Error::invalid("GGUF has no valid native context length; specify --context"))
 }
 
+std::thread_local! {
+    /// Where `load_text` reports its stages on this thread: the loading
+    /// responder's reply (`InferenceBackend::LoadProgress`).
+    static LOAD_STAGE: std::cell::RefCell<Option<LoadStage>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Reports a load stage as it starts: the share of a typical load that
+/// precedes it and a short description. Without a `load_text` on this
+/// thread, nothing.
+fn report_load_stage(progress: f64, message: &str) {
+    LOAD_STAGE.with(|stage| {
+        if let Some(stage) = &*stage.borrow() {
+            stage.set(progress, message);
+        }
+    });
+}
+
+/// Loads the text model, reporting the stages to `stage`: `Opening model`
+/// (0), `Loading weights` (0.05) and `Preparing sessions and cache` (0.9),
+/// which includes the disk-tier walk; rough shares of a typical load.
 fn load_text(
+    options: &LlmOptions,
+    session_count: usize,
+    stage: LoadStage,
+) -> std::result::Result<Arc<dyn TextGenerationBackend>, u8> {
+    stage.set(0.0, "Opening model");
+    LOAD_STAGE.with(|current| *current.borrow_mut() = Some(stage));
+    let loaded = load_text_stages(options, session_count);
+    LOAD_STAGE.with(|current| *current.borrow_mut() = None);
+    loaded
+}
+
+fn load_text_stages(
     options: &LlmOptions,
     session_count: usize,
 ) -> std::result::Result<Arc<dyn TextGenerationBackend>, u8> {

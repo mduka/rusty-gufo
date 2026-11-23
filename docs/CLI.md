@@ -232,12 +232,14 @@ These apply to every modality, before or after the subcommand:
   their own bounded queues. The embedding server packs waiting text requests
   into shared device batches and runs each request with images in its own
   batch. `--max-connections` bounds the waiting requests.
-- `--max-connections` — maximum simultaneous HTTP connections. In practice:
-  clients beyond the limit queue or are refused instead of piling up. A
-  connection stops counting once its response is fully written, so a client
+- `--max-connections` — maximum HTTP connections serving a request. In
+  practice: clients beyond the limit are refused (503) instead of piling up.
+  A connection stops counting once its response is fully written, so a client
   that reads its reply and reconnects immediately is not refused while the
   server is still closing the old connection. Connections that are only
-  closing can briefly add to the count of open sockets.
+  closing can briefly add to the count of open sockets. Idle kept-alive
+  connections do not count either; at the limit the one idle longest is
+  closed to admit a new client.
 - `--max-request-bytes` — maximum request body size, 8 MiB by default and
   32 MiB for `serve image`, whose edits carry up to 20 MiB of reference
   images. In practice: matters mostly for ASR, since requests carry whole
@@ -277,7 +279,7 @@ These apply to every modality, before or after the subcommand:
 | `gufo prompt` | One request, then exit |
 | `gufo bench` | Prompt-processing and generation throughput, in llama-bench's table |
 | `gufo eval` | The pinned DS4 capability questions against a running OpenAI-compatible server |
-| `gufo transcribe` | Speech recognition of a WAV file with Qwen3-ASR 1.7B or Nemotron 3.5 ASR, also live |
+| `gufo transcribe` | Speech recognition of a WAV, FLAC, MP3 or Ogg Vorbis file with Qwen3-ASR 1.7B or Nemotron 3.5 ASR, also live (WAV) |
 | `gufo diagnose` | System, driver, memory and GPU checks |
 | `gufo model` | Downloads, lists, updates, verifies and removes [model weights](#model-files) |
 

@@ -9,9 +9,11 @@
 //! recently used conversation that it and its retained descendants have not
 //! used within one record-table turnover (Gufo #1104). Byte pressure
 //! removes, in order: unused generated copies; retry copies; cheap
-//! checkpoints, whose private state
-//! exceeds eight times the rows they restore; conversations not reused
-//! within one RAM-budget turnover, least recently used first; then reused
+//! checkpoints, whose private state exceeds eight times the rows they
+//! restore, once a sixteenth of the RAM budget was admitted after their
+//! conversation's last use (a newer one keeps its recency); conversations
+//! not reused within one RAM-budget turnover, least recently used first;
+//! then reused
 //! ones. A conversation's recency includes its retained descendants. An
 //! unreused conversation gives up covered near-duplicates, then its leaf,
 //! then its shallowest history boundary, which other prompts may share. A
@@ -293,6 +295,9 @@ fn continuation(purpose: RetentionPurpose) -> bool {
     )
 }
 
+/// Fraction of the RAM budget a cheap conversation keeps its recency for.
+const CHEAP_GRACE: u64 = 16;
+
 fn max_rank(purpose: RetentionPurpose) -> u32 {
     match purpose {
         RetentionPurpose::Retry => 0,
@@ -341,8 +346,13 @@ struct Record {
     purpose: RetentionPurpose,
     stable: Rows,
     last_used: u64,
-    /// The admitted bytes at the last reuse of this record's conversation.
-    reused_at: Option<u64>,
+    /// The admitted bytes at the last reuse of this record's conversation,
+    /// valid when `reused` is set. Two plain words and a flag keep the
+    /// record table's metadata charge unchanged.
+    reused_bytes: u64,
+    /// The admitted bytes after this record's admission or last use.
+    used_bytes: u64,
+    reused: bool,
     /// Two continuations once extended this record directly.
     forked: bool,
     /// A request that opted out of disk keeps this record off disk.
@@ -353,6 +363,17 @@ struct Record {
     turn: u64,
     /// Retained records extending this one, by slot.
     below: Bits,
+}
+
+impl Record {
+    fn reused_at(&self) -> Option<u64> {
+        self.reused.then_some(self.reused_bytes)
+    }
+
+    fn set_reused_at(&mut self, bytes: u64) {
+        self.reused = true;
+        self.reused_bytes = bytes;
+    }
 }
 
 /// Called before pressure removes a RAM-only record; may pin one bounded
@@ -527,7 +548,7 @@ impl RetentionPolicy {
         // same history above still replaces it; the protection ages by
         // bytes.
         if e.purpose == RetentionPurpose::Retry
-            && e.reused_at
+            && e.reused_at()
                 .is_some_and(|at| self.admitted_bytes - at < self.ledger.limits().ram_bytes as u64)
         {
             return 3;
@@ -610,8 +631,14 @@ impl RetentionPolicy {
     /// Reused within one turnover of the RAM budget.
     fn fresh(&self, record: &Record, turnover: u64) -> bool {
         record
-            .reused_at
+            .reused_at()
             .is_some_and(|at| self.admitted_bytes - at < turnover)
+    }
+
+    /// Used or admitted within the grace window a cheap conversation keeps
+    /// its recency for.
+    fn young(&self, record: &Record, turnover: u64) -> bool {
+        self.admitted_bytes - record.used_bytes < turnover / CHEAP_GRACE
     }
 
     fn pressure_order(&self, i: usize, r: &RetentionRequest<'_>, priority: u32) -> [u64; 5] {
@@ -644,7 +671,15 @@ impl RetentionPolicy {
         let turnover = self.ledger.limits().ram_bytes as u64;
         let shared_prefix = Self::covers(checkpoint, r);
         let cheap = rows * 8 < state && !shared_prefix;
-        if cheap && !self.fresh(e, turnover) {
+        // A new short conversation keeps its recency for a sixteenth of the
+        // budget: otherwise the next unrelated request evicts it ahead of
+        // stale ones, and its follow-up misses. Older ones still give way
+        // before deep idle ones.
+        if cheap
+            && !self.fresh(e, turnover)
+            && !self.young(e, turnover)
+            && !(0..self.limit).any(|j| e.below.get(j) && self.young(&self.records[j], turnover))
+        {
             return [1, 0, e.last_used, 0, 0];
         }
         let mut rooted = false;
@@ -905,7 +940,8 @@ impl RetentionPolicy {
         let eligible = |i: usize| {
             // Byte admission for an edit boundary must not starve behind
             // last copies of older families. A short resumed tail may also
-            // replace covered history to keep its complete retry state.
+            // replace other conversations' covered history to keep its
+            // complete retry state.
             // Retry admission still protects last copies, forks and current
             // edit boundaries. Cold retries and record pressure keep their
             // existing limits.
@@ -928,10 +964,25 @@ impl RetentionPolicy {
             {
                 return false;
             }
+            let checkpoint = self.checkpoint(i);
+            // A short resumed tail's copy saves at most the retry framing,
+            // which the stable boundary it resumed from already restores. Its
+            // own conversation's history below that boundary is what an edit
+            // of the last turn resumes from, so the copy never displaces it;
+            // only last-resort rank-0 copies.
+            if resumed_tail
+                && r.purpose == RetentionPurpose::Retry
+                && level > 0
+                && checkpoint.compatibility()[..] == r.compatibility[..]
+                && checkpoint.input()[..] == r.input[..]
+                && checkpoint.boundary() <= r.reused_tokens
+                && prefix(checkpoint.tokens(), r.tokens)
+            {
+                return false;
+            }
             if level <= maximum {
                 return true;
             }
-            let checkpoint = self.checkpoint(i);
             !record_pressure
                 && r.purpose == RetentionPurpose::Retry
                 && r.reused
@@ -1238,7 +1289,7 @@ impl RetentionPolicy {
         let mut reused_at = None;
         let mut frontier_used = false;
         if exact != limit {
-            reused_at = self.records[exact].reused_at;
+            reused_at = self.records[exact].reused_at();
             frontier_used = self.records[exact].frontier_used;
         }
         loop {
@@ -1294,7 +1345,7 @@ impl RetentionPolicy {
                 }
             };
             if exact != limit && self.records[exact].checkpoint.is_some() {
-                reused_at = self.records[exact].reused_at;
+                reused_at = self.records[exact].reused_at();
                 frontier_used = self.records[exact].frontier_used;
                 let rank = self.priority(exact, Some(r));
                 self.erase(exact, RetentionReason::ExactReplacement, rank);
@@ -1343,13 +1394,14 @@ impl RetentionPolicy {
                     .set(Some(total + self.unique_payload_bytes(target)));
             }
             self.admitted_bytes += self.unique_bytes(target) as u64;
+            self.records[target].used_bytes = self.admitted_bytes;
             self.relate(target);
-            if r.reused || reused_at.is_some() {
-                self.records[target].reused_at = if r.reused {
-                    Some(self.admitted_bytes)
-                } else {
-                    reused_at
-                };
+            if let Some(at) = if r.reused {
+                Some(self.admitted_bytes)
+            } else {
+                reused_at
+            } {
+                self.records[target].set_reused_at(at);
             }
             let (id, boundary, last_used) = {
                 let e = &self.records[target];
@@ -1473,7 +1525,8 @@ impl RetentionPolicy {
         let e = &mut self.records[i];
         e.last_used = clock;
         e.frontier_used = true;
-        e.reused_at = Some(admitted);
+        e.set_reused_at(admitted);
+        e.used_bytes = admitted;
         let purpose = e.purpose;
         let boundary = self.checkpoint(i).boundary();
         let rank = self.priority(i, None);

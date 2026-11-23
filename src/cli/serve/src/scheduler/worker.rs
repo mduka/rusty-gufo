@@ -10,13 +10,16 @@ pub(super) struct Worker<R: TextModelRunner> {
     /// Picks every work unit (`sched::Policy`).
     pub(super) policy: Policy,
     pub(super) incremental_prefill_supported: bool,
-    pub(super) final_token_advance_required: bool,
+    /// Completes a capped reply without executing its final token
+    /// (`skip_final_advance`).
+    pub(super) skip_final_advance: bool,
     pub(super) incremental_text_is_exact: bool,
     pub(super) multi_token_decode: bool,
     pub(super) batched_multi_token_decode: bool,
     pub(super) batched_multi_token_decode_max_width: usize,
     pub(super) log_progress: bool,
     pub(super) device_probe_interval: Duration,
+    pub(super) idle_interval: Duration,
     pub(super) consecutive_active_prefill_chunks: usize,
     /// The request whose prefill ran last.
     pub(super) last_prefill_request_id: u64,
@@ -649,28 +652,50 @@ impl<R: TextModelRunner> Worker<R> {
                         || (queue.count != 0 && capturing.len() + waiting.len() < capacity)
                 };
                 if capturing.is_empty() && waiting.is_empty() {
+                    // Idle: the pool returns memory only running work holds,
+                    // on going idle and about once a second while idle,
+                    // since another process may need memory at any time.
+                    // The device is probed every `device_probe_interval`.
+                    let idle = |queue: MutexGuard<'_, Queue<R>>| {
+                        drop(queue);
+                        // Keeping that memory until the next request is
+                        // still correct.
+                        let _ = catch_unwind(AssertUnwindSafe(|| self.pool.idle()));
+                        self.shared.queue()
+                    };
+                    let tick = self.device_probe_interval.min(self.idle_interval);
+                    let mut next_probe = Instant::now() + self.device_probe_interval;
+                    if !wake(&queue) {
+                        queue = idle(queue);
+                    }
                     // Only the idle wait has a timer: an arrival interrupts it
                     // at once, and active work never polls the device.
                     while !wake(&queue) {
                         self.shared.loop_working.store(false, Ordering::Relaxed);
-                        let (guard, timeout) = self
+                        let (guard, _) = self
                             .shared
                             .queue_condition
-                            .wait_timeout(queue, self.device_probe_interval)
+                            .wait_timeout(queue, tick)
                             .unwrap_or_else(|e| e.into_inner());
                         queue = guard;
                         self.advance_progress();
                         self.shared.loop_working.store(true, Ordering::Relaxed);
-                        if !timeout.timed_out() || wake(&queue) {
-                            continue;
-                        }
-                        drop(queue);
-                        if self.pool.runner().poll_device() == DeviceStatus::Lost {
-                            self.mark_device_lost("idle device probe failed");
-                        }
-                        queue = self.shared.queue();
-                        if self.device_lost() {
+                        if wake(&queue) {
                             break;
+                        }
+                        if Instant::now() >= next_probe {
+                            drop(queue);
+                            if self.pool.runner().poll_device() == DeviceStatus::Lost {
+                                self.mark_device_lost("idle device probe failed");
+                            }
+                            queue = self.shared.queue();
+                            next_probe = Instant::now() + self.device_probe_interval;
+                            if self.device_lost() {
+                                break;
+                            }
+                        }
+                        if !wake(&queue) {
+                            queue = idle(queue);
                         }
                     }
                 } else if !wake(&queue) {
@@ -713,6 +738,8 @@ impl<R: TextModelRunner> Worker<R> {
                 capturing: !capturing.is_empty(),
                 forming_batch: preparing_multi_token_batch,
                 after_decode: self.consecutive_active_prefill_chunks == 0,
+                admission_open: prefilling.len() + decoding.len() + capturing.len() + waiting.len()
+                    < self.pool.capacity(),
             };
             match self.policy.next(&queues, self.publication_estimate.rate()) {
                 Some(sched::Work::Decode(decode)) => {

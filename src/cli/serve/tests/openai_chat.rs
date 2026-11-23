@@ -1507,8 +1507,18 @@ fn check_utf8(pieces: Vec<Vec<u8>>, expected: &str, reasoning: bool) {
             if chunk == b"data: [DONE]\n\n" {
                 return true;
             }
-            assert!(chunk.starts_with(b"data: "), "SSE has a data prefix");
+            assert!(
+                chunk.starts_with(b"data: ") && chunk.ends_with(b"\n\n"),
+                "SSE has a data prefix and terminator"
+            );
             let event = json::parse(&chunk[6..]).expect("event");
+            // The stream writer serializes frames by hand; they must be the
+            // exact bytes the JSON library writes for the same value.
+            assert_eq!(
+                event.dump().expect("dump").as_bytes(),
+                &chunk[6..chunk.len() - 2],
+                "Streamed frames match canonical JSON serialization"
+            );
             for choice in event.find("choices").expect("choices").items() {
                 if let Some(delta) = choice.find("delta") {
                     text.push_str(&delta.member_str(field, ""));
@@ -1571,6 +1581,20 @@ fn utf8_output() {
         check_utf8(
             vec![b"\xF4\x90\x80\x80".to_vec()],
             &replacement.repeat(4),
+            reasoning,
+        );
+        // The stream writer escapes text itself rather than through a JSON
+        // DOM; every JSON-significant and control byte must survive the
+        // round trip.
+        let mut escapes = "quote\" back\\ slash/ \u{8}\u{c}\n\r\t".to_owned();
+        escapes.extend((1u8..0x20).map(char::from));
+        escapes.push('\x7f');
+        check_utf8(
+            vec![
+                escapes.as_bytes()[..9].to_vec(),
+                escapes.as_bytes()[9..].to_vec(),
+            ],
+            &escapes,
             reasoning,
         );
     }

@@ -6,9 +6,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use serde_json::Value;
-
 use gufo_core::bpe::{BpeTokenizer, TokenId};
+use gufo_core::json::{self, Value};
 
 const MAXIMUM_VOCABULARY_BYTES: u64 = 16 << 20;
 const MAXIMUM_TOKENIZER_CONFIG_BYTES: u64 = 1 << 20;
@@ -41,35 +40,38 @@ impl Tokenizer {
     }
 
     fn load_inner(root: &Path) -> Result<Self, String> {
-        let vocabulary: Value = serde_json::from_slice(&read_limited(
-            &root.join("vocab.json"),
-            MAXIMUM_VOCABULARY_BYTES,
-        )?)
-        .map_err(|e| format!("vocab.json: {e}"))?;
-        let config: Value = serde_json::from_slice(&read_limited(
-            &root.join("tokenizer_config.json"),
-            MAXIMUM_TOKENIZER_CONFIG_BYTES,
-        )?)
-        .map_err(|e| format!("tokenizer_config.json: {e}"))?;
-        let (Some(vocabulary), Some(config)) = (vocabulary.as_object(), config.as_object()) else {
-            return Err("tokenizer JSON root must be an object".into());
+        // A parse error reads as `JSON parse error: ...`, as in C++.
+        let parse = |path: PathBuf, limit: u64| -> Result<Value, String> {
+            json::parse(&read_limited(&path, limit)?).map_err(|e| e.message().to_owned())
         };
+        let vocabulary = parse(root.join("vocab.json"), MAXIMUM_VOCABULARY_BYTES)?;
+        let config = parse(
+            root.join("tokenizer_config.json"),
+            MAXIMUM_TOKENIZER_CONFIG_BYTES,
+        )?;
+        if !vocabulary.is_object() || !config.is_object() {
+            return Err("tokenizer JSON root must be an object".into());
+        }
         let decoder_entries = config
-            .get("added_tokens_decoder")
-            .and_then(Value::as_object)
-            .ok_or("missing added_tokens_decoder")?;
+            .find("added_tokens_decoder")
+            .filter(|decoder| decoder.is_object())
+            .ok_or("missing added_tokens_decoder")?
+            .members();
 
         let mut entries = Vec::with_capacity(vocabulary.len());
-        for (symbol, id) in vocabulary {
-            let id = id.as_u64().ok_or("vocabulary ID must be numeric")?;
-            entries.push((symbol, id));
+        for (symbol, id) in vocabulary.members() {
+            if !id.is_number() {
+                return Err("vocabulary ID must be numeric".into());
+            }
+            // As `as_size()` in C++: an ID that is no index reads as 0.
+            entries.push((symbol, id.as_size(0) as u64));
         }
         let mut added_entries = Vec::with_capacity(decoder_entries.len());
         for (id, spec) in decoder_entries {
             let id: u64 = id.parse().map_err(|_| "invalid added-token ID")?;
-            let spec = spec
-                .as_object()
-                .ok_or("invalid added-token specification")?;
+            if !spec.is_object() {
+                return Err("invalid added-token specification".into());
+            }
             added_entries.push((id, spec));
         }
         let maximum = entries
@@ -92,14 +94,14 @@ impl Tokenizer {
         let mut added = Vec::with_capacity(added_entries.len());
         let mut special = HashSet::new();
         for (id, spec) in added_entries {
-            let content = spec.get("content").and_then(Value::as_str).unwrap_or("");
+            let content = spec.member_str("content", "");
             let slot = &mut tokens[id as usize];
             if content.is_empty() || (!slot.is_empty() && slot.as_slice() != content.as_bytes()) {
                 return Err("invalid or duplicate added token".into());
             }
             *slot = content.as_bytes().to_vec();
             added.push((content.as_bytes().to_vec(), id as TokenId));
-            if spec.get("special").and_then(Value::as_bool) == Some(true) {
+            if matches!(spec.find("special"), Some(Value::Bool(true))) {
                 special.insert(id as TokenId);
             }
         }

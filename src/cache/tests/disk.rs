@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use gufo_cache::disk::{
-    DISK_FORMAT_VERSION, DISK_WINDOW_FORMAT_VERSION, DiskComponent, DiskFileId, DiskManifest,
-    DiskPayload, DiskStore, DiskWriteBuffer, DiskWriteSource, IoFaults, MAX_MANIFEST_BYTES,
-    decode_manifest, disk_checksum, disk_file_name, encode_manifest,
+    DISK_FORMAT_VERSION, DISK_WINDOW_FORMAT_VERSION, DiskComponent, DiskDescription, DiskFileId,
+    DiskManifest, DiskPayload, DiskRetireResult, DiskStore, DiskWriteBuffer, DiskWriteSource,
+    IoFaults, MAX_MANIFEST_BYTES, decode_manifest, disk_checksum, disk_file_name, encode_manifest,
 };
 use gufo_cache::{
     CheckpointId, ComponentDescriptor, ComponentId, ComponentKind, ComponentPosition, Error,
@@ -456,6 +456,56 @@ fn index() {
         assert_eq!(store.stats().manifest_bytes_read, encoded_size * 2);
     }
     assert_eq!(ledger.snapshot().total_bytes, 0);
+}
+
+/// Descriptions and snapshots share the entry's manifest and its charge, so
+/// a checkpoint's manifest is stored and charged once however many hold it.
+#[test]
+fn manifest_charged_once() {
+    let ledger = ledger();
+    let (_dir, path) = temp();
+    {
+        let _layout = open(&ledger, &path, u64::MAX);
+    }
+    let m = manifest();
+    payloads(&path, &m);
+    put(&path, &m, 7);
+    let metadata = || ledger.snapshot().bytes[ResourceCategory::Metadata.index()];
+    let baseline = metadata();
+    let description_bytes = std::mem::size_of::<DiskDescription>() + 64;
+    let description;
+    {
+        let store = open(&ledger, &path, u64::MAX);
+        let entry = store.entries().remove(0);
+        let indexed = metadata();
+        description = store
+            .describe(CheckpointId(7))
+            .expect("describe")
+            .expect("description");
+        assert!(std::ptr::eq(description.manifest(), entry.manifest()));
+        assert_eq!(metadata(), indexed + description_bytes);
+        {
+            let snapshot = store
+                .open_snapshot(CheckpointId(7))
+                .expect("open")
+                .expect("snapshot");
+            assert!(std::ptr::eq(snapshot.manifest(), entry.manifest()));
+            assert_eq!(metadata(), indexed + description_bytes);
+        }
+        assert_eq!(
+            store
+                .try_retire(CheckpointId(7), entry.epoch())
+                .expect("retire"),
+            DiskRetireResult::Retired
+        );
+        assert!(store.entries().is_empty());
+    }
+    // The description keeps the retired manifest, and its charge, alive.
+    assert_eq!(description.manifest().tokens, m.tokens);
+    assert!(metadata() >= manifest_storage(&m) + description_bytes);
+    drop(description);
+    // The last holder releases the shared charge.
+    assert_eq!(metadata(), baseline);
 }
 
 #[test]

@@ -101,9 +101,9 @@ fn init_image(value: &Value, service: &ImageService) -> Result<Image> {
 }
 
 /// `InitCanvas`: the init image's canvas on the 32-pixel grid, scaled down
-/// to fit the 4096-pixel side and 4-megapixel limits.
+/// to fit the 4096-pixel side and 4.5-megapixel limits.
 fn init_canvas(width: i32, height: i32) -> (i32, i32) {
-    const MAX_PIXELS: f64 = 4_194_304.0;
+    const MAX_PIXELS: f64 = 4_718_592.0;
     const MAX_SIDE: f64 = 4096.0;
     let (w, h) = (f64::from(width), f64::from(height));
     let scale = 1.0f64
@@ -604,6 +604,6 @@ mod tests {
         assert_eq!(init_canvas(4200, 40), (4096, 32));
         assert_eq!(init_canvas(2, 2), (32, 32));
         let (w, h) = init_canvas(5000, 5000);
-        assert!(w <= 4096 && h <= 4096 && w * h <= 4_194_304, "{w}x{h}");
+        assert!(w <= 4096 && h <= 4096 && w * h <= 4_718_592, "{w}x{h}");
     }
 }

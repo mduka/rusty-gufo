@@ -1143,7 +1143,7 @@ fn durable_mixed_and_catalog() {
         assert_eq!(catalog.size(), 1);
         assert!(catalog.find(checkpoint.id()).is_some());
         catalog.touch(checkpoint.id()).expect("touch");
-        assert!(catalog.evict_one(&mut index).expect("evict"));
+        assert!(catalog.evict_one(&mut index).expect("evict").is_some());
         assert_eq!(catalog.size(), 0);
         assert_eq!(
             index.lookup(&plain(&tokens)).expect("lookup").reason,

@@ -9,7 +9,6 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::catalog::{self, Component, File, Install, Model};
@@ -195,11 +194,12 @@ fn files(component: &SourceComponent, store: &Path, client: &Client) -> Result<V
         component.repo,
         component.revision
     );
-    let tree: Value = serde_json::from_slice(&client.get(&url, HUB_LIMIT)?)
+    let tree = gufo_core::json::parse(&client.get(&url, HUB_LIMIT)?)
         .map_err(|error| Error::new(format!("cannot list {}: {error}", component.repo)))?;
-    let Some(entries) = tree.as_array() else {
+    if !tree.is_array() {
         return Err(Error::new(format!("cannot list {}", component.repo)));
-    };
+    }
+    let entries = tree.items();
     let mut files = Vec::new();
     for entry in entries {
         if catalog::text(entry, "type") != "file" {
@@ -223,8 +223,8 @@ fn files(component: &SourceComponent, store: &Path, client: &Client) -> Result<V
                 component.repo
             )));
         }
-        let size = entry.get("size").and_then(catalog::size).unwrap_or(0);
-        if let Some(lfs) = entry.get("lfs").filter(|lfs| lfs.is_object()) {
+        let size = entry.member_double("size", 0.0) as u64;
+        if let Some(lfs) = entry.find("lfs").filter(|lfs| lfs.is_object()) {
             let sha256 = catalog::text(lfs, "oid");
             if !catalog::is_sha256(&sha256) {
                 return Err(Error::new(format!(

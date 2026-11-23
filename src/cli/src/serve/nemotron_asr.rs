@@ -159,8 +159,10 @@ pub fn load(model_root: &Path) -> Result<Arc<Model>, String> {
 
 /// Transcription requests of the loaded model (`Runner::Transcribe`).
 pub fn runner(model: Arc<Model>) -> AsrRunner {
+    // The extension reports no failure as invalid audio: its decode errors
+    // stay server errors.
     Box::new(move |request, on_text, is_cancelled| {
-        transcribe(&model, request, on_text, is_cancelled)
+        transcribe(&model, request, on_text, is_cancelled).map_err(Into::into)
     })
 }
 

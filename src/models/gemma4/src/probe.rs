@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use gufo_core::gguf::{Gguf, read_header};
+use gufo_core::gguf::Gguf;
 
 /// `ProbeGemma4Gguf`.
 pub fn probe_gemma4_gguf(gguf: &Gguf<'_>) -> bool {
@@ -16,10 +16,10 @@ pub fn probe_gemma4(model_root: &Path) -> bool {
     if model_root.extension().is_none_or(|e| e != "gguf") || !model_root.is_file() {
         return false;
     }
-    read_header(model_root)
+    gufo_hip::MappedFile::open(model_root)
         .ok()
-        .and_then(|(header, len)| {
-            Gguf::parse_prefix(&header, len)
+        .and_then(|file| {
+            Gguf::parse(file.bytes())
                 .ok()
                 .map(|gguf| probe_gemma4_gguf(&gguf))
         })

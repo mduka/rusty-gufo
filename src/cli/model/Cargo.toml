@@ -9,8 +9,12 @@ publish.workspace = true
 include = ["Cargo.toml", "src/**/*.rs", "tests/*.rs"]
 
 [dependencies]
+# Manifests, locks, installed.json, download state and Hub listings parse as
+# Gufo's `json::parse` does.
+gufo-core.workspace = true
 # Reflinks (FICLONE) and the free space of the store (statvfs).
 rustix.workspace = true
+# The JSON gufo model writes: installed.json, download state, `--json`.
 serde_json = { workspace = true, features = ["preserve_order"] }
 # Git object IDs of files a model source pins from the Hub.
 sha1_smol.workspace = true

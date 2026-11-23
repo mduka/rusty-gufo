@@ -1,5 +1,6 @@
 //! `gufo transcribe`: options, output and JSON report of the C++ command
-//! (`src/cli/transcribe/transcribe.cpp`), plus the generated token IDs.
+//! (`src/cli/transcribe/transcribe.cpp`), plus the generated token IDs. The
+//! report is written as Gufo's `json::Value::dump` writes it.
 //! Qwen3-ASR and Nemotron 3.5 ASR (recognized by its directory, as Gufo
 //! probes its extension) transcribe offline; Nemotron also live
 //! (`--live`).
@@ -11,10 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use gufo_core::json::Value;
 use gufo_serve::asr_model::{
     AsrRunner, LiveTranscriber, TranscriptionRequest, TranscriptionTimings,
 };
-use serde_json::{Value, json};
 
 use crate::arg_parser::ArgParser;
 use crate::serve::{asr_runtime, nemotron_asr};
@@ -70,8 +71,8 @@ fn parser(options: &mut Options) -> ArgParser<'_> {
         positionals,
     } = options;
     let mut parser = ArgParser::new(
-        "gufo transcribe [OPTIONS] [WAV]",
-        "Transcribe a PCM or float WAV with native HIP speech recognition.",
+        "gufo transcribe [OPTIONS] [AUDIO]",
+        "Transcribe a recording with native HIP speech recognition.",
     );
     parser
         .add_option(
@@ -82,7 +83,14 @@ fn parser(options: &mut Options) -> ArgParser<'_> {
             "Model",
             model,
         )
-        .add_option("-f", "--audio", "WAV", "Input WAV path", "Input", audio)
+        .add_option(
+            "-f",
+            "--audio",
+            "PATH",
+            "Input audio: WAV, FLAC, MP3 or Ogg Vorbis",
+            "Input",
+            audio,
+        )
         .add_option(
             "-l",
             "--language",
@@ -182,7 +190,7 @@ fn options(args: &[String]) -> Result<Option<Options>, ExitCode> {
     if options.audio.as_os_str().is_empty() && options.positionals.len() == 1 {
         options.audio = PathBuf::from(&options.positionals[0]);
     } else if !options.positionals.is_empty() {
-        return usage("supply exactly one WAV path");
+        return usage("supply exactly one audio path");
     }
     if options.audio.as_os_str().is_empty()
         || options.max_tokens == 0
@@ -207,14 +215,28 @@ fn read_audio(path: &PathBuf) -> Result<Vec<u8>, String> {
 }
 
 fn timings_json(timings: &TranscriptionTimings, load_ms: f64) -> Value {
-    json!({
-        "load_ms": load_ms,
-        "decode_audio_ms": timings.decode_audio_ms,
-        "feature_extraction_ms": timings.feature_extraction_ms,
-        "audio_encoder_ms": timings.audio_encoder_ms,
-        "text_decoder_ms": timings.text_decoder_ms,
-        "total_ms": timings.total_ms,
-    })
+    Value::object()
+        .with("load_ms", load_ms)
+        .with("decode_audio_ms", timings.decode_audio_ms)
+        .with("feature_extraction_ms", timings.feature_extraction_ms)
+        .with("audio_encoder_ms", timings.audio_encoder_ms)
+        .with("text_decoder_ms", timings.text_decoder_ms)
+        .with("total_ms", timings.total_ms)
+}
+
+/// Prints a report as one line, as `std::cout << report.dump()` does; a
+/// number that is not finite fails as `dump` throws.
+fn print_report(report: &Value) -> ExitCode {
+    match report.dump() {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Error: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn since(begin: Instant) -> f64 {
@@ -324,18 +346,25 @@ fn run_live(
         println!();
         return ExitCode::SUCCESS;
     }
-    let report = json!({
-        "schema": "gufo.live-transcription.v1",
-        "text": stream.text(),
-        "audio_seconds": if rate == 0 { 0.0 } else { pcm.len() as f64 / f64::from(rate) },
-        "timings": {
-            "slowest_piece_ms": slowest,
-            "finish_ms": finish,
-            "total_ms": total,
-        },
-    });
-    println!("{report}");
-    ExitCode::SUCCESS
+    let report = Value::object()
+        .with("schema", "gufo.live-transcription.v1")
+        .with("text", stream.text())
+        .with(
+            "audio_seconds",
+            if rate == 0 {
+                0.0
+            } else {
+                pcm.len() as f64 / f64::from(rate)
+            },
+        )
+        .with(
+            "timings",
+            Value::object()
+                .with("slowest_piece_ms", slowest)
+                .with("finish_ms", finish)
+                .with("total_ms", total),
+        );
+    print_report(&report)
 }
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -423,27 +452,33 @@ pub fn run(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let total_ms: f64 = runs.iter().map(|t| t.total_ms).sum();
-    let report = json!({
-        "schema": "gufo.qwen3-asr.transcription.v1",
-        "backend": "native-hip",
-        "language": result.language,
-        "text": result.text,
-        "audio_samples": result.audio_samples,
-        "sample_rate": result.sample_rate,
-        "mel_frames": result.mel_frames,
-        "audio_tokens": result.audio_tokens,
-        "prompt_tokens": result.prompt_tokens,
-        "generated_tokens": result.generated_ids.len(),
-        "generated_ids": result.generated_ids,
-        "chunks": result.chunks,
-        "timings": timings_json(&result.timings, load_ms),
-        "runs": runs.iter().map(|t| timings_json(t, 0.0)).collect::<Vec<_>>(),
-        "benchmark": {
-            "warmup": options.warmup,
-            "repeat": options.repeat,
-            "mean_total_ms": total_ms / runs.len() as f64,
-        },
-    });
-    println!("{report}");
-    ExitCode::SUCCESS
+    let ids: Vec<Value> = result.generated_ids.iter().map(|&id| id.into()).collect();
+    let report = Value::object()
+        .with("schema", "gufo.qwen3-asr.transcription.v1")
+        .with("backend", "native-hip")
+        .with("language", &result.language)
+        .with("text", &result.text)
+        .with("audio_samples", result.audio_samples)
+        .with("sample_rate", result.sample_rate)
+        .with("mel_frames", result.mel_frames)
+        .with("audio_tokens", result.audio_tokens)
+        .with("prompt_tokens", result.prompt_tokens)
+        .with("generated_tokens", result.generated_ids.len())
+        .with("generated_ids", ids)
+        .with("chunks", result.chunks)
+        .with("timings", timings_json(&result.timings, load_ms))
+        .with(
+            "runs",
+            runs.iter()
+                .map(|t| timings_json(t, 0.0))
+                .collect::<Vec<_>>(),
+        )
+        .with(
+            "benchmark",
+            Value::object()
+                .with("warmup", options.warmup)
+                .with("repeat", options.repeat)
+                .with("mean_total_ms", total_ms / runs.len() as f64),
+        );
+    print_report(&report)
 }

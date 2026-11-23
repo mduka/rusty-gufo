@@ -188,7 +188,7 @@ fn the_synthetic_image_decodes_and_resizes_as_the_reference() {
 mod prompts {
     use std::sync::Arc;
 
-    use gufo_core::gguf::{Gguf, read_header};
+    use gufo_core::gguf::Gguf;
     use gufo_core::qwen_tokenizer::QwenTokenizer;
     use gufo_core::text::{ChatMessage, ChatRole, ImagePart, ReasoningOptions};
     use gufo_qwen::chat_template::{render, resolve_options};
@@ -200,9 +200,9 @@ mod prompts {
         // Unset, the path is the variable itself, so the failure says what to set.
         let path = std::env::var_os("GUFO_QWEN35MOE_MODEL")
             .map_or_else(|| "$GUFO_QWEN35MOE_MODEL".into(), PathBuf::from);
-        let (header, len) =
-            read_header(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let gguf = Gguf::parse_prefix(&header, len).unwrap();
+        let file =
+            gufo_hip::MappedFile::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let gguf = Gguf::parse(file.bytes()).unwrap();
         assert_eq!(gguf.string("general.architecture"), Some(&b"qwen35moe"[..]));
         assert_eq!(gguf.u64("qwen35moe.embedding_length"), Some(2048));
         QwenTokenizer::from_gguf(&gguf).unwrap()

@@ -12,7 +12,7 @@
 
 mod common;
 
-use gufo_core::gguf::{Gguf, read_header};
+use gufo_core::gguf::Gguf;
 use gufo_gemma4::tokenizer::{TokenId, Tokenizer};
 
 fn from_hex(hex: &str) -> Vec<u8> {
@@ -23,8 +23,8 @@ fn from_hex(hex: &str) -> Vec<u8> {
 
 #[test]
 fn long_texts_encode_like_the_cpp_tokenizer() {
-    let (header, len) = read_header(&common::env_path("GUFO_GEMMA4_MODEL")).unwrap();
-    let gguf = Gguf::parse_prefix(&header, len).unwrap();
+    let file = gufo_hip::MappedFile::open(common::env_path("GUFO_GEMMA4_MODEL")).unwrap();
+    let gguf = Gguf::parse(file.bytes()).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     let fixture = common::read_json("tokenizer_long.json");
     let mut checked = 0;

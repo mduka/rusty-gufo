@@ -490,6 +490,48 @@ fn cancelled_prefill_keeps_completed_steps() {
     }
 }
 
+/// A short system prompt shared by many short requests is learned at its
+/// divergence point on the component path too, from 192 common tokens on.
+#[test]
+fn short_shared_system_prompt_is_learned() {
+    let conversation = |shared: usize, salt: Token| {
+        let mut prompt = iota(shared, 10);
+        prompt.extend(iota(300, salt));
+        prompt
+    };
+    for shared in [300, 150] {
+        let runner = Arc::new(FakeRunner::default());
+        let pool = pool(&runner, 1);
+        let mut first = request(&pool, &conversation(shared, 40000), options(true, 0));
+        prefill(&mut first);
+        generate(&mut first);
+        first.commit().expect("commit");
+        let mut second = request(&pool, &conversation(shared, 50000), options(true, 0));
+        assert_eq!(second.cached_prompt_tokens(), 0);
+        let step = second.prefill(4096).expect("prefill");
+        if shared == 300 {
+            assert!(
+                step.consumed_tokens == shared && !step.decode_ready,
+                "a 300-token shared prefix stops at its divergence point"
+            );
+        } else {
+            assert!(
+                step.decode_ready,
+                "a shared prefix under 192 tokens is not worth a checkpoint"
+            );
+        }
+        prefill(&mut second);
+        generate(&mut second);
+        second.commit().expect("commit");
+        let mut third = request(&pool, &conversation(shared, 60000), options(true, 0));
+        assert_eq!(
+            third.cached_prompt_tokens(),
+            if shared == 300 { shared } else { 0 }
+        );
+        third.invalidate();
+    }
+}
+
 #[test]
 fn shared_peer_reuses_the_current_stable_capture() {
     for settled in [false, true] {
@@ -641,6 +683,30 @@ impl Hooks for ForegroundFailure {
         });
         Ok(())
     }
+}
+
+/// An adapter that cannot take an in-pass checkpoint at a boundary gives no
+/// positions there; that sizes nothing and fails no request (Gufo #1240).
+#[test]
+fn unsupported_in_pass_boundary_is_not_an_error() {
+    let runner = Arc::new(FakeRunner::default());
+    let cache = cache(&runner, 1);
+    let prompt = iota(40, 10);
+    let mut lease = acquire(&cache, &prompt, true);
+    append(&runner, &mut lease, &prompt);
+    // The session is already at 40 tokens: no checkpoint inside a pass
+    // there.
+    let logs = capture_logs(|| {
+        assert_eq!(lease.capture_bytes_at(40).expect("capture bytes"), None);
+        assert_eq!(lease.capture_bytes_at(12).expect("capture bytes"), None);
+    });
+    assert!(
+        logs.contains("event=in_pass_unsupported tokens=40"),
+        "{logs}"
+    );
+    assert!(lease.capture_bytes_at(44).expect("capture bytes").is_some());
+    assert!(lease.state().expect("state").is_valid());
+    lease.invalidate();
 }
 
 #[test]
@@ -1214,6 +1280,127 @@ fn idle_frontier_setup_refusal_keeps_the_completed_live_execution() {
     assert_eq!(next.cached_tokens(), frontier.len());
     assert_eq!(next.restored_snapshot_bytes(), 0);
     assert_eq!(hash(&runner, &next), expected);
+    next.invalidate();
+}
+
+/// A full ledger at the end of a turn costs the session its live record, not
+/// the reply: commit returns, and the next turn restores from a checkpoint.
+#[test]
+fn full_ledger_leaves_the_frontier_unindexed() {
+    let runner = Arc::new(FakeRunner::default());
+    let cache = cache(&runner, 1);
+    let prompt = [1, 2, 3];
+    let frontier = [1, 2, 3, 4];
+    let mut lease = acquire(&cache, &prompt, true);
+    append(&runner, &mut lease, &frontier);
+    // Nothing is retained, so the reclaim finds nothing to free.
+    let mut next = None;
+    let logs = capture_logs(|| {
+        runner
+            .ledger()
+            .fail_after(gufo_cache::LedgerStep::Reserve, 0)
+            .expect("fault");
+        lease
+            .commit(Vec::new(), None, frontier.to_vec())
+            .expect("commit");
+        runner.ledger().clear_faults();
+        // Acquire waits for the idle frontier worker, which may log too.
+        next = Some(acquire(&cache, &frontier, true));
+    });
+    assert!(
+        logs.contains("event=live_frontier_refused reason=allocation tokens=4"),
+        "{logs}"
+    );
+    let mut next = next.expect("next lease");
+    assert_eq!(next.cached_tokens(), frontier.len());
+    assert_ne!(next.restored_snapshot_bytes(), 0);
+    next.invalidate();
+}
+
+/// When the reclaim frees a record, the insert is retried and the frontier
+/// stays live. The injected fault is one-shot, so this checks the retry,
+/// not how many bytes the reclaim freed.
+#[test]
+fn full_ledger_reclaims_for_the_live_frontier() {
+    let runner = Arc::new(FakeRunner::default());
+    let cache = cache(&runner, 1);
+    let prompt = [1, 2, 3];
+    let frontier = [1, 2, 3, 4];
+    let mut lease = acquire(&cache, &prompt, true);
+    append(&runner, &mut lease, &prompt);
+    capture_with(&mut lease, &prompt, SnapshotPurpose::Continuation);
+    append(&runner, &mut lease, &frontier[prompt.len()..]);
+    let expected = hash(&runner, &lease);
+    runner
+        .ledger()
+        .fail_after(gufo_cache::LedgerStep::Reserve, 0)
+        .expect("fault");
+    lease
+        .commit(Vec::new(), None, frontier.to_vec())
+        .expect("commit");
+    runner.ledger().clear_faults();
+    let mut next = acquire(&cache, &frontier, true);
+    assert_eq!(next.cached_tokens(), frontier.len());
+    assert_eq!(next.restored_snapshot_bytes(), 0);
+    assert_eq!(hash(&runner, &next), expected);
+    next.invalidate();
+}
+
+/// A capture larger than the RAM budget goes to disk only. A full ledger
+/// when it is published refuses the disk write, not the reply. In this fake
+/// the frontier's tokens cost as many bytes as its rows, so the live record
+/// and the idle worker's frontier write are refused too, and the next turn
+/// prefills.
+#[test]
+fn full_ledger_refuses_the_disk_write_not_the_reply() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let disk = disk_options(temp.path(), 0, 1);
+    let runner = Arc::new(FakeRunner {
+        private_blocks: 2,
+        rows_per_chunk: 4096,
+        ..FakeRunner::default()
+    });
+    const RAM: usize = 448 << 10;
+    let cache = ComponentTextCache::new(runner.clone(), 1, RAM, Some(&disk), false, 0, true)
+        .expect("cache");
+    let prompt = iota(65536, 10);
+    let mut frontier = prompt.clone();
+    frontier.push(7);
+    let mut lease = acquire(&cache, &prompt, true);
+    append(&runner, &mut lease, &prompt);
+    let bytes = lease.capture_bytes().expect("capture bytes");
+    assert!(bytes > RAM);
+    assert!(lease.try_reserve_snapshot(
+        bytes,
+        prompt.len(),
+        false,
+        SnapshotPurpose::Continuation,
+        &prompt
+    ));
+    let snapshot = lease.capture().expect("capture");
+    append(&runner, &mut lease, &frontier[prompt.len()..]);
+    let mut next = None;
+    let logs = capture_logs(|| {
+        runner
+            .ledger()
+            .fail_after(gufo_cache::LedgerStep::Reserve, 0)
+            .expect("fault");
+        lease
+            .commit(prompt.clone(), Some(Arc::new(snapshot)), frontier.clone())
+            .expect("commit");
+        runner.ledger().clear_faults();
+        next = Some(acquire(&cache, &frontier, true));
+    });
+    assert!(
+        logs.contains("event=persistence_refused reason=allocation tokens=65536"),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("event=live_frontier_refused reason=allocation tokens=65537"),
+        "{logs}"
+    );
+    let mut next = next.expect("next lease");
+    assert_eq!(next.cached_tokens(), 0);
     next.invalidate();
 }
 
@@ -3282,12 +3469,17 @@ fn ram_cache_off_with_disk_commits_only_staging_backing() {
             &prompt
         ));
         let snapshot = lease.capture().expect("capture");
-        // Nothing stays in RAM; the checkpoint goes to disk alone.
+        // The capture is queued as soon as it is staged, so its backing
+        // returns without waiting for the request to publish it.
+        let queued = lease.metrics().disk_queued_bytes;
+        assert!(queued > 0);
+        // Nothing stays in RAM; the checkpoint goes to disk alone, and
+        // publication queues it no second time.
         assert_eq!(
             lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false),
             0
         );
-        assert!(lease.metrics().disk_queued_bytes > 0);
+        assert_eq!(lease.metrics().disk_queued_bytes, queued);
         lease
             .commit(prompt.clone(), None, prompt.clone())
             .expect("commit");
@@ -3971,6 +4163,164 @@ fn grid_checkpoints_capture_in_pass() {
     prefill(&mut restored);
     assert_eq!(generate(&mut restored), expected);
     restored.invalidate();
+}
+
+/// A second question about a long document diverges inside the first
+/// question, below its persisted prompt checkpoint. The deepest grid far
+/// enough below that checkpoint is persisted too, so the document prefix
+/// survives a restart; a grid within the question's reach stays in RAM only.
+#[test]
+fn persisted_grid_serves_another_question_after_restart() {
+    let run = |length: usize, diverge: usize| {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let disk = TextRunnerDiskCacheOptions {
+            capacity_bytes: 1 << 30,
+            ..disk_options(temp.path(), 0, 1)
+        };
+        let prompt = iota(length, 10);
+        let mut question = prompt.clone();
+        question[diverge] = 999;
+        let runner = Arc::new(FakeRunner {
+            max_in_pass_tail: usize::MAX,
+            ..in_pass_runner(1)
+        });
+        let expected = {
+            let cold = pool(&runner, 1);
+            let mut reference = request(&cold, &question, options(false, 0));
+            prefill(&mut reference);
+            let expected = generate(&mut reference);
+            reference.invalidate();
+            expected
+        };
+        lock(&runner.in_pass_points).clear();
+        {
+            let pool = TextRunnerPool::new(runner.clone(), 1, Some(disk.clone())).expect("pool");
+            let mut first = request(&pool, &prompt, options(true, length - 10));
+            first.prefill(8192).expect("prefill");
+            assert!(first.prefill_complete());
+            assert!(in_pass_points(&runner).contains(&2048));
+            generate(&mut first);
+            first.commit().expect("commit");
+        }
+        let restarted = TextRunnerPool::new(runner.clone(), 1, Some(disk)).expect("pool");
+        let mut second = request(&restarted, &question, options(true, length - 10));
+        let cached = second.cached_prompt_tokens();
+        let disk_hit = second.cache_disk_hit();
+        prefill(&mut second);
+        assert_eq!(generate(&mut second), expected);
+        second.invalidate();
+        (cached, disk_hit)
+    };
+    // Prompt checkpoint 3990: the 2048 grid is 1942 tokens below it. A
+    // persisted grid restores the shared document after a restart.
+    assert_eq!(run(4000, 3000), (2048, true));
+    // Prompt checkpoint 2190: the 2048 grid is within an eighth of it, so
+    // it stays in RAM only.
+    assert_eq!(run(2200, 2100), (0, false));
+}
+
+/// What a test's `release_host` saw: calls, the bytes last asked for, and
+/// the bytes the next call releases.
+#[derive(Default)]
+struct HostRelease {
+    calls: usize,
+    asked: usize,
+    releasable: usize,
+}
+
+/// Installs a `release_host` that reports to `HostRelease` (Gufo #932).
+struct ReleaseHost(Arc<std::sync::Mutex<HostRelease>>);
+
+impl Hooks for ReleaseHost {
+    fn resources(
+        &self,
+        _runner: &FakeRunner,
+        resources: &mut component_fixture::FakeResources,
+        _ledger: &gufo_cache::ResourceLedger,
+        _ram: usize,
+    ) -> gufo_core::text::Result<()> {
+        let state = self.0.clone();
+        resources.release_host = Some(Arc::new(move |bytes| {
+            let mut state = lock(&state);
+            state.calls += 1;
+            state.asked = bytes;
+            std::mem::take(&mut state.releasable)
+        }));
+        Ok(())
+    }
+}
+
+/// Host pressure from other processes (Gufo #932): the idle pool gives
+/// RAM-cache memory back only when the host is short of its reserve; it
+/// evicts checkpoints only while what it can release does not cover the
+/// shortfall, and stops when nothing is left to evict
+/// (`HostPressureReleasesRamCache`).
+#[test]
+fn host_pressure_releases_ram_cache() {
+    use gufo_core::text::HostMemorySample;
+    use std::sync::atomic::AtomicU64;
+    const GIB: u64 = 1 << 30;
+    let prompt = iota(4000, 10);
+    let mut branch = prompt.clone();
+    branch[3000] = 999;
+    let release = Arc::new(std::sync::Mutex::new(HostRelease::default()));
+    let runner = Arc::new(FakeRunner {
+        max_in_pass_tail: usize::MAX,
+        hooks: Box::new(ReleaseHost(release.clone())),
+        ..in_pass_runner(1)
+    });
+    let pool = pool(&runner, 2);
+    let available = Arc::new(AtomicU64::new(64 * GIB));
+    {
+        let available = available.clone();
+        pool.set_host_sampler(Arc::new(move || HostMemorySample {
+            available: available.load(Ordering::SeqCst),
+            ..HostMemorySample::default()
+        }));
+    }
+    let mut seed = request(&pool, &prompt, options(true, 3990));
+    prefill(&mut seed);
+    generate(&mut seed);
+    seed.commit().expect("commit");
+    let cached = || {
+        let mut lease = request(&pool, &branch, options(true, 3990));
+        let tokens = lease.cached_prompt_tokens();
+        lease.invalidate();
+        tokens
+    };
+    assert_eq!(cached(), 2048);
+
+    // Above the reserve: nothing is asked.
+    pool.idle();
+    assert_eq!(lock(&release).calls, 0);
+    // 1 GiB short, and the provider can release that plus the relief at
+    // once: no checkpoint goes.
+    available.store(3 * GIB, Ordering::SeqCst);
+    lock(&release).releasable = 3 << 30;
+    pool.idle();
+    {
+        let release = lock(&release);
+        assert!(
+            release.calls == 1
+                && release.asked
+                    == (1 << 30) + ComponentTextCache::<FakeRunner>::HOST_PRESSURE_RELIEF_BYTES,
+            "{} calls, {} bytes asked",
+            release.calls,
+            release.asked
+        );
+    }
+    assert_eq!(cached(), 2048);
+    // Nothing releasable: checkpoints are evicted one at a time, asking
+    // again after each, until none is left.
+    lock(&release).calls = 0;
+    pool.idle();
+    assert!(lock(&release).calls >= 2);
+    assert_eq!(cached(), 0);
+    // Pressure persists with nothing left: one more ask per idle tick, no
+    // eviction to make.
+    lock(&release).calls = 0;
+    pool.idle();
+    assert_eq!(lock(&release).calls, 1);
 }
 
 /// The retention purpose the cache admitted a checkpoint of `tokens` with,

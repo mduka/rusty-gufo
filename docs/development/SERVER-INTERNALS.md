@@ -15,8 +15,20 @@ into the same prompt and sampling structures used by `/v1/responses`.
 ## Transport
 
 The Rust runtime uses bounded HTTP/1.1 requests, one connection worker per
-request, and a separate inference scheduler. Connections close after each
-response. Request heads are parsed by httparse as RFC 9112 defines them: a
+connection, and a separate inference scheduler. The CLI keeps HTTP/1.1
+connections open for sequential requests, bounded by 5 seconds of idle time
+and 100 requests; HTTP/1.0 requests and `Connection: close` close after the
+response, and embedded callers keep close-per-response by default
+(`HttpServerOptions::keep_alive`). A connection waiting for its next request
+does not count toward `--max-connections`: at the limit the server closes the
+one idle longest to admit a new client. A stream that ends without its final
+chunk, a HEAD of a streamed response, a declined upgrade and a malformed
+request close their connection; a pipelined request read with the previous
+body is served next. Sockets disable Nagle (`TCP_NODELAY`), requests are read
+in 64 KiB pieces, and each SSE frame (chunk header, payload, terminator, and
+the deferred headers with the first) is one send; a payload over 16 KiB is
+sent without copying it into a frame. Streamed Chat Completions serialize
+their chunk envelope once per response. Request heads are parsed by httparse as RFC 9112 defines them: a
 token method, single spaces in the request line, an origin-form target without
 control bytes in UTF-8, HTTP/1.0 or HTTP/1.1, and header fields without control
 bytes. A bare LF ends a line, and one empty line before the request line is
@@ -95,8 +107,10 @@ prompt unit (`PREFILL_UNIT_TOKENS`, 512); a prompt within one unit runs
 unsplit, and a prompt that one pass finishes goes first. Qwen3.8 27B, dense
 Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash and Nemotron 3.5 Bolt split
 their passes; Gemma 4 and Qwen3.6 35B-A3B declare one group of 512 tokens. A
-lone prompt runs whole, and stops after each unit while a short prompt or a
-capture waits. A runner without `incremental_prefill` prefills every prompt
+lone prompt keeps the profile's pass width while a free session could admit
+an arrival (`WorkQueues::admission_open`), so the arrival waits for one such
+pass; with every session taken it runs whole. It stops after each unit while
+a short prompt or a capture waits. A runner without `incremental_prefill` prefills every prompt
 whole, in one unsplit pass. Under a GPU-share grant (`--arbiter`), a lone
 prompt of a splitting runner pauses between its layer groups, and one of an
 unsplit profile stops after each unit.

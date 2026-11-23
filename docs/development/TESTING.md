@@ -46,8 +46,8 @@ tests/models/deepseek_v4_flash/run_operator_checks.sh   # DeepSeek kernel operat
 - the unsafe policy (`tools/ci/check-unsafe.py`);
 - the tool tests under `tests/tools/` (A/B harness, gate scope, runner and
   durations, kernel resources, documentation and dependency checks,
-  profiler, serving benchmark, speculative corpus, DeepSeek dataset
-  provenance) and the CLI parser test (`tests/cli/serve_test.py`);
+  profiler, serving and interface benchmarks, speculative corpus, DeepSeek
+  dataset provenance) and the CLI parser test (`tests/cli/serve_test.py`);
 - kernel scratch memory against `tools/ci/kernel-resources.json`;
 - the documentation (`tools/ci/check-docs.py --root .`: required documents,
   local links and anchors, fenced JSON) and the dependency inventory

@@ -132,7 +132,7 @@ def main():
     args = parser.parse_args()
     try:
         manifest = json.loads(args.manifest.read_text())
-        validate(manifest, suite_names(HERE / "run.py"))
+        validate(manifest, suite_names(HERE / "suites.py"))
         if any((args.repo, args.base, args.head)):
             if not all((args.repo, args.base, args.head)) or args.paths:
                 raise ValueError("Use either paths or --repo/--base/--head together")

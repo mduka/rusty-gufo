@@ -42,10 +42,10 @@ pub(super) fn supports(options: &PromptOptions) -> bool {
 /// The template dialect of the GGUF at `path`: Qwen3.6's own for its pinned
 /// template.
 fn dialect(path: &str) -> Dialect {
-    gufo_core::gguf::read_header(Path::new(path))
+    gufo_hip::MappedFile::open(Path::new(path))
         .ok()
-        .and_then(|(header, len)| {
-            gufo_core::gguf::Gguf::parse_prefix(&header, len)
+        .and_then(|file| {
+            gufo_core::gguf::Gguf::parse(file.bytes())
                 .ok()
                 .map(|gguf| Dialect::of_gguf(&gguf))
         })

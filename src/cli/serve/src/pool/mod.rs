@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 
 use gufo_core::sampling::SamplingConfig;
 use gufo_core::text::{
-    CancellationCheck, Error, PromptContext, Result, Sampler, TextDecodeSelection, TextDecodeStep,
-    TextExecutionPlan, TextExecutionPlanKind, TextModelRunner, TextPrefillStep, TextRunnerAdvance,
-    TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerResourceClaim,
-    TextRunnerState, Token,
+    CancellationCheck, Error, HOST_SNAPSHOT_HEADROOM_BYTES, HostMemorySample, PromptContext,
+    Result, Sampler, TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextExecutionPlanKind,
+    TextModelRunner, TextPrefillStep, TextRunnerAdvance, TextRunnerCapabilities, TextRunnerDecode,
+    TextRunnerDescriptor, TextRunnerResourceClaim, TextRunnerState, Token, sample_host_meminfo,
+    sample_host_memory,
 };
 
 use crate::component_text_cache::{ComponentCacheMetrics, ComponentTextCache};
@@ -239,7 +240,12 @@ pub struct TextRunnerPool<R: TextModelRunner> {
     admission: AdmissionGate,
     shared_prefix_min_tokens: usize,
     shared_prefix_max_boundaries: usize,
+    /// Replaces the live host sample, for tests.
+    host_sampler: Mutex<Option<HostSampler>>,
 }
+
+/// A source of host memory samples ([`gufo_core::text::sample_host_memory`]).
+pub type HostSampler = Arc<dyn Fn() -> HostMemorySample + Send + Sync>;
 
 /// One request's lease on a runner state; inactive when acquisition was
 /// cancelled or after it committed.
@@ -251,9 +257,14 @@ pub struct PoolRequest<R: TextModelRunner> {
 /// than capturing another: followers prefill the gap themselves.
 pub const SHARED_CHECKPOINT_SLACK: usize = 64;
 /// A shared prefix must add at least this many tokens to what a request can
-/// already restore before it waits for a peer or captures an extra
-/// checkpoint for later requests; shorter gaps cost less to prefill again.
+/// already restore before it waits for a peer's shared checkpoint; shorter
+/// gaps cost less to prefill again.
 pub const SHARED_PREFIX_MIN_TOKENS: usize = 512;
+/// A prompt that diverges from a retained one after at least this many
+/// common tokens publishes a checkpoint there for later prompts. Lower than
+/// [`SHARED_PREFIX_MIN_TOKENS`]: nobody waits for it, and a short system
+/// prompt shared by many short requests is worth one RAM copy.
+pub const SHARED_BRANCH_MIN_TOKENS: usize = 192;
 
 fn empty_request() -> Error {
     Error::logic("text runner request is empty")
@@ -300,6 +311,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             },
             shared_prefix_min_tokens: disk.map_or(0, |d| d.shared_prefix_min_tokens),
             shared_prefix_max_boundaries: disk.map_or(0, |d| d.shared_prefix_max_boundaries),
+            host_sampler: Mutex::new(None),
         })
     }
 
@@ -319,5 +331,50 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
     /// Waits until every accepted disk write finished.
     pub fn flush_disk(&self) {
         self.cache.flush_disk();
+    }
+
+    /// A new request is refused while the host's shortfall below its
+    /// reserve exceeds this (Gufo #932): `MemAvailable` below 2 GiB without
+    /// free CMA pages (`kAdmissionShortfallBytes`).
+    pub const ADMISSION_SHORTFALL_BYTES: u64 = HOST_SNAPSHOT_HEADROOM_BYTES / 2;
+
+    /// The host sample, `live` when no test sampler is set.
+    fn host_sample(&self, live: fn() -> HostMemorySample) -> HostMemorySample {
+        let sampler = self
+            .host_sampler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        sampler.map_or_else(live, |sample| sample())
+    }
+
+    /// The scheduler is idle: nothing runs, is queued or waits (`Idle`).
+    /// Called on its thread when it goes idle and about once a second while
+    /// it stays idle, to return memory only running work holds
+    /// ([`TextModelRunner::idle`]) and, when other processes leave the host
+    /// short of its reserve, RAM-cache memory
+    /// ([`ComponentTextCache::relieve_host_pressure`]).
+    pub fn idle(&self) {
+        self.validated.runner.idle();
+        self.cache
+            .relieve_host_pressure(&self.host_sample(sample_host_memory));
+    }
+
+    /// The host's shortfall below its reserve when it is too short to admit
+    /// new work: more than [`Self::ADMISSION_SHORTFALL_BYTES`]
+    /// (`AdmissionShortfall`). Running work then finishes, the scheduler goes
+    /// idle and the RAM cache gives memory back.
+    pub fn admission_shortfall(&self) -> Option<u64> {
+        // Per request: `/proc/meminfo` alone, as the shortfall ignores
+        // cgroup limits.
+        let shortfall = self
+            .host_sample(sample_host_meminfo)
+            .reserve_shortfall_bytes();
+        (shortfall > Self::ADMISSION_SHORTFALL_BYTES).then_some(shortfall)
+    }
+
+    /// Replaces the live host sample, for tests (`SetHostSampler`).
+    pub fn set_host_sampler(&self, sampler: HostSampler) {
+        *self.host_sampler.lock().unwrap_or_else(|e| e.into_inner()) = Some(sampler);
     }
 }

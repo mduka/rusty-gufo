@@ -1326,8 +1326,146 @@ fn extends(next: &DiskManifest, prior: &DiskManifest) -> bool {
         && next.tokens[..prior.tokens.len()] == prior.tokens[..]
 }
 
+/// Marks in `chosen` the pending jobs `job` coalesces or displaces. Returns
+/// the slot the job takes over, if any, and whether it coalesces redundant
+/// work; `None` when the queue refuses the job.
+fn choose_replaced(
+    state: &QueueState,
+    chosen: &mut [bool],
+    job: &PersistenceJob,
+    max_bytes: usize,
+) -> Option<(Option<usize>, bool)> {
+    chosen.fill(false);
+    let pending = &state.pending;
+    let stats = &state.stats;
+    let is_generated = |m: &DiskManifest| m.purpose == CheckpointPurpose::Generated;
+    let generated = is_generated(&job.manifest);
+    // Exact frontiers are optional write-through work: they neither displace
+    // an unrelated conversation's pending prompt anchor when the queue is
+    // full nor take more than half its pinned byte budget.
+    let frontier_budget = max_bytes / 2;
+    let full = stats.pending == pending.len()
+        || job.pinned_bytes > max_bytes - stats.pinned_bytes
+        || (generated
+            && job.pinned_bytes > frontier_budget - frontier_budget.min(stats.pinned_bytes));
+    let present = |chosen: &[bool], j: usize| pending[j].as_ref().filter(|_| !chosen[j]);
+    let covered = |chosen: &[bool], i: usize| {
+        let Some(other) = present(chosen, i) else {
+            return false;
+        };
+        if other.manifest.purpose == CheckpointPurpose::Learned {
+            return false;
+        }
+        let extended = extends(&job.manifest, &other.manifest);
+        // A generated frontier must not coalesce away the prompt checkpoint
+        // an edit or a retry of this request needs.
+        if !is_generated(&other.manifest) && (!extended || generated) {
+            return false;
+        }
+        // Each generated frontier is a turn end that an edit or a branch
+        // restores, which no descendant covers. One coalesces only when the
+        // queue has no room for this job, so whether a turn end reaches disk
+        // does not depend on how far behind the writer is. Any
+        // conversation's turn end with two newer queued ones qualifies, so
+        // one conversation's backlog cannot crowd out another's newest one.
+        if is_generated(&other.manifest) {
+            if !full {
+                return false;
+            }
+            let mut newer = usize::from(extended && generated);
+            newer += (0..pending.len())
+                .filter(|&j| {
+                    j != i
+                        && present(chosen, j).is_some_and(|peer| {
+                            is_generated(&peer.manifest) && extends(&peer.manifest, &other.manifest)
+                        })
+                })
+                .count();
+            newer +=
+                usize::from(state.active.as_ref().is_some_and(|active| {
+                    is_generated(active) && extends(active, &other.manifest)
+                }));
+            if newer < 2 {
+                return false;
+            }
+        }
+        // Keep the first pending boundary until its write starts. A busy
+        // writer may belong to another conversation; replacing this anchor
+        // would leave only a deep checkpoint after shutdown.
+        state
+            .active
+            .as_ref()
+            .is_some_and(|active| extends(&other.manifest, active))
+            || (0..pending.len()).any(|j| {
+                j != i
+                    && present(chosen, j)
+                        .is_some_and(|earlier| extends(&other.manifest, &earlier.manifest))
+            })
+    };
+    let fits = |released: usize, displaced: usize| {
+        let pinned = stats.pinned_bytes - released;
+        stats.pending - displaced < pending.len()
+            && job.pinned_bytes <= max_bytes - pinned
+            && (!generated || job.pinned_bytes <= frontier_budget - frontier_budget.min(pinned))
+    };
+    // A larger turn end can need more than one covered turn end to make
+    // room, so a full queue keeps coalescing until it fits instead of
+    // skipping the newest turn end.
+    let (mut released, mut displaced) = (0, 0);
+    let mut replacement = None;
+    while let Some(i) = (0..pending.len()).find(|&i| covered(chosen, i)) {
+        replacement.get_or_insert(i);
+        chosen[i] = true;
+        released += pending[i].as_ref().map_or(0, |job| job.pinned_bytes);
+        displaced += 1;
+        if !generated || !full || fits(released, displaced) {
+            break;
+        }
+    }
+    let redundant = replacement.is_some();
+    if !redundant && full && generated {
+        return None;
+    }
+    if !redundant
+        && (stats.pending == pending.len() || job.pinned_bytes > max_bytes - stats.pinned_bytes)
+    {
+        for (i, other) in pending.iter().enumerate() {
+            let Some(other) = other else {
+                continue;
+            };
+            if other.manifest.purpose == CheckpointPurpose::Learned
+                && job.manifest.purpose != CheckpointPurpose::Learned
+            {
+                continue;
+            }
+            // Generated jobs go first, then the oldest.
+            let other_generated = is_generated(&other.manifest);
+            let better = replacement
+                .and_then(|r| pending[r].as_deref())
+                .is_none_or(|current| {
+                    let current_generated = is_generated(&current.manifest);
+                    (other_generated && !current_generated)
+                        || (other_generated == current_generated
+                            && other.submitted < current.submitted)
+                });
+            if better {
+                replacement = Some(i);
+            }
+        }
+        if let Some(r) = replacement {
+            chosen[r] = true;
+            released = pending[r].as_ref().map_or(0, |job| job.pinned_bytes);
+            displaced = 1;
+        }
+    }
+    fits(released, displaced).then_some((replacement, redundant))
+}
+
 struct QueueState {
     pending: Vec<Option<Box<PersistenceJob>>>,
+    /// `try_submit` scratch, sized with `pending` so submission allocates
+    /// no table.
+    chosen: Vec<bool>,
     /// The manifest the writer is publishing.
     active: Option<Arc<DiskManifest>>,
     stats: PersistenceQueueStats,
@@ -1439,8 +1577,9 @@ impl QueueShared {
 /// jobs; [`PersistenceQueue::try_submit`] never waits for capacity.
 /// [`PersistenceQueue::stop`] cancels active and pending work and joins.
 /// The first pending boundary stays; later pending ancestors coalesce into
-/// their newest descendant. Under pressure, recent jobs may replace the
-/// oldest pending non-learned job; active writes are untouched.
+/// their newest descendant. Generated frontiers coalesce only when the queue
+/// has no room, keeping two newer ones. Under pressure, recent jobs may
+/// replace the oldest pending non-learned job; active writes are untouched.
 pub struct PersistenceQueue {
     shared: Arc<QueueShared>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -1458,7 +1597,7 @@ impl PersistenceQueue {
                 ResourceCategory::Metadata,
                 add(
                     std::mem::size_of::<QueueShared>(),
-                    multiply(config.max_depth, std::mem::size_of::<usize>())?,
+                    multiply(config.max_depth, std::mem::size_of::<usize>() + 1)?,
                 )?,
             )?
             .convert()?;
@@ -1469,6 +1608,7 @@ impl PersistenceQueue {
             store,
             state: Mutex::new(QueueState {
                 pending: (0..config.max_depth).map(|_| None).collect(),
+                chosen: vec![false; config.max_depth],
                 active: None,
                 stats: PersistenceQueueStats::default(),
                 stopped: false,
@@ -1515,131 +1655,38 @@ impl PersistenceQueue {
             return false;
         }
         let mut slot = state.pending.iter().position(Option::is_none);
-        let mut replacement = state.pending.iter().position(|other| {
-            let Some(other) = other else {
-                return false;
-            };
-            if other.manifest.purpose == CheckpointPurpose::Learned
-                || !extends(&job.manifest, &other.manifest)
-            {
-                return false;
-            }
-            // A generated frontier must not coalesce away the prompt
-            // checkpoint an edit or a retry of this request needs. Two recent
-            // generated frontiers likewise stay before one counts as
-            // redundant.
-            let generated = |m: &DiskManifest| m.purpose == CheckpointPurpose::Generated;
-            if generated(&job.manifest) && !generated(&other.manifest) {
-                return false;
-            }
-            if generated(&other.manifest) {
-                let mut newer = usize::from(generated(&job.manifest));
-                newer += state
-                    .pending
-                    .iter()
-                    .flatten()
-                    .filter(|peer| {
-                        !std::ptr::eq(peer.as_ref(), other.as_ref())
-                            && generated(&peer.manifest)
-                            && extends(&peer.manifest, &other.manifest)
-                    })
-                    .count();
-                newer +=
-                    usize::from(state.active.as_ref().is_some_and(|active| {
-                        generated(active) && extends(active, &other.manifest)
-                    }));
-                if newer < 2 {
-                    return false;
-                }
-            }
-            // Keep the first pending boundary until its write starts. A busy
-            // writer may belong to another conversation; replacing this
-            // anchor would leave only a deep checkpoint after shutdown.
-            state
-                .active
-                .as_ref()
-                .is_some_and(|active| extends(&other.manifest, active))
-                || state.pending.iter().flatten().any(|earlier| {
-                    !std::ptr::eq(earlier.as_ref(), other.as_ref())
-                        && extends(&other.manifest, &earlier.manifest)
-                })
-        });
-        let redundant = replacement.is_some();
-        let max_bytes = self.shared.config.max_pinned_bytes;
-        let generated = job.manifest.purpose == CheckpointPurpose::Generated;
-        // Exact frontiers are optional write-through work: they neither
-        // displace an unrelated conversation's pending prompt anchor when the
-        // queue is full nor take more than half its pinned byte budget.
-        let frontier_budget = max_bytes / 2;
-        let full = state.stats.pending == state.pending.len()
-            || job.pinned_bytes > max_bytes - state.stats.pinned_bytes
-            || (generated
-                && job.pinned_bytes
-                    > frontier_budget - frontier_budget.min(state.stats.pinned_bytes));
-        if !redundant && full && generated {
+        let mut chosen = std::mem::take(&mut state.chosen);
+        let plan = choose_replaced(
+            &state,
+            &mut chosen,
+            &job,
+            self.shared.config.max_pinned_bytes,
+        );
+        let Some((replacement, redundant)) = plan else {
+            state.chosen = chosen;
             state.stats.skipped += 1;
             return false;
-        }
-        if !redundant
-            && (state.stats.pending == state.pending.len()
-                || job.pinned_bytes > max_bytes - state.stats.pinned_bytes)
-        {
-            for (i, other) in state.pending.iter().enumerate() {
-                let Some(other) = other else {
-                    continue;
-                };
-                if other.manifest.purpose == CheckpointPurpose::Learned
-                    && job.manifest.purpose != CheckpointPurpose::Learned
-                {
-                    continue;
-                }
-                // Generated jobs go first, then the oldest.
-                let other_generated = other.manifest.purpose == CheckpointPurpose::Generated;
-                let better = replacement
-                    .and_then(|r| state.pending[r].as_ref())
-                    .is_none_or(|current| {
-                        let current_generated =
-                            current.manifest.purpose == CheckpointPurpose::Generated;
-                        (other_generated && !current_generated)
-                            || (other_generated == current_generated
-                                && other.submitted < current.submitted)
-                    });
-                if better {
-                    replacement = Some(i);
-                }
-            }
-        }
-        let released = replacement
-            .and_then(|r| state.pending[r].as_ref())
-            .map_or(0, |job| job.pinned_bytes);
-        if (state.stats.pending == state.pending.len() && released == 0)
-            || job.pinned_bytes > max_bytes - (state.stats.pinned_bytes - released)
-        {
-            state.stats.skipped += 1;
-            return false;
-        }
-        if generated
-            && job.pinned_bytes
-                > frontier_budget - frontier_budget.min(state.stats.pinned_bytes - released)
-        {
-            state.stats.skipped += 1;
-            return false;
-        }
-        let mut superseded = None;
+        };
         let mut next = Box::new(job);
-        if let Some(r) = replacement {
-            // Release the old pins before admitting new ones, also when the
-            // new admission then fails.
-            if let Some(old) = state.pending[r].take() {
-                superseded = Some(old.manifest.checkpoint);
-            }
-            state.stats.pinned_bytes -= released;
-            state.stats.pending -= 1;
-            state.stats.superseded += 1;
+        let mut superseded = Vec::new();
+        // Release the old pins before admitting new ones, also when the new
+        // admission then fails.
+        for (i, _) in chosen.iter().enumerate().filter(|(_, chosen)| **chosen) {
+            let Some(old) = state.pending[i].take() else {
+                continue;
+            };
+            superseded.push(old.manifest.checkpoint);
+            let stats = &mut state.stats;
+            stats.pinned_bytes -= old.pinned_bytes;
+            stats.pending -= 1;
+            stats.superseded += 1;
             if redundant {
-                state.stats.coalesced += 1;
+                stats.coalesced += 1;
             }
-            slot = Some(r);
+        }
+        state.chosen = chosen;
+        if replacement.is_some() {
+            slot = replacement;
         }
         let pinned = next
             .sources
@@ -1668,8 +1715,10 @@ impl PersistenceQueue {
             }
         };
         drop(state);
-        if let (Some(id), Some(completed)) = (superseded, &self.shared.config.completed) {
-            completed(id, false);
+        if let Some(completed) = &self.shared.config.completed {
+            for id in superseded {
+                completed(id, false);
+            }
         }
         self.shared.wake.notify_all();
         accepted

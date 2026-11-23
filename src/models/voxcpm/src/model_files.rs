@@ -132,10 +132,10 @@ impl ModelFiles {
         if !path.is_file() || path.extension().is_none_or(|extension| extension != "gguf") {
             return false;
         }
-        let Ok((bytes, len)) = gguf::read_header(path) else {
+        let Ok(file) = gufo_hip::MappedFile::open(path) else {
             return false;
         };
-        Gguf::parse_prefix(&bytes, len).is_ok_and(|reader| is_voxcpm2(&reader))
+        Gguf::parse(file.bytes()).is_ok_and(|reader| is_voxcpm2(&reader))
     }
 
     /// Opens a Hugging Face directory or an audio.cpp GGUF (`Open`).

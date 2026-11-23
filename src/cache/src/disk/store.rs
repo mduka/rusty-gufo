@@ -76,6 +76,10 @@ fn charge(ledger: &ResourceLedger, bytes: usize) -> Result<ResourceCharge> {
 
 /// New payloads are synchronized in batches by concurrent threads.
 const PAYLOAD_SYNC_BATCH: usize = 128;
+/// An index slot also pays for its entry's shared manifest object: the
+/// `DiskManifest` header and the `Arc` counts beside it.
+const ENTRY_SLOT_BYTES: usize =
+    std::mem::size_of::<Entry>() + std::mem::size_of::<DiskManifest>() + 64;
 const PAYLOAD_SYNC_THREADS: usize = 32;
 
 /// The files of one concurrent sync and its first failure.
@@ -248,7 +252,7 @@ fn each_reference(
 #[derive(Debug, Clone)]
 pub struct DurableEntry {
     pub(crate) file: DiskFileId,
-    pub(crate) manifest: DiskManifest,
+    pub(crate) manifest: Arc<DiskManifest>,
     pub(crate) durable: bool,
     pub(crate) payload_verified: bool,
     pub(crate) epoch: u64,
@@ -281,7 +285,9 @@ impl DurableEntry {
 
 /// An indexed checkpoint with its charges.
 struct Entry {
-    manifest: DiskManifest,
+    /// Immutable once durable, then shared by descriptions and snapshots,
+    /// which also share `metadata`: the manifest is stored and charged once.
+    manifest: Arc<DiskManifest>,
     file: DiskFileId,
     durable: bool,
     payload_verified: bool,
@@ -299,7 +305,9 @@ struct Entry {
 /// Epochs keep an old description from acquiring a replacement publication
 /// with the same ID. A description does not keep its store open.
 pub struct DiskDescription {
-    pub(crate) manifest: DiskManifest,
+    pub(crate) manifest: Arc<DiskManifest>,
+    /// The entry's manifest charge, released after the shared manifest.
+    pub(crate) _manifest_metadata: ResourceCharge,
     pub(crate) availability: Arc<DiskAvailability>,
     pub(crate) store: Weak<StoreShared>,
     pub(crate) epoch: u64,
@@ -346,10 +354,10 @@ impl DiskDescription {
     }
 }
 
-/// Owned metadata plus a dependency pin, stable across index changes. The
-/// store must outlive every read using it.
+/// The entry's manifest, shared with its charge, plus a dependency pin,
+/// stable across index changes. The store must outlive every read using it.
 pub struct DiskSnapshot {
-    pub(crate) manifest: DiskManifest,
+    pub(crate) manifest: Arc<DiskManifest>,
     pub(crate) pin: DiskReadPin,
     pub(crate) store: Weak<StoreShared>,
     pub(crate) _metadata: ResourceCharge,
@@ -941,7 +949,7 @@ impl StoreShared {
         let pin = Arc::new(charge(&self.ledger, std::mem::size_of::<ResourceCharge>())?);
         let metadata = retained.convert()?;
         let mut candidate = Some(Entry {
-            manifest: candidate_manifest,
+            manifest: Arc::new(candidate_manifest),
             file,
             durable: false,
             payload_verified: false,
@@ -1051,7 +1059,12 @@ impl StoreShared {
                         }
                     }
                     if let Some(candidate) = candidate.as_mut() {
-                        set_checksum(&mut candidate.manifest, private_file, id, p.checksum);
+                        set_checksum(
+                            Arc::make_mut(&mut candidate.manifest),
+                            private_file,
+                            id,
+                            p.checksum,
+                        );
                     }
                     dependencies.insert(*key, p);
                 }
@@ -1096,10 +1109,7 @@ impl StoreShared {
             }
         }
         if index.entries.len() == index.entries.capacity() {
-            let charge = charge(
-                &self.ledger,
-                (index.entries.len() + 1) * std::mem::size_of::<Entry>(),
-            )?;
+            let charge = charge(&self.ledger, (index.entries.len() + 1) * ENTRY_SLOT_BYTES)?;
             index.entries.reserve_exact(1);
             // Release the old allocation while its capacity charge is live.
             index._capacity = charge;
@@ -1216,7 +1226,7 @@ impl StoreShared {
                     }
                     let mut index = lock(&self.index);
                     if let Some(entry) = index.entries.last_mut() {
-                        set_checksum(&mut entry.manifest, private_file, id, crc);
+                        set_checksum(Arc::make_mut(&mut entry.manifest), private_file, id, crc);
                     }
                 }
                 st.step(Step::PayloadWritten);
@@ -1999,7 +2009,7 @@ impl DiskStore {
         result.map(|()| observed)
     }
 
-    /// Pins and copies the metadata of an available durable checkpoint.
+    /// Pins an available durable checkpoint and shares its manifest and charge.
     pub fn open_snapshot(&self, checkpoint: CheckpointId) -> Result<Option<DiskSnapshot>> {
         let index = lock(&self.shared.index);
         let Some(entry) = index.entries.iter().find(|entry| {
@@ -2007,7 +2017,6 @@ impl DiskStore {
         }) else {
             return Ok(None);
         };
-        let metadata = charge(&self.shared.ledger, entry.metadata.info()?.bytes)?;
         Ok(Some(DiskSnapshot {
             manifest: entry.manifest.clone(),
             pin: DiskReadPin {
@@ -2015,7 +2024,7 @@ impl DiskStore {
                 epoch: entry.epoch,
             },
             store: Arc::downgrade(&self.shared),
-            _metadata: metadata,
+            _metadata: entry.metadata.clone(),
         }))
     }
 
@@ -2029,10 +2038,11 @@ impl DiskStore {
         };
         let metadata = charge(
             &self.shared.ledger,
-            entry.metadata.info()?.bytes + std::mem::size_of::<DiskDescription>() + 64,
+            std::mem::size_of::<DiskDescription>() + 64,
         )?;
         Ok(Some(Arc::new(DiskDescription {
             manifest: entry.manifest.clone(),
+            _manifest_metadata: entry.metadata.clone(),
             availability: entry.availability.clone(),
             store: Arc::downgrade(&self.shared),
             epoch: entry.epoch,
@@ -2332,7 +2342,7 @@ impl StoreShared {
         let mut capacity = ResourceCharge::default();
         let mut entries: Vec<Entry> = Vec::new();
         if manifest_count != 0 {
-            capacity = charge(&self.ledger, manifest_count * std::mem::size_of::<Entry>())?;
+            capacity = charge(&self.ledger, manifest_count * ENTRY_SLOT_BYTES)?;
             entries.reserve_exact(manifest_count);
         }
         let mut next_epoch = 1;
@@ -2344,7 +2354,7 @@ impl StoreShared {
             match self.read_manifest(&name, &info, &mut stats) {
                 Ok(discovered) => {
                     entries.push(Entry {
-                        manifest: discovered.manifest,
+                        manifest: Arc::new(discovered.manifest),
                         file: id,
                         durable: true,
                         payload_verified: false,

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use gufo_core::cancellable_gate::CancellableGate;
 
 use crate::asr_model::{
-    AsrRunner, LiveTranscriber, LiveTranscription, TextSink, TranscriptionRequest,
-    TranscriptionResult,
+    AsrRunner, LiveTranscriber, LiveTranscription, TextSink, TranscriptionError,
+    TranscriptionRequest, TranscriptionResult,
 };
 
 /// Whether the checkpoint at the model root is the supported 1.7B model
@@ -166,9 +166,9 @@ impl AsrService {
         request: &TranscriptionRequest,
         on_text: Option<TextSink<'_>>,
         is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<TranscriptionResult, String> {
+    ) -> Result<TranscriptionResult, TranscriptionError> {
         let Some(runner) = self.runner.as_ref().filter(|_| self.ready) else {
-            return Err(self.initialization_error.clone());
+            return Err(self.initialization_error.clone().into());
         };
         if self.native {
             return runner(request, on_text, is_cancelled);

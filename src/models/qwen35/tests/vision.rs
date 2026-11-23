@@ -1,8 +1,9 @@
 //! The vision path against dumps of the C++ one (`src/models/qwen/tests/reference/cpp_vision_dump.cpp`):
 //! `GUFO_VISION_DUMP` names its output directory, holding `images.txt` with
-//! the input paths in order. PNG inputs decode to the same pixels; every
-//! decoded image (JPEGs from the C++ decoder's pixels, since their decoders
-//! may differ) resizes to the same grid; failing inputs fail on both.
+//! the input paths in order. Every input decodes to the same pixels (JPEG
+//! too: Gufo 0.36.0 decodes it with the same crate, so the dump must come
+//! from a 0.36 build) and resizes to the same grid; failing inputs fail on
+//! both.
 //!   cargo test -p gufo-qwen35 --test vision -- --ignored
 //! With the `gpu` feature and a dump made with a sidecar, every encoder stage
 //! (patch, the 27 blocks, the embedding) and the sidecar identity match.
@@ -48,7 +49,6 @@ fn decoded_and_resized_images_match_the_cpp_path() {
     let mut compared = 0;
     for (index, path) in images.lines().enumerate() {
         let bytes = std::fs::read(path).unwrap();
-        let png = bytes.starts_with(b"\x89PNG");
         let error = dir.join(format!("{index}.error"));
         if error.exists() {
             let decoded = decode_image(&bytes);
@@ -56,18 +56,14 @@ fn decoded_and_resized_images_match_the_cpp_path() {
                 Err(_) => true,
                 Ok(image) => resize_image(image, ImageDetail::Auto).is_err(),
             };
-            // A PNG's CRC and zlib checks agree with libpng; JPEG decoders
-            // may differ in what they tolerate.
-            assert!(!png || rejected, "{path}: C++ rejects it");
+            assert!(rejected, "{path}: C++ rejects it");
             continue;
         }
         let decoded = read_image(&dir.join(format!("{index}.rgb")));
-        if png {
-            assert!(
-                decode_image(&bytes).unwrap() == decoded,
-                "{path}: decoded pixels"
-            );
-        }
+        assert!(
+            decode_image(&bytes).unwrap() == decoded,
+            "{path}: decoded pixels"
+        );
         let resized = resize_image(&decoded, ImageDetail::Auto).unwrap();
         let expected = read_image(&dir.join(format!("{index}.resized")));
         assert_eq!(

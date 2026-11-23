@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use ureq::Agent;
 use ureq::config::RedirectAuthHeaders;
@@ -775,24 +775,18 @@ impl<'a> Downloader<'a> {
         let Ok(text) = fs::read_to_string(&job.progress) else {
             return false;
         };
-        let Ok(state) = serde_json::from_str::<Value>(&text) else {
+        let Ok(state) = gufo_core::json::parse_str(&text) else {
             return false;
         };
-        let number = |key: &str| state.get(key).and_then(Value::as_f64).unwrap_or(0.0);
-        if number("size") != job.item.size as f64 || number("chunk") != chunk_bytes as f64 {
+        if state.member_double("size", 0.0) != job.item.size as f64
+            || state.member_double("chunk", 0.0) != chunk_bytes as f64
+        {
             return false;
         }
-        for index in state
-            .get("done")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(chunk) = index
-                .as_u64()
-                .and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| job.chunks.get_mut(index))
-            else {
+        let done = state.find("done").map_or(&[][..], |done| done.items());
+        for index in done {
+            let count = job.chunks.len();
+            let Some(chunk) = job.chunks.get_mut(index.as_size(count)) else {
                 continue;
             };
             if !chunk.done {

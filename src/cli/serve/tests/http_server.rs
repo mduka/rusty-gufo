@@ -143,6 +143,16 @@ fn framing_and_metrics() {
         max_request_body_bytes: 8192,
         ..HttpServerOptions::default()
     });
+    // RFC 9110 section 8.6 forbids Content-Length on a 204, even zero
+    // (Gufo #1336).
+    let lowercase_head = |response: &str| {
+        let end = response.find("\r\n\r\n").expect("head");
+        response[..end + 2].to_ascii_lowercase()
+    };
+    let preflight = server.send("OPTIONS /v1/models HTTP/1.1\r\nHost: x\r\n\r\n", false);
+    expect_status(&preflight, 204);
+    assert_eq!(preflight.find("\r\n\r\n"), Some(preflight.len() - 4));
+    assert!(!lowercase_head(&preflight).contains("\r\ncontent-length:"));
     expect_status(&server.send("GET /health HTTP/1.1\r\n\r\n", false), 200);
     for header in [
         "Content-Length: nope",
@@ -213,6 +223,7 @@ fn framing_and_metrics() {
         false,
     );
     expect_status(&echo, 200);
+    assert!(lowercase_head(&echo).contains("\r\ncontent-length: 5000\r\n"));
     assert_eq!(body_of(&echo), payload);
 
     let body = r#"{"prompt":"hi","n_predict":1}"#;
@@ -2279,11 +2290,19 @@ fn send_parts(port: u16, parts: &[&str]) -> String {
 }
 
 fn expect_loading(response: &str) {
+    expect_loading_stage(response, "0", "Loading model");
+}
+
+/// `progress` and `message` are the top-level fields llama-swap v269 and
+/// later read from a not-ready health reply (Gufo #957).
+fn expect_loading_stage(response: &str, progress: &str, message: &str) {
     expect_status(response, 503);
     assert!(response.contains("\r\nRetry-After: 1\r\n"), "{response}");
     assert_eq!(
         body_of(response),
-        r#"{"error":{"message":"Loading model","type":"unavailable_error","code":"loading"}}"#
+        format!(
+            r#"{{"error":{{"message":"Loading model","type":"unavailable_error","code":"loading"}},"progress":{progress},"message":"{message}"}}"#
+        )
     );
 }
 
@@ -2322,6 +2341,21 @@ fn loading_responder() {
     ));
     // A request head split across segments is answered after it completes.
     expect_loading(&send_parts(port, &["GET /hea", "lth HTTP/1.1\r\n", "\r\n"]));
+    // Later replies report the latest stage; progress stays within [0, 1].
+    loading.set_progress(0.05, "Loading weights");
+    expect_loading_stage(
+        &send_parts(port, &["GET /ready HTTP/1.1\r\n\r\n"]),
+        "0.05",
+        "Loading weights",
+    );
+    loading.stage().set(7.0, "Preparing sessions and cache");
+    expect_loading_stage(
+        &send_parts(port, &["GET /health HTTP/1.1\r\n\r\n"]),
+        "1",
+        "Preparing sessions and cache",
+    );
+    loading.set_progress(f64::NAN, "Loading model");
+    expect_loading(&send_parts(port, &["GET / HTTP/1.1\r\n\r\n"]));
     // A body the responder leaves unread, whole or arriving after the head,
     // must not reset the connection before the client reads the answer.
     expect_loading(&send_parts(
@@ -2613,6 +2647,323 @@ fn connection_limit_answers_503() {
             .finished
             .try_acquire_for(Duration::from_secs(2))
     );
+}
+
+/// Reads one Content-Length framed response. A read can return several
+/// responses from a kept-alive connection, so bytes past the first stay in
+/// `buffered` for the next call.
+fn read_framed_response(stream: &mut std::net::TcpStream, buffered: &mut Vec<u8>) -> String {
+    let mut total = None;
+    loop {
+        if total.is_none()
+            && let Some(head) = buffered.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let text = String::from_utf8_lossy(&buffered[..head]).into_owned();
+            let length = text
+                .find("Content-Length: ")
+                .map(|at| text[at + 16..].split("\r\n").next().unwrap_or("0"))
+                .expect("Content-Length")
+                .parse::<usize>()
+                .expect("length");
+            total = Some(head + 4 + length);
+        }
+        if let Some(total) = total
+            && buffered.len() >= total
+        {
+            let rest = buffered.split_off(total);
+            let response = String::from_utf8_lossy(buffered).into_owned();
+            *buffered = rest;
+            return response;
+        }
+        let mut chunk = [0u8; 4096];
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => {
+                let response = String::from_utf8_lossy(buffered).into_owned();
+                buffered.clear();
+                return response;
+            }
+            Ok(count) => buffered.extend_from_slice(&chunk[..count]),
+        }
+    }
+}
+
+fn read_one(stream: &mut std::net::TcpStream) -> String {
+    read_framed_response(stream, &mut Vec::new())
+}
+
+/// Reads until the peer closes; false if the read timeout expires first.
+fn reads_to_close(stream: &mut std::net::TcpStream, received: &mut Vec<u8>) -> bool {
+    let mut chunk = [0u8; 256];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return true,
+            Ok(count) => received.extend_from_slice(&chunk[..count]),
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Reads byte by byte until `received` ends with `end`.
+fn read_until(stream: &mut std::net::TcpStream, end: &[u8]) -> Vec<u8> {
+    let mut received = Vec::new();
+    let mut byte = [0u8; 1];
+    while !received.ends_with(end) {
+        assert_eq!(stream.read(&mut byte).expect("read"), 1);
+        received.push(byte[0]);
+    }
+    received
+}
+
+fn keep_alive(idle: Duration) -> HttpServerOptions {
+    HttpServerOptions {
+        keep_alive: true,
+        keep_alive_idle_timeout: idle,
+        ..HttpServerOptions::default()
+    }
+}
+
+const HEALTH: &str = "GET /health HTTP/1.1\r\n\r\n";
+
+/// Sequential, pipelined and streamed requests share one kept-alive
+/// connection until a request says close (`TestKeepAlive`).
+#[test]
+fn keep_alive_serves_sequential_requests() {
+    let server = RunningServer::new(keep_alive(Duration::from_millis(200)));
+    let mut stream = server.connect();
+    let mut buffered = Vec::new();
+    for _ in 0..2 {
+        stream.write_all(HEALTH.as_bytes()).expect("send");
+        let response = read_framed_response(&mut stream, &mut buffered);
+        expect_status(&response, 200);
+        assert!(response.contains("Connection: keep-alive"), "{response}");
+    }
+    // A pipelined pair: bytes after the first head carry into the next
+    // request instead of being dropped with the body.
+    stream
+        .write_all(format!("{HEALTH}{HEALTH}").as_bytes())
+        .expect("send");
+    expect_status(&read_framed_response(&mut stream, &mut buffered), 200);
+    expect_status(&read_framed_response(&mut stream, &mut buffered), 200);
+    // A body is consumed exactly: bytes past Content-Length belong to the
+    // next pipelined request.
+    stream
+        .write_all(
+            format!("POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nping{HEALTH}").as_bytes(),
+        )
+        .expect("send");
+    assert!(read_framed_response(&mut stream, &mut buffered).ends_with("ping"));
+    expect_status(&read_framed_response(&mut stream, &mut buffered), 200);
+    // A chunked stream ends at its zero-length chunk without closing the
+    // connection.
+    stream
+        .write_all(b"POST /stream HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+        .expect("send");
+    let streamed = String::from_utf8_lossy(&read_until(&mut stream, b"0\r\n\r\n")).into_owned();
+    expect_status(&streamed, 200);
+    assert!(streamed.contains("Transfer-Encoding: chunked"));
+    stream.write_all(HEALTH.as_bytes()).expect("send");
+    expect_status(&read_framed_response(&mut stream, &mut buffered), 200);
+    // The close token wins even when the header also lists keep-alive.
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nConnection: keep-alive, close\r\n\r\n")
+        .expect("send");
+    let last = read_framed_response(&mut stream, &mut buffered);
+    expect_status(&last, 200);
+    assert!(last.contains("Connection: close"));
+    let mut byte = [0u8; 1];
+    assert_eq!(stream.read(&mut byte).expect("read"), 0);
+
+    // A stale idle connection closes without a malformed-request answer.
+    let mut idle = server.connect();
+    idle.write_all(HEALTH.as_bytes()).expect("send");
+    expect_status(&read_one(&mut idle), 200);
+    assert_eq!(idle.read(&mut byte).expect("read"), 0);
+}
+
+/// A parked keep-alive connection holds no request, so it never refuses a
+/// new client: at the limit the listener closes it to admit the new
+/// connection. The idle timeout is long, so only that eviction closes it in
+/// time (`TestKeepAliveParkedConnectionYieldsSlot`).
+#[test]
+fn keep_alive_parked_connection_yields_its_slot() {
+    let server = RunningServer::new(HttpServerOptions {
+        max_connections: 1,
+        ..keep_alive(Duration::from_secs(30))
+    });
+    let mut parked = server.connect();
+    parked.write_all(HEALTH.as_bytes()).expect("send");
+    let first = read_one(&mut parked);
+    expect_status(&first, 200);
+    assert!(first.contains("Connection: keep-alive"));
+    // The worker parks just after its write, so a client that reconnects
+    // within that instant can still meet the limit; retry instead of racing.
+    let mut admitted = false;
+    for _ in 0..200 {
+        let mut next = server.connect();
+        next.write_all(HEALTH.as_bytes()).expect("send");
+        let response = read_one(&mut next);
+        admitted = response.starts_with("HTTP/1.1 200");
+        if admitted {
+            break;
+        }
+        expect_status(&response, 503);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(admitted);
+    parked
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    let mut after = Vec::new();
+    assert!(reads_to_close(&mut parked, &mut after));
+    assert!(after.is_empty());
+}
+
+/// Without competition the idle timeout closes a parked connection
+/// (`TestKeepAliveIdleTimeoutCloses`).
+#[test]
+fn keep_alive_idle_timeout_closes() {
+    let server = RunningServer::new(keep_alive(Duration::from_millis(100)));
+    let mut stream = server.connect();
+    stream.write_all(HEALTH.as_bytes()).expect("send");
+    expect_status(&read_one(&mut stream), 200);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    let mut after = Vec::new();
+    assert!(reads_to_close(&mut stream, &mut after));
+    assert!(after.is_empty());
+}
+
+/// A stream that fails without a protocol error stays unterminated, so the
+/// connection closes at once instead of waiting for the idle timeout
+/// (`TestKeepAliveClosesUnterminatedStream`).
+#[test]
+fn keep_alive_closes_an_unterminated_stream() {
+    let server = RunningServer::new(keep_alive(Duration::from_secs(30)));
+    let mut stream = server.connect();
+    stream
+        .write_all(b"POST /stream HTTP/1.1\r\nContent-Length: 1\r\n\r\nx")
+        .expect("send");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    let mut streamed = Vec::new();
+    assert!(reads_to_close(&mut stream, &mut streamed));
+    let streamed = String::from_utf8_lossy(&streamed).into_owned();
+    expect_status(&streamed, 200);
+    assert!(!streamed.ends_with("0\r\n\r\n"));
+}
+
+/// A connection holding a pipelined request is serving, not idle: it
+/// counts toward the limit and is never evicted for a new client
+/// (`TestKeepAlivePipelinedConnectionCounts`).
+#[test]
+fn keep_alive_pipelined_connection_counts() {
+    let server = RunningServer::new(HttpServerOptions {
+        max_connections: 1,
+        ..keep_alive(Duration::from_secs(30))
+    });
+    let mut stream = server.connect();
+    stream
+        .write_all(format!("{HEALTH}GET /hea").as_bytes())
+        .expect("send");
+    let mut buffered = Vec::new();
+    expect_status(&read_framed_response(&mut stream, &mut buffered), 200);
+    let mut next = server.connect();
+    next.write_all(HEALTH.as_bytes()).expect("send");
+    expect_status(&read_one(&mut next), 503);
+    drop(next);
+    stream
+        .write_all(b"lth HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .expect("send");
+    expect_status(&read_framed_response(&mut stream, &mut buffered), 200);
+}
+
+/// Responses that cannot be followed on the same socket close it: a HEAD
+/// answer never carries its body, an upgrade request the route declines
+/// keeps its trailing bytes, and a malformed request may leave unread
+/// bytes. An SSE error event and HTTP/1.0 keep-alive leave the connection
+/// reusable (`TestKeepAliveCloseDecisions`).
+#[test]
+fn keep_alive_close_decisions() {
+    let server = RunningServer::new(keep_alive(Duration::from_secs(30)));
+    let reusable = |first: &str| {
+        let mut stream = server.connect();
+        stream.write_all(first.as_bytes()).expect("send");
+        let mut buffered = Vec::new();
+        if first.starts_with("POST /stream") {
+            // Chunked: the zero-length chunk ends the response.
+            read_until(&mut stream, b"0\r\n\r\n");
+        } else {
+            read_framed_response(&mut stream, &mut buffered);
+        }
+        stream.write_all(HEALTH.as_bytes()).expect("send");
+        read_framed_response(&mut stream, &mut buffered).starts_with("HTTP/1.1 200")
+    };
+    let closes = |first: &str| {
+        let mut stream = server.connect();
+        stream.write_all(first.as_bytes()).expect("send");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut received = Vec::new();
+        let closed = reads_to_close(&mut stream, &mut received);
+        (closed, String::from_utf8_lossy(&received).into_owned())
+    };
+
+    // HEAD keeps the connection and sends headers only; the next response
+    // starts cleanly instead of after a stray body.
+    {
+        let mut stream = server.connect();
+        stream
+            .write_all(b"HEAD /missing HTTP/1.1\r\n\r\n")
+            .expect("send");
+        let headers = String::from_utf8_lossy(&read_until(&mut stream, b"\r\n\r\n")).into_owned();
+        // An unknown route answers with an error body; HEAD omits it.
+        assert!(headers.starts_with("HTTP/1.1 4"), "{headers}");
+        assert!(headers.contains("Content-Length: "));
+        stream.write_all(HEALTH.as_bytes()).expect("send");
+        expect_status(&read_one(&mut stream), 200);
+    }
+    let (upgrade_closed, upgrade) =
+        closes("GET /health HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+    assert!(upgrade_closed);
+    assert!(upgrade.contains("Connection: close"), "{upgrade}");
+    let (bad_closed, bad) = closes("POST /echo HTTP/1.1 extra\r\n\r\n");
+    assert!(bad_closed);
+    expect_status(&bad, 400);
+    assert!(reusable(
+        "POST /stream HTTP/1.1\r\nContent-Length: 8\r\n\r\nreported"
+    ));
+    // HTTP/1.0 asks for reuse explicitly; its response is length-delimited.
+    assert!(reusable(
+        "GET /health HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+    ));
+}
+
+/// The response that reaches the per-connection request limit says close
+/// (`TestKeepAliveRequestLimit`).
+#[test]
+fn keep_alive_request_limit() {
+    let server = RunningServer::new(HttpServerOptions {
+        keep_alive: true,
+        max_requests_per_connection: 2,
+        ..HttpServerOptions::default()
+    });
+    let mut stream = server.connect();
+    let mut buffered = Vec::new();
+    for request in 0..2 {
+        stream.write_all(HEALTH.as_bytes()).expect("send");
+        let response = read_framed_response(&mut stream, &mut buffered);
+        expect_status(&response, 200);
+        assert!(response.contains(if request == 0 {
+            "Connection: keep-alive"
+        } else {
+            "Connection: close"
+        }));
+    }
+    let mut byte = [0u8; 1];
+    assert_eq!(stream.read(&mut byte).expect("read"), 0);
 }
 
 /// The server's streamed Responses events, kind and data.

@@ -77,20 +77,20 @@ pub fn read(store: &Path) -> Result<Vec<Installed>> {
     if !exists {
         return Ok(Vec::new());
     }
-    let state: Value = serde_json::from_str(&read_text(&path)?)
+    let state = gufo_core::json::parse_str(&read_text(&path)?)
         .map_err(|error| Error::new(format!("{}: {error}", path.display())))?;
-    if state.get("schema").and_then(Value::as_f64) != Some(1.0) {
+    if state.member_size("schema", 0) != 1 {
         return Err(Error::new(format!(
             "{}: unsupported schema",
             path.display()
         )));
     }
-    let Some(models) = state.get("models").and_then(Value::as_array) else {
+    let Some(models) = state.find("models").filter(|models| models.is_array()) else {
         return Ok(Vec::new());
     };
     let text = catalog::text;
     let mut installed = Vec::with_capacity(models.len());
-    for entry in models {
+    for entry in models.items() {
         let mut model = Installed {
             id: text(entry, "id"),
             extension: text(entry, "extension"),
@@ -101,12 +101,8 @@ pub fn read(store: &Path) -> Result<Vec<Installed>> {
         if !catalog::safe_relative_path(&model.id) {
             return Err(Error::new(format!("{}: invalid model id", path.display())));
         }
-        for item in entry
-            .get("components")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        let components = entry.find("components").map_or(&[][..], |c| c.items());
+        for item in components {
             let mut component = Component {
                 role: text(item, "role"),
                 option: text(item, "option"),
@@ -115,15 +111,10 @@ pub fn read(store: &Path) -> Result<Vec<Installed>> {
                 entry: text(item, "entry"),
                 files: Vec::new(),
             };
-            for file in item
-                .get("files")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+            for file in item.find("files").map_or(&[][..], |files| files.items()) {
                 component.files.push(File {
                     path: text(file, "path"),
-                    size: file.get("size").and_then(catalog::size).unwrap_or(0),
+                    size: file.member_double("size", 0.0) as u64,
                     sha256: text(file, "sha256"),
                 });
             }

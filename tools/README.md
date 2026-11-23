@@ -12,7 +12,7 @@ not part of the binary; the HIP microbenchmarks build with
 | --- | --- |
 | `bench/` | Kernel microbenchmarks, `ab.py` A/B runs between two binaries (`ab-upstream.sh`: the workloads of [relation to Gufo](../docs/development/PARITY.md#performance-against-gufo)), and direct speculative-corpus checks; `model-bench.py` drives per-model benchmark tables against each model's reference, `qwen3-asr-bench.py` times a resident Qwen3-ASR |
 | `prof/` | rocprofv3 capture, stage summaries, and ISA inspection |
-| `serving/` | HTTP serving benchmarks; `serve-diff.py` replays one HTTP session against two servers and compares their replies |
+| `serving/` | HTTP serving benchmarks; `gufo-interface-bench.py` measures the HTTP/SSE interface (connect, first byte, token-arrival gaps, events per read) apart from generation; `serve-diff.py` replays one HTTP session against two servers and compares their replies |
 | `ds4/` | DeepSeek-specific validation and experiments |
 | `qwen27b/` | Qwen27B/DFlash2 kernels, reference checks, and vision validation |
 | `qwen-flash/` | Flash-Next projection and MoE microbenchmarks |

@@ -40,13 +40,20 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             pool: pool.clone(),
             policy: work_policy,
             incremental_prefill_supported: capabilities.incremental_prefill,
-            final_token_advance_required: capabilities.final_token_advance_required,
+            // Leaving the final selected token unexecuted saves a decode
+            // step only when no state outlives the request. A retained
+            // frontier covers every generated token, as after EOS or a
+            // multi-token step, so the next turn continues the same history
+            // whether or not this one ran speculatively.
+            skip_final_advance: !capabilities.final_token_advance_required
+                && !capabilities.prefix_reuse,
             incremental_text_is_exact: capabilities.incremental_text_is_exact,
             multi_token_decode: capabilities.multi_token_decode,
             batched_multi_token_decode: capabilities.batched_multi_token_decode,
             batched_multi_token_decode_max_width: capabilities.batched_multi_token_decode_max_width,
             log_progress: policy.log_progress,
             device_probe_interval: policy.device_probe_interval,
+            idle_interval: policy.idle_interval,
             consecutive_active_prefill_chunks: 0,
             last_prefill_request_id: 0,
             publication_estimate: PublicationWaitEstimate::default(),
@@ -321,6 +328,8 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
         let prompt_tokens = work.prompt.len();
         let client_id = work.client_id.clone();
         let policy = &self.policy;
+        // Sampled before the queue lock: it reads /proc/meminfo.
+        let host_shortfall = self.pool.admission_shortfall();
         // The admission decision is logged after the queue lock is released,
         // so its stderr write never serialises other submissions.
         let decision = {
@@ -356,6 +365,11 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
                 Err(("queue_full", count, None))
             } else if client_queued >= policy.max_pending_requests_per_client + free_sessions {
                 Err(("client_quota", count, Some(client_queued)))
+            } else if host_shortfall.is_some() {
+                // Other processes left the host short of its reserve. New
+                // work would only deepen it; once running work finishes, the
+                // idle scheduler gives RAM-cache memory back (Gufo #932).
+                Err(("insufficient_memory", count, None))
             } else {
                 let client = client.unwrap_or_else(|| {
                     queue.clients.push_back(PendingClient {
@@ -374,6 +388,24 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
         };
         let (queued, client_queued) = match decision {
             Ok(depths) => depths,
+            Err(("insufficient_memory", queued, _)) => {
+                let shortfall = host_shortfall.unwrap_or_default();
+                logging::debug(
+                    "scheduler",
+                    &format!(
+                        "event=admission_refused reason=insufficient_memory queued={queued} \
+                         required_bytes={shortfall} remaining_bytes=0 client_id={client_id}"
+                    ),
+                );
+                return Err(Error::generation(
+                    GenerationErrorCode::InsufficientMemory,
+                    format!(
+                        "the host is {shortfall} bytes short of its memory reserve; retry once \
+                         other processes free memory"
+                    ),
+                )
+                .with_memory(Some(shortfall), Some(0)));
+            }
             Err((reason, queued, client_queued)) => {
                 if logging::enabled(LogLevel::Debug) {
                     let (client_depth, limit) = match client_queued {

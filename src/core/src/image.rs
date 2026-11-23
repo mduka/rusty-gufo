@@ -7,13 +7,14 @@
 //! repeats into three channels, alpha is dropped without compositing, and
 //! gamma and ICC metadata are ignored. APNG animation chunks are skipped,
 //! text and ICC chunks are not read, and a palette whose length is not a
-//! multiple of 3 is refused. JPEG goes through `zune-jpeg` in strict mode;
-//! its pixels may differ from libjpeg-turbo's by a few levels (a different
-//! IDCT and upsampling), so comparisons with the C++ engine use PNG inputs.
-//! EXIF orientation (JPEG APP1, PNG eXIf) applies to both. WebP, lossy or
-//! lossless, goes through `image-webp`; like PNG its alpha is dropped rather
-//! than blended, an animation is refused as libwebp's simple decoder does,
-//! and orientation metadata is ignored, as in C++.
+//! multiple of 3 is refused. JPEG goes through gufo-jpeg-decode, Gufo
+//! 0.36.0's decoder (zune-jpeg in strict mode), so its pixels are the C++
+//! engine's; a JPEG without EOI, arithmetic coding, lossless frames and DNL
+//! markers are refused. EXIF orientation (JPEG APP1, PNG eXIf) applies to
+//! both. WebP, lossy or lossless, goes through `image-webp`; like PNG its
+//! alpha is dropped rather than blended, an animation is refused as
+//! libwebp's simple decoder does, and orientation metadata is ignored, as
+//! in C++.
 
 use std::io::Cursor;
 use std::path::Path;
@@ -69,7 +70,10 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image> {
         return Ok(orient(decode_png(bytes)?, png_orientation(bytes)));
     }
     if bytes.starts_with(&[0xff, 0xd8]) {
-        return Ok(orient(decode_jpeg(bytes)?, jpeg_orientation(bytes)));
+        return Ok(orient(
+            decode_jpeg(bytes)?,
+            gufo_jpeg_decode::orientation(bytes),
+        ));
     }
     if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         return decode_webp(bytes);
@@ -135,34 +139,24 @@ fn decode_png(bytes: &[u8]) -> Result<Image> {
     Image::new(width, height, pixels)
 }
 
+/// A JPEG as RGB8 before its EXIF orientation (`DecodeJpeg`):
+/// gufo-jpeg-decode reads the headers up to the first scan, the dimensions
+/// are checked, and the image decodes into the pixel buffer.
 fn decode_jpeg(bytes: &[u8]) -> Result<Image> {
-    use zune_core::colorspace::ColorSpace;
-    use zune_core::options::DecoderOptions;
-    let options = DecoderOptions::default()
-        .jpeg_set_out_colorspace(ColorSpace::RGB)
-        .set_strict_mode(true)
-        .set_max_width(usize::from(u16::MAX))
-        .set_max_height(usize::from(u16::MAX));
-    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), options);
-    decoder
-        .decode_headers()
-        .map_err(|_| Error::invalid("invalid JPEG header"))?;
-    let (width, height) = decoder
-        .dimensions()
-        .ok_or_else(|| Error::invalid("invalid JPEG header"))?;
-    validate_dimensions(width as u64, height as u64)?;
-    if decoder.output_colorspace() != Some(ColorSpace::RGB) {
-        return Err(Error::invalid("unsupported JPEG color space"));
-    }
-    let pixels = decoder
-        .decode()
-        .map_err(|_| Error::invalid("corrupt or truncated JPEG image"))?;
-    Image::new(width as u32, height as u32, pixels)
-        .map_err(|_| Error::invalid("corrupt or truncated JPEG image"))
+    let check = |error: gufo_jpeg_decode::Error| match error {
+        gufo_jpeg_decode::Error::Invalid => Error::invalid("invalid JPEG image"),
+        gufo_jpeg_decode::Error::Internal => Error::runtime("JPEG decoder failed"),
+    };
+    let jpeg = gufo_jpeg_decode::open(bytes).map_err(check)?;
+    let (width, height) = jpeg.size();
+    validate_dimensions(u64::from(width), u64::from(height))?;
+    let mut pixels = vec![0; width as usize * height as usize * 3];
+    jpeg.decode_rgb8(&mut pixels).map_err(check)?;
+    Image::new(width, height, pixels)
 }
 
-/// The TIFF orientation tag (1 to 8, otherwise 1), bounds-checked; shared by
-/// JPEG APP1 and PNG eXIf.
+/// The TIFF orientation tag (1 to 8, otherwise 1), bounds-checked, of PNG
+/// eXIf; gufo-jpeg-decode reads JPEG APP1.
 fn tiff_orientation(data: &[u8]) -> u32 {
     if data.len() < 8 {
         return 1;
@@ -199,43 +193,6 @@ fn tiff_orientation(data: &[u8]) -> u32 {
             let value = read(p + 8, 2);
             return if (1..=8).contains(&value) { value } else { 1 };
         }
-    }
-    1
-}
-
-fn jpeg_orientation(bytes: &[u8]) -> u32 {
-    let mut offset = 2;
-    while offset < bytes.len() {
-        if bytes[offset] != 0xff {
-            break;
-        }
-        // JPEG permits repeated FF fill bytes before a marker.
-        while offset < bytes.len() && bytes[offset] == 0xff {
-            offset += 1;
-        }
-        if offset == bytes.len() {
-            break;
-        }
-        let marker = bytes[offset];
-        offset += 1;
-        if marker == 0xda || marker == 0xd9 {
-            break;
-        }
-        if marker == 0x01 || marker == 0xd8 || (0xd0..=0xd7).contains(&marker) {
-            continue;
-        }
-        if bytes.len() - offset < 2 {
-            break;
-        }
-        let length = usize::from(bytes[offset]) << 8 | usize::from(bytes[offset + 1]);
-        if length < 2 || length > bytes.len() - offset {
-            break;
-        }
-        let data = &bytes[offset + 2..offset + length];
-        if marker == 0xe1 && data.len() >= 14 && data.starts_with(b"Exif\0\0") {
-            return tiff_orientation(&data[6..]);
-        }
-        offset += length;
     }
     1
 }

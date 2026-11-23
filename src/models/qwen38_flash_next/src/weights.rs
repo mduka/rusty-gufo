@@ -1,55 +1,62 @@
 //! The tensors of a `qwen4exp` artifact, a port of `ModelWeights::Bind` and
 //! `MtpWeights::Bind` (`weights.cpp`): names, shapes and formats checked
 //! against the configuration, located in their (possibly split) GGUF file.
-//! Only headers are read; payloads stay on disk until the device upload.
+//! Only headers are read, in place in the mapped files; payloads stay on
+//! disk until the device upload.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gufo_core::gguf::{self, Gguf, Tensor};
 use gufo_formats::GgmlType;
+use gufo_hip::MappedFile;
 
 use crate::config::Config;
 
-/// The header bytes of every file of one GGUF set, in shard order.
+/// Every file of one GGUF set, mapped, in shard order.
 pub struct GgufFiles {
     pub paths: Vec<PathBuf>,
-    headers: Vec<(Vec<u8>, usize)>,
+    files: Vec<Arc<MappedFile>>,
+}
+
+/// Maps a GGUF file (`OpenSingleFile`).
+fn map(path: &Path) -> Result<Arc<MappedFile>, String> {
+    MappedFile::open(path).map_err(|e| gguf::open_error(path, &e))
 }
 
 impl GgufFiles {
-    /// Reads the headers of the file at `path` and, when it is one shard of
-    /// a split set, of every other shard (`GgufReader::OpenFile`).
+    /// Maps the file at `path` and, when it is one shard of a split set,
+    /// every other shard (`GgufReader::OpenFile`).
     pub fn open(path: &Path) -> Result<Self, String> {
-        let first = gguf::read_header(path)?;
+        let first = map(path)?;
         let paths = {
-            let header = Gguf::parse_prefix(&first.0, first.1)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let header =
+                Gguf::parse(first.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
             gguf::split_paths(path, &header)?
         };
         let mut first = Some(first);
-        let mut headers = Vec::with_capacity(paths.len());
+        let mut files = Vec::with_capacity(paths.len());
         for shard in &paths {
-            // `path` names one of the shards; its header is read already.
-            let header = match first.take_if(|_| shard.file_name() == path.file_name()) {
-                Some(header) => header,
-                None => gguf::read_header(shard)
-                    .map_err(|e| format!("Failed to open split GGUF shard: {e}"))?,
+            // `path` names one of the shards; it is mapped already.
+            let file = match first.take_if(|_| shard.file_name() == path.file_name()) {
+                Some(file) => file,
+                None => map(shard)?,
             };
-            headers.push(header);
+            files.push(file);
         }
-        let files = Self { paths, headers };
+        let files = Self { paths, files };
         gguf::check_split(&files.parse()?)?;
         Ok(files)
     }
 
     /// The parsed headers, in shard order.
     pub fn parse(&self) -> Result<Vec<Gguf<'_>>, String> {
-        self.headers
+        self.files
             .iter()
             .zip(&self.paths)
-            .map(|((bytes, len), path)| {
-                Gguf::parse_prefix(bytes, *len).map_err(|e| format!("{}: {e}", path.display()))
+            .map(|(file, path)| {
+                Gguf::parse(file.bytes()).map_err(|e| format!("{}: {e}", path.display()))
             })
             .collect()
     }

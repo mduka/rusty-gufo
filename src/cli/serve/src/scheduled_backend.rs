@@ -123,11 +123,16 @@ fn strict_tool(definition_json: &str) -> Result<bool> {
         .is_some_and(|strict| strict.as_bool(false)))
 }
 
+/// One generated token's text, for counting reasoning in decoded tokens.
+type DecodeToken = Arc<dyn Fn(Token) -> Result<Vec<u8>> + Send + Sync>;
+
 struct ScheduledGenerationRequest {
     request: SchedulerRequest,
-    /// Where the output's reasoning ends and, for output that may open it
-    /// itself, starts ([`ReasoningMarks`]).
-    reasoning: ReasoningMarks,
+    /// The output's initial state, which says where reasoning may start
+    /// (`Content` for completions: no reasoning).
+    initial: InitialOutputState,
+    /// Decodes a token when the scheduler recorded no exact pieces.
+    decode: DecodeToken,
     tool_format: Option<ToolFormat>,
     reasoning_markup: ReasoningMarkup,
 }
@@ -142,7 +147,8 @@ impl GenerationRequest for ScheduledGenerationRequest {
 
     fn wait_streaming(&mut self, callbacks: StreamCallbacks<'_>) -> Result<GenerationResult> {
         let mut result = self.request.wait_streaming(callbacks)?;
-        count_reasoning(&mut result, &self.reasoning);
+        result.reasoning_tokens =
+            count_reasoning(&result, self.initial, &self.reasoning_markup, &self.decode)?;
         Ok(result)
     }
 
@@ -159,50 +165,114 @@ impl GenerationRequest for ScheduledGenerationRequest {
     }
 }
 
-/// The tokens of the reasoning delimiters a request's output is counted by:
-/// `end` when the output starts in reasoning or may open it, and `start`
-/// when the output opens it itself. Both empty: no reasoning.
-#[derive(Debug, Clone, Default)]
-struct ReasoningMarks {
-    end: Vec<Token>,
-    start: Vec<Token>,
+/// The first occurrence of `needle` in `haystack` at or after `from`.
+fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    haystack
+        .get(from..)?
+        .windows(needle.len().max(1))
+        .position(|window| window == needle)
+        .map(|at| at + from)
 }
 
-/// The generated tokens before the closing reasoning delimiter, all of them
-/// while it is missing; nothing without a reasoning start, or when output
-/// that may open its reasoning did not.
-fn count_reasoning(result: &mut GenerationResult, reasoning: &ReasoningMarks) {
-    let end = &reasoning.end;
-    if end.is_empty() || !result.tokens.starts_with(&reasoning.start) {
-        return;
+/// Generated reasoning tokens, without the delimiters, counted in `text`,
+/// whose generated tokens end at the byte offsets `ends`
+/// (`CountReasoningTokens`): the response parsers match delimiters in text,
+/// and tokens at their edges can merge with neighbouring output, so the
+/// count matches in text and maps back to tokens. None when the output
+/// starts as content or the markup has no close; reasoning the prompt opened
+/// ends at the close, after a repeated open; an automatic output counts
+/// only a block it opens itself, after blank text. An unclosed block counts
+/// to the end.
+pub fn count_reasoning_tokens(
+    text: &[u8],
+    ends: &[usize],
+    initial: InitialOutputState,
+    markup: &ReasoningMarkup,
+) -> usize {
+    let (open, close) = (markup.start.as_bytes(), markup.end.as_bytes());
+    if matches!(
+        initial,
+        InitialOutputState::Content | InitialOutputState::ContentAfterReasoning
+    ) || close.is_empty()
+        || (initial == InitialOutputState::Auto && open.is_empty())
+    {
+        return 0;
     }
-    result.reasoning_tokens = result
-        .tokens
-        .windows(end.len())
-        .position(|window| window == end.as_slice())
-        .unwrap_or(result.tokens.len());
+    let mut begin = 0;
+    if initial == InitialOutputState::Auto {
+        let Some(leading) = text
+            .iter()
+            .position(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        else {
+            return 0;
+        };
+        if !text[leading..].starts_with(open) {
+            return 0;
+        }
+        begin = leading + open.len();
+    } else if text.starts_with(open) {
+        begin = open.len();
+    }
+    let end = find_bytes(text, close, begin).unwrap_or(text.len());
+    if begin >= end {
+        return 0;
+    }
+    // The tokens from the first that ends after `begin` to the one holding
+    // the byte before `end`.
+    let first = ends.partition_point(|&at| at <= begin);
+    let last = first + ends[first..].partition_point(|&at| at < end);
+    last - first + 1
+}
+
+/// [`count_reasoning_tokens`] over the text `decode` gives each of `tokens`.
+pub fn count_reasoning_tokens_decoded(
+    tokens: &[Token],
+    initial: InitialOutputState,
+    markup: &ReasoningMarkup,
+    decode: &dyn Fn(Token) -> Result<Vec<u8>>,
+) -> Result<usize> {
+    if matches!(
+        initial,
+        InitialOutputState::Content | InitialOutputState::ContentAfterReasoning
+    ) {
+        return Ok(0);
+    }
+    let mut text = Vec::new();
+    let mut ends = Vec::with_capacity(tokens.len());
+    for &token in tokens {
+        text.extend_from_slice(&decode(token)?);
+        ends.push(text.len());
+    }
+    Ok(count_reasoning_tokens(&text, &ends, initial, markup))
+}
+
+/// `result`'s reasoning tokens: in the text the runner emitted when the
+/// scheduler recorded its exact pieces (a runner may publish markup its
+/// raw tokens never spell, as Loom's output reader does), otherwise in the
+/// decoded tokens.
+fn count_reasoning(
+    result: &GenerationResult,
+    initial: InitialOutputState,
+    markup: &ReasoningMarkup,
+    decode: &DecodeToken,
+) -> Result<usize> {
+    if result.piece_ends.is_empty() {
+        count_reasoning_tokens_decoded(&result.tokens, initial, markup, &**decode)
+    } else {
+        Ok(count_reasoning_tokens(
+            &result.text,
+            &result.piece_ends,
+            initial,
+            markup,
+        ))
+    }
 }
 
 impl<R: TextModelRunner> ScheduledBackend<R> {
-    /// The reasoning delimiters as the template renders them: the end when
-    /// `request`'s output starts in reasoning, and also the start when the
-    /// model may open its reasoning itself ([`ReasoningMarkup::model_opens`]).
-    fn reasoning_marks(&self, request: &ChatRequest) -> Result<ReasoningMarks> {
-        let runner = self.scheduler.runner();
-        let markup = runner.reasoning_markup();
-        match runner.initial_output_state(request) {
-            InitialOutputState::Reasoning => Ok(ReasoningMarks {
-                end: runner.tokenize_control(markup.end)?,
-                start: Vec::new(),
-            }),
-            InitialOutputState::Auto if model_opens_reasoning(&markup, request) => {
-                Ok(ReasoningMarks {
-                    end: runner.tokenize_control(markup.end)?,
-                    start: runner.tokenize_control(markup.start)?,
-                })
-            }
-            _ => Ok(ReasoningMarks::default()),
-        }
+    /// Decodes one token with the runner, for [`count_reasoning`].
+    fn token_decoder(&self) -> DecodeToken {
+        let scheduler = self.scheduler.clone();
+        Arc::new(move |token| scheduler.runner().decode(&[token]))
     }
 
     /// `sampling` with the request's reasoning budget when its output starts
@@ -720,7 +790,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
         }
         let budgeted = self.with_reasoning_budget(request, sampling, &prompt.tokens)?;
         let sampling = budgeted.as_ref().unwrap_or(sampling);
-        let reasoning = self.reasoning_marks(request)?;
+        let initial = self.scheduler.runner().initial_output_state(request);
         let mut result = self.generate(
             prompt.tokens,
             request_start,
@@ -735,7 +805,12 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
             prompt.cache_prefix_tokens,
             &request.stop_sequences,
         )?;
-        count_reasoning(&mut result, &reasoning);
+        result.reasoning_tokens = count_reasoning(
+            &result,
+            initial,
+            &self.scheduler.runner().reasoning_markup(),
+            &self.token_decoder(),
+        )?;
         Ok(result)
     }
 
@@ -788,7 +863,8 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
         )?;
         Ok(Some(Box::new(ScheduledGenerationRequest {
             request: scheduled,
-            reasoning: self.reasoning_marks(request)?,
+            initial: self.scheduler.runner().initial_output_state(request),
+            decode: self.token_decoder(),
             // Parsing needs the model's dialect even without tool
             // constraints, e.g. Qwen's separator after `</think>`.
             tool_format: Some(self.scheduler.runner().tool_format()),
@@ -838,7 +914,8 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
         )?;
         Ok(Some(Box::new(ScheduledGenerationRequest {
             request: scheduled,
-            reasoning: ReasoningMarks::default(),
+            initial: InitialOutputState::Content,
+            decode: self.token_decoder(),
             tool_format: None,
             reasoning_markup: self.scheduler.runner().reasoning_markup(),
         })))
@@ -889,37 +966,106 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
 mod tests {
     use super::*;
 
+    /// `TestReasoningTokenCount`: reasoning counted in decoded tokens and in
+    /// emitted text, without its delimiters.
     #[test]
-    fn reasoning_ends_at_the_first_closing_delimiter() {
-        let opened = |tokens: &[Token], end: &[Token], start: &[Token]| {
-            let mut result = GenerationResult {
-                tokens: tokens.to_vec(),
-                ..GenerationResult::default()
-            };
-            let marks = ReasoningMarks {
-                end: end.to_vec(),
-                start: start.to_vec(),
-            };
-            count_reasoning(&mut result, &marks);
-            result.reasoning_tokens
+    fn reasoning_token_count() {
+        use InitialOutputState as State;
+        let markup = ReasoningMarkup {
+            start: "<a>\n",
+            end: "</a>",
+            model_opens: true,
         };
-        let count = |tokens: &[Token], end: &[Token]| opened(tokens, end, &[]);
-        assert_eq!(count(&[1, 2, 7, 8, 3, 7, 8], &[7, 8]), 2);
-        assert_eq!(count(&[1, 2, 7], &[7, 8]), 3, "unclosed reasoning");
-        assert_eq!(count(&[7, 8, 1], &[7, 8]), 0);
-        assert_eq!(count(&[1, 2], &[]), 0, "output without reasoning");
-        // Output that may open its reasoning counts it only when it does,
-        // its start tokens included.
-        assert_eq!(opened(&[5, 6, 1, 7, 8, 2], &[7, 8], &[5, 6]), 3);
+        let count = |pieces: &[&str], initial: State| {
+            let tokens: Vec<Token> = (0..pieces.len() as Token).collect();
+            count_reasoning_tokens_decoded(&tokens, initial, &markup, &|token| {
+                Ok(pieces[token as usize].as_bytes().to_vec())
+            })
+            .expect("count")
+        };
         assert_eq!(
-            opened(&[1, 7, 8, 2], &[7, 8], &[5, 6]),
-            0,
-            "answered directly"
+            count(&["x", "y", "</a>", "z"], State::Reasoning),
+            2,
+            "output inside reasoning counts to the close"
         );
         assert_eq!(
-            opened(&[5, 6, 1], &[7, 8], &[5, 6]),
+            count(&["x", "y", "z"], State::Reasoning),
             3,
-            "unclosed reasoning"
+            "unclosed reasoning counts to the end"
+        );
+        assert_eq!(
+            count(&["<a>", "\n", "x", "</a>"], State::Reasoning),
+            1,
+            "a repeated opener is not reasoning"
+        );
+        assert_eq!(
+            count(&["<a>", "\n", "x", "y", "</a>", "z"], State::Auto),
+            2,
+            "a model-opened block counts without its delimiters"
+        );
+        assert_eq!(
+            count(&["<a>", "\n\n", "x", "</a>"], State::Auto),
+            2,
+            "a delimiter token merged with its neighbour still opens the block"
+        );
+        assert_eq!(
+            count(&["<a>\n", "x", "y</", "a>"], State::Auto),
+            2,
+            "a token holding text before the close counts"
+        );
+        assert_eq!(
+            count(&["x", "<a>\n", "y", "</a>"], State::Auto),
+            0,
+            "an automatic phase counts only a leading block"
+        );
+        assert_eq!(
+            count(&[" \n", "<a>\n", "y", "</a>"], State::Auto),
+            1,
+            "blank text may precede the opener"
+        );
+        assert_eq!(count(&["<a>"], State::Auto), 0, "a partial opener");
+        assert_eq!(
+            count(&["<a>\n", "x"], State::Auto),
+            1,
+            "an unclosed model-opened block counts to the end"
+        );
+        assert_eq!(
+            count(&["<a>\n", "x", "</a>"], State::Content),
+            0,
+            "text output has no reasoning"
+        );
+        assert_eq!(
+            count(&["\n", "<a>\n", "x", "</a>"], State::ContentAfterReasoning),
+            0,
+            "text after reasoning the prompt closed has no reasoning"
+        );
+        assert_eq!(count(&[], State::Reasoning), 0, "no output counts nothing");
+
+        // Pieces may carry markup the raw tokens do not spell; framing
+        // tokens may have empty pieces.
+        let in_text = |pieces: &[&str], initial: State| {
+            let mut text = Vec::new();
+            let mut ends = Vec::new();
+            for piece in pieces {
+                text.extend_from_slice(piece.as_bytes());
+                ends.push(text.len());
+            }
+            count_reasoning_tokens(&text, &ends, initial, &markup)
+        };
+        assert_eq!(
+            in_text(&["<a>\nx", "y", "", "</a>z"], State::Auto),
+            2,
+            "emitted reasoning counts the tokens that carry it"
+        );
+        assert_eq!(
+            in_text(&["", "", "z"], State::Auto),
+            0,
+            "emitted text with no reasoning counts nothing"
+        );
+        assert_eq!(
+            in_text(&["x", "</a>", "z"], State::Reasoning),
+            1,
+            "emitted reasoning the prompt opened counts to the close"
         );
     }
 }

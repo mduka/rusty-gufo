@@ -77,9 +77,11 @@ Not checked: merges of the other published layouts Gufo qualified
 `nynxz/Qwen-Image-2.1`, `lightx2v/Qwen-Image-2.1-Lightning` and others);
 their merge paths are covered by the synthetic adapters.
 
-Gufo's [quality report](https://github.com/gufo-org/gufo/blob/v0.35.0/docs/internal/models/qwen-image-2.1/QUALITY.md#reproduce) compares its
+Gufo's [quality report](https://github.com/gufo-org/gufo/blob/v0.36.0/docs/internal/models/qwen-image-2.1/QUALITY.md#reproduce) compares its
 engine with Diffusers through its C++ probe and
 `tools/models/qwen_image_21/reference.py`, with teacher forcing or complete
-trajectories. The probe is kept as
+trajectories, also for true CFG, image to image and multi-reference edits.
+The probe is kept as Gufo v0.36.0's
 [`cpp_probe.cpp`](../../../../src/models/qwen_image_21/tests/reference/cpp_probe.cpp),
-whose header gives the build and the comparison commands.
+whose header gives the build and the comparison commands, and the script as
+v0.36.0's `reference.py`.

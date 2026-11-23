@@ -147,6 +147,16 @@ pub struct HttpServerOptions {
     pub responses_reasoning_target: ResponsesReasoningTarget,
     /// Where the compatibility routes follow llama.cpp instead of Gufo.
     pub api_compat: ApiCompat,
+    /// Reuse HTTP/1.1 connections for sequential requests. The CLI enables
+    /// it; embedders that assume one request per socket keep the old
+    /// behavior.
+    pub keep_alive: bool,
+    /// A reused connection waiting for its next request holds a worker for
+    /// at most this long.
+    pub keep_alive_idle_timeout: Duration,
+    /// Bounds the requests one connection may serve, so a pooled client
+    /// rotates sockets and idle clients cannot pin a worker indefinitely.
+    pub max_requests_per_connection: usize,
 }
 
 impl Default for HttpServerOptions {
@@ -158,8 +168,17 @@ impl Default for HttpServerOptions {
             sse_heartbeat_interval: Duration::from_secs(15),
             responses_reasoning_target: ResponsesReasoningTarget::default(),
             api_compat: ApiCompat::default(),
+            keep_alive: false,
+            keep_alive_idle_timeout: Duration::from_secs(5),
+            max_requests_per_connection: 100,
         }
     }
+}
+
+/// Whether a comma-separated header value lists the lowercase token
+/// (`HasToken`).
+pub fn has_token(value: &str, token: &str) -> bool {
+    gufo_http::request::has_token(value.as_bytes(), token.as_bytes())
 }
 
 #[cfg(test)]

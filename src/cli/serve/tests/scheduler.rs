@@ -75,6 +75,45 @@ fn runner_can_skip_unused_final_advance() {
     );
 }
 
+/// A retained frontier covers a capped reply in both decode modes, so the
+/// next turn continues the same executed history and prefills only its own
+/// tokens (`TestRetainedCappedReplyExecutesFinalToken`).
+#[test]
+fn retained_capped_reply_executes_final_token() {
+    for multi in [false, true] {
+        let control = FakeControl::new(Config {
+            final_token_advance_required: false,
+            multi_token_decode: multi,
+            snapshots: true,
+            ..Config::default()
+        });
+        let scheduler = scheduler(&control, 1);
+        let capped = wait(&mut submit(&scheduler, &[7, 70], 2));
+        assert!(
+            capped.tokens == expected_tokens(7, 2) && capped.finish_reason == FinishReason::Length,
+            "a capped request emits its complete token budget"
+        );
+        let advances = control
+            .events()
+            .iter()
+            .filter(|e| e.kind == EventKind::Advance && e.label == 7)
+            .count();
+        assert_eq!(
+            advances, 2,
+            "a retained capped request executes each emitted token once (multi={multi})"
+        );
+        let next = wait(&mut submit(&scheduler, &[7, 70, 700, 701, 71], 1));
+        assert!(
+            next.cache_hit && next.cached_prompt_tokens == 4 && next.prefill_tokens == 1,
+            "the next turn reuses the complete capped reply (multi={multi}): hit={} cached={} \
+             prefill={}",
+            next.cache_hit,
+            next.cached_prompt_tokens,
+            next.prefill_tokens
+        );
+    }
+}
+
 #[test]
 fn runner_can_reuse_exact_incremental_text() {
     let control = FakeControl::new(Config {
@@ -283,13 +322,20 @@ fn multi_resident_prefill_uses_bounded_work_units() {
             .filter(|e| e.kind == EventKind::Prefill && e.label == 7)
             .map(|e| e.count)
             .collect();
+        // Alone, the runner's own geometry; while a spare session could
+        // admit an arrival, the profile's pass (two tokens here), which it
+        // waits for.
+        let expected = if capacity == 1 {
+            vec![3, 3, 1]
+        } else {
+            vec![2, 2, 2, 1]
+        };
         assert_eq!(
-            chunks,
-            vec![3, 3, 1],
-            "idle prefill uses model geometry regardless of spare slots"
+            chunks, expected,
+            "idle prefill keeps model geometry unless a spare slot could admit"
         );
         assert!(
-            result.prefill_chunks == 3 && result.active_decode_prefill_chunks == 0,
+            result.prefill_chunks == expected.len() && result.active_decode_prefill_chunks == 0,
             "model-sized work units still yield for admission and cancellation"
         );
     }
@@ -1841,12 +1887,18 @@ fn captured_prefill_resumes_before_repeated_peer_prefill() {
                 preview_first_token: true,
                 snapshot_callback: Some(callback),
                 before_prefill,
+                scheduling: Some(TextSchedulingProfile {
+                    pass_tokens: 4096,
+                    ..TextSchedulingProfile::default()
+                }),
                 ..Config::default()
             },
             |gate| gate.block_prefill_label = Some(2),
         );
-        // Keep the production prompt unit and profile. The peer is longer
-        // than that unit, so it has another turn after the held prefill.
+        // Keep the production prompt unit and a model pass wider than it,
+        // which a lone prompt keeps while a session is free. The peer is
+        // longer than that unit, so it has another turn after the held
+        // prefill.
         let scheduler = scheduler(&control, if older_waiter { 3 } else { 2 });
         let mut first = submit(&scheduler, &[1; 2200], 3);
         assert!(
@@ -2591,6 +2643,151 @@ fn failures_probe_the_device_only_when_unclassified() {
 
 /// An idle scheduler polls the device without waiting, never during
 /// inference, and a confirmed loss is permanent.
+/// Waits until `predicate` holds for the fake control, notified under its
+/// gate.
+fn wait_for_control(control: &FakeControl, predicate: impl Fn() -> bool, message: &str) {
+    let gate = control.gate();
+    let (_gate, timeout) = control
+        .condition
+        .wait_timeout_while(gate, TEST_TIMEOUT, |_| !predicate())
+        .expect("gate");
+    assert!(!timeout.timed_out(), "{message}");
+}
+
+/// An idle scheduler tells the runner on going idle and keeps telling it
+/// while idle, so it can return memory only running work holds (the RAM
+/// cache under host pressure); running work does not, and device probes
+/// keep their own interval (`TestIdleNotifiesRunnerWhileIdle`).
+#[test]
+fn idle_notifies_runner_while_idle() {
+    let control = FakeControl::new(Config::default());
+    let scheduler = make_scheduler(
+        &control,
+        1,
+        0,
+        TextSchedulerPolicy {
+            device_probe_interval: Duration::from_millis(5),
+            ..TextSchedulerPolicy::default()
+        },
+    );
+    let calls = || control.idle_calls.load(Ordering::Relaxed);
+    wait_for_control(
+        &control,
+        || calls() >= 3,
+        "a scheduler that starts idle keeps telling the runner",
+    );
+    control.gate().block_prefill_label = Some(1);
+    let mut request = submit(&scheduler, &[1, 10, 11], 2);
+    control.wait_for_prefill(1);
+    let during = calls();
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(calls(), during, "running work is not idle");
+    control.release_prefill();
+    assert_eq!(
+        wait(&mut request).tokens,
+        expected_tokens(1, 2),
+        "the request completes normally"
+    );
+    wait_for_control(
+        &control,
+        || calls() >= during + 2,
+        "the scheduler tells the runner again once the work is done",
+    );
+    drop(scheduler);
+
+    // A long probe interval does not slow the idle calls, which keep their
+    // own interval, nor do they probe the device.
+    let slow = FakeControl::new(Config::default());
+    let _quiet = make_scheduler(
+        &slow,
+        1,
+        0,
+        TextSchedulerPolicy {
+            device_probe_interval: Duration::from_secs(3600),
+            idle_interval: Duration::from_millis(5),
+            ..TextSchedulerPolicy::default()
+        },
+    );
+    wait_for_control(
+        &slow,
+        || slow.idle_calls.load(Ordering::Relaxed) >= 3,
+        "idle calls repeat at their own interval",
+    );
+    assert_eq!(
+        slow.device_probes.load(Ordering::Relaxed),
+        0,
+        "idle calls do not probe the device"
+    );
+}
+
+/// A host short of its reserve (Gufo #932) refuses new work with a
+/// retryable `insufficient_memory` until the shortfall is small again
+/// (`TestHostShortfallRefusesAdmission`).
+#[test]
+fn host_shortfall_refuses_admission() {
+    use gufo_core::text::HostMemorySample;
+    const GIB: u64 = 1 << 30;
+    let control = FakeControl::new(Config::default());
+    let pool = Arc::new(
+        TextRunnerPool::new(Arc::new(FakeRunner::new(control.clone())), 1, None).expect("pool"),
+    );
+    let available = Arc::new(std::sync::atomic::AtomicU64::new(64 * GIB));
+    let live = |available: &Arc<std::sync::atomic::AtomicU64>| {
+        let available = available.clone();
+        Arc::new(move || HostMemorySample {
+            available: available.load(Ordering::SeqCst),
+            ..HostMemorySample::default()
+        })
+    };
+    pool.set_host_sampler(live(&available));
+    let scheduler =
+        TextGenerationScheduler::new(pool.clone(), TextSchedulerPolicy::default()).expect("start");
+    assert_eq!(
+        wait(&mut submit(&scheduler, &[1, 10], 2)).tokens,
+        expected_tokens(1, 2),
+        "a host with room admits work"
+    );
+    // 3 GiB available: 1 GiB short of the 4 GiB reserve, within the margin.
+    available.store(3 * GIB, Ordering::SeqCst);
+    assert_eq!(
+        wait(&mut submit(&scheduler, &[2, 20], 2)).tokens,
+        expected_tokens(2, 2),
+        "a shortfall within the admission margin still admits"
+    );
+    // 1 GiB available: 3 GiB short.
+    available.store(GIB, Ordering::SeqCst);
+    let refused = scheduler
+        .submit_simple(vec![3, 30], 2, 0.0)
+        .err()
+        .expect("refused");
+    let code = refused.generation_code().expect("generation error");
+    assert!(
+        code == GenerationErrorCode::InsufficientMemory
+            && code.http_status() == 503
+            && code.retryable()
+            && refused.required_bytes() == Some(3 * GIB),
+        "a host deep below its reserve refuses with 503: {refused:?}"
+    );
+    // State promised to sessions is not memory in use: it never refuses.
+    pool.set_host_sampler(Arc::new(|| HostMemorySample {
+        available: 20 * GIB,
+        outstanding: 30 * GIB,
+        ..HostMemorySample::default()
+    }));
+    assert_eq!(
+        wait(&mut submit(&scheduler, &[5, 50], 2)).tokens,
+        expected_tokens(5, 2),
+        "promised state alone does not refuse admission"
+    );
+    pool.set_host_sampler(live(&available));
+    available.store(64 * GIB, Ordering::SeqCst);
+    assert_eq!(
+        wait(&mut submit(&scheduler, &[4, 40], 2)).tokens,
+        expected_tokens(4, 2),
+        "admission resumes once memory is back"
+    );
+}
+
 #[test]
 fn idle_device_probe() {
     let control = FakeControl::new(Config::default());
@@ -3050,22 +3247,28 @@ fn layered_prefill_time_excludes_yield_rounds() {
 
 #[test]
 fn layered_prefill_alone_runs_unsplit() {
-    let control = FakeControl::new(Config {
-        scheduling: Some(profile(4, 3, 1)),
-        ..Config::default()
-    });
-    let scheduler = chunked(&control, 2, 2);
-    let result = wait(&mut submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25], 2));
-    assert!(
-        result.tokens == expected_tokens(2, 2)
-            && result.prefill_chunks == 1
-            && result.max_prefill_layer_groups == 1,
-        "a lone prompt keeps one unsplit pass"
-    );
-    assert!(
-        control.events().iter().all(|e| e.kind != EventKind::Yield),
-        "a lone prompt never yields"
-    );
+    // With one session nobody can join: one pass. With a spare session,
+    // passes of the profile's width, so an arrival waits for one. Neither
+    // yields.
+    for capacity in [1, 2] {
+        let control = FakeControl::new(Config {
+            scheduling: Some(profile(4, 3, 1)),
+            ..Config::default()
+        });
+        let scheduler = chunked(&control, capacity, 2);
+        let result = wait(&mut submit(&scheduler, &[2, 20, 21, 22, 23, 24, 25], 2));
+        assert!(
+            result.tokens == expected_tokens(2, 2)
+                && result.prefill_chunks == capacity
+                && result.max_prefill_layer_groups == 1,
+            "a lone prompt keeps unsplit passes (capacity {capacity}): {} chunks",
+            result.prefill_chunks
+        );
+        assert!(
+            control.events().iter().all(|e| e.kind != EventKind::Yield),
+            "a lone prompt never yields"
+        );
+    }
 }
 
 #[test]
@@ -3330,6 +3533,58 @@ fn gpu_share_pauses_between_layer_groups() {
         assert!(
             share.yielded() > Duration::ZERO,
             "the server paused for the grant"
+        );
+    }
+}
+
+/// A client cancels a stream, then replays its answer as text in the next
+/// prompt (Gufo #1154, #1213). The replay must continue the cancelled
+/// frontier even when it arrives while that stream is still decoding:
+/// otherwise the same request samples from a different tokenization once the
+/// frontier is free (`TestRetryDuringCancelledStreamAlignsToItsFrontier`).
+#[test]
+fn retry_during_cancelled_stream_aligns_to_its_frontier() {
+    for capacity in [1, 2] {
+        let control = FakeControl::with_gate(
+            Config {
+                snapshots: true,
+                incremental_text_is_exact: true,
+                ..Config::default()
+            },
+            |g| g.block_advance_label = Some(1),
+        );
+        let scheduler = scheduler(&control, capacity);
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let check = disconnected.clone();
+        let mut stream = scheduler
+            .submit(
+                vec![1, 10],
+                8,
+                &SamplingConfig::default(),
+                Some(Arc::new(move || check.load(Ordering::SeqCst))),
+                true,
+                RequestMetadata::default(),
+            )
+            .expect("submit");
+        // The stream is decoding its first token, 100, when its client
+        // disconnects and sends the retry.
+        control.wait_for_advance(1);
+        disconnected.store(true, Ordering::SeqCst);
+        // Pieces "10" and "0" replay the text of the sampled token 100.
+        let mut retry = submit(&scheduler, &[1, 10, 10, 0, 7], 1);
+        control.release_advance();
+        let cancelled = wait(&mut stream);
+        let resumed = wait(&mut retry);
+        assert!(
+            cancelled.cancelled && cancelled.tokens == expected_tokens(1, 1),
+            "the stream is cancelled after its first token"
+        );
+        assert!(
+            resumed.prompt_tokens == 4 && resumed.cached_prompt_tokens == 3,
+            "a retry submitted during the cancelled stream continues its frontier at capacity \
+             {capacity} (prompt {}, cached {})",
+            resumed.prompt_tokens,
+            resumed.cached_prompt_tokens
         );
     }
 }

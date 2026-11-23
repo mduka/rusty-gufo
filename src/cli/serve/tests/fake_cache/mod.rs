@@ -224,6 +224,7 @@ pub fn make_fake_cache_resources<A: Adapter>(
         backing_metrics: None,
         transfer_batch_size: 4,
         reassignment_batch_size: 1,
+        release_host: None,
     })
 }
 

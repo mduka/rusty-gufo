@@ -19,7 +19,7 @@ logic of `text_model_runner.cpp`), the only continuation contract since Gufo
 | Prefix index over live, RAM and disk boundaries | `gufo-cache`: `prefix_index.rs` |
 | Capture planning, RAM retention | `gufo-cache`: `retention.rs` (`plan_captures`, `grid_limit`, `RetentionPolicy`) |
 | Resource ledger, committed backing | `gufo-cache`: `ledger.rs`, `backing.rs`, `resources.rs` |
-| Disk format, store, catalog | `gufo-cache`: `disk/` (manifests v2/v3, CRC-64, `DiskStore`, `DiskCatalog`) |
+| Disk format, store, catalog | `gufo-cache`: `disk/` (manifests v2/v3, `DiskStore`, `DiskCatalog`); the manifest codec and CRC-64 are `gufo-cache-manifest`'s |
 | Disk staging, restores, persistence queue | `gufo-cache`: `streaming.rs` (`StreamedStore`, `PersistenceQueue`, `PrefetchCursor`) |
 | Pinned pages, transfer streams, copies | `gufo-hip`: `src/hip/src/cache_backing.rs` (feature `cache`; `PinnedPages`, `TransferPool`, `TransferStream`, `Settled`, `DeviceRows`, `CopyRuns`), Gufo's snapshot copy kernel in `src/hip/shim/snapshot_copy.hip` |
 | Serving cache: slots, leases, captures, persistence, logs | `ComponentTextCache`, `src/cli/serve/src/component_text_cache.rs` |
@@ -274,7 +274,8 @@ recovery (Gufo #1196). The startup RAM sizing counts the initialized vectors
 of recovered manifests once inside the budget (`owned_manifest_bytes`,
 `event=ram_admission`, Gufo #1194). Disk eviction is lineage-aware: superseded
 generated history first, then conversations not reused within one disk
-budget of admitted bytes, by descendant recency; use history persists in
+budget of admitted bytes, by descendant recency and the admission of a
+prefix no other branch shares (Gufo #1284); use history persists in
 40-byte checksummed records under `v2/uses` (Gufo #1183).
 
 ## Verifying changes

@@ -98,6 +98,7 @@ pub type BackingActivity = Arc<dyn Fn() + Send + Sync>;
 pub type CanCapture = Arc<dyn Fn(&[PayloadRequest]) -> bool + Send + Sync>;
 pub type CommitBacking = Arc<dyn Fn(usize) -> Result<()> + Send + Sync>;
 pub type PinnedBytes = Arc<dyn Fn() -> usize + Send + Sync>;
+pub type ReleaseHost = Arc<dyn Fn(usize) -> usize + Send + Sync>;
 pub type BackingMetricsFn = Arc<dyn Fn() -> BackingMetrics + Send + Sync>;
 
 /// The provider contract for one component cache.
@@ -133,6 +134,12 @@ pub struct ComponentCacheResources<A: Adapter + ?Sized> {
     /// before waiting (16 at most).
     pub transfer_batch_size: usize,
     pub reassignment_batch_size: usize,
+    /// Optional: gives up to about the bytes asked for of committed backing
+    /// whose payloads are all gone back to the host, and returns the bytes
+    /// it released; nothing is evicted. The serving layer calls it only
+    /// while no work runs. Released backing comes back as captures need it,
+    /// under the provider's usual growth rules.
+    pub release_host: Option<ReleaseHost>,
 }
 
 /// Policy inputs the backing provider does not own.
@@ -517,6 +524,11 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         })
     };
 
+    let release_host: ReleaseHost = {
+        let current = current.clone();
+        Arc::new(move |bytes: usize| current().map_or(0, |pool| pool.surrender(bytes)))
+    };
+
     let owner: Arc<dyn Any + Send + Sync> = Arc::new((pool, backing.owner));
     Ok(ComponentCacheResources {
         owner: Some(owner),
@@ -534,5 +546,6 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         backing_metrics: Some(backing_metrics),
         transfer_batch_size: 16,
         reassignment_batch_size: 16,
+        release_host: Some(release_host),
     })
 }

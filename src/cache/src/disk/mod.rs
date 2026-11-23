@@ -15,7 +15,7 @@ use crate::identity::Identity;
 use crate::ledger::ResourceCharge;
 use crate::types::{ComponentDescriptor, ComponentPosition, Token};
 
-pub use catalog::DiskCatalog;
+pub use catalog::{DiskCatalog, DiskEviction};
 pub use format::{decode_manifest, disk_checksum, disk_file_name, encode_manifest};
 pub use store::DiskStore;
 

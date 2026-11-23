@@ -163,7 +163,7 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
         return Ok(error(
             400,
             "Bad Request",
-            "a non-empty WAV 'file' is required",
+            "a non-empty audio 'file' is required",
             "missing_file",
         ));
     };
@@ -277,7 +277,7 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
     let cancelled = || request.is_cancelled.as_ref().is_some_and(|c| c());
     let result = match service.transcribe(&input, None, &cancelled) {
         Ok(result) => result,
-        Err(message) => {
+        Err(failure) => {
             if cancelled() {
                 return Ok(error(
                     499,
@@ -286,10 +286,18 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
                     "cancelled",
                 ));
             }
+            if failure.invalid_audio {
+                return Ok(error(
+                    400,
+                    "Bad Request",
+                    &failure.message,
+                    "invalid_audio_input",
+                ));
+            }
             return Ok(error(
                 500,
                 "Internal Server Error",
-                &message,
+                &failure.message,
                 "transcription_failed",
             ));
         }
@@ -386,9 +394,11 @@ fn streaming_transcription(
         }
         let result = match outcome {
             Ok(result) => result,
-            Err(message) => {
+            Err(failure) => {
                 let code = if stop() {
                     "cancelled"
+                } else if failure.invalid_audio {
+                    "invalid_audio_input"
                 } else {
                     "transcription_failed"
                 };
@@ -398,7 +408,7 @@ fn streaming_transcription(
                         Value::object()
                             .with("type", "error")
                             .with("code", code)
-                            .with("message", message),
+                            .with("message", failure.message),
                     );
                     log.lock()
                         .unwrap_or_else(|e| e.into_inner())

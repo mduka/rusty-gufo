@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use serde_json::Value;
+use gufo_core::json::{self, Value};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioEncoderConfig {
@@ -87,61 +87,48 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
-    /// Parses `config.json`; absent numeric fields keep the 1.7B defaults.
-    pub fn parse(json: &str) -> Result<Self, String> {
-        let root: Value =
-            serde_json::from_str(json).map_err(|e| format!("invalid config.json: {e}"))?;
-        let root = root.as_object().ok_or("config.json is not an object")?;
-        let string =
-            |value: Option<&Value>| value.and_then(Value::as_str).unwrap_or("").to_string();
-        let thinker = root
-            .get("thinker_config")
-            .and_then(Value::as_object)
-            .ok_or("config.json has no thinker_config")?;
-        let audio = thinker
-            .get("audio_config")
-            .and_then(Value::as_object)
-            .ok_or("config.json has no audio_config")?;
-        let text = thinker
-            .get("text_config")
-            .and_then(Value::as_object)
-            .ok_or("config.json has no text_config")?;
+    /// Parses `config.json` (`ParseModelConfig`); absent numeric fields keep
+    /// the 1.7B defaults.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let root = json::parse_str(text).map_err(|e| format!("invalid config.json: {e}"))?;
+        if !root.is_object() {
+            return Err("config.json is not an object".into());
+        }
+        let thinker = section(root.find("thinker_config"), "thinker_config")?;
+        let audio = section(thinker.find("audio_config"), "audio_config")?;
+        let text = section(thinker.find("text_config"), "text_config")?;
 
+        let architectures = root.find("architectures").map_or(&[][..], Value::items);
         let mut config = Self {
-            model_type: string(root.get("model_type")),
-            architecture: root
-                .get("architectures")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            dtype: string(thinker.get("dtype")),
+            model_type: root.member_str("model_type", ""),
+            architecture: match architectures.first() {
+                Some(Value::String(architecture)) => architecture.clone(),
+                _ => String::new(),
+            },
+            dtype: thinker.member_str("dtype", ""),
             audio: AudioEncoderConfig::default(),
             text: TextConfig::default(),
             audio_start_token_id: 151_669,
             audio_end_token_id: 151_670,
             audio_token_id: 151_676,
             supported_languages: root
-                .get("support_languages")
-                .and_then(Value::as_array)
-                .map(|languages| {
-                    languages
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default(),
+                .find("support_languages")
+                .map_or(&[][..], Value::items)
+                .iter()
+                .filter(|language| language.is_string())
+                .map(|language| language.str().to_owned())
+                .collect(),
         };
-        let u32_field = |object: &serde_json::Map<String, Value>, name: &str, out: &mut u32| {
-            if let Some(value) = object.get(name).and_then(number_u32) {
-                *out = value;
+        // `ParseU32` and `ParseFloat`: a number replaces the default, an
+        // integral one only (`as_size`).
+        let u32_field = |object: &Value, name: &str, out: &mut u32| {
+            if let Some(value @ Value::Number(..)) = object.find(name) {
+                *out = value.as_size(*out as usize) as u32;
             }
         };
-        let f32_field = |object: &serde_json::Map<String, Value>, name: &str, out: &mut f32| {
-            if let Some(value) = object.get(name).and_then(Value::as_f64) {
-                *out = value as f32;
+        let f32_field = |object: &Value, name: &str, out: &mut f32| {
+            if let Some(Value::Number(value, _)) = object.find(name) {
+                *out = *value as f32;
             }
         };
         u32_field(
@@ -192,20 +179,23 @@ impl ModelConfig {
         );
         f32_field(text, "rms_norm_eps", &mut t.rms_norm_eps);
         f32_field(text, "rope_theta", &mut t.rope_theta);
-        if let Some(rope) = text.get("rope_scaling").and_then(Value::as_object) {
+        if let Some(rope) = text.find("rope_scaling").filter(|rope| rope.is_object()) {
+            // `ParseU32Array`: every number, as `as_size`.
             let section: Vec<u32> = rope
-                .get("mrope_section")
-                .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(number_u32).collect())
-                .unwrap_or_default();
+                .find("mrope_section")
+                .map_or(&[][..], Value::items)
+                .iter()
+                .filter(|item| item.is_number())
+                .map(|item| item.as_size(0) as u32)
+                .collect();
             if !section.is_empty() {
                 t.mrope_section = section;
             }
-            if let Some(interleaved) = rope
-                .get("mrope_interleaved")
-                .and_then(Value::as_bool)
-                .or_else(|| rope.get("interleaved").and_then(Value::as_bool))
-            {
+            let flag = |name: &str| match rope.find(name) {
+                Some(Value::Bool(flag)) => Some(*flag),
+                _ => None,
+            };
+            if let Some(interleaved) = flag("mrope_interleaved").or_else(|| flag("interleaved")) {
                 t.mrope_interleaved = interleaved;
             }
         }
@@ -242,12 +232,11 @@ impl ModelConfig {
     }
 }
 
-/// A JSON number as `u32`, truncated like the C++ `static_cast`.
-fn number_u32(value: &Value) -> Option<u32> {
+/// The object `name` of `config.json`.
+fn section<'a>(value: Option<&'a Value>, name: &str) -> Result<&'a Value, String> {
     value
-        .as_u64()
-        .or_else(|| value.as_f64().filter(|v| *v >= 0.0).map(|v| v as u64))
-        .map(|v| v as u32)
+        .filter(|value| value.is_object())
+        .ok_or_else(|| format!("config.json has no {name}"))
 }
 
 #[cfg(test)]
