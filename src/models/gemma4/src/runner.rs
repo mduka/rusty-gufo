@@ -324,6 +324,7 @@ impl text::TextRunnerState for Gemma4State {
     /// Through the adapter for a slot of the component cache (`Invalidate`);
     /// a slot with a transfer in flight stays as it is.
     fn invalidate(&mut self) {
+        self.component.fence.clear();
         self.in_pass = None;
         if self.component.guard.is_some() {
             let _ = continuation::reset_slot(self);
@@ -951,19 +952,21 @@ impl TextModelRunner for Gemma4Runner {
         state: &mut Gemma4State,
         sampler: &mut SamplerState,
     ) -> Result<Option<TextDecodeSelection>> {
-        self.select_next(state, sampler).map(Some)
+        self.fenced(state, |state| self.select_next(state, sampler).map(Some))
     }
 
     fn prepare_prefix_reuse(&self, state: &mut Gemma4State, prefix: &[Token]) -> Result<()> {
-        if state.session.position() as usize != prefix.len() {
-            return Err(Error::logic(
-                "Gemma 4 reused prefix does not match checkpoint",
-            ));
-        }
-        // A fully reused prompt decodes without a sync; it still starts a
-        // request.
-        state.session.begin_request();
-        Ok(())
+        self.fenced(state, |state| {
+            if state.session.position() as usize != prefix.len() {
+                return Err(Error::logic(
+                    "Gemma 4 reused prefix does not match checkpoint",
+                ));
+            }
+            // A fully reused prompt decodes without a sync; it still starts a
+            // request.
+            state.session.begin_request();
+            Ok(())
+        })
     }
 
     fn prefill(
@@ -973,7 +976,9 @@ impl TextModelRunner for Gemma4Runner {
         offset: usize,
         max_input_tokens: usize,
     ) -> Result<TextPrefillStep> {
-        self.prefill_step(state, prompt, offset, max_input_tokens, &[])
+        self.fenced(state, |state| {
+            self.prefill_step(state, prompt, offset, max_input_tokens, &[])
+        })
     }
 
     /// `PrefillCheckpointBytes`: a boundary inside the step whose rest rides
@@ -1007,55 +1012,59 @@ impl TextModelRunner for Gemma4Runner {
         state: &mut Gemma4State,
         pass: TextPrefillPass<'_>,
     ) -> Result<TextPrefillProgress> {
-        let boundary = match pass.boundaries {
-            [] => {
-                return self
-                    .prefill_step(
-                        state,
-                        pass.prompt,
-                        pass.offset,
-                        pass.max_input_tokens,
-                        pass.lookahead,
-                    )
-                    .map(TextPrefillProgress::Done);
+        self.fenced(state, |state| {
+            let boundary = match pass.boundaries {
+                [] => {
+                    return self
+                        .prefill_step(
+                            state,
+                            pass.prompt,
+                            pass.offset,
+                            pass.max_input_tokens,
+                            pass.lookahead,
+                        )
+                        .map(TextPrefillProgress::Done);
+                }
+                &[boundary] => boundary,
+                _ => {
+                    return Err(Error::logic("invalid Gemma 4 in-pass checkpoint request"));
+                }
+            };
+            if state.in_pass.is_some() {
+                return Err(Error::logic("Gemma 4 prefill step is paused at a boundary"));
             }
-            &[boundary] => boundary,
-            _ => {
-                return Err(Error::logic("invalid Gemma 4 in-pass checkpoint request"));
+            let (prompt, offset) = (pass.prompt, pass.offset);
+            let end = Self::step_end(state, prompt.len(), offset, pass.max_input_tokens)?;
+            if !Self::in_pass_boundary(state, offset, end, boundary) {
+                return Err(Error::logic("Gemma 4 in-pass boundary is outside the step"));
             }
-        };
-        if state.in_pass.is_some() {
-            return Err(Error::logic("Gemma 4 prefill step is paused at a boundary"));
-        }
-        let (prompt, offset) = (pass.prompt, pass.offset);
-        let end = Self::step_end(state, prompt.len(), offset, pass.max_input_tokens)?;
-        if !Self::in_pass_boundary(state, offset, end, boundary) {
-            return Err(Error::logic("Gemma 4 in-pass boundary is outside the step"));
-        }
-        let prefix = engine_tokens(&prompt[..end])?;
-        continuation::guard_writes(state, offset, end)?;
-        self.sync(state, &prefix[..boundary], boundary, &prefix[boundary..])?;
-        state.in_pass = Some(InPassStep {
-            prefix,
-            offset,
-            decode_ready: end == prompt.len(),
-        });
-        Ok(TextPrefillProgress::Boundary(0))
+            let prefix = engine_tokens(&prompt[..end])?;
+            continuation::guard_writes(state, offset, end)?;
+            self.sync(state, &prefix[..boundary], boundary, &prefix[boundary..])?;
+            state.in_pass = Some(InPassStep {
+                prefix,
+                offset,
+                decode_ready: end == prompt.len(),
+            });
+            Ok(TextPrefillProgress::Boundary(0))
+        })
     }
 
     /// Ends a step paused at its in-pass boundary: the session adopts the
     /// rows the boundary's forward evaluated past it.
     fn resume_prefill(&self, state: &mut Gemma4State) -> Result<TextPrefillProgress> {
-        let Some(step) = state.in_pass.take() else {
-            return Err(Error::logic("Gemma 4 has no paused prefill step"));
-        };
-        let (boundary, end) = (state.session.position() as usize, step.prefix.len());
-        continuation::guard_writes(state, boundary, end)?;
-        self.sync(state, &step.prefix, end, &[])?;
-        Ok(TextPrefillProgress::Done(TextPrefillStep {
-            consumed_tokens: end - step.offset,
-            decode_ready: step.decode_ready,
-        }))
+        self.fenced(state, |state| {
+            let Some(step) = state.in_pass.take() else {
+                return Err(Error::logic("Gemma 4 has no paused prefill step"));
+            };
+            let (boundary, end) = (state.session.position() as usize, step.prefix.len());
+            continuation::guard_writes(state, boundary, end)?;
+            self.sync(state, &step.prefix, end, &[])?;
+            Ok(TextPrefillProgress::Done(TextPrefillStep {
+                consumed_tokens: end - step.offset,
+                decode_ready: step.decode_ready,
+            }))
+        })
     }
 
     fn select_next(
@@ -1063,46 +1072,50 @@ impl TextModelRunner for Gemma4Runner {
         state: &mut Gemma4State,
         sampler: &mut SamplerState,
     ) -> Result<TextDecodeSelection> {
-        if state.session.position() >= self.max_context {
-            return Ok(TextDecodeSelection {
-                stop: true,
-                ..TextDecodeSelection::default()
-            });
-        }
-        let stop_at_eos = state.stop_at_eos;
-        let logits = state
-            .session
-            .logits()
-            .map_err(|e| runtime(format!("Gemma 4 token selection failed: {e}")))?;
-        if logits.is_empty() {
-            return Err(runtime("Gemma 4 token selection has no logits"));
-        }
-        let token = sampler.sample(logits)?;
-        let logprobs = collect_logprobs(logits, token, sampler.config().logprobs)?;
-        let engine = engine_token(token)?;
-        if stop_at_eos && self.model.is_stop_token(engine) {
-            return Ok(TextDecodeSelection {
-                stop: true,
-                token: 0,
-                piece: Vec::new(),
+        self.fenced(state, |state| {
+            if state.session.position() >= self.max_context {
+                return Ok(TextDecodeSelection {
+                    stop: true,
+                    ..TextDecodeSelection::default()
+                });
+            }
+            let stop_at_eos = state.stop_at_eos;
+            let logits = state
+                .session
+                .logits()
+                .map_err(|e| runtime(format!("Gemma 4 token selection failed: {e}")))?;
+            if logits.is_empty() {
+                return Err(runtime("Gemma 4 token selection has no logits"));
+            }
+            let token = sampler.sample(logits)?;
+            let logprobs = collect_logprobs(logits, token, sampler.config().logprobs)?;
+            let engine = engine_token(token)?;
+            if stop_at_eos && self.model.is_stop_token(engine) {
+                return Ok(TextDecodeSelection {
+                    stop: true,
+                    token: 0,
+                    piece: Vec::new(),
+                    logprobs,
+                });
+            }
+            Ok(TextDecodeSelection {
+                stop: false,
+                token,
+                piece: self.model.token_text(engine),
                 logprobs,
-            });
-        }
-        Ok(TextDecodeSelection {
-            stop: false,
-            token,
-            piece: self.model.token_text(engine),
-            logprobs,
+            })
         })
     }
 
     fn advance(&self, state: &mut Gemma4State, token: Token) -> Result<()> {
-        let position = state.session.position() as usize;
-        continuation::guard_writes(state, position, position + 1)?;
-        state
-            .session
-            .evaluate(engine_token(token)?)
-            .map_err(|e| runtime(format!("Gemma 4 decode failed: {e}")))
+        self.fenced(state, |state| {
+            let position = state.session.position() as usize;
+            continuation::guard_writes(state, position, position + 1)?;
+            state
+                .session
+                .evaluate(engine_token(token)?)
+                .map_err(|e| runtime(format!("Gemma 4 decode failed: {e}")))
+        })
     }
 
     /// One MTP cycle: drafts, verifies and emits the accepted prefix plus the
@@ -1114,31 +1127,33 @@ impl TextModelRunner for Gemma4Runner {
         max_tokens: usize,
         sampler: &mut SamplerState,
     ) -> Result<TextDecodeStep> {
-        // Select-and-advance samples the frontier logits, which predict the
-        // next token only while no emitted token is pending.
-        if !self.model.has_mtp() || (max_tokens == 1 && !state.session.has_pending_token()) {
-            return text::default_decode_step(self, state, max_tokens, sampler);
-        }
-        if state.session.position() >= self.max_context {
-            return Ok(Self::stop_step());
-        }
-        // A cycle verifies at most SPLIT_ROWS rows from the frontier.
-        let position = state.session.position() as usize;
-        continuation::guard_writes(state, position, position + SPLIT_ROWS as usize)?;
-        let before = *state.session.statistics();
-        let mut working = sampler.clone();
-        let budget = max_tokens.min(self.model.draft_tokens() as usize + 1);
-        let decoded = state
-            .session
-            .decode_step(budget, &mut working, state.stop_at_eos)
-            .map_err(|e| runtime(format!("Gemma 4 MTP decode failed: {e}")))?;
-        sampler.copy_draw_state_from(&working);
-        let after = *state.session.statistics();
-        StepTokens {
-            runner: self,
-            stop_at_eos: state.stop_at_eos,
-        }
-        .step(decoded, &before, &after)
+        self.fenced(state, |state| {
+            // Select-and-advance samples the frontier logits, which predict the
+            // next token only while no emitted token is pending.
+            if !self.model.has_mtp() || (max_tokens == 1 && !state.session.has_pending_token()) {
+                return text::default_decode_step(self, state, max_tokens, sampler);
+            }
+            if state.session.position() >= self.max_context {
+                return Ok(Self::stop_step());
+            }
+            // A cycle verifies at most SPLIT_ROWS rows from the frontier.
+            let position = state.session.position() as usize;
+            continuation::guard_writes(state, position, position + SPLIT_ROWS as usize)?;
+            let before = *state.session.statistics();
+            let mut working = sampler.clone();
+            let budget = max_tokens.min(self.model.draft_tokens() as usize + 1);
+            let decoded = state
+                .session
+                .decode_step(budget, &mut working, state.stop_at_eos)
+                .map_err(|e| runtime(format!("Gemma 4 MTP decode failed: {e}")))?;
+            sampler.copy_draw_state_from(&working);
+            let after = *state.session.statistics();
+            StepTokens {
+                runner: self,
+                stop_at_eos: state.stop_at_eos,
+            }
+            .step(decoded, &before, &after)
+        })
     }
 
     /// Requests decoding together draft and verify in one forward of at most
@@ -1147,119 +1162,133 @@ impl TextModelRunner for Gemma4Runner {
         &self,
         decodes: &mut [TextRunnerDecode<'_, Gemma4State, SamplerState>],
     ) -> Result<Vec<Result<TextDecodeStep>>> {
-        if decodes.len() < 2 || !self.model.has_mtp() {
-            return Ok(text::default_decode_batch(self, decodes));
+        for item in decodes.iter_mut() {
+            item.state.component.fence.clear();
         }
-        let mut steps: Vec<Option<Result<TextDecodeStep>>> =
-            (0..decodes.len()).map(|_| None).collect();
-        let mut index = Vec::new();
-        for (i, decode) in decodes.iter_mut().enumerate() {
-            if decode.max_tokens == 1 && !decode.state.session.has_pending_token() {
-                steps[i] = Some(self.decode_step(decode.state, 1, decode.sampler));
-            } else if decode.state.session.position() >= self.max_context {
-                steps[i] = Some(Ok(Self::stop_step()));
-            } else {
-                let position = decode.state.session.position() as usize;
-                match continuation::guard_writes(
-                    decode.state,
-                    position,
-                    position + SPLIT_ROWS as usize,
-                ) {
-                    Ok(()) => index.push(i),
-                    Err(error) => steps[i] = Some(Err(error)),
+        let result = (|| {
+            if decodes.len() < 2 || !self.model.has_mtp() {
+                return Ok(text::default_decode_batch(self, decodes));
+            }
+            let mut steps: Vec<Option<Result<TextDecodeStep>>> =
+                (0..decodes.len()).map(|_| None).collect();
+            let mut index = Vec::new();
+            for (i, decode) in decodes.iter_mut().enumerate() {
+                if decode.max_tokens == 1 && !decode.state.session.has_pending_token() {
+                    steps[i] = Some(self.decode_step(decode.state, 1, decode.sampler));
+                } else if decode.state.session.position() >= self.max_context {
+                    steps[i] = Some(Ok(Self::stop_step()));
+                } else {
+                    let position = decode.state.session.position() as usize;
+                    match continuation::guard_writes(
+                        decode.state,
+                        position,
+                        position + SPLIT_ROWS as usize,
+                    ) {
+                        Ok(()) => index.push(i),
+                        Err(error) => steps[i] = Some(Err(error)),
+                    }
                 }
             }
-        }
-        let mut working: Vec<SamplerState> =
-            index.iter().map(|&i| decodes[i].sampler.clone()).collect();
-        let before: Vec<SpeculativeStats> = index
-            .iter()
-            .map(|&i| *decodes[i].state.session.statistics())
-            .collect();
-        let draft_limit = self.model.draft_tokens() as usize + 1;
-        let outcomes: Vec<(DecodeResult, Option<String>, bool)> = {
-            let mut batch: Vec<BatchDecode<'_>> = Vec::with_capacity(index.len());
-            let mut next = index.iter().peekable();
-            let mut samplers = working.iter_mut();
-            for (i, decode) in decodes.iter_mut().enumerate() {
-                if next.peek() != Some(&&i) {
+            let mut working: Vec<SamplerState> =
+                index.iter().map(|&i| decodes[i].sampler.clone()).collect();
+            let before: Vec<SpeculativeStats> = index
+                .iter()
+                .map(|&i| *decodes[i].state.session.statistics())
+                .collect();
+            let draft_limit = self.model.draft_tokens() as usize + 1;
+            let outcomes: Vec<(DecodeResult, Option<String>, bool)> = {
+                let mut batch: Vec<BatchDecode<'_>> = Vec::with_capacity(index.len());
+                let mut next = index.iter().peekable();
+                let mut samplers = working.iter_mut();
+                for (i, decode) in decodes.iter_mut().enumerate() {
+                    if next.peek() != Some(&&i) {
+                        continue;
+                    }
+                    next.next();
+                    let Some(sampler) = samplers.next() else {
+                        break;
+                    };
+                    let stop_at_eos = decode.state.stop_at_eos;
+                    batch.push(BatchDecode {
+                        session: &mut decode.state.session,
+                        max_tokens: decode.max_tokens.min(draft_limit),
+                        sampler,
+                        result: DecodeResult::default(),
+                        stop_at_eos,
+                        error: None,
+                    });
+                }
+                if !batch.is_empty() {
+                    let _ = Session::decode_batch(&mut batch);
+                }
+                batch
+                    .into_iter()
+                    .map(|b| (b.result, b.error, b.stop_at_eos))
+                    .collect()
+            };
+            let plan = if index.len() > 1 {
+                TextExecutionPlan::batched(index.len())
+            } else {
+                TextExecutionPlan::SERIAL
+            };
+            for (k, (decoded, error, stop_at_eos)) in outcomes.into_iter().enumerate() {
+                let i = index[k];
+                if let Some(error) = error {
+                    steps[i] = Some(Err(runtime(format!("Gemma 4 MTP decode failed: {error}"))));
                     continue;
                 }
-                next.next();
-                let Some(sampler) = samplers.next() else {
-                    break;
-                };
-                let stop_at_eos = decode.state.stop_at_eos;
-                batch.push(BatchDecode {
-                    session: &mut decode.state.session,
-                    max_tokens: decode.max_tokens.min(draft_limit),
-                    sampler,
-                    result: DecodeResult::default(),
-                    stop_at_eos,
-                    error: None,
-                });
+                decodes[i].sampler.copy_draw_state_from(&working[k]);
+                let after = *decodes[i].state.session.statistics();
+                steps[i] = Some(
+                    StepTokens {
+                        runner: self,
+                        stop_at_eos,
+                    }
+                    .step(decoded, &before[k], &after)
+                    .map(|mut step| {
+                        step.execution_plan = plan;
+                        step
+                    }),
+                );
             }
-            if !batch.is_empty() {
-                let _ = Session::decode_batch(&mut batch);
-            }
-            batch
+            Ok(steps
                 .into_iter()
-                .map(|b| (b.result, b.error, b.stop_at_eos))
-                .collect()
-        };
-        let plan = if index.len() > 1 {
-            TextExecutionPlan::batched(index.len())
-        } else {
-            TextExecutionPlan::SERIAL
-        };
-        for (k, (decoded, error, stop_at_eos)) in outcomes.into_iter().enumerate() {
-            let i = index[k];
-            if let Some(error) = error {
-                steps[i] = Some(Err(runtime(format!("Gemma 4 MTP decode failed: {error}"))));
-                continue;
-            }
-            decodes[i].sampler.copy_draw_state_from(&working[k]);
-            let after = *decodes[i].state.session.statistics();
-            steps[i] = Some(
-                StepTokens {
-                    runner: self,
-                    stop_at_eos,
-                }
-                .step(decoded, &before[k], &after)
-                .map(|mut step| {
-                    step.execution_plan = plan;
-                    step
-                }),
-            );
-        }
-        Ok(steps
-            .into_iter()
-            .map(|step| step.unwrap_or_else(|| Err(Error::logic("Gemma 4 batch lost a step"))))
-            .collect())
+                .map(|step| step.unwrap_or_else(|| Err(Error::logic("Gemma 4 batch lost a step"))))
+                .collect())
+        })();
+        self.record_fences(decodes.iter_mut().map(|item| &mut *item.state));
+        result
     }
 
     fn advance_batch(
         &self,
         advances: &mut [TextRunnerAdvance<'_, Gemma4State>],
     ) -> Result<Vec<Result<()>>> {
-        if advances.len() < 2 {
-            return Ok(text::default_advance_batch(self, advances));
+        for item in advances.iter_mut() {
+            item.state.component.fence.clear();
         }
-        for advance in advances.iter() {
-            let position = advance.state.session.position() as usize;
-            continuation::guard_writes(advance.state, position, position + 1)?;
-        }
-        let tokens = advances
-            .iter()
-            .map(|a| engine_token(a.token))
-            .collect::<Result<Vec<_>>>()?;
-        let result = {
-            let mut sessions: Vec<&mut Session> =
-                advances.iter_mut().map(|a| &mut a.state.session).collect();
-            Session::evaluate_batch(&mut sessions, &tokens)
-        };
-        let result = result.map_err(|e| runtime(format!("Gemma 4 batched decode failed: {e}")));
-        Ok((0..advances.len()).map(|_| result.clone()).collect())
+        let result = (|| {
+            if advances.len() < 2 {
+                return Ok(text::default_advance_batch(self, advances));
+            }
+            for advance in advances.iter() {
+                let position = advance.state.session.position() as usize;
+                continuation::guard_writes(advance.state, position, position + 1)?;
+            }
+            let tokens = advances
+                .iter()
+                .map(|a| engine_token(a.token))
+                .collect::<Result<Vec<_>>>()?;
+            let result = {
+                let mut sessions: Vec<&mut Session> =
+                    advances.iter_mut().map(|a| &mut a.state.session).collect();
+                Session::evaluate_batch(&mut sessions, &tokens)
+            };
+            let result = result.map_err(|e| runtime(format!("Gemma 4 batched decode failed: {e}")));
+            Ok((0..advances.len()).map(|_| result.clone()).collect())
+        })();
+        self.record_fences(advances.iter_mut().map(|item| &mut *item.state));
+        result
     }
 
     fn checkpoint_position(&self, state: &Gemma4State) -> Result<usize> {
@@ -1284,18 +1313,49 @@ impl TextModelRunner for Gemma4Runner {
         .map_err(Error::invalid)?;
         let adapter: Arc<dyn gufo_cache::Adapter<Slot = Gemma4State>> = Arc::new(adapter);
         let hooks = text::component_cache_hooks();
-        Ok(gufo_hip::cache_backing::component_cache_resources(
-            adapter, ledger, hooks,
-        )?)
+        let mut resources =
+            gufo_hip::cache_backing::component_cache_resources(adapter, ledger, hooks)?;
+        // Restores order their copies before the model's stream (`upload`
+        // to its home stream), which decode rounds use from the serving
+        // thread: they stay inline there, not beside decoders.
+        resources.restore_beside_decode = false;
+        Ok(resources)
     }
 
     /// `ReconcileComponentState`: a restored or live session already stands
     /// at its checkpoint.
     fn reconcile_state(&self, state: &mut Gemma4State, position: usize) -> Result<()> {
-        if state.session.position() as usize != position {
-            return Err(Error::logic("Gemma 4 component state position differs"));
+        self.fenced(state, |state| {
+            if state.session.position() as usize != position {
+                return Err(Error::logic("Gemma 4 component state position differs"));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The runner calls on states, between clearing their capture fences and
+/// recording them again (`continuation::CaptureFence`): every trait method
+/// that may queue work for a state goes through [`Gemma4Runner::fenced`] or
+/// [`Gemma4Runner::record_fences`].
+impl Gemma4Runner {
+    fn fenced<T>(&self, state: &mut Gemma4State, run: impl FnOnce(&mut Gemma4State) -> T) -> T {
+        state.component.fence.clear();
+        let result = run(state);
+        self.record_fences(std::iter::once(state));
+        result
+    }
+
+    /// Fences everything queued so far for `states`; a fence that cannot be
+    /// recorded stays clear, so its capture gathers behind the model's
+    /// stream instead.
+    fn record_fences<'a>(&self, states: impl Iterator<Item = &'a mut Gemma4State>) {
+        let exec = self.model.exec();
+        for state in states {
+            if state.component.fence.record(exec.stream()).is_err() {
+                state.component.fence.clear();
+            }
         }
-        Ok(())
     }
 }
 

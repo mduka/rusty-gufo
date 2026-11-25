@@ -63,6 +63,9 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             yield_ms: 0.0,
             prefill_segment: Instant::now(),
             gpu_share: policy.gpu_share.clone(),
+            restore_beside_decoders_after: policy.restore_beside_decoders_after,
+            restore_beside_rounds: policy.restore_beside_rounds,
+            last_decode_unit: (Duration::ZERO, 0),
             retained: RefCell::new(Vec::new()),
         };
         let failure = shared.clone();
@@ -320,6 +323,8 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             prefix_wait_start: None,
             publication_considered: false,
             publication: None,
+            disk_warm: None,
+            disk_warm_start: None,
             counted_processing: false,
             session: None,
             sessions: self.shared.sessions.clone(),

@@ -34,6 +34,8 @@ use gufo_core::text::{
     ComponentCacheResources, TextModelRunner, TextPrefillPass, TextPrefillProgress,
     TextRunnerState, Token,
 };
+use gufo_hip::cache_backing::{RESTORE_LEASES, RESTORE_PRIORITY, RESTORE_STREAMS, TransferPool};
+use gufo_hip::copy_engine::device_copy_engine;
 use gufo_qwen35moe::dflash::draft::Draft;
 use gufo_qwen35moe::dflash::policy::DraftPolicy;
 use gufo_qwen35moe::mtp::MtpBackend;
@@ -122,6 +124,10 @@ fn prompt<D: ServeDraft>(runner: &QwenRunner<D>) -> Vec<Token> {
 struct Cache<D: ServeDraft> {
     resources: ComponentCacheResources<QwenState<D>>,
     ledger: ResourceLedger,
+    /// Restore leases on the device's copy engine, as a restore beside
+    /// decode takes them (Gufo #1291), while `on_engine` is set.
+    engine: TransferPool,
+    on_engine: std::cell::Cell<bool>,
 }
 
 fn cache<D: ServeDraft>(runner: &QwenRunner<D>) -> Cache<D> {
@@ -131,7 +137,19 @@ fn cache<D: ServeDraft>(runner: &QwenRunner<D>) -> Cache<D> {
     if let Some(commit) = &resources.commit_backing {
         commit(budget).unwrap();
     }
-    Cache { resources, ledger }
+    let engine = TransferPool::with_priority(
+        RESTORE_LEASES,
+        RESTORE_STREAMS,
+        RESTORE_PRIORITY,
+        Some(device_copy_engine().expect("gfx1151 has an SDMA copy engine")),
+    )
+    .unwrap();
+    Cache {
+        resources,
+        ledger,
+        engine,
+        on_engine: std::cell::Cell::new(false),
+    }
 }
 
 impl<D: ServeDraft> Cache<D> {
@@ -141,6 +159,19 @@ impl<D: ServeDraft> Cache<D> {
 
     fn stream(&self) -> Box<dyn gufo_cache::Stream> {
         (self.resources.stream)().expect("a free transfer stream")
+    }
+
+    /// A restore's stream: on the copy engine while `on_engine` is set.
+    fn restore_stream(&self) -> Box<dyn gufo_cache::Stream> {
+        if !self.on_engine.get() {
+            return self.stream();
+        }
+        let stream = self
+            .engine
+            .try_acquire_engine()
+            .expect("a free restore lease");
+        assert!(stream.on_engine());
+        Box::new(stream)
     }
 
     /// A slot as the serving cache makes one: preservation leases a stream
@@ -224,6 +255,18 @@ impl<D: ServeDraft> Cache<D> {
             .unwrap()
     }
 
+    /// [`Cache::restore`] on the copy engine, as a restore beside decode.
+    fn restore_on_engine(
+        &self,
+        runner: &QwenRunner<D>,
+        lease: &mut SlotLease<QwenAdapter<D>>,
+        checkpoint: &Checkpoint,
+    ) {
+        self.on_engine.set(true);
+        self.restore(runner, lease, checkpoint);
+        self.on_engine.set(false);
+    }
+
     /// Restores `checkpoint` into the lease's slot, as the serving cache
     /// does from RAM: every component, then validation and reconciliation.
     fn restore(
@@ -242,7 +285,7 @@ impl<D: ServeDraft> Cache<D> {
             if let Some(private) = &c.private_state {
                 let pin = private.pin_rows(&StopToken::none()).unwrap();
                 let source = pin.bytes().unwrap().prefix(d.state_bytes).unwrap();
-                let mut stream = self.stream();
+                let mut stream = self.restore_stream();
                 let mut done = adapter
                     .load_private(lease.execution().unwrap(), d.id, &source, stream.as_mut())
                     .unwrap();
@@ -281,7 +324,7 @@ impl<D: ServeDraft> Cache<D> {
                     end = pieces[next].1;
                     next += 1;
                 }
-                let mut stream = self.stream();
+                let mut stream = self.restore_stream();
                 let mut done = adapter
                     .copy_rows_in(
                         lease.execution().unwrap(),
@@ -536,6 +579,24 @@ fn conformance<D: ServeDraft>(
         .unwrap();
     compare(
         &format!("{name} rows read from a live slot"),
+        &end_expected,
+        &decode(&**runner, lease.execution().unwrap(), &prompt),
+    );
+    // A restore beside decode copies on the copy engine (Gufo #1291): from
+    // backing, and from the rows slot A still lends, the same
+    // continuations.
+    cache.restore_on_engine(runner, &mut lease, &inner);
+    compare(
+        &format!("{name} inner boundary on the copy engine"),
+        &inner_expected,
+        &continue_from(&**runner, lease.execution().unwrap(), &prompt, INNER),
+    );
+    cache.restore_on_engine(runner, &mut lease, &end);
+    runner
+        .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
+        .unwrap();
+    compare(
+        &format!("{name} lent rows on the copy engine"),
         &end_expected,
         &decode(&**runner, lease.execution().unwrap(), &prompt),
     );

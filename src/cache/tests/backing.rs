@@ -1081,6 +1081,9 @@ fn resources(
     let backing = BackingProvider {
         pages: pages.clone(),
         streams: Arc::new(|| Some(FakeStream::boxed())),
+        restore_streams: None,
+        background_streams: None,
+        restore_beside_decode: false,
         staging: Arc::new(|bytes| Ok(HostMemory::region(bytes))),
         copy_observed_rows: None,
         owner: None,

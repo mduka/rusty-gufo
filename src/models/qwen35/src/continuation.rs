@@ -458,6 +458,9 @@ pub(crate) struct Restore {
     pub(crate) frontier: Vec<u8>,
     pub(crate) draft_metadata: Vec<u8>,
     pub(crate) draft_features: Vec<u8>,
+    /// The streams finished this state's work before the restore's first
+    /// copy on the copy engine ([`QwenAdapter::settle_restore`]).
+    pub(crate) settled: bool,
 }
 
 /// The component side of a [`QwenState`].
@@ -475,6 +478,10 @@ pub(crate) struct ComponentSlot {
     /// This state's work on the shared streams, fenced at the end of its
     /// last runner call (`QwenRunner::fenced`).
     pub(crate) fence: CaptureFence,
+    /// This state's work on the shared streams up to its restore, fenced at
+    /// the end of `begin_restore`: copies on the copy engine are ordered
+    /// after no stream, so the first one waits for it.
+    pub(crate) restore_fence: CaptureFence,
 }
 
 /// Fences recorded on the model's stream and the draft's at the end of
@@ -667,11 +674,31 @@ fn settled_download(
 }
 
 /// A restore's transfer: Gufo's `Transfer(load)` binds it to the
-/// destination's execution stream (`BindTo`).
+/// destination's execution stream (`BindTo`). A lease on the copy engine (a
+/// restore beside decode) stays unbound: its copies take
+/// [`TransferStream::upload_settled`], ordered after no stream, once
+/// [`QwenAdapter::settle_restore`] waited for the state's own work.
 fn load_transfer(stream: &mut dyn CacheStream) -> CacheResult<&mut TransferStream> {
     let transfer = transfer(stream)?;
-    transfer.bind().map_err(hip)?;
+    if !transfer.on_engine() {
+        transfer.bind().map_err(hip)?;
+    }
     Ok(transfer)
+}
+
+/// A restore copy into `destination`: in `home`'s order on a bound lease,
+/// or, without `home`, on the copy engine after the state settled
+/// ([`QwenAdapter::settle_restore`]).
+fn restore_upload(
+    transfer: &mut TransferStream,
+    source: &Region,
+    destination: gufo_hip::DeviceSliceMut<'_, u8>,
+    home: Option<&gufo_hip::Stream>,
+) -> Result<Completion, gufo_hip::HipError> {
+    match home {
+        Some(home) => transfer.upload(source, destination, home),
+        None => transfer.upload_settled(vec![(source.clone(), destination)]),
+    }
 }
 
 /// Covered when the sorted ranges reach `end` without a gap (`Covered`).
@@ -1105,6 +1132,12 @@ impl Adapter for QwenAdapter {
             exec.model
                 .begin_component_restore(state.session_mut())
                 .map_err(runtime)?;
+            // The model stream is drained; the draft's may still run this
+            // state's work. A fence that cannot be recorded stays clear, so
+            // engine copies wait behind the lock instead.
+            if state.component.restore_fence.record(&exec).is_err() {
+                state.component.restore_fence.clear();
+            }
         }
         state.begin_component_restore();
         let frontier_bytes = self
@@ -1124,6 +1157,7 @@ impl Adapter for QwenAdapter {
             frontier: vec![0; frontier_bytes],
             draft_metadata: vec![0; METADATA_BYTES],
             draft_features: vec![0; features],
+            settled: false,
         });
         Ok(())
     }
@@ -1420,7 +1454,16 @@ impl Adapter for QwenAdapter {
             }
         };
         let tracking = state.component.tracking.clone();
-        let exec = lock(&self.exec);
+        let engine = transfer.on_engine();
+        let exec = if engine {
+            if let Err(error) = self.settle_restore(state) {
+                state.component.failed = true;
+                return Err(error);
+            }
+            None
+        } else {
+            Some(lock(&self.exec))
+        };
         let destination = state
             .session_mut()
             .kv_rows_mut(
@@ -1432,12 +1475,16 @@ impl Adapter for QwenAdapter {
             .map_err(runtime);
         let submitted = destination.and_then(|destination| {
             tracking.pending.fetch_add(1, Ordering::AcqRel);
-            transfer
-                .upload(source, destination, exec.model.stream())
-                .map_err(|e| {
-                    tracking.pending.fetch_sub(1, Ordering::AcqRel);
-                    hip(e)
-                })
+            restore_upload(
+                transfer,
+                source,
+                destination,
+                exec.as_ref().map(|exec| exec.model.stream()),
+            )
+            .map_err(|e| {
+                tracking.pending.fetch_sub(1, Ordering::AcqRel);
+                hip(e)
+            })
         });
         drop(exec);
         match submitted {
@@ -1696,7 +1743,12 @@ impl QwenAdapter {
         }
         let transfer = load_transfer(stream)?;
         let tracking = state.component.tracking.clone();
-        let exec = lock(&self.exec);
+        let engine = transfer.on_engine();
+        if engine {
+            self.settle_restore(state)?;
+        }
+        let exec = (!engine).then(|| lock(&self.exec));
+        let model = exec.as_ref().map(|exec| exec.model.stream());
         let vocab = self.config.vocab_size as usize;
         let submitted = match component.part {
             Part::Logits => {
@@ -1705,11 +1757,7 @@ impl QwenAdapter {
                     .logits_bytes_mut(vocab)
                     .map_err(runtime)?;
                 tracking.pending.fetch_add(1, Ordering::AcqRel);
-                transfer.upload(
-                    source,
-                    target.range(offset..offset + len),
-                    exec.model.stream(),
-                )
+                restore_upload(transfer, source, target.range(offset..offset + len), model)
             }
             Part::Convolution | Part::Recurrent => {
                 let index = self.config.ssm_layer_index(component.layer) as usize;
@@ -1729,18 +1777,18 @@ impl QwenAdapter {
                     return Err(CacheError::InvalidArgument("invalid Qwen private piece"));
                 }
                 tracking.pending.fetch_add(1, Ordering::AcqRel);
-                transfer.upload(
-                    source,
-                    target.range(offset..offset + len),
-                    exec.model.stream(),
-                )
+                restore_upload(transfer, source, target.range(offset..offset + len), model)
             }
             Part::DraftKey | Part::DraftValue => {
-                let home = exec
-                    .draft
-                    .as_ref()
-                    .map(|draft| &draft.stream)
-                    .ok_or(CacheError::Logic("Qwen runner has no draft stream"))?;
+                let home = match &exec {
+                    Some(exec) => Some(
+                        exec.draft
+                            .as_ref()
+                            .map(|draft| &draft.stream)
+                            .ok_or(CacheError::Logic("Qwen runner has no draft stream"))?,
+                    ),
+                    None => None,
+                };
                 let ring = state
                     .verifier_mut()
                     .ok_or(CacheError::Logic("Qwen state has no draft"))?
@@ -1754,7 +1802,7 @@ impl QwenAdapter {
                     return Err(CacheError::InvalidArgument("invalid Qwen private piece"));
                 }
                 tracking.pending.fetch_add(1, Ordering::AcqRel);
-                transfer.upload(source, ring.range(offset..offset + len), home)
+                restore_upload(transfer, source, ring.range(offset..offset + len), home)
             }
             _ => return Err(CacheError::InvalidArgument("invalid Qwen private piece")),
         };
@@ -1766,6 +1814,38 @@ impl QwenAdapter {
                 Err(hip(error))
             }
         }
+    }
+
+    /// Before a restore's first copy on the copy engine, which no stream
+    /// orders: waits on the host until the streams finished this state's
+    /// work, fenced at the end of `begin_restore` (Gufo's engine lease drains
+    /// its bound execution stream once). Other sessions may decode
+    /// meanwhile. Without the fence, everything queued on the shared
+    /// streams, behind the runner's lock.
+    fn settle_restore(&self, state: &mut QwenState) -> CacheResult<()> {
+        let component = &mut state.component;
+        let restore = component
+            .restore
+            .as_mut()
+            .ok_or(CacheError::Logic("Qwen load requires an unfailed restore"))?;
+        if restore.settled {
+            return Ok(());
+        }
+        match component.restore_fence.settle() {
+            Some(settled) => {
+                settled.map_err(hip)?;
+            }
+            None => {
+                let exec = lock(&self.exec);
+                if let Some(draft) = &exec.draft {
+                    draft.stream.synchronize().map_err(hip)?;
+                }
+                exec.model.stream().synchronize().map_err(hip)?;
+            }
+        }
+        component.restore_fence.clear();
+        restore.settled = true;
+        Ok(())
     }
 }
 

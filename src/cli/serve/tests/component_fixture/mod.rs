@@ -400,7 +400,12 @@ impl TextModelRunner for FakeRunner {
             per_request_state_bytes: Some(256),
             temporary_scratch_bytes: None,
             retained_snapshot_capacity_bytes: Some(1 << 22),
-            retained_snapshot_ceiling_bytes: None,
+            // A 4 MiB budget; the ceiling also holds disk staging beyond its
+            // first MiB, so a disk cache keeps 3 MiB of RAM as with one
+            // staging piece.
+            retained_snapshot_ceiling_bytes: Some(
+                (1 << 22) + gufo_cache::streaming::DEFAULT_DISK_STAGING_BYTES - (1 << 20),
+            ),
             requires_device_runtime_lock: false,
         };
         self.hooks.resource_claim(self, base)

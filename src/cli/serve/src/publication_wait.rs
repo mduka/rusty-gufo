@@ -43,6 +43,13 @@ impl PublicationWaitEstimate {
         self.rate.observe(tokens, milliseconds);
     }
 
+    /// Records a pass of a few tokens that started `depth` tokens into its
+    /// context ([`PrefillRate::observe_context`]): it costs the same beside
+    /// decoders, whose rounds between its groups are not counted in it.
+    pub fn observe_context(&mut self, tokens: usize, depth: usize, milliseconds: f64) {
+        self.rate.observe_context(tokens, depth, milliseconds);
+    }
+
     /// The recent prefill rate of steps that ran alone.
     pub fn rate(&self) -> &PrefillRate {
         &self.rate

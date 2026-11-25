@@ -127,9 +127,10 @@ or speed.
 A safe launch wrapper is only as sound as its contract, so the **trusted
 base** is `gufo-hip`, `gufo-kernel-build`, every `launch.toml` (a wrong
 extent compiles and lets a kernel overrun a buffer that passed the check),
-the C++ launchers and kernels behind them, the BLAS, device-property and
-pointer-attribute shims in `src/hip/shim/`, `gufo-ffmpeg` with its field
-shim, and `gufo-loom-embed` with its layout checks. Changes there get the same
+the C++ launchers and kernels behind them, the BLAS, device-property,
+pointer-attribute and copy-engine shims in `src/hip/shim/`, `gufo-ffmpeg`
+with its field shim, and `gufo-loom-embed` with its layout checks. Changes
+there get the same
 review as `unsafe` code. Every launcher declares `probes`: the generated
 test runs each with buffers of exactly the declared extent and a 4,096-element
 guard region, and fails when a kernel writes into the guard. Probes catch
@@ -193,7 +194,22 @@ remain a review item.
   allocation, 16-byte aligned and at least 4 KiB long. Rows a slot lends to
   the cache (`DeviceRows`) need a `Settled` proof, a host synchronization of
   their stream after their writers; lent ranges of one allocation join, a
-  joined range covering only lent bytes.
+  joined range covering only lent bytes. A gather batch on a stream of its
+  own takes memory of another stream only behind a `StreamFence` of that
+  stream, which its stream waits for GPU side (`CopyRuns::download_fenced`).
+  Interleaved transfers copy head-major planes to token-major rows and back
+  with one `hipMemcpy2DAsync` per plane, after checking that every plane and
+  the host range hold the same whole rows.
+- Copy engine (feature `cache`): `copy_engine.rs` over
+  `src/hip/shim/copy_engine.cpp`, Gufo's HSA copy engine compiled against
+  the installed ROCr headers, with ROCr resolved by `dlopen(RTLD_NOLOAD)`
+  from the runtime HIP loaded (never a second one); none where the runtime,
+  the device's agents or an SDMA engine is missing. A transfer pool may give
+  each lease a fence on it: a lease acquired on the engine copies settled
+  restores there wherever HIP reports both sides in the engine's reach
+  (device memory, registered pages whose alias is their own address), the
+  rest on its stream; its drains and completion wait for the fence, and the
+  lease keeps the copies' memory until then.
 
 ### `launch.toml`
 

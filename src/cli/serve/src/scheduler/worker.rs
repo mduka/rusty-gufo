@@ -28,7 +28,8 @@ pub(super) struct Worker<R: TextModelRunner> {
     /// The queues as the policy sees them, reused by every decision.
     pub(super) prefilling_view: Vec<PrefillingRequest>,
     pub(super) decoding_view: Vec<DecodingRequest>,
-    /// Decode rounds run between layer groups since startup.
+    /// Decode rounds run between layer groups, or beside restore copies,
+    /// since startup.
     pub(super) yield_rounds: usize,
     /// Time spent between layer groups (rounds and GPU-share pauses), which
     /// the prompt's pass excludes.
@@ -38,6 +39,12 @@ pub(super) struct Worker<R: TextModelRunner> {
     pub(super) prefill_segment: Instant,
     /// The arbiter's GPU grant; `None` without `--arbiter`.
     pub(super) gpu_share: Option<Arc<GpuShare>>,
+    /// A restore longer than this copies beside running decoders
+    /// ([`TextSchedulerPolicy::restore_beside_decoders_after`]).
+    pub(super) restore_beside_decoders_after: Duration,
+    pub(super) restore_beside_rounds: f64,
+    /// The last decode unit's time and batch size.
+    pub(super) last_decode_unit: (Duration, usize),
     /// The requests resident when the device was lost, kept with their
     /// states, snapshots and workers until process exit: resetting, freeing
     /// or joining on the dead context can block or crash first.
@@ -168,6 +175,11 @@ impl<R: TextModelRunner> Worker<R> {
         logging::info("progress", &line);
         work.last_decode_progress_tokens = generated;
         work.last_decode_progress_ms = result.decode_ms;
+    }
+
+    /// Requests still queued for admission.
+    pub(super) fn queued_count(&self) -> usize {
+        self.shared.queue().count
     }
 
     /// Admits the next queued request into a session.
@@ -545,6 +557,7 @@ impl<R: TextModelRunner> Worker<R> {
         }
         let started = Instant::now();
         self.step_decode_batch(&mut batch);
+        self.last_decode_unit = (started.elapsed(), batch_size);
         self.yield_gpu(started);
         for work in batch {
             if work.is_terminal() {
@@ -598,6 +611,64 @@ impl<R: TextModelRunner> Worker<R> {
         }
         self.yield_ms += elapsed_ms(start);
         self.prefill_segment = Instant::now();
+    }
+
+    /// How long `decoders` take to step once, from the last decode unit: a
+    /// restore beside them waits for the round in progress when it
+    /// finishes.
+    pub(super) fn decode_round_estimate(&self, decoders: usize) -> Duration {
+        let (time, batch) = self.last_decode_unit;
+        if batch == 0 {
+            return Duration::ZERO;
+        }
+        time * decoders.div_ceil(batch) as u32
+    }
+
+    /// Runs `copies` on its own thread, inside a [`BesideDecodeScope`],
+    /// while this thread steps decoders, until it returns; returns what it
+    /// returned (`RunBesideDecoders`). Only an admission's restore copies
+    /// come here: they touch no executor stream
+    /// ([`gufo_cache::streaming::RestoreCopyRunner`]).
+    pub(super) fn run_beside_decoders(
+        &mut self,
+        copies: &mut (dyn FnMut() -> gufo_cache::Result<()> + Send),
+        decoding: &mut VecDeque<Box<Work<R>>>,
+        capturing: &mut VecDeque<Box<Work<R>>>,
+    ) -> gufo_cache::Result<()> {
+        let done = (Mutex::new(false), Condvar::new());
+        // No layer group ran before these rounds: the GPU share's pause in
+        // each covers only the time since the last.
+        self.prefill_segment = Instant::now();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let result = {
+                    let _beside = BesideDecodeScope::new();
+                    copies()
+                };
+                *lock(&done.0) = true;
+                done.1.notify_one();
+                result
+            });
+            while !*lock(&done.0) {
+                let rounds = self.yield_rounds;
+                self.run_yield_round(decoding, capturing);
+                if self.yield_rounds != rounds {
+                    continue;
+                }
+                // Nothing to decode: wait, but look again soon in case a
+                // capture finished and its request can decode.
+                let guard = lock(&done.0);
+                if !*guard {
+                    let _ = done
+                        .1
+                        .wait_timeout(guard, Duration::from_millis(1))
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
     }
 
     /// Between two layer groups of a pass split only for the GPU share: its
@@ -725,10 +796,15 @@ impl<R: TextModelRunner> Worker<R> {
                 }
             }
             self.prefilling_view.clear();
-            self.prefilling_view
-                .extend(prefilling.iter().map(|work| PrefillingRequest {
+            self.prefilling_view.extend(prefilling.iter().map(|work| {
+                PrefillingRequest {
                     remaining_tokens: work.prefill_remaining(),
-                }));
+                    position: work
+                        .runner_request
+                        .as_ref()
+                        .map_or(0, |request| request.prefill_position()),
+                }
+            }));
             self.decoding_view.clear();
             self.decoding_view
                 .extend(decoding.iter().map(|work| decoding_request(work)));

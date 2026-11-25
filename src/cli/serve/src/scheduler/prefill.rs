@@ -48,9 +48,13 @@ impl<R: TextModelRunner> Worker<R> {
         {
             let options = self.policy.options();
             if options.profile.max_layer_groups > 1 {
+                let request = PrefillingRequest {
+                    remaining_tokens: work.prefill_remaining(),
+                    position: work.runner()?.prefill_position(),
+                };
                 layer_groups = self
                     .policy
-                    .layer_groups(self.publication_estimate.rate(), work.prefill_remaining());
+                    .layer_groups(self.publication_estimate.rate(), &request);
             } else {
                 max_tokens = Some(max_tokens.map_or(options.unit_tokens, |tokens| {
                     tokens.min(options.unit_tokens)
@@ -67,6 +71,7 @@ impl<R: TextModelRunner> Worker<R> {
         let start = Instant::now();
         let rounds_before = self.yield_rounds;
         let yield_ms_before = self.yield_ms;
+        let depth = work.runner()?.prefill_position();
         let step = if layer_groups > 1 {
             // Split by the policy: decode rounds between the groups; split
             // only for the GPU share: just its pauses.
@@ -97,6 +102,10 @@ impl<R: TextModelRunner> Worker<R> {
             self.publication_estimate
                 .observe(step.consumed_tokens, step_ms);
         }
+        // A pass costs the same beside decoders, whose rounds between its
+        // groups are not counted in it.
+        self.publication_estimate
+            .observe_context(step.consumed_tokens, depth, step_ms);
         let result = &mut work.result;
         result.prefill_ms += step_ms;
         result.prefill_tokens += step.consumed_tokens;

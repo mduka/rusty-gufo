@@ -426,7 +426,7 @@ free half of host RAM for retention, but always leaves 4 GiB to the OS and other
 processes; larger values are clamped to that ceiling. For an 8 GiB cap, use
 `--cache-ram-bytes 8589934592`. The startup line reports the selected
 `capacity_bytes`, the `automatic_bytes` budget and the `max_bytes` an explicit
-value may claim; the internal 1 MiB disk staging buffer comes out of that
+value may claim; the internal 8 MiB disk staging buffer comes out of that
 ceiling, and `max_bytes` excludes it. With a DFlash2 draft, Qwen3.8-27B
 captures prompt features into one pinned host buffer per model, which grows to
 the longest prompt and serves every session; it is not charged to
@@ -497,7 +497,7 @@ Every model uses the cache options with these meanings:
 | `--cache-ram-bytes` | The automatic and explicit sizing above, as a cap. Up to about 89% of it is backing for checkpoint state, rows, partial tails and idle-session spill, committed in pinned 64 KiB pages as needed; the rest is reserved for cache metadata, which grows with use. There is no separate spill budget. |
 | `--cache-ram-reserve-bytes` | Free backing committed before readiness and kept through idle periods, within the RAM budget: the first captures, and those after a pause, find it ready. 512 MiB by default; 0 commits nothing before the first prefill and returns all free backing when idle. |
 | `--cache-disk-bytes` | Counts referenced, temporary, orphaned and use-history files. A lower budget at startup removes temporaries and orphans, then applies the runtime's lineage-aware eviction order with the persisted use history. |
-| `--cache-disk-staging-bytes` | Ignored, with an `event=option_ignored` warning. Disk transfers use an internal 1 MiB pinned buffer; checkpoints of any size stream through it. Its size did not change restore or write speed in Gufo (#562), and a larger value only took pinned RAM and device heap. |
+| `--cache-disk-staging-bytes` | Ignored, with an `event=option_ignored` warning. Disk transfers use an internal 8 MiB pinned buffer; checkpoints of any size stream through it. Writes move one 1 MiB piece at a time, whose size did not change write speed in Gufo (#562); restores read and check eight pieces in parallel while copying others out. |
 | `--cache-disk DIR` | Owned by one server. A second one fails at startup, before committing its RAM budget, with an ownership error naming the directory. |
 
 Each Flash-Next checkpoint holds about 132 MB of private state, so below a
@@ -537,16 +537,40 @@ published atomically. A checkpoint shares the chunk files of the checkpoints it
 extends. Startup reads the manifests, not the payloads; a restore checks each
 file's checksum before the model sees it, and a corrupt checkpoint gives way
 to the next candidate. Writes and restores stream each checkpoint through the
-1 MiB staging buffer piece by piece. Files of the earlier rusty-gufo format
+8 MiB staging buffer: writes move one 1 MiB piece at a time, restores read and
+check eight pieces in parallel while copying others out, and a piece is read
+again only after its copy finished. Files of the earlier rusty-gufo format
 (`*.kvc` in the directory itself) are neither read nor removed; delete them by
 hand.
 
 A Flash-Next checkpoint is thousands of files: 157K tokens are 4.45 GB in
-18,672 files, mostly 256 KiB. Four helper threads hint the files ahead of the
-restore, which still reads, checks and copies them in order. That restore took
+18,672 files, mostly 256 KiB. With four helper threads hinting the files ahead
+of a restore that read, checked and copied them in order, that restore took
 1.3–1.4 s with the files on disk and 0.85 s from the page cache, against
 8.7–9.9 s when one thread hinted each file in turn **(measured, NVMe under
-dm-crypt)**.
+dm-crypt)**. As in Gufo 0.36, sixteen helpers now hint the files ahead of eight
+readers. A disk restore runs on the scheduler thread and stops every running
+request while it reads, so a request admitted while others run, whose
+checkpoint is only on disk, first waits once while a worker reads the
+checkpoint's files into the page cache (`event=disk_warm`,
+`event=disk_warm_wait`); the read is skipped when it would take free pages the
+host keeps (`skipped=floor`).
+
+Where the model's restores have the GPU's SDMA copy engine (HSA async copy,
+outside every stream and compute queue), a request admitted while others
+decode restores beside them when the restore would take longer than 10 ms and
+than their decode round (Gufo #1291): a worker thread runs the restore's
+reads, checks and copies while the scheduler keeps stepping the decoders;
+only the adapter's `begin_restore`, `validate` and `invalidate` run on the
+scheduler thread. Inside that scope, restore leases copy on the engine; on
+the priority restore streams each copy would wait behind a whole decode graph
+(in Gufo a 2.2 GB disk restore took 2.6 s beside decode instead of 0.25 s).
+A shorter restore runs inline, as without the engine: beside, it would wait
+for the round in progress. A disk restore beside decoders also waits, on its
+worker, for the backing its capture needs, so the capture does not wait for
+it with every decoder. Since the restored history shares no RAM chunks,
+the capture after a disk restore needs backing for the whole checkpoint: the
+restore, and the warm-up before it, ask the backing to commit it ahead.
 
 A checkpoint larger than the RAM budget still reaches the disk tier: the rows
 the session lends go to the disk writer directly, and only private state and
@@ -665,7 +689,9 @@ Cache lines start with `schema=component-cache-v1`:
 | `event=captured`, `event=capture_refused`, `event=capture_failed` | a checkpoint was captured (`capture_ms`), refused by the RAM budget, or failed |
 | `event=snapshot_skipped` | a planned checkpoint was not retained: `reason=0` byte capacity, `1` capture failure, `2` a payload that does not match its reservation |
 | `event=retention` | a record admitted, refused, removed or touched, with numeric `action`, `reason` and `purpose`, its `tokens` and the bytes freed |
-| `event=disk_restore` | a disk restore's bytes and pieces with its stream, filesystem, checksum and staging times |
+| `event=disk_restore` | a disk restore's bytes and pieces with its stream, filesystem, checksum and staging times; `filesystem_ms` and `checksum_ms` add up the parallel readers' time, so they can exceed the restore's wall time, and `stream_wait_ms` is the restoring thread's wait for copies |
+| `event=disk_warm` | a request admitted while another prompt prefilled, or while others ran, found its checkpoint only on disk; a worker read its `bytes` into the page cache in `ms`. `skipped=floor` when free pages would drop below the host floor; `skipped=beside` when nothing else waited and the restore copies beside the running requests instead |
+| `event=disk_warm_wait` | the request waited `wait_ms` for that read (`read=1`) or for the scheduler to go idle (`read=0`) before restoring |
 | `event=published` | a checkpoint finished disk publication; `checkpoint_id` identifies the capture, `tokens` its boundary, `purpose` its kind (0 prompt, 1 generated, 2 grid, 3 learned) and `spacing_exempt=1` one the disk step did not apply to |
 | `event=frontier_capture_refused` | the optional generated-frontier capture after a request did not run (`reason=headroom` when it would leave no room for the next capture); the live frontier stays usable |
 | `event=persistence_refused reason=min_step` | a captured checkpoint is too close to an existing publication; includes `checkpoint_id` and `tokens` |

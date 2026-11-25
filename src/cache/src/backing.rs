@@ -309,6 +309,11 @@ struct Shared {
     admit_segment: Option<AdmitSegment>,
     keep_segment: Option<KeepSegment>,
     growing_ahead: AtomicBool,
+    /// Signalled, under its mutex, each time `growing_ahead` clears.
+    ahead_idle: (Mutex<()>, Condvar),
+    /// Free bytes the ahead thread grows to; a later, larger reserve raises
+    /// it while the thread runs.
+    ahead_target: AtomicUsize,
     /// Free committed bytes the idle release keeps ([`CommittedBackingPool::reserve`]).
     keep_free: AtomicUsize,
     idle: Mutex<Idle>,
@@ -389,6 +394,8 @@ impl CommittedBackingPool {
             admit_segment: config.admit_segment,
             keep_segment: config.keep_segment,
             growing_ahead: AtomicBool::new(false),
+            ahead_idle: (Mutex::new(()), Condvar::new()),
+            ahead_target: AtomicUsize::new(0),
             keep_free: AtomicUsize::new(0),
             idle: Mutex::new(Idle {
                 last: Instant::now(),
@@ -463,27 +470,32 @@ impl CommittedBackingPool {
 
     /// Prepares `reserve_bytes` of free committed backing on a helper thread
     /// so a later capture finds it ready (C++ `GrowAhead`), bounded by the
-    /// capacity. At most one grower runs; a request while it runs, or with
-    /// enough free backing, does nothing. Free segments beyond the target
-    /// stay until the idle release.
+    /// capacity. At most one grower runs; a larger reserve asked while it
+    /// runs raises its target, a smaller one or one already free does
+    /// nothing. Free segments beyond the target stay until the idle release.
     pub fn grow_ahead(&self, reserve_bytes: usize) {
         let shared = &self.shared;
         shared.note_activity();
+        if reserve_bytes == 0 || shared.block_count() == shared.capacity {
+            return;
+        }
         let target = reserve_bytes.min(shared.capacity * shared.block_bytes);
-        if shared.growing_ahead.load(Ordering::Acquire) {
-            return;
-        }
-        if target == 0
-            || shared.block_count() == shared.capacity
-            || shared.growing_ahead.load(Ordering::Acquire)
-            || shared.free_backing() >= target
-        {
-            return;
-        }
         let mut ahead = lock(&self.ahead);
+        // A running thread follows the largest reserve asked of it. It
+        // rechecks the target after clearing its flag, so either it sees
+        // this raise and keeps the flag, or the flag is ours below and a new
+        // thread starts.
+        shared.ahead_target.fetch_max(target, Ordering::AcqRel);
         if shared.growing_ahead.swap(true, Ordering::AcqRel) {
             return;
         }
+        // No thread grows now: one that cleared its flag only has to return,
+        // so the join below never waits for growth.
+        if shared.free_backing() >= target {
+            shared.stop_growing_ahead();
+            return;
+        }
+        shared.ahead_target.store(target, Ordering::Release);
         if let Some(previous) = ahead.take() {
             let _ = previous.join();
         }
@@ -491,29 +503,42 @@ impl CommittedBackingPool {
         let spawned = std::thread::Builder::new()
             .name("cache-backing-ahead".into())
             .spawn(move || {
-                let started = Instant::now();
-                let commits = worker.commits.load(Ordering::Relaxed);
-                while worker.free_backing() < target {
-                    let seen = worker.generation.load(Ordering::Acquire);
-                    match worker.grow(seen) {
-                        Ok(Growth::Committed | Growth::Retry) => {}
-                        Ok(Growth::Refused) | Err(_) => break,
+                loop {
+                    let started = Instant::now();
+                    let commits = worker.commits.load(Ordering::Relaxed);
+                    let mut exhausted = false;
+                    while worker.free_backing() < worker.ahead_target.load(Ordering::Acquire) {
+                        let seen = worker.generation.load(Ordering::Acquire);
+                        match worker.grow(seen) {
+                            Ok(Growth::Committed | Growth::Retry) => {}
+                            Ok(Growth::Refused) | Err(_) => {
+                                exhausted = true;
+                                break;
+                            }
+                        }
+                    }
+                    let grown = worker.commits.load(Ordering::Relaxed) - commits;
+                    if grown != 0 {
+                        worker.event(&format!(
+                            "schema=component-cache-v1 event=backing_prepared committed_bytes={} segments={} long_term_pinned_bytes=0 grown_segments={grown} target_bytes={} grow_ms={:.3}",
+                            worker.block_count() * worker.block_bytes,
+                            worker.segment_count(),
+                            worker.ahead_target.load(Ordering::Acquire),
+                            started.elapsed().as_secs_f64() * 1e3
+                        ));
+                    }
+                    worker.stop_growing_ahead();
+                    if exhausted
+                        || worker.free_backing() >= worker.ahead_target.load(Ordering::Acquire)
+                        || worker.growing_ahead.swap(true, Ordering::AcqRel)
+                    {
+                        return;
                     }
                 }
-                let grown = worker.commits.load(Ordering::Relaxed) - commits;
-                if grown != 0 {
-                    worker.event(&format!(
-                        "schema=component-cache-v1 event=backing_prepared committed_bytes={} segments={} long_term_pinned_bytes=0 grown_segments={grown} target_bytes={target} grow_ms={:.3}",
-                        worker.block_count() * worker.block_bytes,
-                        worker.segment_count(),
-                        started.elapsed().as_secs_f64() * 1e3
-                    ));
-                }
-                worker.growing_ahead.store(false, Ordering::Release);
             });
         match spawned {
             Ok(handle) => *ahead = Some(handle),
-            Err(_) => shared.growing_ahead.store(false, Ordering::Release),
+            Err(_) => shared.stop_growing_ahead(),
         }
     }
 
@@ -528,6 +553,22 @@ impl CommittedBackingPool {
         shared.keep_free.store(bytes, Ordering::Release);
         self.grow_ahead(bytes);
         self.wait_for_growth();
+    }
+
+    /// Returns once no thread grows ahead: the reserve asked for is free, or
+    /// growth stopped short of it. Unlike
+    /// [`wait_for_growth`](Self::wait_for_growth) it takes no lock other
+    /// threads need, so they keep calling [`grow_ahead`](Self::grow_ahead)
+    /// and [`try_acquire`](Self::try_acquire) meanwhile. A reserve raised
+    /// while it waits may hand growth to a new thread, which it does not
+    /// wait for.
+    pub fn wait_while_growing_ahead(&self) {
+        let shared = &self.shared;
+        let (mutex, idle) = &shared.ahead_idle;
+        let mut guard = lock(mutex);
+        while shared.growing_ahead.load(Ordering::Acquire) {
+            guard = idle.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     /// Waits for the grow-ahead helper.
@@ -729,6 +770,13 @@ impl Shared {
         self.ledger
             .snapshot()
             .category(ResourceCategory::BackingFree)
+    }
+
+    /// Clears `growing_ahead` and wakes its waiters.
+    fn stop_growing_ahead(&self) {
+        self.growing_ahead.store(false, Ordering::Release);
+        let _guard = lock(&self.ahead_idle.0);
+        self.ahead_idle.1.notify_all();
     }
 
     fn note_activity(&self) {

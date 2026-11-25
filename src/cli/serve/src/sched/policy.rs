@@ -15,7 +15,9 @@ pub const PREFILL_UNIT_TOKENS: usize = 512;
 
 /// Longest a decoder should wait for one layer group of a prompt pass, in
 /// milliseconds. The group count follows from the measured pass time, up to
-/// the profile's maximum and one group per unit of the pass's tokens.
+/// the profile's maximum and one group per unit of the pass's tokens. A pass
+/// within a unit is split only by the time passes like it spent on a context
+/// as deep.
 pub const TARGET_DECODER_WAIT_MS: f64 = 250.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +44,9 @@ impl Default for PolicyOptions {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrefillingRequest {
     pub remaining_tokens: usize,
+    /// Tokens already in its context: the depth its next pass attends
+    /// over.
+    pub position: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -197,7 +202,7 @@ impl Policy {
                 request,
                 beside_decoders: true,
                 max_tokens: Some(profile.pass_tokens),
-                layer_groups: self.layer_groups(rate, queues.prefilling[request].remaining_tokens),
+                layer_groups: self.layer_groups(rate, &queues.prefilling[request]),
                 ..PrefillWork::default()
             }));
         }
@@ -247,15 +252,24 @@ impl Policy {
         })
     }
 
-    /// The layer groups of a pass over `remaining_tokens` (`LayerGroups`).
-    pub fn layer_groups(&self, rate: &PrefillRate, remaining_tokens: usize) -> usize {
+    /// The layer groups of `request`'s next pass (`LayerGroups`).
+    pub fn layer_groups(&self, rate: &PrefillRate, request: &PrefillingRequest) -> usize {
         let profile = self.options.profile;
         let unit = self.options.unit_tokens;
+        let remaining_tokens = request.remaining_tokens;
         // A short remainder, such as a cached continuation, is a short pass:
-        // each group adds a decode round to its time to first token. One
-        // within a unit runs unsplit.
+        // each group adds a decode round to its time to first token, and a
+        // unit of tokens is what one group may carry, so its tokens never
+        // split it. Its context can: deep in a long one the pass reads every
+        // attention row for those few tokens. A group carries at most the
+        // decoders' wait of that time, once few-token passes measured it;
+        // until then it runs unsplit.
         if remaining_tokens <= unit {
-            return 1;
+            let Some(context_ms) = rate.estimate_context_ms(request.position) else {
+                return 1;
+            };
+            return ((context_ms / TARGET_DECODER_WAIT_MS).ceil() as usize)
+                .clamp(1, profile.max_layer_groups);
         }
         let tokens = remaining_tokens.min(profile.pass_tokens);
         // Until a lone pass has been measured, assume a full pass needs the
@@ -319,7 +333,10 @@ mod tests {
     fn prefilling(remaining: &[usize]) -> Vec<PrefillingRequest> {
         remaining
             .iter()
-            .map(|&remaining_tokens| PrefillingRequest { remaining_tokens })
+            .map(|&remaining_tokens| PrefillingRequest {
+                remaining_tokens,
+                position: 0,
+            })
             .collect()
     }
 
@@ -712,6 +729,48 @@ mod tests {
             &fast,
         ));
         assert!(work.max_tokens == Some(512) && work.layer_groups == 1);
+    }
+
+    /// The policy part of `ShortPassesFollowTheirContext` of
+    /// `tests/sched/policy_test.cpp`: a pass within a unit splits only by
+    /// the time few-token passes spent on a context as deep.
+    #[test]
+    fn short_passes_follow_their_context() {
+        let policy = profiled(4096, 4, 2);
+        let decoding = started(1);
+        let groups = |remaining: usize, position: usize, measured: &PrefillRate| {
+            let queue = [PrefillingRequest {
+                remaining_tokens: remaining,
+                position,
+            }];
+            prefill(policy.next(
+                &WorkQueues {
+                    prefilling: &queue,
+                    decoding: &decoding,
+                    ..WorkQueues::default()
+                },
+                measured,
+            ))
+            .layer_groups
+        };
+        let mut deep = PrefillRate::default();
+        deep.observe_context(7, 0, 130.0);
+        deep.observe_context(7, 76000, 350.0);
+        // 350 ms of context: two groups, so decoders wait 175 ms, not 350.
+        assert_eq!(groups(7, 76000, &deep), 2);
+        // Within the wait it runs unsplit, as does every shallow pass.
+        assert_eq!(groups(7, 40000, &deep), 1);
+        assert_eq!(groups(512, 0, &deep), 1);
+        // 251K deep: 857 ms, four groups, the profile's maximum past that.
+        assert_eq!(groups(7, 251000, &deep), 4);
+        assert_eq!(groups(7, 1_000_000, &deep), 4);
+        // A unit of tokens still rides in one group, however slow: only the
+        // context splits a short pass.
+        deep.observe(4096, 8192.0);
+        assert_eq!(groups(512, 0, &deep), 1);
+        assert_eq!(groups(512, 76000, &deep), 2);
+        // Past a unit the token rule applies, as before.
+        assert_eq!(groups(513, 76000, &deep), 2);
     }
 
     #[test]

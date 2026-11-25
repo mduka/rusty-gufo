@@ -2137,6 +2137,78 @@ impl DiskStore {
         )
     }
 
+    /// [`DiskStore::read_payload_into`] with each piece read into
+    /// `buffer(offset)`, a region of at least `capacity` bytes that may
+    /// differ per piece: a reader can fill one staging piece while another
+    /// is copied out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_payload_pieces(
+        &self,
+        snapshot: &DiskSnapshot,
+        private_file: bool,
+        payload: &DiskPayload,
+        capacity: usize,
+        buffer: &mut dyn FnMut(u64) -> Result<Region>,
+        consume: &mut dyn FnMut(u64, &Region) -> Result<()>,
+        observation: Option<&mut DiskReadStats>,
+    ) -> Result<DiskReadStats> {
+        self.read_pieces(
+            snapshot,
+            private_file,
+            payload,
+            capacity,
+            &mut |offset, length, read| {
+                let piece = buffer(offset)?;
+                if piece.len() < length {
+                    return Err(Error::InvalidArgument("invalid disk read staging"));
+                }
+                let piece = piece.prefix(length)?;
+                let mut result = Ok(());
+                piece.write(&mut |bytes| result = read(bytes))?;
+                result?;
+                consume(offset, &piece)
+            },
+            observation,
+        )
+    }
+
+    /// Reads an owned dependency through `buffer` so a later read finds it
+    /// in the page cache, without validating it: a hint like
+    /// [`DiskStore::prefetch_payload`], but complete on return. Returns the
+    /// bytes read; stops early on a short file or when `stop` is requested.
+    pub fn warm_payload(
+        &self,
+        snapshot: &DiskSnapshot,
+        private_file: bool,
+        payload: &DiskPayload,
+        buffer: &mut [u8],
+        stop: &StopToken,
+    ) -> Result<u64> {
+        if !self.owns(snapshot)
+            || buffer.is_empty()
+            || !contains(&snapshot.manifest, private_file, payload)
+        {
+            return Err(Error::InvalidArgument("invalid disk warm-up dependency"));
+        }
+        let Ok(file) = fsio::open_at(
+            self.shared.dir(payload_area(private_file)),
+            &disk_file_name(payload.file),
+            FileMode::Read,
+        ) else {
+            return Ok(0);
+        };
+        let mut read = 0u64;
+        while read < payload.bytes && !stop.stop_requested() {
+            let length = (buffer.len() as u64).min(payload.bytes - read) as usize;
+            match std::io::Read::read(&mut &file, &mut buffer[..length]) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Ok(n) if n != 0 => read += n as u64,
+                _ => break,
+            }
+        }
+        Ok(read)
+    }
+
     /// Reads one dependency in pieces of at most `capacity` bytes. `piece`
     /// receives each piece's offset and length and a reader that fills a
     /// destination of that length from the file; the CRC and the stable

@@ -175,7 +175,9 @@ dense Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash and Nemotron 3.5 Bolt)
 keeps its full pass width and runs a decode round of the other requests
 between layer groups, so they keep decoding while a long prompt prefills; the
 groups take about 250 ms each, from the measured prefill rate, and a prompt
-within 512 tokens runs unsplit. Gemma 4 and Qwen3.6 35B-A3B run unsplit
+within 512 tokens runs unsplit unless its context is deep: once passes of a
+few tokens have been timed at their depth, such a pass splits into groups of
+about 250 ms of that time too. Gemma 4 and Qwen3.6 35B-A3B run unsplit
 passes of 512 tokens beside decoders, as their extensions declare. A prompt
 that one pass finishes goes before longer ones. A lone request keeps the
 profile's pass width while another session is free, so a request arriving
@@ -322,9 +324,9 @@ reads it too. Checkpoint files of earlier rusty-gufo releases (`*.kvc`) are
 neither read nor removed; delete them by hand.
 The server ignores `--cache-disk-staging-bytes` and logs
 `event=option_ignored`. Writes and restores stream each checkpoint through an
-internal 1 MiB pinned buffer, piece by piece; in Gufo a larger buffer did not
-change restore or write speed and took pinned RAM and device heap from the
-cache and the sessions. Remove the option from command lines.
+internal 8 MiB pinned buffer of 1 MiB pieces: writes move one piece at a time,
+restores read and check eight pieces in parallel while copying others out.
+Remove the option from command lines.
 
 ### Hardware compute queues
 

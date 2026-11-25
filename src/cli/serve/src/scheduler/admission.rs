@@ -248,11 +248,78 @@ impl<R: TextModelRunner> Worker<R> {
         work.publication = None;
     }
 
+    /// How long a restore may stop running decoders and captures before it
+    /// copies beside them; `Duration::MAX` when it never does: nothing runs,
+    /// or restores copy where decode work holds them up.
+    pub(super) fn restore_beside_after(&self, decoders: usize) -> Duration {
+        if decoders == 0 || !self.pool.restores_beside_decode() {
+            return Duration::MAX;
+        }
+        self.restore_beside_decoders_after.max(
+            self.decode_round_estimate(decoders)
+                .mul_f64(self.restore_beside_rounds),
+        )
+    }
+
+    /// Parks a request, once, while others run and its checkpoint is only
+    /// on disk, until a worker has read it into the page cache: the restore
+    /// runs on this thread and stops every resident request while it reads.
+    /// A restore that would copy beside running work (`beside_after`) reads
+    /// its files there instead, when nothing else waits.
+    pub(super) fn wait_for_disk_warm(
+        &self,
+        work: &mut Work<R>,
+        busy: bool,
+        alone: bool,
+        beside_after: Duration,
+    ) -> bool {
+        if !work.cache_prompt || work.disk_warm_start.is_some() || !busy {
+            return false;
+        }
+        work.disk_warm_start = Some(Instant::now());
+        let Some(warm) = self.pool.warm_disk(
+            &work.prompt,
+            work.prompt_context.as_deref(),
+            work.cache_prefix_tokens,
+            if alone { beside_after } else { Duration::MAX },
+        ) else {
+            return false;
+        };
+        if warm.load(Ordering::Acquire) {
+            return false;
+        }
+        work.disk_warm = Some(warm);
+        true
+    }
+
+    /// Releases a request parked for its disk warm-up once the files are
+    /// read, or once nothing else runs: restoring then stops no one.
+    fn update_disk_warm(&self, work: &mut Work<R>, busy: bool) {
+        let Some(warm) = &work.disk_warm else {
+            return;
+        };
+        let read = warm.load(Ordering::Acquire);
+        if busy && !read {
+            return;
+        }
+        logging::info(
+            "cache",
+            &format!(
+                "event=disk_warm_wait request={} read={} wait_ms={:.6}",
+                work.shared.id,
+                u8::from(read),
+                work.disk_warm_start.map_or(0.0, elapsed_ms)
+            ),
+        );
+        work.disk_warm = None;
+    }
+
     pub(super) fn update_waiting(
         &self,
         waiting: &mut VecDeque<Box<Work<R>>>,
         prefilling: &VecDeque<Box<Work<R>>>,
         capturing: &VecDeque<Box<Work<R>>>,
+        busy: bool,
     ) {
         let mut index = 0;
         while index < waiting.len() {
@@ -267,6 +334,7 @@ impl<R: TextModelRunner> Worker<R> {
                 work.result.shared_prefix_wait_ms = work.prefix_wait_start.map_or(0.0, elapsed_ms);
                 work.prefix_leader = None;
             }
+            self.update_disk_warm(&mut waiting[index], busy);
             self.update_publication_wait(&mut waiting[index]);
             index += 1;
         }
@@ -279,14 +347,24 @@ impl<R: TextModelRunner> Worker<R> {
         capturing: &mut VecDeque<Box<Work<R>>>,
         waiting: &mut VecDeque<Box<Work<R>>>,
     ) {
-        self.update_waiting(waiting, prefilling, capturing);
+        let busy = |prefilling: &VecDeque<Box<Work<R>>>,
+                    decoding: &VecDeque<Box<Work<R>>>,
+                    capturing: &VecDeque<Box<Work<R>>>| {
+            !prefilling.is_empty() || !decoding.is_empty() || !capturing.is_empty()
+        };
+        self.update_waiting(
+            waiting,
+            prefilling,
+            capturing,
+            busy(prefilling, decoding, capturing),
+        );
         // Captures keep their runner lease until decoding resumes.
         while !self.stop_requested()
             && prefilling.len() + decoding.len() + capturing.len() < self.pool.capacity()
         {
-            let released = waiting
-                .iter()
-                .position(|w| w.prefix_leader.is_none() && w.publication.is_none());
+            let released = waiting.iter().position(|w| {
+                w.prefix_leader.is_none() && w.publication.is_none() && w.disk_warm.is_none()
+            });
             let mut work = match released.and_then(|index| waiting.remove(index)) {
                 Some(work) => work,
                 None => {
@@ -307,16 +385,30 @@ impl<R: TextModelRunner> Worker<R> {
                 continue;
             }
             self.align_to_live_frontier(&mut work);
+            // A restore runs beside decoders and captures
+            // (`run_beside_decoders`) where its copies run on a copy engine
+            // and it would take `beside_after` or longer, but holds up other
+            // prompts' prefill and admission: when any wait or prefill, or
+            // the restore would stop running work, read its files first so
+            // they proceed meanwhile.
+            let beside_after = self.restore_beside_after(decoding.len() + capturing.len());
+            let alone = prefilling.is_empty() && waiting.is_empty() && self.queued_count() == 0;
             if self.wait_for_shared_prefix(&mut work, prefilling, capturing, waiting.len())
                 || self.wait_for_publication(&mut work)
+                || self.wait_for_disk_warm(
+                    &mut work,
+                    busy(prefilling, decoding, capturing),
+                    alone,
+                    beside_after,
+                )
             {
                 waiting.push_back(work);
                 continue;
             }
-            if let Err(failure) = self.acquire(
-                &mut work,
-                prefilling.len() + decoding.len() + capturing.len(),
-            ) {
+            let resident = prefilling.len() + decoding.len() + capturing.len();
+            if let Err(failure) =
+                self.acquire(&mut work, resident, beside_after, decoding, capturing)
+            {
                 self.complete_failure(&mut work, failure);
                 continue;
             }
@@ -341,7 +433,17 @@ impl<R: TextModelRunner> Worker<R> {
         }
     }
 
-    pub(super) fn acquire(&self, work: &mut Work<R>, resident: usize) -> Result<()> {
+    /// Leases a session for `work`. A restore that would take
+    /// `beside_after` or longer copies beside `decoding` and `capturing`,
+    /// which keep stepping meanwhile.
+    pub(super) fn acquire(
+        &mut self,
+        work: &mut Work<R>,
+        resident: usize,
+        beside_after: Duration,
+        decoding: &mut VecDeque<Box<Work<R>>>,
+        capturing: &mut VecDeque<Box<Work<R>>>,
+    ) -> Result<()> {
         let weak: Weak<RequestShared> = Arc::downgrade(&work.shared);
         let stop = self.shared.stop.clone();
         let check: CancellationCheck = Arc::new(move || {
@@ -350,7 +452,21 @@ impl<R: TextModelRunner> Worker<R> {
                     .upgrade()
                     .is_none_or(|r| r.cancellation_requested() || r.deadline_exceeded())
         });
-        let request = self.pool.acquire_with(
+        let pool = self.pool.clone();
+        let this = &mut *self;
+        // A restore's copies use restore streams only, so running decoders
+        // keep stepping while they run.
+        let mut beside_decoders = (beside_after != Duration::MAX).then_some(
+            move |estimate: Duration,
+                  copies: &mut (dyn FnMut() -> gufo_cache::Result<()> + Send)| {
+                if estimate < beside_after {
+                    copies()
+                } else {
+                    this.run_beside_decoders(copies, decoding, capturing)
+                }
+            },
+        );
+        let request = pool.acquire_restoring(
             std::mem::take(&mut work.prompt),
             AcquireOptions {
                 sampling: work.sampling.clone(),
@@ -361,6 +477,9 @@ impl<R: TextModelRunner> Worker<R> {
                 cache_prefix_tokens: work.cache_prefix_tokens,
                 stop_at_eos: work.stop_at_eos,
             },
+            beside_decoders
+                .as_mut()
+                .map(|run| run as crate::pool::RestoreRunner<'_>),
         )?;
         // Each admission may restore or capture a checkpoint of its own.
         self.advance_progress();

@@ -22,6 +22,7 @@ use gufo_core::text::{
     sample_host_memory,
 };
 
+pub use crate::component_text_cache::RestoreRunner;
 use crate::component_text_cache::{ComponentCacheMetrics, ComponentTextCache};
 use crate::continuation_types::{ContinuationLookup, SnapshotEventReason, SnapshotPurpose};
 use crate::logging;

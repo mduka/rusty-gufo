@@ -43,11 +43,17 @@ fn main() {
     let lib = library_dir(&root);
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=dylib=amdhip64");
-    // The BLAS, device-property and snapshot-copy shims and the libraries
-    // they call.
+    // The BLAS, device-property, snapshot-copy and copy-engine shims and the
+    // libraries they call (the copy engine resolves ROCr from the runtime HIP
+    // loaded, so it links nothing more).
     gufo_kernel_build::compile_host_cpp(
         "gufo_hip_shim",
-        &["shim/blas.cpp", "shim/device.cpp", "shim/snapshot_copy.hip"],
+        &[
+            "shim/blas.cpp",
+            "shim/device.cpp",
+            "shim/snapshot_copy.hip",
+            "shim/copy_engine.cpp",
+        ],
         &root,
     );
     println!("cargo:rustc-link-lib=dylib=hipblas");

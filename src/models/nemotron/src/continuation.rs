@@ -274,6 +274,9 @@ pub(crate) struct Restore {
     expected: Vec<ComponentPosition>,
     coverage: Vec<Vec<(usize, usize)>>,
     metadata: [u8; METADATA_BYTES],
+    /// The model's stream finished this state's work before the restore's
+    /// first copy on the copy engine ([`NemotronAdapter::settle_restore`]).
+    settled: bool,
 }
 
 /// The component side of a [`NemotronState`].
@@ -494,15 +497,26 @@ impl NemotronAdapter {
         }
     }
 
-    /// Submits a copy counted in `tracking` until it settles.
+    /// Submits a copy on the model's stream, under its lock, counted in
+    /// `tracking` until it settles.
     fn submit(
         &self,
         tracking: &Arc<Tracking>,
         load: bool,
         copy: impl FnOnce(&gufo_hip::Stream) -> Result<Completion, gufo_hip::HipError>,
     ) -> CacheResult<Completion> {
+        self.submit_with(tracking, load, || self.model.with_stream(copy))
+    }
+
+    /// Submits `copy`, counted in `tracking` until it settles.
+    fn submit_with(
+        &self,
+        tracking: &Arc<Tracking>,
+        load: bool,
+        copy: impl FnOnce() -> Result<Completion, gufo_hip::HipError>,
+    ) -> CacheResult<Completion> {
         tracking.pending.fetch_add(1, Ordering::AcqRel);
-        match self.model.with_stream(copy) {
+        match copy() {
             Ok(completion) => Ok(Completion::new(Box::new(Tracked {
                 inner: completion,
                 tracking: tracking.clone(),
@@ -562,6 +576,12 @@ impl NemotronAdapter {
             return Ok(Completion::succeeded());
         }
         let transfer = transfer(stream)?;
+        // Beside decode (a lease on the copy engine): settled copies without
+        // the model's lock; otherwise in the model stream's order.
+        let engine = transfer.on_engine();
+        if engine {
+            self.settle_restore(state)?;
+        }
         let tracking = state.component.tracking.clone();
         let session = state.session_mut();
         let target = match component.part {
@@ -576,9 +596,31 @@ impl NemotronAdapter {
         .ok_or(CacheError::Logic(
             "Nemotron session lacks a private component",
         ))?;
+        if engine {
+            return self.submit_with(&tracking, true, || {
+                transfer.upload_settled(vec![(source.clone(), target.range(offset..offset + len))])
+            });
+        }
         self.submit(&tracking, true, |home| {
             transfer.upload(source, target.range(offset..offset + len), home)
         })
+    }
+
+    /// Before a restore's first copy on the copy engine, which no stream
+    /// orders: waits on the host, once per restore, until the model's
+    /// stream finished the work queued so far, this state's included. Other
+    /// sessions decode meanwhile; later copies take no lock.
+    fn settle_restore(&self, state: &mut NemotronState) -> CacheResult<()> {
+        let restore = state.component.restore.as_mut().ok_or(CacheError::Logic(
+            "Nemotron load requires an unfailed restore",
+        ))?;
+        if !restore.settled {
+            self.model
+                .with_stream(gufo_hip::Stream::synchronize)
+                .map_err(cache_error)?;
+            restore.settled = true;
+        }
+        Ok(())
     }
 }
 
@@ -683,6 +725,7 @@ impl Adapter for NemotronAdapter {
             expected: ordered,
             coverage: vec![Vec::new(); self.descriptors.len()],
             metadata: [0; METADATA_BYTES],
+            settled: false,
         });
         Ok(())
     }
@@ -839,6 +882,12 @@ impl Adapter for NemotronAdapter {
         }
         let result = (|| {
             let transfer = transfer(stream)?;
+            // Beside decode (a lease on the copy engine): settled copies
+            // without the model's lock; otherwise in the model stream's order.
+            let engine = transfer.on_engine();
+            if engine {
+                self.settle_restore(state)?;
+            }
             let tracking = state.component.tracking.clone();
             let destination = state
                 .session_mut()
@@ -849,6 +898,11 @@ impl Adapter for NemotronAdapter {
                     end as usize,
                 )
                 .ok_or(CacheError::Logic("Nemotron session lacks attention rows"))?;
+            if engine {
+                return self.submit_with(&tracking, true, || {
+                    transfer.upload_settled(vec![(source.clone(), destination)])
+                });
+            }
             self.submit(&tracking, true, |home| {
                 transfer.upload(source, destination, home)
             })

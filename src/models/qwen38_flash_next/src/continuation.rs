@@ -1930,7 +1930,10 @@ impl Adapter for FlashNextAdapter {
             let tracking = state.component.tracking.clone();
             let destination = self.rows_mut(state.session.native_mut(), &component, first, end)?;
             tracking.pending.fetch_add(1, Ordering::AcqRel);
-            let submitted = if source.is_host() {
+            // Beside decode (a lease on the copy engine), rows another slot
+            // lends copy settled too: they were settled when lent, and
+            // `begin_restore` drained the destination's stream.
+            let submitted = if source.is_host() || transfer.on_engine() {
                 transfer.upload_settled(vec![(source.clone(), destination)])
             } else {
                 // Rows another slot lends were settled when lent; the copy

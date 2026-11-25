@@ -29,6 +29,26 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             .pending_publication(prompt, context, checkpoint.unwrap_or(0))
     }
 
+    /// Starts reading the disk-only checkpoint `prompt` would restore into
+    /// the page cache; see [`ComponentTextCache::warm_disk`].
+    pub fn warm_disk(
+        &self,
+        prompt: &[Token],
+        context: Option<&R::PromptContext>,
+        stable: usize,
+        beside_after: std::time::Duration,
+    ) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.cache.warm_disk(prompt, context, stable, beside_after)
+    }
+
+    /// Whether a restore's copies may run beside decoders
+    /// ([`acquire_restoring`](Self::acquire_restoring)): only where they copy
+    /// on a copy engine. Otherwise they wait behind decode work, slower than
+    /// stopping it to restore.
+    pub fn restores_beside_decode(&self) -> bool {
+        self.cache.restores_beside_decode()
+    }
+
     /// Acquires a state for `prompt` with default options.
     pub fn acquire(&self, prompt: Vec<Token>) -> Result<PoolRequest<R>> {
         self.acquire_with(prompt, AcquireOptions::default())
@@ -42,6 +62,18 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         &self,
         prompt: Vec<Token>,
         options: AcquireOptions<R::PromptContext>,
+    ) -> Result<PoolRequest<R>> {
+        self.acquire_restoring(prompt, options, None)
+    }
+
+    /// [`acquire_with`](Self::acquire_with) whose restore runs its copies
+    /// through `run_copies` when given, told how long they would stop the
+    /// calling thread ([`RestoreRunner`]).
+    pub fn acquire_restoring(
+        &self,
+        prompt: Vec<Token>,
+        options: AcquireOptions<R::PromptContext>,
+        run_copies: Option<RestoreRunner<'_>>,
     ) -> Result<PoolRequest<R>> {
         let AcquireOptions {
             sampling,
@@ -65,7 +97,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         let Some(_admission) = self.admission.lock(is_cancelled.as_ref()) else {
             return Ok(PoolRequest::empty());
         };
-        let Some(lease) = self.cache.acquire(
+        let Some(lease) = self.cache.acquire_restoring(
             &prompt,
             is_cancelled.as_ref(),
             context.clone(),
@@ -73,6 +105,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             cache_prefix_tokens,
             stop_at_eos,
             persist,
+            run_copies,
         )?
         else {
             return Ok(PoolRequest::empty());

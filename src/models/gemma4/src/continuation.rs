@@ -23,10 +23,15 @@
 //! kernel reads the descriptors in place from pinned host memory. Copies
 //! the gather cannot take (pageable pages, unaligned ranges) use gufo-hip
 //! transfer streams ordered after the model's stream; a window range that
-//! wraps the ring copies its second piece on a stream of its own. The
-//! extension gathers on a copy stream of its own, waiting only for that
-//! session's writes (per-session fences); here gathers wait for everything
-//! queued on the model's stream.
+//! wraps the ring copies its second piece on a stream of its own.
+//!
+//! A capture gathers as the extension does: on the adapter's copy stream,
+//! which waits, GPU side, only for the slot's own writes. The runner fences
+//! each slot's work at the end of every call on it ([`CaptureFence`]); while
+//! that fence holds, the slot's gathers queue on the copy stream behind it,
+//! with no model lock, and copies the gather cannot take wait for the fence
+//! on the host. Restores stay inline on the model's stream: their gathers
+//! would queue behind decode graphs.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -38,8 +43,8 @@ use gufo_cache::{
     Result as CacheResult, Rows, SlotGuard, Stream as CacheStream, TransferResult, first_chunk_row,
 };
 use gufo_gemma4_kernels as k;
-use gufo_hip::cache_backing::{CopyRuns, TransferPool, TransferStream};
-use gufo_hip::{DeviceSlice, DeviceSliceMut, Stream};
+use gufo_hip::cache_backing::{CopyRuns, Settled, TransferPool, TransferStream};
+use gufo_hip::{DeviceSlice, DeviceSliceMut, Stream, StreamFence};
 
 use crate::config::Config;
 use crate::engine::{ImageSpan, Model, Session, SpeculativeStats};
@@ -365,6 +370,65 @@ impl GatherHome for Model {
     }
 }
 
+/// The adapter's copy stream, which captures gather on (the extension's
+/// copy stream): it carries only gathers, each behind its slot's fence.
+pub(crate) struct CopyStream(Mutex<Stream>);
+
+impl CopyStream {
+    fn new() -> Result<Self, String> {
+        Ok(Self(Mutex::new(Stream::new().map_err(|e| e.to_string())?)))
+    }
+}
+
+impl GatherHome for CopyStream {
+    fn with_stream(&self, f: &mut dyn FnMut(&Stream)) {
+        f(&lock(&self.0));
+    }
+
+    fn try_with_stream(&self, f: &mut dyn FnMut(&Stream)) -> bool {
+        match self.0.try_lock() {
+            Ok(stream) => {
+                f(&stream);
+                true
+            }
+            Err(std::sync::TryLockError::Poisoned(stream)) => {
+                f(&stream.into_inner());
+                true
+            }
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        }
+    }
+}
+
+/// A fence recorded on the model's stream at the end of every runner call
+/// on a slot, and cleared at its start and by every adapter call that
+/// writes the slot (the extension's per-session fence): while it holds, the
+/// stream finished all of the slot's work once it passes it.
+#[derive(Debug, Default)]
+pub(crate) struct CaptureFence(Option<StreamFence>);
+
+impl CaptureFence {
+    pub(crate) fn clear(&mut self) {
+        if let Some(fence) = &mut self.0 {
+            fence.clear();
+        }
+    }
+
+    /// Fences the work queued on `stream` (the model's) so far.
+    pub(crate) fn record(&mut self, stream: &Stream) -> Result<(), gufo_hip::HipError> {
+        let fence = match &mut self.0 {
+            Some(fence) => fence,
+            None => self.0.insert(StreamFence::new()?),
+        };
+        fence.record(stream)
+    }
+
+    /// The fence, while it holds.
+    fn holding(&self) -> Option<&StreamFence> {
+        self.0.as_ref().filter(|fence| fence.stream().is_some())
+    }
+}
+
 /// A launched gather, shared by the copies it carries.
 struct Launched {
     completion: Completion,
@@ -417,6 +481,28 @@ impl GatherQueue {
                 runs,
                 jobs: Vec::new(),
             }),
+        })
+    }
+
+    /// Queues copies of memory of `fence`'s stream as one copy, behind the
+    /// fence on the batch's stream (`CopyRuns::download_fenced`); `None`
+    /// when they cannot be gathered.
+    fn queue_fenced(
+        self: &Arc<Self>,
+        runs: Vec<(DeviceSlice<'_, u8>, Region)>,
+        fence: &StreamFence,
+    ) -> Option<Completion> {
+        let home = self.home.clone();
+        let count = runs.len();
+        let mut runs = Some(runs);
+        self.queue(count, |batch| {
+            let mut added = false;
+            home.with_stream(&mut |stream| {
+                if let Some(runs) = runs.take() {
+                    added = batch.download_fenced(stream, runs, fence).unwrap_or(false);
+                }
+            });
+            added
         })
     }
 
@@ -545,6 +631,12 @@ pub(crate) struct ComponentSlot {
     pub(crate) guard: Option<GuardHandle>,
     /// The slot's copies waiting for a gather launch.
     gather: Option<Arc<GatherQueue>>,
+    /// The slot's capture copies waiting for a gather launch on the
+    /// adapter's copy stream.
+    capture_gather: Option<Arc<GatherQueue>>,
+    /// The slot's work on the model's stream, fenced at the end of its last
+    /// runner call (`Gemma4Runner::fenced`).
+    pub(crate) fence: CaptureFence,
     tracking: Arc<Tracking>,
     restore: Option<Restore>,
     /// A restore or execution failed; cleared by invalidation.
@@ -658,6 +750,7 @@ fn forget_session(session: &mut Session) {
 /// changing it while a transfer is pending. Releases the rows through the
 /// guard first and reports the reset to it afterwards.
 pub(crate) fn reset_slot(state: &mut Gemma4State) -> bool {
+    state.component.fence.clear();
     if state.component.pending() {
         return false;
     }
@@ -754,6 +847,8 @@ pub struct Gemma4Adapter {
     identity: Identity,
     /// Second pieces of wrapping window ranges.
     wrap: TransferPool,
+    /// The stream captures gather on.
+    copies: Arc<CopyStream>,
 }
 
 impl Gemma4Adapter {
@@ -809,6 +904,7 @@ impl Gemma4Adapter {
             rows,
             identity,
             wrap,
+            copies: Arc::new(CopyStream::new()?),
         })
     }
 
@@ -853,7 +949,8 @@ impl Gemma4Adapter {
         }
     }
 
-    /// Copies device `pieces` (in order) into `destination`, after the work
+    /// Copies device `pieces` (in order) into `destination`: behind the
+    /// slot's fence while it holds (a capture), otherwise after the work
     /// queued on the model's stream.
     fn download(
         &self,
@@ -868,6 +965,9 @@ impl Gemma4Adapter {
         let total: usize = pieces.iter().map(DeviceSlice::len).sum();
         if total != destination.len() {
             return Err(CacheError::InvalidArgument("Gemma 4 capture size mismatch"));
+        }
+        if let Some(fence) = state.component.fence.holding() {
+            return self.download_fenced(state, pieces, fence, destination, stream);
         }
         if let Some(queue) = &state.component.gather {
             let mut runs = Vec::with_capacity(pieces.len());
@@ -932,6 +1032,73 @@ impl Gemma4Adapter {
                     .tracking
                     .pending
                     .fetch_sub(1, Ordering::AcqRel);
+                Err(error)
+            }
+        }
+    }
+
+    /// [`download`](Self::download) behind the slot's `fence`, with no model
+    /// lock: a gather on the adapter's copy stream, which waits for the
+    /// fence GPU side; copies the gather cannot take wait for it on the host
+    /// and run on transfer streams. The cache holds the slot, so no work for
+    /// it is queued until the copies settle.
+    fn download_fenced(
+        &self,
+        state: &Gemma4State,
+        pieces: Vec<DeviceSlice<'_, u8>>,
+        fence: &StreamFence,
+        destination: &Region,
+        stream: &mut dyn CacheStream,
+    ) -> CacheResult<Completion> {
+        let mut runs = Vec::with_capacity(pieces.len());
+        let mut offset = 0;
+        for piece in &pieces {
+            runs.push((*piece, destination.sub(offset, piece.len())?));
+            offset += piece.len();
+        }
+        let tracking = &state.component.tracking;
+        if let Some(queue) = &state.component.capture_gather {
+            tracking.pending.fetch_add(1, Ordering::AcqRel);
+            if let Some(gathered) = queue.queue_fenced(runs.clone(), fence) {
+                return Ok(self.track(state, false, gathered));
+            }
+            tracking.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+        // The slot's fenced work, waited for on the host: the copies below
+        // are ordered after no stream.
+        Settled::after(fence).map_err(hip)?;
+        let transfer = transfer(stream)?;
+        let mut second = if runs.len() == 2 {
+            Some(self.wrap_stream()?)
+        } else {
+            None
+        };
+        let mut runs = runs.into_iter();
+        let head = runs.next().ok_or(CacheError::Logic("no Gemma 4 rows"))?;
+        tracking.pending.fetch_add(1, Ordering::AcqRel);
+        let submitted = (|| {
+            let first = transfer.download_settled(&[head]).map_err(hip)?;
+            let (Some(tail), Some(mut extra)) = (runs.next(), second.take()) else {
+                return Ok(first);
+            };
+            match extra.download_settled(&[tail]).map_err(hip) {
+                Ok(rest) => Ok(Completion::new(Box::new(Wrapped {
+                    first,
+                    second: rest,
+                    _stream: extra,
+                }))),
+                Err(error) => {
+                    // The first piece may still read the rows: settle it.
+                    let mut first = first;
+                    let _ = first.wait();
+                    Err(error)
+                }
+            }
+        })();
+        match submitted {
+            Ok(completion) => Ok(self.track(state, false, completion)),
+            Err(error) => {
+                tracking.pending.fetch_sub(1, Ordering::AcqRel);
                 Err(error)
             }
         }
@@ -1267,6 +1434,9 @@ impl Adapter for Gemma4Adapter {
         state.component.gather = Some(Arc::new(
             GatherQueue::new(self.model.clone()).map_err(CacheError::Runtime)?,
         ));
+        state.component.capture_gather = Some(Arc::new(
+            GatherQueue::new(self.copies.clone()).map_err(CacheError::Runtime)?,
+        ));
         state.component.guard = Some(GuardHandle {
             guard,
             rows: self.rows.clone(),
@@ -1336,6 +1506,7 @@ impl Adapter for Gemma4Adapter {
         state: &mut Gemma4State,
         positions: &[ComponentPosition],
     ) -> CacheResult<()> {
+        state.component.fence.clear();
         if state.component.restore.is_some()
             || state.component.failed
             || state.component.tracking.failed.load(Ordering::Acquire)
@@ -1522,6 +1693,7 @@ impl Adapter for Gemma4Adapter {
         source: &Region,
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
+        state.component.fence.clear();
         if state.component.restore.is_none() || state.component.failed {
             return Err(CacheError::Logic(
                 "Gemma 4 load requires an unfailed restore",
@@ -1541,6 +1713,7 @@ impl Adapter for Gemma4Adapter {
         source: &Region,
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
+        state.component.fence.clear();
         if state.component.restore.is_none() || state.component.failed {
             return Err(CacheError::Logic(
                 "Gemma 4 load requires an unfailed restore",
@@ -1564,6 +1737,7 @@ impl Adapter for Gemma4Adapter {
         source: &Region,
         stream: &mut dyn CacheStream,
     ) -> CacheResult<Completion> {
+        state.component.fence.clear();
         if state.component.restore.is_none() || state.component.failed {
             return Err(CacheError::Logic(
                 "Gemma 4 load requires an unfailed restore",
@@ -1581,6 +1755,7 @@ impl Adapter for Gemma4Adapter {
         state: &mut Gemma4State,
         positions: &[ComponentPosition],
     ) -> CacheResult<bool> {
+        state.component.fence.clear();
         let Some(restore) = state.component.restore.take() else {
             return Err(CacheError::Logic(
                 "Gemma 4 validation requires an active restore",

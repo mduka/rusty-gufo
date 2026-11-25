@@ -44,6 +44,8 @@ pub struct FakeCacheOptions {
     pub captures: Option<Arc<AtomicUsize>>,
     /// `can_capture` tells whether free blocks hold every request.
     pub check_capacity: bool,
+    /// Restores may copy beside decode, as on a copy engine.
+    pub restore_beside_decode: bool,
 }
 
 impl Default for FakeCacheOptions {
@@ -55,6 +57,7 @@ impl Default for FakeCacheOptions {
             defer_idle: None,
             captures: None,
             check_capacity: false,
+            restore_beside_decode: true,
         }
     }
 }
@@ -215,6 +218,11 @@ pub fn make_fake_cache_resources<A: Adapter>(
         }),
         staging: Arc::new(|size| Ok(HostMemory::region(size))),
         prepare_prefill: None,
+        prepare_capture: None,
+        await_capture: None,
+        restore_stream: None,
+        background_stream: None,
+        restore_beside_decode: options.restore_beside_decode,
         reserve_backing: None,
         backing_activity: None,
         can_capture,
@@ -241,6 +249,10 @@ pub trait Observer: Send + Sync + 'static {
     fn private_captured(&self) {}
 
     fn restore_began(&self) {}
+
+    /// A restore copies rows `[first, ..)` in (`CopyRowsIn`), on the thread
+    /// that runs the restore's copies.
+    fn rows_copied_in(&self, _first: Rows) {}
 }
 
 /// A fake runner's fields in its slot.
@@ -508,6 +520,7 @@ impl<F: SlotFields> Adapter for ObservedAdapter<F> {
         source: &Region,
         stream: &mut dyn Stream,
     ) -> gufo_cache::Result<Completion> {
+        self.observer.rows_copied_in(first);
         self.inner
             .copy_rows_in(&mut slot.slot, id, first, end, source, stream)
     }

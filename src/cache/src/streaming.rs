@@ -7,11 +7,15 @@
 //! [`PersistenceQueue`] runs one optional disk writer that yields to the
 //! model for a bounded time and coalesces pending boundaries.
 //!
-//! Restores read each piece from its file straight into the staging region
-//! that the adapter's transfer then reads. The disk store writes from host
-//! byte slices, so writers gather each piece in a host buffer of the staging
-//! size beside the (pinned) staging region.
+//! Restores divide staging into pieces: reader threads read and check files
+//! straight into them while the restoring thread copies earlier pieces into
+//! the slot, each piece rewritten only after its copy settled. The disk
+//! store writes from host byte slices, so writers gather each piece in a
+//! host buffer of one piece beside the (pinned) staging region.
 
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,8 +35,53 @@ use crate::slot::{BorrowedRows, RowPin};
 use crate::stop::{StopSource, StopToken};
 use crate::types::{ComponentDescriptor, ComponentPosition, Rows, Token, first_chunk_row};
 
-pub const DEFAULT_DISK_STAGING_BYTES: usize = 1 << 20;
+/// Disk writes move one piece at a time. A restore reads and checks files
+/// into [`DISK_RESTORE_READERS`] pieces in parallel while it copies others
+/// out.
+pub const DISK_STAGING_PIECE_BYTES: usize = 1 << 20;
+pub const DISK_RESTORE_READERS: usize = 8;
+pub const DEFAULT_DISK_STAGING_BYTES: usize = DISK_RESTORE_READERS * DISK_STAGING_PIECE_BYTES;
+/// Files read from disk at once by a restore's read-ahead or a warm-up. One
+/// thread reads the encrypted NVMe of the reference host at 0.8 GB/s; whole
+/// 1 MiB files at 4 at a time 3.9 GB/s, 16 6.0 GB/s, 32 6.7 GB/s (measured).
+pub const DISK_READS_IN_FLIGHT: usize = 16;
 pub const PERSISTENCE_YIELD_LIMIT: Duration = Duration::from_millis(500);
+
+thread_local! {
+    static COPYING_BESIDE_DECODE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the calling thread, for its lifetime, as running a restore's
+/// copies beside decode. A runner that does so holds one around the copies,
+/// so a provider can lease restore streams that never wait behind decode
+/// work there ([`crate::resources::ComponentCacheResources::restore_beside_decode`])
+/// and its faster shared ones elsewhere.
+pub struct BesideDecodeScope {
+    previous: bool,
+    // Thread-bound: the mark belongs to the thread that set it.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl BesideDecodeScope {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self {
+            previous: COPYING_BESIDE_DECODE.with(|copying| copying.replace(true)),
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for BesideDecodeScope {
+    fn drop(&mut self) {
+        COPYING_BESIDE_DECODE.with(|copying| copying.set(self.previous));
+    }
+}
+
+/// Whether the calling thread is inside a [`BesideDecodeScope`].
+pub fn copying_beside_decode() -> bool {
+    COPYING_BESIDE_DECODE.with(Cell::get)
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -484,17 +533,16 @@ struct PrefetchState {
 
 /// Cold checkpoints are thousands of small files, and one thread hinting
 /// them in turn waits on each: 0.4 GB/s on gfx1151's NVMe against 3.2 GB/s
-/// for four helpers (measured). Helpers hint whole files up to a bounded
-/// byte window ahead of the reader, which still reads, checks and copies
-/// every file in order.
+/// for four helpers and about 6 GB/s for [`DISK_READS_IN_FLIGHT`]
+/// (measured). Helpers hint whole files up to a bounded byte window ahead
+/// of the readers, which still read and check every file.
 struct Prefetcher {
     state: Mutex<PrefetchState>,
     wake: Condvar,
     offsets: Vec<u64>,
 }
 
-const PREFETCH_HELPERS: usize = 4;
-const PREFETCH_WINDOW_BYTES: u64 = 32 << 20;
+const PREFETCH_WINDOW_BYTES: u64 = 256 << 20;
 
 impl Prefetcher {
     fn new(items: &[PrefetchItem<'_>]) -> Self {
@@ -616,6 +664,12 @@ impl StagingLock {
 pub struct StreamedStore {
     disk: Arc<DiskStore>,
     lease: StreamLease,
+    /// Optional stream classes of disk writes and restores; `None`, or an
+    /// exhausted class, takes `lease`.
+    write_lease: Option<StreamLease>,
+    restore_lease: Option<StreamLease>,
+    /// Restores divide staging into pieces of this size; writes use one.
+    piece_bytes: usize,
     // Physical staging drops before its charge.
     staging: Region,
     staging_lock: StagingLock,
@@ -626,6 +680,7 @@ pub struct StreamedStore {
 }
 
 impl StreamedStore {
+    /// With pieces of [`DISK_STAGING_PIECE_BYTES`].
     pub fn new(
         ledger: &ResourceLedger,
         disk: Arc<DiskStore>,
@@ -633,10 +688,30 @@ impl StreamedStore {
         allocator: StagingAllocator,
         lease: StreamLease,
     ) -> Result<Self> {
+        Self::with_pieces(
+            ledger,
+            disk,
+            staging_bytes,
+            DISK_STAGING_PIECE_BYTES,
+            allocator,
+            lease,
+        )
+    }
+
+    /// Restores divide `staging_bytes` into pieces of `piece_bytes` (see
+    /// [`DISK_RESTORE_READERS`]); writes use one.
+    pub fn with_pieces(
+        ledger: &ResourceLedger,
+        disk: Arc<DiskStore>,
+        staging_bytes: usize,
+        piece_bytes: usize,
+        allocator: StagingAllocator,
+        lease: StreamLease,
+    ) -> Result<Self> {
         let metadata = ledger
             .reserve(ResourceCategory::Metadata, std::mem::size_of::<Self>())?
             .convert()?;
-        if staging_bytes == 0 {
+        if staging_bytes == 0 || piece_bytes == 0 {
             return Err(Error::InvalidArgument("invalid streaming configuration"));
         }
         let start = Instant::now();
@@ -652,6 +727,9 @@ impl StreamedStore {
         Ok(Self {
             disk,
             lease,
+            write_lease: None,
+            restore_lease: None,
+            piece_bytes,
             staging,
             staging_lock: StagingLock::new(),
             ledger: ledger.clone(),
@@ -661,7 +739,7 @@ impl StreamedStore {
         })
     }
 
-    /// With the default 1 MiB of staging.
+    /// With the default staging, [`DEFAULT_DISK_STAGING_BYTES`].
     pub fn with_default_staging(
         ledger: &ResourceLedger,
         disk: Arc<DiskStore>,
@@ -683,9 +761,23 @@ impl StreamedStore {
         &self.disk
     }
 
-    fn stream(&self, timing: &mut TransferTiming) -> Result<Box<dyn Stream>> {
+    /// Optional stream classes for disk writes and restores; `None` keeps
+    /// the constructor's lease. Set before the first write or restore.
+    pub fn set_stream_classes(&mut self, write: Option<StreamLease>, restore: Option<StreamLease>) {
+        self.write_lease = write;
+        self.restore_lease = restore;
+    }
+
+    fn stream(
+        &self,
+        timing: &mut TransferTiming,
+        preferred: Option<&StreamLease>,
+    ) -> Result<Box<dyn Stream>> {
         let start = Instant::now();
-        let stream = (self.lease)();
+        // A busy stream class falls back to the shared pool rather than wait.
+        let stream = preferred
+            .and_then(|lease| lease())
+            .or_else(|| (self.lease)());
         timing.stream_acquire_ns += elapsed(start);
         stream.ok_or(Error::Exhausted)
     }
@@ -817,7 +909,7 @@ impl StreamedStore {
                     check_stop(stop)?;
                     let mut costs = TransferTiming::default();
                     let result = (|| {
-                        let mut stream = self.stream(&mut costs)?;
+                        let mut stream = self.stream(&mut costs, self.write_lease.as_ref())?;
                         let destination = staging.sub(0, piece.len())?;
                         settle(
                             source.read(offset, &destination, stream.as_mut())?,
@@ -835,7 +927,8 @@ impl StreamedStore {
                 alignment: source.alignment,
             });
         }
-        let mut host = vec![0; self.staging.len()];
+        // Writes take one piece at a time, as before restores had several.
+        let mut host = vec![0; self.staging.len().min(self.piece_bytes)];
         lock(timing).allocator_ns += elapsed(start);
         let mut costs = DiskPublicationStats::default();
         let published = self.disk.publish_stream(
@@ -870,6 +963,35 @@ impl StreamedStore {
         fallback: Option<RestoreFallback<'_, A::Slot>>,
         dependency_failed: Option<DependencyFailed<'_>>,
     ) -> Result<bool> {
+        self.restore_with(
+            id,
+            expected_compatibility,
+            adapter,
+            slot,
+            timing,
+            stop,
+            fallback,
+            dependency_failed,
+            None,
+        )
+    }
+
+    /// [`StreamedStore::restore`] with its copy phase run by `run_copies`;
+    /// `begin_restore`, `validate` and `invalidate` stay on the calling
+    /// thread, and `None` runs the copies there too.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_with<A: Adapter + ?Sized>(
+        &self,
+        id: CheckpointId,
+        expected_compatibility: CompatibilityDigest,
+        adapter: &A,
+        slot: &mut A::Slot,
+        timing: &mut TransferTiming,
+        stop: &StopToken,
+        fallback: Option<RestoreFallback<'_, A::Slot>>,
+        dependency_failed: Option<DependencyFailed<'_>>,
+        run_copies: Option<RestoreCopyRunner<'_>>,
+    ) -> Result<bool> {
         let mut failed: Option<(bool, DiskFileId)> = None;
         let restored = self.restore_into(
             id,
@@ -879,6 +1001,7 @@ impl StreamedStore {
             timing,
             stop,
             &mut failed,
+            run_copies,
         );
         if restored.is_ok() {
             return Ok(true);
@@ -909,6 +1032,7 @@ impl StreamedStore {
         timing: &mut TransferTiming,
         stop: &StopToken,
         failed: &mut Option<(bool, DiskFileId)>,
+        run_copies: Option<RestoreCopyRunner<'_>>,
     ) -> Result<()> {
         let _guard = self.staging_lock.acquire(stop, timing)?;
         let start = Instant::now();
@@ -971,28 +1095,80 @@ impl StreamedStore {
             }));
         }
         let prefetch = Prefetcher::new(&items);
+        // Plan the copies first, exactly as one staging piece would gather
+        // them: adjacent row files that fit a piece form one unit; a larger
+        // row file or a private state is copied in units of one piece.
+        let pieces =
+            StagingPieces::divide(self.staging.len(), self.piece_bytes, adapter.components());
+        let plan = RestorePlan::new(manifest, &pieces);
         let disk = self.disk.as_ref();
-        std::thread::scope(|scope| -> Result<()> {
-            let _stop_helpers = StopPrefetch(&prefetch);
-            for _ in 0..PREFETCH_HELPERS {
-                let (prefetch, snapshot, items) = (&prefetch, &snapshot, &items);
-                scope.spawn(move || prefetch.run(disk, snapshot, items));
-            }
-            let mut run = RestoreRun {
-                store: self,
-                snapshot: &snapshot,
-                adapter,
-                slot: &mut *slot,
-                timing: &mut *timing,
-                stop,
-                failed,
-            };
-            let mut reading = 0;
-            for c in &manifest.components {
-                run.component(c, &prefetch, &mut reading)?;
-            }
-            Ok(())
-        })?;
+        let pipeline = RestorePipeline::new(plan.units.len(), plan.items.len(), &pieces);
+        let reader = RestoreReader {
+            store: self,
+            snapshot: &snapshot,
+            plan: &plan,
+            pieces,
+            prefetch: &prefetch,
+            pipeline: &pipeline,
+            stop,
+        };
+        let mut copies = RestoreCopies {
+            store: self,
+            adapter,
+            slot: &mut *slot,
+            manifest,
+            plan: &plan,
+            pieces,
+            pipeline: &pipeline,
+            lanes: (0..pieces.lanes).map(|_| None).collect(),
+            outstanding: VecDeque::with_capacity(pieces.lanes),
+            timing: &mut *timing,
+            stop,
+        };
+        let mut copy_phase = || {
+            std::thread::scope(|scope| -> Result<()> {
+                let _stop_helpers = StopPrefetch(&prefetch);
+                for _ in 0..DISK_READS_IN_FLIGHT {
+                    let (prefetch, snapshot, items) = (&prefetch, &snapshot, &items);
+                    scope.spawn(move || prefetch.run(disk, snapshot, items));
+                }
+                // Readers read and check items into their own pieces while this
+                // thread submits the copies in order: one reader read, checked
+                // and copied a piece at a time, so a 2.47 GB restore spent 474 ms
+                // reading, 135 ms checking and 161 ms waiting for copies one
+                // after another.
+                let result = if pipeline.threaded() {
+                    let _stop_readers = StopReaders(&pipeline);
+                    for _ in 0..pipeline.threads {
+                        let reader = &reader;
+                        scope.spawn(move || reader.run());
+                    }
+                    copies.submit_in_order()
+                } else {
+                    // Without readers this thread reads every item itself and
+                    // submits each unit as soon as it is read.
+                    (0..plan.items.len())
+                        .try_for_each(|item| reader.read_item(item, &mut copies))
+                        .and_then(|()| copies.finish())
+                };
+                // Every exit, failures included: no copy reads staging once
+                // this returns; the readers stop and join with the scope.
+                pipeline.stop();
+                copies.drain();
+                result
+            })
+        };
+        let copied = match run_copies {
+            Some(run) => run(&mut copy_phase),
+            None => copy_phase(),
+        };
+        drop(copies);
+        timing.filesystem_ns += pipeline.filesystem_ns.load(Ordering::Relaxed);
+        timing.checksum_ns += pipeline.checksum_ns.load(Ordering::Relaxed);
+        if let Err(error) = copied {
+            *failed = pipeline.failed_file();
+            return Err(error);
+        }
         check_stop(stop)?;
         if !adapter.validate(slot, &positions)? {
             return Err(Error::Runtime(
@@ -1003,6 +1179,13 @@ impl StreamedStore {
     }
 }
 
+/// Runs a restore's copy phase: the file reads, checks and the adapter's
+/// `copy_rows_in` and `load_private_piece` calls with their completions, no
+/// other adapter call. It may run `copies` on another thread and do other
+/// work meanwhile, but returns only once `copies` has, with its result.
+pub type RestoreCopyRunner<'a> =
+    &'a mut dyn FnMut(&mut (dyn FnMut() -> Result<()> + Send)) -> Result<()>;
+
 /// Runs after a failed restore invalidated the slot, unless cancelled: the
 /// caller's cold path on the same slot.
 pub type RestoreFallback<'a, S> = &'a mut dyn FnMut(&mut S);
@@ -1012,173 +1195,550 @@ pub type RestoreFallback<'a, S> = &'a mut dyn FnMut(&mut S);
 /// quarantine reverse dependencies.
 pub type DependencyFailed<'a> = &'a mut dyn FnMut(bool, DiskFileId);
 
-/// The reader side of one restore.
-struct RestoreRun<'a, A: Adapter + ?Sized> {
-    store: &'a StreamedStore,
-    snapshot: &'a DiskSnapshot,
-    adapter: &'a A,
-    slot: &'a mut A::Slot,
-    timing: &'a mut TransferTiming,
-    stop: &'a StopToken,
-    failed: &'a mut Option<(bool, DiskFileId)>,
+/// How a restore divides staging: `lanes` pieces of `bytes` that readers
+/// fill in turn. Staging too small for two pieces, or rows wider than one,
+/// keeps a single piece read and copied one at a time on the restoring
+/// thread.
+#[derive(Debug, Clone, Copy)]
+struct StagingPieces {
+    bytes: usize,
+    lanes: usize,
+    readers: usize,
 }
 
-/// One component's restore progress: the next row and the bytes gathered in
-/// staging for one row transfer.
-struct ComponentRun<'c> {
-    component: &'c DiskComponent,
+impl StagingPieces {
+    fn divide(staging: usize, piece: usize, components: &[ComponentDescriptor]) -> Self {
+        if staging < piece.saturating_mul(2) || minimum_staging_bytes(components) > piece {
+            return Self {
+                bytes: staging,
+                lanes: 1,
+                readers: 0,
+            };
+        }
+        let lanes = staging / piece;
+        Self {
+            bytes: piece,
+            lanes,
+            readers: lanes.min(DISK_RESTORE_READERS),
+        }
+    }
+
+    /// The staging piece unit `unit` is read into.
+    fn lane(&self, staging: &Region, unit: usize) -> Result<Region> {
+        staging.sub(unit % self.lanes * self.bytes, self.bytes)
+    }
+}
+
+/// One payload file of a restore item, with its read-ahead position.
+struct PlanFile<'m> {
+    private_file: bool,
+    payload: &'m DiskPayload,
+    prefetch: usize,
+}
+
+/// What one reader reads at a time: a group of adjacent small row files
+/// into one unit, or one larger file piece by piece into successive units.
+struct PlanItem<'m> {
+    files: Vec<PlanFile<'m>>,
+    unit: usize,
+    capacity: usize,
+    /// One file read in pieces of `capacity`, one unit each.
+    pieces: bool,
+}
+
+/// One copy into the slot: at most one staging piece.
+struct PlanUnit {
+    component: usize,
     first: Rows,
-    staged: usize,
-    /// Staging bytes usable for rows: a multiple of the row size.
-    rows: usize,
+    offset: u64,
+    bytes: usize,
+    private_state: bool,
 }
 
-impl<A: Adapter + ?Sized> RestoreRun<'_, A> {
-    fn component(
-        &mut self,
-        c: &DiskComponent,
-        prefetch: &Prefetcher,
-        reading: &mut usize,
-    ) -> Result<()> {
-        let staging = self.store.staging.len();
-        let mut run = ComponentRun {
-            component: c,
-            first: first_chunk_row(&c.descriptor, c.position.valid_rows),
-            staged: 0,
-            rows: if c.descriptor.kind.has_rows() {
-                staging / c.descriptor.row_bytes * c.descriptor.row_bytes
+struct RestorePlan<'m> {
+    items: Vec<PlanItem<'m>>,
+    units: Vec<PlanUnit>,
+}
+
+impl<'m> RestorePlan<'m> {
+    fn new(manifest: &'m DiskManifest, pieces: &StagingPieces) -> Self {
+        let mut plan = Self {
+            items: Vec::new(),
+            units: Vec::new(),
+        };
+        let mut prefetch = 0;
+        for (ci, c) in manifest.components.iter().enumerate() {
+            let mut first = first_chunk_row(&c.descriptor, c.position.valid_rows);
+            let capacity = if c.descriptor.kind.has_rows() {
+                pieces.bytes / c.descriptor.row_bytes * c.descriptor.row_bytes
             } else {
-                staging
-            },
-        };
-        for chunk in &c.chunks {
-            check_stop(self.stop)?;
-            prefetch.reading(*reading);
-            *reading += 1;
-            self.read(&mut run, false, chunk, false)?;
-        }
-        if let Some(tail) = &c.tail {
-            prefetch.reading(*reading);
-            *reading += 1;
-            self.read(&mut run, true, tail, false)?;
-        }
-        if let Some(private_state) = &c.private_state {
-            prefetch.reading(*reading);
-            *reading += 1;
-            self.read(&mut run, true, private_state, true)?;
-        }
-        self.flush(&mut run)
-    }
-
-    /// Moves the rows gathered in staging into the slot.
-    fn flush(&mut self, run: &mut ComponentRun<'_>) -> Result<()> {
-        if run.staged == 0 {
-            return Ok(());
-        }
-        check_stop(self.stop)?;
-        let d = &run.component.descriptor;
-        let mut stream = self.store.stream(self.timing)?;
-        let source = self.store.staging.sub(0, run.staged)?;
-        let completion = self.adapter.copy_rows_in(
-            self.slot,
-            d.id,
-            run.first - (run.staged / d.row_bytes) as Rows,
-            run.first,
-            &source,
-            stream.as_mut(),
-        )?;
-        settle(completion, self.timing)?;
-        self.timing.pieces += 1;
-        self.timing.bytes += run.staged as u64;
-        run.staged = 0;
-        check_stop(self.stop)
-    }
-
-    /// Validates one file independently while gathering adjacent rows in
-    /// the admitted staging. Large files keep the bounded streaming path.
-    /// Staging is never reused before its transfer completes, and nothing
-    /// executes before every dependency validates.
-    fn read(
-        &mut self,
-        run: &mut ComponentRun<'_>,
-        private_file: bool,
-        payload: &DiskPayload,
-        private_state: bool,
-    ) -> Result<()> {
-        if private_state || payload.bytes > (run.rows - run.staged) as u64 {
-            self.flush(run)?;
-        }
-        let collect = !private_state && payload.bytes <= run.rows as u64;
-        let (base, length) = if private_state {
-            (0, self.store.staging.len())
-        } else if collect {
-            (run.staged, payload.bytes as usize)
-        } else {
-            (0, run.rows)
-        };
-        let d = run.component.descriptor;
-        let first = run.first;
-        let store = self.store;
-        let snapshot = self.snapshot;
-        let mut costs = DiskReadStats::default();
-        let adapter = self.adapter;
-        let slot = &mut *self.slot;
-        let timing = &mut *self.timing;
-        let stop = self.stop;
-        // Pieces land in staging directly: gathered rows at their place
-        // within the run, streamed pieces at its start.
-        let target = store.staging.sub(base, length)?;
-        let read = store.disk.read_payload_into(
-            snapshot,
-            private_file,
-            payload,
-            &target,
-            &mut |offset, piece| {
-                check_stop(stop)?;
-                if collect {
-                    return Ok(());
+                pieces.bytes
+            };
+            let mut open: Option<usize> = None;
+            let mut add = |private_file: bool, payload: &'m DiskPayload, private_state: bool| {
+                if let Some(item) = open
+                    && (private_state
+                        || payload.bytes
+                            > (capacity - plan.units[plan.items[item].unit].bytes) as u64)
+                {
+                    open = None;
                 }
-                let at = usize::try_from(offset)
-                    .map_err(|_| Error::InvalidArgument("invalid payload piece"))?;
-                let mut stream = store.stream(timing)?;
-                let completion = if private_state {
-                    adapter.load_private_piece(slot, d.id, at, piece, stream.as_mut())?
+                if !private_state && payload.bytes <= capacity as u64 {
+                    let item = *open.get_or_insert_with(|| {
+                        plan.items.push(PlanItem {
+                            files: Vec::new(),
+                            unit: plan.units.len(),
+                            capacity,
+                            pieces: false,
+                        });
+                        plan.units.push(PlanUnit {
+                            component: ci,
+                            first,
+                            offset: 0,
+                            bytes: 0,
+                            private_state: false,
+                        });
+                        plan.items.len() - 1
+                    });
+                    plan.items[item].files.push(PlanFile {
+                        private_file,
+                        payload,
+                        prefetch,
+                    });
+                    let unit = plan.items[item].unit;
+                    plan.units[unit].bytes += payload.bytes as usize;
+                    if plan.units[unit].bytes == capacity {
+                        open = None;
+                    }
                 } else {
-                    let row_bytes = d.row_bytes as u64;
-                    adapter.copy_rows_in(
-                        slot,
-                        d.id,
-                        first + offset / row_bytes,
-                        first + (offset + piece.len() as u64) / row_bytes,
-                        piece,
-                        stream.as_mut(),
-                    )?
-                };
-                settle(completion, timing)?;
-                timing.pieces += 1;
-                timing.bytes += piece.len() as u64;
-                check_stop(stop)
-            },
-            Some(&mut costs),
-        );
-        self.timing.filesystem_ns += costs.filesystem_ns;
-        self.timing.checksum_ns += costs.checksum_ns;
-        if let Err(error) = read {
-            if let Error::DiskDependency { private_file, file } = error {
-                *self.failed = Some((private_file, file));
+                    let piece = if private_state {
+                        pieces.bytes
+                    } else {
+                        capacity
+                    };
+                    plan.items.push(PlanItem {
+                        files: vec![PlanFile {
+                            private_file,
+                            payload,
+                            prefetch,
+                        }],
+                        unit: plan.units.len(),
+                        capacity: piece,
+                        pieces: true,
+                    });
+                    let mut offset = 0;
+                    while offset < payload.bytes {
+                        plan.units.push(PlanUnit {
+                            component: ci,
+                            first,
+                            offset,
+                            bytes: (piece as u64).min(payload.bytes - offset) as usize,
+                            private_state,
+                        });
+                        offset += piece as u64;
+                    }
+                }
+                if !private_state {
+                    first += payload.bytes / c.descriptor.row_bytes as u64;
+                }
+                prefetch += 1;
+            };
+            for chunk in &c.chunks {
+                add(false, chunk, false);
             }
-            return Err(error);
+            if let Some(tail) = &c.tail {
+                add(true, tail, false);
+            }
+            if let Some(private_state) = &c.private_state {
+                add(true, private_state, true);
+            }
         }
-        if !private_state {
-            if collect {
-                run.staged += payload.bytes as usize;
-            }
-            run.first += payload.bytes / d.row_bytes as u64;
-            if run.staged == run.rows {
-                self.flush(run)?;
-            }
+        plan
+    }
+}
+
+struct PipelineState {
+    /// Per unit: its lane holds its bytes.
+    read: Vec<bool>,
+    /// Per lane: the next unit that may use it.
+    next_lane: Vec<usize>,
+    next_item: usize,
+    abort: bool,
+    error: Option<Error>,
+    failed: Option<(bool, DiskFileId)>,
+}
+
+/// The lanes a restore's readers fill and its restoring thread copies out:
+/// unit `u` takes lane `u % lanes` once the copy out of that lane for unit
+/// `u - lanes` has settled, so a piece is never rewritten while a transfer
+/// reads it. Only the restoring thread calls the adapter or waits for
+/// copies; readers touch files and staging alone.
+struct RestorePipeline {
+    state: Mutex<PipelineState>,
+    wake: Condvar,
+    items: usize,
+    threads: usize,
+    filesystem_ns: AtomicU64,
+    checksum_ns: AtomicU64,
+}
+
+impl RestorePipeline {
+    fn new(units: usize, items: usize, pieces: &StagingPieces) -> Self {
+        Self {
+            state: Mutex::new(PipelineState {
+                read: vec![false; units],
+                next_lane: (0..pieces.lanes).collect(),
+                next_item: 0,
+                abort: false,
+                error: None,
+                failed: None,
+            }),
+            wake: Condvar::new(),
+            items,
+            threads: pieces.readers.min(items),
+            filesystem_ns: AtomicU64::new(0),
+            checksum_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn threaded(&self) -> bool {
+        self.threads != 0
+    }
+
+    fn observe(&self, costs: &DiskReadStats) {
+        self.filesystem_ns
+            .fetch_add(costs.filesystem_ns, Ordering::Relaxed);
+        self.checksum_ns
+            .fetch_add(costs.checksum_ns, Ordering::Relaxed);
+    }
+
+    fn fail(&self, error: Error) {
+        let mut state = lock(&self.state);
+        if state.error.is_none() {
+            state.error = Some(error);
+        }
+        state.abort = true;
+        drop(state);
+        self.wake.notify_all();
+    }
+
+    fn failed(&self, private_file: bool, file: DiskFileId) {
+        lock(&self.state).failed.get_or_insert((private_file, file));
+    }
+
+    fn failed_file(&self) -> Option<(bool, DiskFileId)> {
+        lock(&self.state).failed
+    }
+
+    /// Stops the readers at their next wait.
+    fn stop(&self) {
+        lock(&self.state).abort = true;
+        self.wake.notify_all();
+    }
+
+    /// The next item a reader takes, until every item is taken or the
+    /// restore stops.
+    fn next_item(&self) -> Option<usize> {
+        let mut state = lock(&self.state);
+        if state.abort || state.next_item >= self.items {
+            return None;
+        }
+        state.next_item += 1;
+        Some(state.next_item - 1)
+    }
+
+    fn lane_free(&self, unit: usize) -> bool {
+        let state = lock(&self.state);
+        state.next_lane[unit % state.next_lane.len()] == unit
+    }
+
+    /// Reader side: blocks until `unit`'s lane is free.
+    fn wait_lane(&self, unit: usize) -> Result<()> {
+        let mut state = lock(&self.state);
+        let lane = unit % state.next_lane.len();
+        while !state.abort && state.next_lane[lane] != unit {
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if state.abort {
+            return Err(Error::Cancelled("cache transfer cancelled"));
         }
         Ok(())
+    }
+
+    /// Reader side: `unit`'s lane holds its bytes.
+    fn mark_read(&self, unit: usize) {
+        lock(&self.state).read[unit] = true;
+        self.wake.notify_all();
+    }
+
+    /// The copy out of `unit`'s lane settled: the lane takes the unit one
+    /// round later.
+    fn settled(&self, unit: usize) {
+        let mut state = lock(&self.state);
+        let lanes = state.next_lane.len();
+        state.next_lane[unit % lanes] = unit + lanes;
+        drop(state);
+        self.wake.notify_all();
+    }
+}
+
+/// Stops a restore's readers when the copies leave their scope, on every
+/// path.
+struct StopReaders<'a>(&'a RestorePipeline);
+
+impl Drop for StopReaders<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Where a reader's units go: the threaded pipeline, or straight to the
+/// restoring thread's copies.
+trait ReadSide {
+    /// Blocks until `unit`'s lane is free.
+    fn wait_lane(&mut self, unit: usize) -> Result<()>;
+    /// `unit`'s lane holds its bytes.
+    fn read(&mut self, unit: usize) -> Result<()>;
+}
+
+/// A reader thread's side.
+struct ThreadSide<'a>(&'a RestorePipeline);
+
+impl ReadSide for ThreadSide<'_> {
+    fn wait_lane(&mut self, unit: usize) -> Result<()> {
+        self.0.wait_lane(unit)
+    }
+
+    fn read(&mut self, unit: usize) -> Result<()> {
+        self.0.mark_read(unit);
+        Ok(())
+    }
+}
+
+/// Reads and checks a restore's files into staging lanes; no adapter call.
+struct RestoreReader<'a> {
+    store: &'a StreamedStore,
+    snapshot: &'a DiskSnapshot,
+    plan: &'a RestorePlan<'a>,
+    pieces: StagingPieces,
+    prefetch: &'a Prefetcher,
+    pipeline: &'a RestorePipeline,
+    stop: &'a StopToken,
+}
+
+impl RestoreReader<'_> {
+    /// A reader thread: items in turn until none is left or the restore
+    /// stops; the first failure stops the restore.
+    fn run(&self) {
+        let mut side = ThreadSide(self.pipeline);
+        while let Some(item) = self.pipeline.next_item() {
+            if let Err(error) = self.read_item(item, &mut side) {
+                self.pipeline.fail(error);
+                return;
+            }
+        }
+    }
+
+    fn read_item(&self, index: usize, side: &mut dyn ReadSide) -> Result<()> {
+        let item = &self.plan.items[index];
+        let staging = &self.store.staging;
+        if !item.pieces {
+            side.wait_lane(item.unit)?;
+        }
+        let mut offset = 0;
+        for file in &item.files {
+            check_stop(self.stop)?;
+            self.prefetch.reading(file.prefetch);
+            let mut costs = DiskReadStats::default();
+            let read = if item.pieces {
+                let unit_of = |at: u64| item.unit + (at / item.capacity as u64) as usize;
+                let side = RefCell::new(&mut *side);
+                self.store.disk.read_payload_pieces(
+                    self.snapshot,
+                    file.private_file,
+                    file.payload,
+                    item.capacity,
+                    &mut |at| {
+                        let unit = unit_of(at);
+                        side.borrow_mut().wait_lane(unit)?;
+                        self.pieces.lane(staging, unit)?.prefix(item.capacity)
+                    },
+                    &mut |at, _| {
+                        check_stop(self.stop)?;
+                        side.borrow_mut().read(unit_of(at))
+                    },
+                    Some(&mut costs),
+                )
+            } else {
+                let target = self
+                    .pieces
+                    .lane(staging, item.unit)?
+                    .sub(offset, file.payload.bytes as usize)?;
+                self.store.disk.read_payload_into(
+                    self.snapshot,
+                    file.private_file,
+                    file.payload,
+                    &target,
+                    &mut |_, _| Ok(()),
+                    Some(&mut costs),
+                )
+            };
+            self.pipeline.observe(&costs);
+            if let Err(error) = read {
+                if let Error::DiskDependency { private_file, file } = error {
+                    self.pipeline.failed(private_file, file);
+                }
+                return Err(error);
+            }
+            offset += file.payload.bytes as usize;
+        }
+        if !item.pieces {
+            side.read(item.unit)?;
+        }
+        Ok(())
+    }
+}
+
+/// The restoring thread's side: submits each unit's copy into the slot and
+/// settles copies oldest first, freeing their lanes for readers.
+struct RestoreCopies<'a, A: Adapter + ?Sized> {
+    store: &'a StreamedStore,
+    adapter: &'a A,
+    slot: &'a mut A::Slot,
+    manifest: &'a DiskManifest,
+    plan: &'a RestorePlan<'a>,
+    pieces: StagingPieces,
+    pipeline: &'a RestorePipeline,
+    /// Per lane: the copy reading it and the stream it was submitted on,
+    /// which returns to its pool only once the copy settled.
+    lanes: Vec<Option<(Box<dyn Stream>, Completion)>>,
+    outstanding: VecDeque<usize>,
+    timing: &'a mut TransferTiming,
+    stop: &'a StopToken,
+}
+
+impl<A: Adapter + ?Sized> RestoreCopies<'_, A> {
+    fn submit(&mut self, index: usize) -> Result<()> {
+        let unit = &self.plan.units[index];
+        let c = &self.manifest.components[unit.component];
+        let d = &c.descriptor;
+        let source = self
+            .pieces
+            .lane(&self.store.staging, index)?
+            .prefix(unit.bytes)?;
+        let mut stream = self
+            .store
+            .stream(self.timing, self.store.restore_lease.as_ref())?;
+        let completion = if unit.private_state {
+            let at = usize::try_from(unit.offset)
+                .map_err(|_| Error::InvalidArgument("invalid payload piece"))?;
+            self.adapter
+                .load_private_piece(self.slot, d.id, at, &source, stream.as_mut())?
+        } else {
+            let row_bytes = d.row_bytes as u64;
+            self.adapter.copy_rows_in(
+                self.slot,
+                d.id,
+                unit.first + unit.offset / row_bytes,
+                unit.first + (unit.offset + unit.bytes as u64) / row_bytes,
+                &source,
+                stream.as_mut(),
+            )?
+        };
+        self.lanes[index % self.pieces.lanes] = Some((stream, completion));
+        self.outstanding.push_back(index);
+        self.timing.pieces += 1;
+        self.timing.bytes += unit.bytes as u64;
+        Ok(())
+    }
+
+    /// Settles the oldest copy and frees its lane.
+    fn settle_oldest(&mut self) -> Result<()> {
+        let unit = self
+            .outstanding
+            .pop_front()
+            .ok_or(Error::Logic("restore lane has no copy to settle"))?;
+        let Some((stream, completion)) = self.lanes[unit % self.pieces.lanes].take() else {
+            return Err(Error::Logic("restore lane has no copy to settle"));
+        };
+        let settled = settle(completion, self.timing);
+        drop(stream);
+        settled?;
+        self.pipeline.settled(unit);
+        Ok(())
+    }
+
+    /// Threaded: submits every unit in order as readers read it, settling
+    /// finished copies while it waits; then settles the last copies.
+    fn submit_in_order(&mut self) -> Result<()> {
+        for unit in 0..self.plan.units.len() {
+            loop {
+                check_stop(self.stop)?;
+                {
+                    let mut state = lock(&self.pipeline.state);
+                    if self.outstanding.is_empty() {
+                        while !state.read[unit] && !state.abort {
+                            state = self
+                                .pipeline
+                                .wake
+                                .wait(state)
+                                .unwrap_or_else(PoisonError::into_inner);
+                        }
+                    }
+                    if state.read[unit] {
+                        break;
+                    }
+                    if state.abort {
+                        return Err(state
+                            .error
+                            .take()
+                            .unwrap_or(Error::Cancelled("cache transfer cancelled")));
+                    }
+                }
+                // Copies finish on their own; waiting for the oldest always
+                // advances.
+                self.settle_oldest()?;
+            }
+            self.submit(unit)?;
+        }
+        self.finish()
+    }
+
+    /// Settles the copies still outstanding after the last submission.
+    fn finish(&mut self) -> Result<()> {
+        while !self.outstanding.is_empty() {
+            self.settle_oldest()?;
+        }
+        Ok(())
+    }
+
+    /// Every exit: waits for each outstanding copy, so none reads staging
+    /// once the restore returns.
+    fn drain(&mut self) {
+        while let Some(unit) = self.outstanding.pop_front() {
+            if let Some((stream, completion)) = self.lanes[unit % self.pieces.lanes].take() {
+                let _ = settle(completion, self.timing);
+                drop(stream);
+            }
+        }
+    }
+}
+
+/// Without reader threads: each unit is submitted as soon as it is read,
+/// and a lane still being copied out is settled first.
+impl<A: Adapter + ?Sized> ReadSide for RestoreCopies<'_, A> {
+    fn wait_lane(&mut self, unit: usize) -> Result<()> {
+        while !self.pipeline.lane_free(unit) {
+            self.settle_oldest()?;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, unit: usize) -> Result<()> {
+        self.submit(unit)
     }
 }
 

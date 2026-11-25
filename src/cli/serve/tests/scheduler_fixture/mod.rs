@@ -6,12 +6,12 @@
 //! advance append rows, and the frontier a checkpoint restores is recalled
 //! by the slot's recurrent hash.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use gufo_cache::ResourceLedger;
 use gufo_cache::testing::FakeAdapter;
+use gufo_cache::{ResourceLedger, Rows};
 use gufo_core::sampling::{SamplingConfig, TokenLogprob, TokenLogprobs};
 use gufo_core::text::{
     ChatRequest, ComponentCacheResources, DeviceStatus, Error, GenerationErrorCode,
@@ -108,6 +108,11 @@ pub struct Config {
     pub scheduling: Option<TextSchedulingProfile>,
     /// Each decode advance inside a yield takes this long.
     pub yield_advance_delay: Duration,
+    /// Runs where a restore copies its first rows in, on the thread that
+    /// runs the restore's copies.
+    pub restore_callback: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Restores may copy beside decode (a restore queue of their own).
+    pub restore_beside_decode: bool,
 }
 
 impl Config {
@@ -139,6 +144,8 @@ impl Default for Config {
             before_prefill: None,
             scheduling: None,
             yield_advance_delay: Duration::ZERO,
+            restore_callback: None,
+            restore_beside_decode: true,
         }
     }
 }
@@ -161,6 +168,8 @@ pub struct FakeControl {
     pub first_request_advance_ns: AtomicI64,
     /// Between the layer groups of a pass.
     pub yielding: AtomicBool,
+    /// Every decode advance takes this many microseconds.
+    pub advance_delay_us: AtomicU64,
     /// The scheduler's prompt unit, set by [`make_scheduler`]; zero is
     /// [`PREFILL_UNIT_TOKENS`].
     pub unit_tokens: AtomicUsize,
@@ -344,6 +353,14 @@ impl Observer for ControlObserver {
 
     fn private_captured(&self) {
         if let Some(callback) = &self.0.config.snapshot_callback {
+            callback();
+        }
+    }
+
+    fn rows_copied_in(&self, first: Rows) {
+        if first == 0
+            && let Some(callback) = &self.0.config.restore_callback
+        {
             callback();
         }
     }
@@ -559,6 +576,7 @@ impl TextModelRunner for FakeRunner {
                 private_blocks: 512,
                 row_backing_bytes: 1024,
                 total_row_bytes: 1 << 24,
+                restore_beside_decode: self.control.config.restore_beside_decode,
                 ..FakeCacheOptions::default()
             },
         )?)
@@ -742,6 +760,10 @@ impl TextModelRunner for FakeRunner {
         }
         if self.control.yielding.load(Ordering::Relaxed) {
             std::thread::sleep(self.control.config.yield_advance_delay);
+        }
+        let delay = self.control.advance_delay_us.load(Ordering::Relaxed);
+        if delay != 0 {
+            std::thread::sleep(Duration::from_micros(delay));
         }
         {
             let mut gate = self.control.gate();

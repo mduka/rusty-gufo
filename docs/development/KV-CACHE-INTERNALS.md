@@ -94,20 +94,27 @@ leases (`plan_component_transfers`, `TransferPool::with_lanes`): a lease's
 completion waits for its own event, never for another lease's later copy on
 the same stream, and a transfer ordered against an execution stream runs on
 that stream, so the shared streams never wait for another stream nor make
-one wait for them. Every capture
+one wait for them. Restores and disk writes take stream classes of their own
+when the provider has them (Gufo #1251, `StreamClasses`): restores lease
+from 16 leases on two native streams at the greatest priority, so their
+copies never queue behind other sessions' captures and persistence, and
+disk writes from 8 leases on one stream, so they never queue in front of a
+restore; a busy class falls back to the shared pool. Every capture
 runs in its adapter's capture scope (`Adapter::begin_capture`): the serving
 cache holds the slot and runs nothing on it until the scope ends. Qwen 27B
-waits once per capture for its state's capture fences (`gufo-hip`
+and Qwen3.5 MoE wait once per capture for the state's capture fences (`gufo-hip`
 `StreamFence`, `Settled::after`): every runner call on a state clears them
 first and records them on the model's stream and the draft's (both shared
 by all sessions) after its work, and every adapter call that writes the
 state clears them, so a holding fence covers exactly the state's own work
 and the capture waits neither for the model lock nor for another session's
 queued work, as Gufo synchronizes only the session's own stream. Without
-holding fences (after a restore), and for Qwen3.5 MoE, the capture
-synchronizes both shared streams under the model lock once. The copies then
-run as settled memory on transfer streams (`download_settled`) without the
-lock. Waiting for the lock let a capture sit behind every other session's
+holding fences (after a restore), the capture synchronizes both shared
+streams under the model lock once. The copies then run as settled memory on
+transfer streams (`download_settled`) without the lock; Qwen3.5 MoE's MTP
+rows, head-major on the device, copy one strided run per head
+(`download_interleaved_settled`, Gufo's per-head 2D copies) instead of a
+gather on the model's stream. Waiting for the lock let a capture sit behind every other session's
 prefill pass (the scheduler holds it through a pass and takes it again at
 once): up to 6 s at four concurrent Qwen 27B DFlash2 requests, while its
 request could not decode. Taking the lock per copy had made a capture wait
@@ -127,9 +134,19 @@ device-to-device copy, as Gufo joins borrowed rows of one owner. Qwen
 restores run on the model's stream itself (`TransferStream::bind`, Gufo's
 `BindTo`), and like Gufo's `BeginRestore` the Qwen restore does not zero the
 recurrent state first: the loads cover every byte of it, and a refused
-restore invalidates the slot, which zeroes it. Gemma 4 captures wait for the
-model stream's earlier work, also another session's prefill; the extension
-waits only for that session's writes.
+restore invalidates the slot, which zeroes it. A restore beside decode (a
+lease on the copy engine, Gufo #1291) copies settled memory on the engine
+instead (`upload_settled`), with no model lock: Qwen 27B and Qwen3.5 MoE
+first wait once for the fence `begin_restore` records after the state's own
+work (the model's stream is drained there, the draft's may still run it),
+Nemotron synchronizes the model's stream once, Flash-Next drains in
+`begin_restore` and DeepSeek's calls end synchronized; Flash-Next's lent
+rows copy on the engine too, and Qwen3.5 MoE's MTP rows one strided run per
+head on the lease's stream. Gemma 4 captures gather as the extension does:
+on the adapter's copy stream, which waits GPU side for the slot's capture
+fence (`CopyRuns::download_fenced`), with no model lock; copies the gather
+cannot take wait for the fence on the host. Gemma 4 restores stay on the
+model's stream: its gathers there would queue behind decode graphs.
 
 Copies between device memory and registered pages use Gufo's snapshot copy
 (`CopySnapshotToHost`/`ToDevice`): its kernel, verbatim, reads or writes the

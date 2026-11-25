@@ -1856,6 +1856,13 @@ impl StreamFence {
         self.stream
     }
 
+    /// The event of the recording, for another stream to wait on
+    /// (`cache_backing::CopyRuns::download_fenced`).
+    #[cfg(feature = "cache")]
+    pub(crate) fn event(&self) -> &Event {
+        &self.event
+    }
+
     /// Waits on the host until the fenced work finished and returns its
     /// stream. Refused without a recording.
     pub fn synchronize(&self) -> Result<u64, HipError> {

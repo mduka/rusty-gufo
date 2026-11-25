@@ -1765,6 +1765,115 @@ fn snapshot_does_not_block_other_requests() {
 
 /// A request leaving its capture decodes before another bounded chunk of a
 /// peer's prefill.
+/// A restore's copies run beside a running decoder instead of stopping it,
+/// but only where they run on a copy engine: without one they would wait
+/// behind decode work, so the restore stops the decoder as before. A
+/// restore shorter than a decode round also stops it: beside, it would wait
+/// for the round (`TestRestoreCopiesRunBesideDecoders`).
+fn check_restore_beside_decoders(engine: bool, longer_than_round: bool) {
+    let beside = engine && longer_than_round;
+    let armed = Arc::new(AtomicBool::new(false));
+    let restoring = Arc::new(AtomicBool::new(false));
+    let decoded = Arc::new(AtomicBool::new(false));
+    let observed: Arc<std::sync::OnceLock<std::sync::Weak<FakeControl>>> = Arc::default();
+    let advances = |control: &FakeControl| {
+        control
+            .events()
+            .iter()
+            .filter(|event| event.kind == EventKind::Advance && event.label == 2)
+            .count()
+    };
+    let callback = {
+        let (armed, restoring, decoded, observed) = (
+            armed.clone(),
+            restoring.clone(),
+            decoded.clone(),
+            observed.clone(),
+        );
+        Arc::new(move || {
+            if !armed.load(Ordering::SeqCst) || restoring.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let Some(control) = observed.get().and_then(std::sync::Weak::upgrade) else {
+                return;
+            };
+            let before = advances(&control);
+            // Inline, no decoder may step: wait long enough to see one.
+            let deadline = Instant::now()
+                + if beside {
+                    TEST_TIMEOUT
+                } else {
+                    Duration::from_millis(100)
+                };
+            while Instant::now() < deadline && advances(&control) < before + 3 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            decoded.store(advances(&control) != before, Ordering::SeqCst);
+        }) as Arc<dyn Fn() + Send + Sync>
+    };
+    let control = FakeControl::new(Config {
+        max_context: 4096,
+        snapshots: true,
+        restore_beside_decode: engine,
+        restore_callback: Some(callback),
+        ..Config::default()
+    });
+    let _ = observed.set(Arc::downgrade(&control));
+    // The fake checkpoint is small: copy it beside decoders all the same,
+    // unless its estimate counts against their rounds (500 us each here).
+    let scheduler = make_scheduler(
+        &control,
+        2,
+        2,
+        TextSchedulerPolicy {
+            restore_beside_decoders_after: Duration::ZERO,
+            restore_beside_rounds: if longer_than_round { 0.0 } else { 1.0 },
+            ..TextSchedulerPolicy::default()
+        },
+    );
+    let history = vec![1; 2200];
+    assert!(!wait(&mut submit(&scheduler, &history, 2)).cancelled);
+    control.advance_delay_us.store(500, Ordering::SeqCst);
+    let mut decoder = submit(&scheduler, &[2, 20], 2000);
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while advances(&control) == 0 {
+        assert!(Instant::now() < deadline, "the decoder never advanced");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Diverges after the history's 2,048-token checkpoint: no live
+    // frontier continues it, so admission restores that checkpoint from
+    // RAM.
+    let mut branch = history[..2100].to_vec();
+    branch.push(9);
+    armed.store(true, Ordering::SeqCst);
+    let restored = wait(&mut submit(&scheduler, &branch, 2));
+    control.advance_delay_us.store(0, Ordering::SeqCst);
+    assert!(
+        restoring.load(Ordering::SeqCst) && restored.cache_hit && restored.cache_restore_bytes > 0,
+        "the branch restores a RAM checkpoint"
+    );
+    assert_eq!(
+        decoded.load(Ordering::SeqCst),
+        beside,
+        "{}",
+        if beside {
+            "the decoder advances while the restore copies"
+        } else if engine {
+            "a restore shorter than a decode round stops the decoder"
+        } else {
+            "without an engine the restore stops the decoder"
+        }
+    );
+    assert!(!wait(&mut decoder).cancelled, "the decoder completes");
+}
+
+#[test]
+fn restore_copies_run_beside_decoders() {
+    check_restore_beside_decoders(true, true);
+    check_restore_beside_decoders(false, true);
+    check_restore_beside_decoders(true, false);
+}
+
 #[test]
 fn captured_decoder_resumes_before_more_prefill() {
     let entered = Arc::new(Semaphore::default());

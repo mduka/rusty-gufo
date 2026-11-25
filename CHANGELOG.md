@@ -204,6 +204,15 @@ Notable user-facing changes are recorded here. Versions follow
   checkpoint for a sixteenth of the RAM budget, queued turn ends reach disk
   unless the write queue is full, and a full cache ledger no longer fails the
   reply.
+* Disk checkpoints restore as in Gufo 0.36.0: eight readers read and check
+  the files in parallel through an 8 MiB staging buffer, a request whose
+  checkpoint is only on disk has it read into the page cache while other
+  requests run, restores and disk writes take transfer streams of their own,
+  and a disk restore commits its capture's backing before it starts.
+* A request whose checkpoint is restored while others decode copies it
+  beside them on the GPU's copy engine, as in Gufo 0.36.0, where the model's
+  restores have one, and a short pass deep in a long context splits into
+  layer groups, so decoders keep stepping through both.
 
 ## 0.1.0 (2026-11-12)
 

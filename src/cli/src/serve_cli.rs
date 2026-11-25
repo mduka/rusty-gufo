@@ -1031,10 +1031,10 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
             "",
             "--cache-disk-staging-bytes",
             "N",
-            // Gufo v0.34.0's text; the component cache ignores the value
+            // Gufo v0.36.0's text; the component cache ignores the value
             // for every model and says so (`event=option_ignored`).
             "Flash-Next: pinned disk transfer buffer allocated at startup within the RAM \
-             ceiling, not a checkpoint size limit (default: 0 = 1 MiB). Other models: RAM limit \
+             ceiling, not a checkpoint size limit (default: 0 = 8 MiB). Other models: RAM limit \
              for queued snapshots and each disk read (default: 0 = auto, at most the disk budget \
              and 1/8 available RAM)",
             "Cache",

@@ -104,7 +104,10 @@ before more prefill. Beside decoders a prompt keeps the profile's pass width
 and splits each pass into layer groups, as many as the measured prefill rate
 needs for groups of about 250 ms, at most the profile's maximum and one per
 prompt unit (`PREFILL_UNIT_TOKENS`, 512); a prompt within one unit runs
-unsplit, and a prompt that one pass finishes goes first. Qwen3.8 27B, dense
+unsplit until passes of at most 16 tokens have been timed with their depth
+(`PrefillRate::observe_context`, the median line through the last 16), and
+then splits into groups of about 250 ms of the time such a pass spends on a
+context as deep (Gufo #1299), and a prompt that one pass finishes goes first. Qwen3.8 27B, dense
 Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash and Nemotron 3.5 Bolt split
 their passes; Gemma 4 and Qwen3.6 35B-A3B declare one group of 512 tokens. A
 lone prompt keeps the profile's pass width while a free session could admit

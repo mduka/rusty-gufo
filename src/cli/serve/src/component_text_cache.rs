@@ -9,7 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::Read as _;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -34,7 +34,8 @@ use gufo_cache::{
     Adapter, BorrowedLocation, Checkpoint, CheckpointId, CheckpointPurpose, Completion,
     ComponentKind, ComponentPosition, ExecutionHistory, IdleSpillConfig, InputPrefix, LeasedSlot,
     Region, ResourceCategory, ResourceCharge, ResourceLedger, ResourceLimits, ResourceSnapshot,
-    Rows, SlotId, SlotLease, SpillMetrics, StopToken, Stream, TransferResult, first_chunk_row,
+    Rows, SlotId, SlotLease, SpillMetrics, StopSource, StopToken, Stream, TransferResult,
+    first_chunk_row,
 };
 use gufo_core::json::Value;
 use gufo_core::text::{
@@ -297,6 +298,76 @@ fn payload_bytes(manifest: &DiskManifest) -> usize {
         .sum::<u64>() as usize
 }
 
+/// How long a restore of `bytes` stops the thread that runs it: RAM
+/// restores copy ~55 GB/s, disk restores read ~13 GB/s from the page cache
+/// (Flash-Next and Qwen 27B, November 2026, Gufo's measurement).
+fn restore_estimate(bytes: usize, disk: bool) -> std::time::Duration {
+    std::time::Duration::from_micros((bytes / if disk { 13_000 } else { 55_000 }) as u64)
+}
+
+/// Runs a restore's copies ([`gufo_cache::streaming::RestoreCopyRunner`]),
+/// told how long they would stop the calling thread. It may run them on
+/// another thread and do other work meanwhile, but returns only once they
+/// have, with their result.
+pub type RestoreRunner<'a> = &'a mut dyn FnMut(
+    std::time::Duration,
+    &mut (dyn FnMut() -> CacheResult<()> + Send),
+) -> CacheResult<()>;
+
+/// Reads every file of disk checkpoint `id` into the page cache with
+/// [`gufo_cache::streaming::DISK_READS_IN_FLIGHT`] readers, then sets `done`
+/// (the worker of [`ComponentTextCache::warm_disk`]).
+fn warm_checkpoint(
+    disk: &DiskStore,
+    id: CheckpointId,
+    boundary: Rows,
+    stop: &StopToken,
+    done: &AtomicBool,
+) {
+    let start = Instant::now();
+    let read = AtomicU64::new(0);
+    if let Ok(Some(snapshot)) = disk.open_snapshot(id) {
+        let mut files = Vec::new();
+        for c in &snapshot.manifest().components {
+            files.extend(c.chunks.iter().map(|payload| (false, payload)));
+            files.extend(c.tail.iter().map(|payload| (true, payload)));
+            files.extend(c.private_state.iter().map(|payload| (true, payload)));
+        }
+        let next = AtomicUsize::new(0);
+        let readers = gufo_cache::streaming::DISK_READS_IN_FLIGHT.min(files.len());
+        std::thread::scope(|scope| {
+            for _ in 0..readers {
+                scope.spawn(|| {
+                    let mut buffer = vec![0; gufo_cache::streaming::DISK_STAGING_PIECE_BYTES];
+                    while !stop.stop_requested() {
+                        let Some(&(private_file, payload)) =
+                            files.get(next.fetch_add(1, Ordering::Relaxed))
+                        else {
+                            break;
+                        };
+                        // A hint only; the restore validates every file it
+                        // reads.
+                        if let Ok(bytes) =
+                            disk.warm_payload(&snapshot, private_file, payload, &mut buffer, stop)
+                        {
+                            read.fetch_add(bytes, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+    }
+    logging::info(
+        "cache",
+        &format!(
+            "{SCHEMA} event=disk_warm tokens={boundary} bytes={} ms={:.6}",
+            read.load(Ordering::Relaxed),
+            elapsed_ms(start)
+        ),
+    );
+    done.store(true, Ordering::Release);
+}
+
 /// Disk eviction during admission decides which conversations survive a
 /// restart; names every retired entry so retention losses can be traced.
 fn log_disk_eviction(eviction: Option<DiskEviction>) -> bool {
@@ -547,6 +618,25 @@ struct StagingSignal {
     released: std::sync::Condvar,
 }
 
+/// A disk checkpoint read into the page cache ahead of its restore
+/// ([`ComponentTextCache::warm_disk`]); stopped and joined on teardown.
+struct Warmup {
+    id: CheckpointId,
+    bytes: u64,
+    done: Arc<AtomicBool>,
+    stop: StopSource,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Warmup {
+    fn drop(&mut self) {
+        self.stop.request_stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl State {
     fn index(&self) -> &PrefixIndex {
         self.retention.index()
@@ -583,6 +673,12 @@ struct Shared<R: TextModelRunner> {
     /// The backing disk captures copy through when the RAM cache is off.
     disk_backing: usize,
     staging: Arc<StagingSignal>,
+    /// Payload bytes of disk restores admitted but not captured yet. Their
+    /// captures share no RAM chunks, so each needs backing for its whole
+    /// checkpoint, and a new restore must prepare for all of them.
+    pending_capture_bytes: AtomicUsize,
+    /// Disk checkpoints read into the page cache ahead of their restore.
+    warmups: Mutex<Vec<Warmup>>,
     ledger: ResourceLedger,
     _metadata: ResourceCharge,
     /// A host-pressure episode was logged; cleared when the shortfall ends.
@@ -591,6 +687,8 @@ struct Shared<R: TextModelRunner> {
 
 impl<R: TextModelRunner> Drop for Shared<R> {
     fn drop(&mut self) {
+        // Warm-ups stop first.
+        drop(std::mem::take(&mut *lock(&self.warmups)));
         // Frontier captures end before disk jobs drain.
         self.join_frontier_workers();
         lock(&self.state).retention.set_demotion(None);
@@ -1157,8 +1255,11 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     ) -> Result<Self> {
         let slot_ceiling = ram_bytes.max(ceiling_bytes);
         let mut ram = ram_bytes;
-        // Disk transfers lease one fixed pinned staging buffer. A larger one
-        // only takes pinned RAM from the cache and the sessions. Off disables
+        // Disk transfers lease one fixed pinned staging buffer: one piece for
+        // writes, whose speed a larger piece does not change, and
+        // DISK_RESTORE_READERS pieces that restores read in parallel. A
+        // larger one only takes pinned RAM from the cache and the sessions.
+        // Off disables
         // checkpoint retention, not metadata accounting (#934): disk recovery
         // and publication admit their bookkeeping from startup, and
         // persistence pins stay bounded by the disk-capture backing.
@@ -1199,9 +1300,15 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         let mut store = None;
         if let Some(options) = disk {
             let row_bytes = minimum_staging_bytes(resources.adapter.components());
-            if ledger.limits().staging_bytes < row_bytes {
+            // Writes move one staging piece at a time, whole rows per piece.
+            if ledger
+                .limits()
+                .staging_bytes
+                .min(gufo_cache::streaming::DISK_STAGING_PIECE_BYTES)
+                < row_bytes
+            {
                 return Err(Error::logic(format!(
-                    "a {row_bytes}-byte cache row exceeds the disk staging buffer"
+                    "a {row_bytes}-byte cache row exceeds the disk staging piece"
                 )));
             }
             if options.staging_capacity_bytes != 0 {
@@ -1347,6 +1454,8 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 } else {
                     // No pool exists, so a payload allocation fails.
                     resources.prepare_prefill = None;
+                    resources.prepare_capture = None;
+                    resources.await_capture = None;
                     resources.can_capture = None;
                     resources.allocate = Arc::new(|_| Err(gufo_cache::Error::Exhausted));
                 }
@@ -1393,13 +1502,18 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 }
                 st.catalog = Some(catalog);
             }
-            let stream_store = Arc::new(StreamedStore::new(
+            let mut stream_store = StreamedStore::new(
                 &ledger,
                 store.clone(),
                 ledger.limits().staging_bytes,
                 resources.staging.clone(),
                 resources.stream.clone(),
-            )?);
+            )?;
+            stream_store.set_stream_classes(
+                resources.background_stream.clone(),
+                resources.restore_stream.clone(),
+            );
+            let stream_store = Arc::new(stream_store);
             disk_capacity = options.capacity_bytes;
             disk_step = options.min_checkpoint_step_tokens;
             store.reclaim_orphans()?;
@@ -1543,6 +1657,8 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 ledger,
                 _metadata: metadata,
                 host_pressure_reported: AtomicBool::new(false),
+                pending_capture_bytes: AtomicUsize::new(0),
+                warmups: Mutex::new(Vec::new()),
             }),
         })
     }
@@ -1559,6 +1675,32 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         stable: usize,
         stop_at_eos: bool,
         persist: bool,
+    ) -> Result<Option<ComponentLease<R>>> {
+        self.acquire_restoring(
+            prompt,
+            cancelled,
+            context,
+            reuse,
+            stable,
+            stop_at_eos,
+            persist,
+            None,
+        )
+    }
+
+    /// [`acquire`](Self::acquire) whose restore runs its copies through
+    /// `run_copies` when given.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_restoring(
+        &self,
+        prompt: &[Token],
+        cancelled: Option<&CancellationCheck>,
+        context: Option<Arc<R::PromptContext>>,
+        reuse: bool,
+        stable: usize,
+        stop_at_eos: bool,
+        persist: bool,
+        run_copies: Option<RestoreRunner<'_>>,
     ) -> Result<Option<ComponentLease<R>>> {
         let is_cancelled = || cancelled.is_some_and(|check| check());
         if is_cancelled() {
@@ -1606,6 +1748,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             stable,
             capture_boundary: 0,
             disk_grid: 0,
+            pending_capture: 0,
             restore_time: 0.0,
             disk_hit: false,
             active: true,
@@ -1634,6 +1777,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             reuse,
             cancelled,
             stop_at_eos,
+            run_copies,
         )?;
         Ok(Some(lease))
     }
@@ -1837,6 +1981,115 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             common,
             history,
         )))
+    }
+
+    /// When the checkpoint [`acquire`](Self::acquire) would select for
+    /// `prompt` is only on disk, starts reading its files into the page
+    /// cache on a worker and returns a flag set when that finishes (Gufo
+    /// `WarmDisk`). `None` when there is nothing to read, when the read
+    /// would take free pages the host keeps
+    /// ([`gufo_mem::host_free_floor_bytes`]), or when the restore would
+    /// take `beside_after` or longer: the caller then copies it beside
+    /// running work ([`RestoreRunner`]), which reads it there.
+    pub fn warm_disk(
+        &self,
+        prompt: &[Token],
+        context: Option<&R::PromptContext>,
+        stable: usize,
+        beside_after: std::time::Duration,
+    ) -> Option<Arc<AtomicBool>> {
+        let shared = &self.shared;
+        let disk = shared._disk.clone()?;
+        shared.streaming.as_ref()?;
+        let input = inputs(prompt.len(), context).ok()?;
+        let (id, boundary, bytes) = {
+            let state = lock(&shared.state);
+            let found = state
+                .index()
+                .lookup(&PrefixQuery {
+                    compatibility: shared.identity.clone(),
+                    tokens: prompt,
+                    input,
+                    stable_prefix_tokens: stable as Rows,
+                    reuse: true,
+                })
+                .ok()?;
+            let selected = found.selected.as_ref()?;
+            if selected.live.is_some() || selected.checkpoint.is_some() {
+                return None;
+            }
+            let manifest = selected.durable.as_ref()?.manifest();
+            (
+                manifest.checkpoint,
+                selected.boundary,
+                payload_bytes(manifest) as u64,
+            )
+        };
+        // A restore at least this long copies beside running work, which
+        // reads its files there.
+        if restore_estimate(bytes as usize, true) >= beside_after {
+            logging::info(
+                "cache",
+                &format!("{SCHEMA} event=disk_warm skipped=beside tokens={boundary} bytes={bytes}"),
+            );
+            return None;
+        }
+        let mut warmups = lock(&shared.warmups);
+        warmups.retain(|warmup| !warmup.done.load(Ordering::Acquire));
+        let mut reading = 0u64;
+        for warmup in warmups.iter() {
+            if warmup.id == id {
+                return Some(warmup.done.clone());
+            }
+            reading += warmup.bytes;
+        }
+        // Page cache read into the free pages the host keeps would make the
+        // kernel reclaim and compact beside running work.
+        let free = gufo_mem::host_free_bytes();
+        let floor = gufo_mem::host_free_floor_bytes();
+        if free < floor || free - floor < reading + bytes {
+            logging::info(
+                "cache",
+                &format!(
+                    "{SCHEMA} event=disk_warm skipped=floor tokens={boundary} bytes={bytes} \
+                     free_bytes={free} floor_bytes={floor}"
+                ),
+            );
+            return None;
+        }
+        // The restore after this read is captured in full: commit its
+        // backing while the request waits, not in its capture beside running
+        // decodes. Restores still reading, and restored ones not captured
+        // yet, are captured too, so ask for all of them.
+        if let Some(prepare) = &shared.resources.prepare_capture {
+            prepare(
+                shared.pending_capture_bytes.load(Ordering::Acquire) + (reading + bytes) as usize,
+            );
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = StopSource::new();
+        let thread = {
+            let (done, token) = (done.clone(), stop.token());
+            std::thread::Builder::new()
+                .name("cache-disk-warm".into())
+                .spawn(move || warm_checkpoint(&disk, id, boundary, &token, &done))
+                .ok()?
+        };
+        warmups.push(Warmup {
+            id,
+            bytes,
+            done: done.clone(),
+            stop,
+            thread: Some(thread),
+        });
+        Some(done)
+    }
+
+    /// Whether restores copy where decode work cannot hold them up, and so
+    /// may run beside decode
+    /// ([`ComponentCacheResources::restore_beside_decode`]).
+    pub fn restores_beside_decode(&self) -> bool {
+        self.shared.resources.restore_beside_decode
     }
 
     /// A disk job writing a prefix of the prompt much deeper than any
@@ -2463,6 +2716,7 @@ impl<R: TextModelRunner> FrontierTask<R> {
             stable: self.stable,
             capture_boundary: self.live.len(),
             disk_grid: 0,
+            pending_capture: 0,
             restore_time: 0.0,
             disk_hit: false,
             // Dropping the task never invalidates the entry.
@@ -2510,6 +2764,9 @@ pub struct ComponentLease<R: TextModelRunner> {
     capture_boundary: usize,
     /// The planned grid boundary this lease also persists (0: none).
     disk_grid: usize,
+    /// Bytes of a disk restore whose first capture has not run yet, counted
+    /// in the cache's `pending_capture_bytes` until then.
+    pending_capture: usize,
     restore_time: f64,
     disk_hit: bool,
     active: bool,
@@ -2653,6 +2910,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         reuse: bool,
         cancelled: Option<&CancellationCheck>,
         stop_at_eos: bool,
+        mut run_copies: Option<RestoreRunner<'_>>,
     ) -> Result<()> {
         let shared = self.shared.clone();
         let runner = shared.runner.clone();
@@ -2725,7 +2983,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             {
                 continue;
             }
-            let attempt = self.restore_candidate(candidate, &mut clean);
+            let attempt = self.restore_candidate(candidate, &mut clean, &mut run_copies);
             match attempt {
                 Ok(true) => {
                     if !decodable(self.slot_ref()?, boundary) {
@@ -2734,6 +2992,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                             return Err(Error::runtime("component restore reset failed"));
                         }
                         self.history = None;
+                        self.settle_capture();
                         self.source = CheckpointId::default();
                         self.restored = 0;
                         self.disk_hit = false;
@@ -2745,6 +3004,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 }
                 Ok(false) => {}
                 Err(error) => {
+                    self.settle_capture();
                     let adapter = shared.adapter().clone();
                     if !adapter.invalidate(self.state_mut()?) {
                         return Err(error.into());
@@ -2755,6 +3015,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             }
         }
         if !restored {
+            self.settle_capture();
             let adapter = shared.adapter().clone();
             if !clean && !adapter.invalidate(self.state_mut()?) {
                 return Err(Error::runtime("component cold initialization failed"));
@@ -2856,6 +3117,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         &mut self,
         candidate: &PrefixCandidate,
         clean: &mut bool,
+        run_copies: &mut Option<RestoreRunner<'_>>,
     ) -> CacheResult<bool> {
         let shared = self.shared.clone();
         let adapter = shared.adapter().clone();
@@ -2901,87 +3163,114 @@ impl<R: TextModelRunner> ComponentLease<R> {
                     pins.push(tail.pin_rows(&none)?);
                 }
             }
-            let acquire = || (shared.resources.stream)();
-            let mut transfers = TransferBatch::new(shared.resources.transfer_batch_size)?;
+            let restore_bytes: usize = checkpoint
+                .components()
+                .iter()
+                .map(|c| {
+                    if c.descriptor.kind == ComponentKind::PrivateState {
+                        c.descriptor.state_bytes
+                    } else {
+                        c.position.valid_rows as usize * c.descriptor.row_bytes
+                    }
+                })
+                .sum();
             let mut restored = 0;
-            let mut base = 0;
-            for c in checkpoint.components() {
-                let d = c.descriptor;
-                let mut load = |region: Region,
-                                first: Rows,
-                                end: Rows,
-                                transfers: &mut TransferBatch|
-                 -> CacheResult<()> {
-                    let state = slot.execution()?;
-                    transfers.add(&acquire, |stream| {
-                        if d.kind == ComponentKind::PrivateState {
-                            adapter.load_private(state, d.id, &region, stream)
-                        } else {
-                            adapter.copy_rows_in(state, d.id, first, end, &region, stream)
-                        }
-                    })?;
-                    restored += region.len();
-                    Ok(())
+            // Restore streams only: this may run beside decode rounds.
+            let mut copies = || -> CacheResult<()> {
+                // Restores take their own streams; a busy class falls back to the
+                // shared pool rather than wait.
+                let acquire = || {
+                    shared
+                        .resources
+                        .restore_stream
+                        .as_ref()
+                        .and_then(|lease| lease())
+                        .or_else(|| (shared.resources.stream)())
                 };
-                let view = |pin: &gufo_cache::RowPin, bytes: usize| -> CacheResult<Region> {
-                    pin.bytes()
-                        .ok_or(gufo_cache::Error::Logic("RAM source has no readable view"))?
-                        .prefix(bytes)
-                };
-                if c.private_state.is_some() {
-                    let region = view(&pins[base], d.state_bytes)?;
-                    load(region, 0, 0, &mut transfers)?;
-                    base += 1;
-                }
-                if !d.kind.has_rows() {
-                    continue;
-                }
-                let full_end = c.position.valid_rows / d.rows_per_chunk * d.rows_per_chunk;
-                let tail_bytes = (c.position.valid_rows - full_end) as usize * d.row_bytes;
-                let mut loaded_tail = false;
-                let mut i = 0;
-                while i < c.chunks.len() {
-                    let chunk = &c.chunks[i];
-                    let mut end = chunk.end();
-                    let mut joined = view(
-                        &pins[base + i],
-                        (chunk.end() - chunk.first()) as usize * d.row_bytes,
-                    )?;
-                    let mut next = i + 1;
-                    while next < c.chunks.len() && c.chunks[next].first() == end {
-                        let following = &c.chunks[next];
-                        let region = view(
-                            &pins[base + next],
-                            (following.end() - following.first()) as usize * d.row_bytes,
+                let mut transfers = TransferBatch::new(shared.resources.transfer_batch_size)?;
+                let mut base = 0;
+                for c in checkpoint.components() {
+                    let d = c.descriptor;
+                    let mut load = |region: Region,
+                                    first: Rows,
+                                    end: Rows,
+                                    transfers: &mut TransferBatch|
+                     -> CacheResult<()> {
+                        let state = slot.execution()?;
+                        transfers.add(&acquire, |stream| {
+                            if d.kind == ComponentKind::PrivateState {
+                                adapter.load_private(state, d.id, &region, stream)
+                            } else {
+                                adapter.copy_rows_in(state, d.id, first, end, &region, stream)
+                            }
+                        })?;
+                        restored += region.len();
+                        Ok(())
+                    };
+                    let view = |pin: &gufo_cache::RowPin, bytes: usize| -> CacheResult<Region> {
+                        pin.bytes()
+                            .ok_or(gufo_cache::Error::Logic("RAM source has no readable view"))?
+                            .prefix(bytes)
+                    };
+                    if c.private_state.is_some() {
+                        let region = view(&pins[base], d.state_bytes)?;
+                        load(region, 0, 0, &mut transfers)?;
+                        base += 1;
+                    }
+                    if !d.kind.has_rows() {
+                        continue;
+                    }
+                    let full_end = c.position.valid_rows / d.rows_per_chunk * d.rows_per_chunk;
+                    let tail_bytes = (c.position.valid_rows - full_end) as usize * d.row_bytes;
+                    let mut loaded_tail = false;
+                    let mut i = 0;
+                    while i < c.chunks.len() {
+                        let chunk = &c.chunks[i];
+                        let mut end = chunk.end();
+                        let mut joined = view(
+                            &pins[base + i],
+                            (chunk.end() - chunk.first()) as usize * d.row_bytes,
                         )?;
-                        if !region.follows(&joined) {
-                            break;
-                        }
-                        joined = joined.join(&region)?;
-                        end = following.end();
-                        next += 1;
-                    }
-                    if next == c.chunks.len() && c.tail.is_some() && end == full_end {
-                        let region = view(&pins[base + c.chunks.len()], tail_bytes)?;
-                        if region.follows(&joined) {
+                        let mut next = i + 1;
+                        while next < c.chunks.len() && c.chunks[next].first() == end {
+                            let following = &c.chunks[next];
+                            let region = view(
+                                &pins[base + next],
+                                (following.end() - following.first()) as usize * d.row_bytes,
+                            )?;
+                            if !region.follows(&joined) {
+                                break;
+                            }
                             joined = joined.join(&region)?;
-                            end = c.position.valid_rows;
-                            loaded_tail = true;
+                            end = following.end();
+                            next += 1;
                         }
+                        if next == c.chunks.len() && c.tail.is_some() && end == full_end {
+                            let region = view(&pins[base + c.chunks.len()], tail_bytes)?;
+                            if region.follows(&joined) {
+                                joined = joined.join(&region)?;
+                                end = c.position.valid_rows;
+                                loaded_tail = true;
+                            }
+                        }
+                        load(joined, chunk.first(), end, &mut transfers)?;
+                        i = next;
                     }
-                    load(joined, chunk.first(), end, &mut transfers)?;
-                    i = next;
-                }
-                base += c.chunks.len();
-                if c.tail.is_some() {
-                    if !loaded_tail {
-                        let region = view(&pins[base], tail_bytes)?;
-                        load(region, full_end, c.position.valid_rows, &mut transfers)?;
+                    base += c.chunks.len();
+                    if c.tail.is_some() {
+                        if !loaded_tail {
+                            let region = view(&pins[base], tail_bytes)?;
+                            load(region, full_end, c.position.valid_rows, &mut transfers)?;
+                        }
+                        base += 1;
                     }
-                    base += 1;
                 }
+                transfers.finish()
+            };
+            match run_copies.as_mut() {
+                Some(run) => run(restore_estimate(restore_bytes, false), &mut copies)?,
+                None => copies()?,
             }
-            transfers.finish()?;
             self.restored = restored;
             if !adapter.validate(slot.execution()?, &positions)? {
                 return Err(gufo_cache::Error::Runtime(
@@ -2999,6 +3288,19 @@ impl<R: TextModelRunner> ComponentLease<R> {
         *clean = false;
         let mut timing = TransferTiming::default();
         let id = durable.manifest().checkpoint;
+        // The restored history shares no RAM chunks, so its next capture
+        // needs backing for the whole checkpoint: commit it off this thread
+        // while the restore reads, along with the backing of restores not
+        // captured yet.
+        self.settle_capture(); // An earlier candidate that failed.
+        self.pending_capture = payload_bytes(durable.manifest());
+        let pending = shared
+            .pending_capture_bytes
+            .fetch_add(self.pending_capture, Ordering::AcqRel)
+            + self.pending_capture;
+        if let Some(prepare) = &shared.resources.prepare_capture {
+            prepare(pending);
+        }
         let failure_state = shared.state.clone();
         let mut dependency_failed = |private_file: bool, file: DiskFileId| {
             let mut guard = lock(&failure_state);
@@ -3011,7 +3313,25 @@ impl<R: TextModelRunner> ComponentLease<R> {
             .slot
             .as_mut()
             .ok_or(gufo_cache::Error::Logic("inactive component lease"))?;
-        let restored = streaming.restore(
+        let estimate = restore_estimate(payload_bytes(durable.manifest()), true);
+        let await_capture = shared.resources.await_capture.clone();
+        let mut beside = run_copies.as_mut().map(|run| {
+            move |copies: &mut (dyn FnMut() -> CacheResult<()> + Send)| {
+                // Beside decoders the restore can outrun the backing its
+                // capture needs: wait for it here, not in the capture on the
+                // serving thread.
+                run(estimate, &mut || {
+                    copies()?;
+                    if gufo_cache::streaming::copying_beside_decode()
+                        && let Some(wait) = &await_capture
+                    {
+                        wait();
+                    }
+                    Ok(())
+                })
+            }
+        });
+        let restored = streaming.restore_with(
             id,
             shared.digest,
             adapter.as_ref(),
@@ -3020,6 +3340,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
             &StopToken::none(),
             None,
             Some(&mut dependency_failed),
+            beside
+                .as_mut()
+                .map(|run| run as gufo_cache::streaming::RestoreCopyRunner<'_>),
         )?;
         if !restored {
             return Ok(false);
@@ -3157,6 +3480,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
     pub fn capture(&mut self) -> Result<ComponentSnapshot> {
         let started = Instant::now();
         let captured = self.capture_scoped();
+        // After this capture, a restored history shares its chunks like any
+        // other.
+        self.settle_capture();
         if let Ok(snapshot) = &captured {
             logging::info(
                 "cache",
@@ -4152,6 +4478,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         if !self.active {
             return;
         }
+        self.settle_capture();
         if let Some(slot) = self.slot.as_mut()
             && let Ok(state) = slot.execution()
         {
@@ -4263,6 +4590,16 @@ impl<R: TextModelRunner> ComponentLease<R> {
         }
     }
 
+    /// Ends this lease's count in the cache's pending capture bytes.
+    fn settle_capture(&mut self) {
+        if self.pending_capture != 0 {
+            self.shared
+                .pending_capture_bytes
+                .fetch_sub(self.pending_capture, Ordering::AcqRel);
+        }
+        self.pending_capture = 0;
+    }
+
     /// `boundary` is the planned grid this lease persists.
     fn disk_grid(&self, boundary: usize) -> bool {
         self.disk_grid != 0 && boundary == self.disk_grid
@@ -4271,6 +4608,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
 
 impl<R: TextModelRunner> Drop for ComponentLease<R> {
     fn drop(&mut self) {
+        self.settle_capture();
         self.invalidate();
     }
 }

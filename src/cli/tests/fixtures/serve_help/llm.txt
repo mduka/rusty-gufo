@@ -59,7 +59,7 @@ Cache:
       --cache-ram-reserve-bytes <N> Free RAM-cache memory committed before the server is ready and kept when idle, within the RAM-cache budget, so the first requests and those after a pause find it ready (default: 536870912; 0 commits it as prefills need it and returns it after 30 s idle)
       --cache-disk <DIR>     Opt-in restart-safe continuation cache directory
       --cache-disk-bytes <N> Retained disk-cache byte budget (default: 8589934592)
-      --cache-disk-staging-bytes <N> Flash-Next: pinned disk transfer buffer allocated at startup within the RAM ceiling, not a checkpoint size limit (default: 0 = 1 MiB). Other models: RAM limit for queued snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8 available RAM)
+      --cache-disk-staging-bytes <N> Flash-Next: pinned disk transfer buffer allocated at startup within the RAM ceiling, not a checkpoint size limit (default: 0 = 8 MiB). Other models: RAM limit for queued snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8 available RAM)
 
 Logging:
       --log-progress         Log live prefill and decode progress (needs --log-level=info or debug)

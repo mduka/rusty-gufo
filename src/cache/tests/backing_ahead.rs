@@ -181,6 +181,9 @@ fn exact_and_bounded() {
 }
 
 /// At most one grower runs; a second request while it runs returns at once.
+/// A larger reserve asked while the grower still grows a smaller one raises
+/// its target instead of being dropped (C++ `OnDemandBacking`'s raised
+/// case); a smaller one afterwards grows nothing.
 #[test]
 fn one_grower() {
     let f = fixture(LONG);
@@ -199,9 +202,40 @@ fn one_grower() {
     assert_eq!(f.pages.max_active.load(Ordering::SeqCst), 1);
     assert_eq!(
         f.pool.committed_bytes(),
-        4 * SEGMENT,
-        "the second target was ignored"
+        6 * SEGMENT,
+        "the larger target was followed"
     );
+    f.pool.grow_ahead(4 * SEGMENT);
+    f.pool.wait_for_growth();
+    assert_eq!(f.pool.committed_bytes(), 6 * SEGMENT);
+}
+
+/// A restore's worker waits for the reserve without a lock: while it does,
+/// and the grower still grows, the serving thread asks for more unblocked,
+/// and the waiter returns once the raised reserve is committed (C++
+/// `OnDemandBacking`'s waiting case).
+#[test]
+fn wait_while_growing_ahead() {
+    let f = fixture(LONG);
+    f.pool.wait_while_growing_ahead();
+    f.pages.close();
+    f.pool.grow_ahead(SEGMENT);
+    f.pages.wait_entered(1);
+    let waited = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            f.pool.wait_while_growing_ahead();
+            waited.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        f.pool.grow_ahead(2 * SEGMENT);
+        assert!(started.elapsed() < Duration::from_secs(2), "a raise waited");
+        assert!(!waited.load(Ordering::SeqCst) && f.pool.committed_bytes() == 0);
+        f.pages.open();
+    });
+    assert!(waited.load(Ordering::SeqCst));
+    assert_eq!(f.pool.committed_bytes(), 2 * SEGMENT);
+    f.pool.wait_while_growing_ahead();
 }
 
 /// A capture while the grower commits waits for that segment and uses it.

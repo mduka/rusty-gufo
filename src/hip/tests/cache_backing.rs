@@ -13,9 +13,11 @@ use gufo_cache::{
     TransferResult,
 };
 use gufo_hip::cache_backing::{
-    CopyRuns, DeviceRows, PinnedPageProvider, PinnedPages, Settled, TransferPool,
-    component_cache_resources, copy_observed_rows, flush_page_releases, pinned_staging,
+    CopyRuns, DeviceRows, PinnedPageProvider, PinnedPages, RESTORE_PRIORITY, Settled,
+    StreamClasses, TransferPool, component_cache_resources, copy_observed_rows,
+    flush_page_releases, pinned_staging,
 };
+use gufo_hip::copy_engine::device_copy_engine;
 use gufo_hip::{Event, Graph, LaunchError};
 use gufo_hip::{Stream, StreamFence};
 
@@ -1043,4 +1045,174 @@ fn prepared_copy_runs_hold_their_accesses() {
     assert!(runs.prepare(&other).is_err());
     assert!(runs.is_empty());
     assert!(region.copy_from(&[1; 8192]).is_ok());
+}
+
+/// Restores on the device's copy engine (Gufo #1291, its `sdmatypes` and
+/// `sdmaodd` probes): settled uploads from registered pages and from lent
+/// rows copy byte-exactly on the engine at odd offsets and lengths, without
+/// the snapshot kernel; pageable pages, out of the engine's reach, keep the
+/// stream path.
+#[test]
+fn copy_engine_restores_byte_exact() {
+    let engine = device_copy_engine().expect("gfx1151 has an SDMA copy engine");
+    let classes = StreamClasses::new(Some(engine)).unwrap();
+    assert!(classes.restore.has_engine() && !classes.background.has_engine());
+    let expected = snapshot_pattern();
+    let home = Stream::new().unwrap();
+    let mut device = home.alloc::<u8>(SNAPSHOT_BYTES).unwrap();
+    let registered = Region::new(PinnedPages::commit(SNAPSHOT_BYTES, true).unwrap());
+    registered.copy_from(&expected).unwrap();
+    let pageable = Region::new(PinnedPages::commit(SNAPSHOT_BYTES, false).unwrap());
+    pageable.copy_from(&expected).unwrap();
+    let mut lent = home.alloc::<u8>(SNAPSHOT_BYTES).unwrap();
+    home.upload(&expected, lent.as_mut_slice()).unwrap();
+    let rows = DeviceRows::lend(lent.as_slice(), &Settled::new(&home).unwrap()).unwrap();
+    let guard = vec![0xcd_u8; SNAPSHOT_BYTES];
+    for (name, source, on_engine) in [
+        ("registered", &registered, true),
+        ("lent rows", &rows, true),
+        ("pageable", &pageable, false),
+    ] {
+        for size in SIZES {
+            for offset in OFFSETS {
+                let first = SNAPSHOT_BYTES - size - offset;
+                home.upload(&guard, device.as_mut_slice()).unwrap();
+                home.synchronize().unwrap();
+                let mut transfer = classes.restore.try_acquire_engine().unwrap();
+                assert!(transfer.on_engine());
+                let mut done = transfer
+                    .upload_settled(vec![(
+                        source.sub(first, size).unwrap(),
+                        device.slice_mut(first..first + size),
+                    )])
+                    .unwrap();
+                assert_eq!(done.wait(), TransferResult::Succeeded);
+                let copies = (transfer.engine_copies(), transfer.kernel_copies());
+                drop((done, transfer));
+                let actual = device_bytes(&home, device.as_slice());
+                let case = format!("{name} size {size} offset {offset}");
+                assert_eq!(
+                    &actual[first..first + size],
+                    &expected[first..first + size],
+                    "{case}"
+                );
+                assert!(actual[..first].iter().all(|&b| b == 0xcd), "{case}");
+                assert!(actual[first + size..].iter().all(|&b| b == 0xcd), "{case}");
+                let engine_copies = usize::from(on_engine && size > 0);
+                assert_eq!(copies.0, engine_copies, "{case}");
+                if on_engine {
+                    assert_eq!(copies.1, 0, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// An engine restore completes while another stream is busy: its copies
+/// queue behind no stream's work and its completion records no event, so a
+/// restore beside decode no longer waits for whole decode graphs (Gufo
+/// #1291).
+#[test]
+fn copy_engine_restores_beside_busy_streams() {
+    let engine = device_copy_engine().expect("gfx1151 has an SDMA copy engine");
+    let pool = TransferPool::with_priority(4, 1, RESTORE_PRIORITY, Some(engine)).unwrap();
+    let expected = snapshot_pattern();
+    let host = Region::new(PinnedPages::commit(SNAPSHOT_BYTES, true).unwrap());
+    host.copy_from(&expected).unwrap();
+    let home = Stream::new().unwrap();
+    let mut device = home.alloc::<u8>(SNAPSHOT_BYTES).unwrap();
+    home.fill_bytes(device.as_mut_slice(), 0).unwrap();
+    home.synchronize().unwrap();
+    // Long work on another stream, as decode graphs beside the restore.
+    let decode = Stream::new().unwrap();
+    let mut busy = decode.alloc::<u8>(256 << 20).unwrap();
+    for _ in 0..64 {
+        decode.fill_bytes(busy.as_mut_slice(), 1).unwrap();
+    }
+    let behind = Event::new().unwrap();
+    decode.record(&behind).unwrap();
+    let mut transfer = pool.try_acquire_engine().unwrap();
+    let mut done = transfer
+        .upload_settled(vec![(host.clone(), device.as_mut_slice())])
+        .unwrap();
+    assert_eq!(done.wait(), TransferResult::Succeeded);
+    assert!(
+        !behind.query().unwrap(),
+        "the engine restore waited for the busy stream"
+    );
+    assert_eq!(transfer.engine_copies(), 1);
+    drop((done, transfer));
+    assert_eq!(device_bytes(&home, device.as_slice()), expected);
+    decode.synchronize().unwrap();
+}
+
+/// Head-major planes to token-major rows and back (Gufo's per-head 2D
+/// copies of the MTP head's cache): plane `i` fills the `i`-th `width`
+/// bytes of every row, byte-exact for registered and pageable pages;
+/// mismatched sizes are refused before any copy.
+#[test]
+fn interleaved_copies_transpose_planes() {
+    const WIDTH: usize = 1024 + 4;
+    const ROWS: usize = 37;
+    const PLANES: usize = 3;
+    let home = Stream::new().unwrap();
+    let pool = TransferPool::new(2).unwrap();
+    let expected: Vec<Vec<u8>> = (0..PLANES)
+        .map(|i| pattern(ROWS * WIDTH, i as u8 * 41 + 3))
+        .collect();
+    let mut planes: Vec<_> = expected
+        .iter()
+        .map(|bytes| {
+            let mut plane = home.alloc::<u8>(ROWS * WIDTH).unwrap();
+            home.upload(bytes, plane.as_mut_slice()).unwrap();
+            plane
+        })
+        .collect();
+    home.synchronize().unwrap();
+    for pin in [true, false] {
+        let host = Region::new(PinnedPages::commit(ROWS * PLANES * WIDTH, pin).unwrap());
+        let mut transfer = pool.try_acquire().unwrap();
+        let views: Vec<_> = planes.iter().map(|plane| plane.as_slice()).collect();
+        assert!(
+            transfer
+                .download_interleaved_settled(&views, &host.sub(0, WIDTH).unwrap(), WIDTH)
+                .is_err()
+        );
+        let mut done = transfer
+            .download_interleaved_settled(&views, &host, WIDTH)
+            .unwrap();
+        assert_eq!(done.wait(), TransferResult::Succeeded);
+        drop((done, transfer));
+        let rows = host.to_vec().unwrap();
+        for (r, row) in rows.chunks(PLANES * WIDTH).enumerate() {
+            for (i, part) in row.chunks(WIDTH).enumerate() {
+                assert_eq!(
+                    part,
+                    &expected[i][r * WIDTH..(r + 1) * WIDTH],
+                    "pinned {pin}"
+                );
+            }
+        }
+        for plane in &mut planes {
+            home.fill_bytes(plane.as_mut_slice(), 0).unwrap();
+        }
+        home.synchronize().unwrap();
+        let mut transfer = pool.try_acquire().unwrap();
+        let targets: Vec<_> = planes
+            .iter_mut()
+            .map(|plane| plane.as_mut_slice())
+            .collect();
+        let mut done = transfer
+            .upload_interleaved_settled(&host, targets, WIDTH)
+            .unwrap();
+        assert_eq!(done.wait(), TransferResult::Succeeded);
+        drop((done, transfer));
+        for (plane, bytes) in planes.iter().zip(&expected) {
+            assert_eq!(
+                &device_bytes(&home, plane.as_slice()),
+                bytes,
+                "pinned {pin}"
+            );
+        }
+    }
 }

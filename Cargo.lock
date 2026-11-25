@@ -784,6 +784,7 @@ dependencies = [
  "gufo-cache",
  "gufo-core",
  "gufo-http",
+ "gufo-mem",
  "gufo-websocket",
  "rustix",
  "sha1_smol",

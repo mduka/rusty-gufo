@@ -795,6 +795,115 @@ impl Hooks for PrepareHooks {
     }
 }
 
+/// Records what the cache asks `prepare_capture` for, and counts
+/// `await_capture` calls.
+struct PrepareCapture(
+    Arc<std::sync::Mutex<Vec<usize>>>,
+    Arc<std::sync::atomic::AtomicUsize>,
+);
+
+impl Hooks for PrepareCapture {
+    fn resources(
+        &self,
+        _runner: &FakeRunner,
+        resources: &mut component_fixture::FakeResources,
+        _ledger: &gufo_cache::ResourceLedger,
+        _ram: usize,
+    ) -> gufo_core::text::Result<()> {
+        let prepared = self.0.clone();
+        resources.prepare_capture = Some(Arc::new(move |bytes| {
+            component_fixture::lock(&prepared).push(bytes);
+        }));
+        let awaited = self.1.clone();
+        resources.await_capture = Some(Arc::new(move || {
+            awaited.fetch_add(1, Ordering::SeqCst);
+        }));
+        Ok(())
+    }
+}
+
+/// A disk-restored history shares no RAM chunks, so the capture after the
+/// restore needs backing for the whole checkpoint. The cache asks for it
+/// before the restore starts, so the provider can commit it off the
+/// serving thread.
+#[test]
+fn disk_restore_prepares_capture_backing() {
+    let prepared = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let awaited = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runner = Arc::new(FakeRunner::with_hooks(PrepareCapture(
+        prepared.clone(),
+        awaited.clone(),
+    )));
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let disk = TextRunnerDiskCacheOptions {
+        staging_capacity_bytes: 1 << 12,
+        ..disk_options(temp.path(), 0, 0)
+    };
+    let prepared = || component_fixture::lock(&prepared).clone();
+    let prompt = iota(96, 10);
+    let other = iota(96, 200);
+    {
+        let pool = TextRunnerPool::new(runner.clone(), 1, Some(disk.clone())).expect("pool");
+        for tokens in [&prompt, &other] {
+            let mut first = request(&pool, tokens, options(true, 0));
+            while !first.prefill(64).expect("prefill").decode_ready {}
+            first.commit().expect("commit");
+            let mut cached = request(&pool, tokens, options(true, 0));
+            assert!(!cached.cache_disk_hit());
+            cached.invalidate();
+        }
+        assert!(prepared().is_empty());
+    }
+    let restarted = TextRunnerPool::new(runner.clone(), 2, Some(disk)).expect("pool");
+    let mut restored = request(&restarted, &prompt, options(true, 0));
+    assert!(restored.cache_disk_hit() && restored.cached_prompt_tokens() > 0);
+    let first = restored.cache_restore_bytes();
+    assert!(first != 0 && prepared() == [first]);
+    // A second restore before the first one's capture asks for both: the
+    // provider's free backing must hold the two captures together.
+    let mut second = request(&restarted, &other, options(true, 0));
+    assert!(second.cache_disk_hit());
+    assert_eq!(prepared(), [first, first + second.cache_restore_bytes()]);
+    // A restore that ends uncaptured no longer counts.
+    restored.invalidate();
+    second.invalidate();
+    let mut again = request(&restarted, &other, options(true, 0));
+    assert!(again.cache_disk_hit());
+    let all = prepared();
+    assert!(all.len() == 3 && all[2] == again.cache_restore_bytes());
+    again.invalidate();
+    // Those restores stopped the serving thread, where the capture can wait
+    // for its backing as well. One whose copies run beside decoders can
+    // outrun the backing: it waits there, after its copies, before the
+    // serving thread captures it.
+    assert_eq!(awaited.load(Ordering::SeqCst), 0);
+    let mut copied = false;
+    let mut beside_copies = |_: std::time::Duration,
+                             copies: &mut (dyn FnMut() -> gufo_cache::Result<()> + Send)|
+     -> gufo_cache::Result<()> {
+        let _scope = gufo_cache::streaming::BesideDecodeScope::new();
+        copies()?;
+        assert_eq!(awaited.load(Ordering::SeqCst), 1);
+        copied = true;
+        Ok(())
+    };
+    let mut beside = restarted
+        .acquire_restoring(other.clone(), options(true, 0), Some(&mut beside_copies))
+        .expect("acquire");
+    assert!(beside.cache_disk_hit() && copied && awaited.load(Ordering::SeqCst) == 1);
+    // A runner that keeps the copies on the serving thread does not wait.
+    beside.invalidate();
+    let mut inline_copies =
+        |_: std::time::Duration, copies: &mut (dyn FnMut() -> gufo_cache::Result<()> + Send)| {
+            copies()
+        };
+    let mut inline = restarted
+        .acquire_restoring(other.clone(), options(true, 0), Some(&mut inline_copies))
+        .expect("acquire");
+    assert!(inline.cache_disk_hit() && awaited.load(Ordering::SeqCst) == 1);
+    inline.invalidate();
+}
+
 #[test]
 fn backing_preparation_follows_captures() {
     let preparations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2013,6 +2122,56 @@ fn orphans_leave_before_checkpoints() {
 }
 
 #[test]
+fn warm_disk_reads_only_disk_checkpoints() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let disk = disk_options(temp.path(), 0, 2048);
+    let prompt = iota(9, 10);
+    let other = iota(8, 40);
+    let token;
+    {
+        let pool = TextRunnerPool::new(Arc::new(FakeRunner::default()), 1, Some(disk.clone()))
+            .expect("pool");
+        assert!(
+            pool.warm_disk(&prompt, None, 0, std::time::Duration::MAX)
+                .is_none()
+        );
+        let mut first = request(&pool, &prompt, options(true, 0));
+        prefill(&mut first);
+        token = generate(&mut first);
+        first.commit().expect("commit");
+        // Live or in RAM: a restore reads nothing from disk.
+        assert!(
+            pool.warm_disk(&prompt, None, 0, std::time::Duration::MAX)
+                .is_none()
+        );
+    }
+    let pool = TextRunnerPool::new(Arc::new(FakeRunner::default()), 1, Some(disk)).expect("pool");
+    assert!(
+        pool.warm_disk(&other, None, 0, std::time::Duration::MAX)
+            .is_none()
+    );
+    // None too when the host lacks the free pages it keeps.
+    if let Some(warm) = pool.warm_disk(&prompt, None, 0, std::time::Duration::MAX) {
+        // One read per checkpoint.
+        let again = pool.warm_disk(&prompt, None, 0, std::time::Duration::MAX);
+        assert!(
+            again.is_none_or(|again| {
+                Arc::ptr_eq(&again, &warm) || again.load(Ordering::Acquire)
+            })
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !warm.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(warm.load(Ordering::Acquire));
+    }
+    let mut restored = request(&pool, &prompt, options(true, 0));
+    assert!(restored.cache_disk_hit() && restored.cached_prompt_tokens() == prompt.len());
+    assert_eq!(generate(&mut restored), token);
+    restored.commit().expect("commit");
+}
+
+#[test]
 fn staging_is_internal() {
     // The legacy option is ignored: even a value below one four-byte row
     // writes and restores through the internal staging buffer.
@@ -2037,6 +2196,8 @@ struct BudgetState {
     pin: bool,
     commit: bool,
     claim: Option<(usize, usize)>,
+    /// Host ceiling beyond the 4 MiB the pinned budgets assume.
+    extra_ceiling: usize,
     ledger: Mutex<Option<ResourceLedger>>,
 }
 
@@ -2054,7 +2215,8 @@ impl Hooks for BudgetHooks {
             let pins = lock(&self.0.pins).len();
             // Automatic is half the available RAM; the ceiling is all of it.
             base.retained_snapshot_capacity_bytes = Some((2 << 20) - pins * PIN / 2);
-            base.retained_snapshot_ceiling_bytes = Some((4 << 20) - pins * PIN);
+            base.retained_snapshot_ceiling_bytes =
+                Some((4 << 20) + self.0.extra_ceiling - pins * PIN);
         } else if let Some((capacity, ceiling)) = self.0.claim {
             base.retained_snapshot_capacity_bytes = Some(capacity);
             base.retained_snapshot_ceiling_bytes = Some(ceiling);
@@ -2113,8 +2275,8 @@ fn ram_cache(bytes: usize) -> TextRunnerRamCacheOptions {
 #[test]
 fn staging_counts_against_ram_ceiling() {
     // Pinned staging and RAM share the ceiling: an explicit 4 MiB beside
-    // the internal 1 MiB of staging commits 3 MiB, whatever the ignored
-    // option says.
+    // the internal staging commits the 3 MiB the ceiling leaves, whatever
+    // the ignored option says.
     let temp = tempfile::tempdir().expect("temporary directory");
     for option in [0usize, 4 << 20] {
         let disk = TextRunnerDiskCacheOptions {
@@ -2124,7 +2286,10 @@ fn staging_counts_against_ram_ceiling() {
             ..TextRunnerDiskCacheOptions::default()
         };
         let state = Arc::new(BudgetState {
-            claim: Some((2 << 20, 4 << 20)),
+            claim: Some((
+                2 << 20,
+                gufo_cache::streaming::DEFAULT_DISK_STAGING_BYTES + (3 << 20),
+            )),
             ..BudgetState::default()
         });
         let runner = Arc::new(FakeRunner::with_hooks(BudgetHooks(state.clone())));
@@ -2162,11 +2327,13 @@ fn pinned_slot_bytes_count_once() {
     });
     let runner = Arc::new(FakeRunner::with_hooks(BudgetHooks(state)));
     assert!(TextRunnerPool::with_ram_cache(runner, 2, None, ram_cache(16 << 10)).is_err());
-    // Staging shares the ceiling: the limit is 4 MiB less 1 MiB of staging.
+    // Staging shares the ceiling: with 1 MiB more than staging above the
+    // 4 MiB, the limit is 3 MiB.
     let temp = tempfile::tempdir().expect("temporary directory");
     let disk = disk_options(temp.path(), 0, 2048);
     let state = Arc::new(BudgetState {
         pin: true,
+        extra_ceiling: gufo_cache::streaming::DEFAULT_DISK_STAGING_BYTES - (1 << 20),
         ..BudgetState::default()
     });
     let runner = Arc::new(FakeRunner::with_hooks(BudgetHooks(state.clone())));

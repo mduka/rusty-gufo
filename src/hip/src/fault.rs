@@ -9,7 +9,8 @@ thread_local! {
     static PLANNED: RefCell<HashMap<&'static str, i32>> = RefCell::new(HashMap::new());
 }
 
-/// Makes the next check of `operation` fail with `code`.
+/// Makes the next check of `operation` fail with `code` (the GPU tests).
+#[cfg(feature = "gpu")]
 pub(crate) fn inject(operation: &'static str, code: i32) {
     PLANNED.with(|planned| planned.borrow_mut().insert(operation, code));
 }

@@ -46,6 +46,11 @@ unsafe extern "C" {
     pub fn hipGetFuncBySymbol(function: *mut HipFunction, symbol: *const c_void) -> HipError;
 
     pub fn hipStreamCreateWithFlags(stream: *mut HipStream, flags: u32) -> HipError;
+    pub fn hipStreamCreateWithPriority(
+        stream: *mut HipStream,
+        flags: u32,
+        priority: i32,
+    ) -> HipError;
     pub fn hipStreamDestroy(stream: HipStream) -> HipError;
     pub fn hipStreamSynchronize(stream: HipStream) -> HipError;
     pub fn hipStreamQuery(stream: HipStream) -> HipError;

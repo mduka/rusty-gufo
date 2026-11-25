@@ -21,10 +21,11 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use gufo_cache::streaming::BesideDecodeScope;
 use gufo_core::sampling::{SamplingConfig, TokenLogprobs};
 use gufo_core::text::{
     CancellationCheck, DEVICE_LOST_MESSAGE, DeviceStatus, Error, GenerationErrorCode,
@@ -93,6 +94,16 @@ pub struct TextSchedulerPolicy {
     /// work holds ([`TextRunnerPool::idle`]): a `/proc/meminfo` read when
     /// nothing is held.
     pub idle_interval: Duration,
+    /// A restore that would stop running decoders longer than this, and
+    /// longer than `restore_beside_rounds` of their decode rounds, copies
+    /// beside them instead (`RunBesideDecoders`). Shorter ones run inline: a
+    /// worker hands them back only after the current decode round, so a
+    /// restore shorter than a round would wait longer for it than it stops
+    /// the decoders. In Gufo a 224 MB DeepSeek restore beside its decode
+    /// rounds raised that request's TTFT from 0.10 to 0.15 s and shortened
+    /// no pause.
+    pub restore_beside_decoders_after: Duration,
+    pub restore_beside_rounds: f64,
 }
 
 /// Two policies are equal with the same limits and the same grant (by
@@ -113,6 +124,8 @@ impl PartialEq for TextSchedulerPolicy {
             gpu_share,
             prefill_unit_tokens,
             idle_interval,
+            restore_beside_decoders_after,
+            restore_beside_rounds,
         } = self;
         *max_pending_requests == other.max_pending_requests
             && *max_pending_requests_per_client == other.max_pending_requests_per_client
@@ -126,6 +139,8 @@ impl PartialEq for TextSchedulerPolicy {
             && *stall_timeout == other.stall_timeout
             && *prefill_unit_tokens == other.prefill_unit_tokens
             && *idle_interval == other.idle_interval
+            && *restore_beside_decoders_after == other.restore_beside_decoders_after
+            && *restore_beside_rounds == other.restore_beside_rounds
             && match (gpu_share, &other.gpu_share) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -152,6 +167,8 @@ impl Default for TextSchedulerPolicy {
             gpu_share: None,
             prefill_unit_tokens: sched::PREFILL_UNIT_TOKENS,
             idle_interval: Duration::from_secs(1),
+            restore_beside_decoders_after: Duration::from_millis(10),
+            restore_beside_rounds: 1.0,
         }
     }
 }
@@ -352,6 +369,12 @@ struct Work<R: TextModelRunner> {
     /// disk that saves more than its prefill costs.
     publication_considered: bool,
     publication: Option<PublicationWait>,
+    /// A disk restore runs on the scheduler thread and stops every resident
+    /// request while it reads. While others run, a request whose checkpoint
+    /// is only on disk waits, once, until a worker has read it into the page
+    /// cache.
+    disk_warm: Option<Arc<AtomicBool>>,
+    disk_warm_start: Option<Instant>,
     /// Admitted, holding `session` in the table until terminal; only the
     /// scheduler thread changes these.
     counted_processing: bool,

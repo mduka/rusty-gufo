@@ -93,6 +93,8 @@ pub struct BackingMetrics {
 
 pub type Allocate<A> = Arc<dyn Fn(&PayloadRequest) -> Result<CaptureBuffer<A>> + Send + Sync>;
 pub type PreparePrefill = Arc<dyn Fn(usize) + Send + Sync>;
+pub type PrepareCapture = Arc<dyn Fn(usize) + Send + Sync>;
+pub type AwaitCapture = Arc<dyn Fn() + Send + Sync>;
 pub type ReserveBacking = Arc<dyn Fn(usize) + Send + Sync>;
 pub type BackingActivity = Arc<dyn Fn() + Send + Sync>;
 pub type CanCapture = Arc<dyn Fn(&[PayloadRequest]) -> bool + Send + Sync>;
@@ -108,11 +110,34 @@ pub struct ComponentCacheResources<A: Adapter + ?Sized> {
     pub adapter: Arc<A>,
     /// Leases a transfer stream; `None` while the pool is exhausted.
     pub stream: StreamLease,
+    /// Optional stream classes; `None`, or an exhausted class, falls back
+    /// to `stream`. Foreground restores never queue behind captures or
+    /// persistence on a shared FIFO stream, and disk writes never queue in
+    /// front of a restore.
+    pub restore_stream: Option<StreamLease>,
+    pub background_stream: Option<StreamLease>,
+    /// The restore leases copy on a copy engine inside a
+    /// [`crate::streaming::BesideDecodeScope`], so restores may run beside
+    /// decoders.
+    pub restore_beside_decode: bool,
     pub allocate: Allocate<A>,
     pub staging: StagingAllocator,
     /// Prepares backing before the next prefill chunk of the given tokens,
     /// after any fallback capture, alongside the prefill's GPU work.
     pub prepare_prefill: Option<PreparePrefill>,
+    /// Optional: prepares free backing for captures of about this many
+    /// payload bytes off the calling thread. A disk restore asks before it
+    /// starts for its checkpoint's bytes plus those of restores not
+    /// captured yet, since the capture after each one needs its whole
+    /// checkpoint.
+    pub prepare_capture: Option<PrepareCapture>,
+    /// Optional: returns once the backing `prepare_capture` asked for is
+    /// free, or will not be. A disk restore whose copies run beside decoders
+    /// calls it after them, on their thread: a restore can outrun the
+    /// backing, and its capture would then wait for the rest on the serving
+    /// thread, with every decoder. Any thread may call it while others
+    /// capture.
+    pub await_capture: Option<AwaitCapture>,
     /// After `commit_backing`, before readiness: commits this many bytes of
     /// free backing and keeps them free through idle periods
     /// (`--cache-ram-reserve-bytes`); returns when they are committed.
@@ -224,6 +249,11 @@ impl ComponentCacheHooks {
 pub struct BackingProvider {
     pub pages: Arc<dyn PageProvider>,
     pub streams: StreamLease,
+    /// Restore and disk-write stream classes beside `streams`
+    /// ([`ComponentCacheResources::restore_stream`]).
+    pub restore_streams: Option<StreamLease>,
+    pub background_streams: Option<StreamLease>,
+    pub restore_beside_decode: bool,
     pub staging: StagingAllocator,
     pub copy_observed_rows: Option<CopyRows>,
     /// Keeps the provider's state (stream pool) alive.
@@ -487,6 +517,24 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         })
     };
 
+    let prepare_capture: PrepareCapture = {
+        let current = current.clone();
+        Arc::new(move |bytes: usize| {
+            if let Some(pool) = current() {
+                pool.grow_ahead(bytes);
+            }
+        })
+    };
+
+    let await_capture: AwaitCapture = {
+        let current = current.clone();
+        Arc::new(move || {
+            if let Some(pool) = current() {
+                pool.wait_while_growing_ahead();
+            }
+        })
+    };
+
     let reserve_backing: ReserveBacking = {
         let current = current.clone();
         Arc::new(move |bytes: usize| {
@@ -534,9 +582,14 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         owner: Some(owner),
         adapter,
         stream: backing.streams,
+        restore_stream: backing.restore_streams,
+        background_stream: backing.background_streams,
+        restore_beside_decode: backing.restore_beside_decode,
         allocate,
         staging: backing.staging,
         prepare_prefill: Some(prepare_prefill),
+        prepare_capture: Some(prepare_capture),
+        await_capture: Some(await_capture),
         reserve_backing: Some(reserve_backing),
         backing_activity: Some(backing_activity),
         can_capture: Some(can_capture),

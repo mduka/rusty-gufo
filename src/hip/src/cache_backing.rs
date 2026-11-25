@@ -18,6 +18,13 @@
 //!   [`TransferStream`] lease accepts one transfer and its completion. A
 //!   pool may share fewer FIFO streams between its leases, each fenced by
 //!   its own event (Gufo #1195). Failed leases and streams are quarantined.
+//!   A pool may create its streams at a HIP stream priority and give each
+//!   lease a fence on the device's copy engine ([`crate::copy_engine`], Gufo
+//!   #1251, #1291): a lease acquired on the engine copies settled restores
+//!   ([`TransferStream::upload_settled`]) there wherever the engine reaches
+//!   both sides, outside every stream, and its completion waits for that
+//!   fence. [`StreamClasses`] are the restore and disk-write pools of a
+//!   component cache.
 //! * Copies: a copy from or into memory of an execution stream (`home`)
 //!   starts after the work queued on `home` so far, and `home` waits for it
 //!   before running anything queued later, like a [`Fork`](crate::Fork).
@@ -64,6 +71,7 @@ use gufo_cache::{
     Adapter, Completion, CompletionSignal, Memory, Region, ResourceLedger, TransferResult,
 };
 
+use crate::copy_engine::{CopyEngine, EngineFence, copy_reachable, engine_readable};
 use crate::deferred;
 use crate::error::{HipError, check};
 use crate::memory::{Allocation, DeviceSlice, DeviceSliceMut, PinnedBuffer};
@@ -659,6 +667,11 @@ struct PoolState {
     degraded: AtomicBool,
     /// Per lease: leased, quarantined.
     status: Mutex<Vec<(bool, bool)>>,
+    /// The copy engine that engine leases copy on (Gufo #1291), and one
+    /// fence on it per lease. Every lease drains its fence before its slot
+    /// returns, so the fences go with the pool.
+    engine: Option<CopyEngine>,
+    fences: Vec<EngineFence>,
 }
 
 // SAFETY: HIP stream and event handles may be used from any thread; the
@@ -711,6 +724,21 @@ impl TransferPool {
     /// A failure on a stream quarantines every lease mapped to it. Equal
     /// counts keep exclusive streams, as [`new`](Self::new).
     pub fn with_lanes(capacity: usize, native_streams: usize) -> Result<Self, HipError> {
+        Self::with_priority(capacity, native_streams, 0, None)
+    }
+
+    /// [`with_lanes`](Self::with_lanes) whose native streams have the HIP
+    /// stream `priority` when it is nonzero (lower is greater; -1 is the
+    /// greatest on gfx1151), and, with an `engine`, a fence on it for each
+    /// lease, so that leases acquired on the engine
+    /// ([`try_acquire_engine`](Self::try_acquire_engine)) copy there (Gufo
+    /// #1251, #1291).
+    pub fn with_priority(
+        capacity: usize,
+        native_streams: usize,
+        priority: i32,
+        engine: Option<CopyEngine>,
+    ) -> Result<Self, HipError> {
         if capacity == 0 || native_streams == 0 || native_streams > capacity {
             return Err(HipError::refused("invalid transfer pool resource counts"));
         }
@@ -722,6 +750,8 @@ impl TransferPool {
             shared,
             degraded: AtomicBool::new(false),
             status: Mutex::new(vec![(false, false); capacity]),
+            engine,
+            fences: Vec::with_capacity(capacity),
         };
         let flags = if shared {
             sys::HIP_EVENT_DISABLE_TIMING | sys::HIP_EVENT_RELEASE_TO_SYSTEM
@@ -732,11 +762,29 @@ impl TransferPool {
         for i in 0..capacity {
             if i < native_streams {
                 let mut stream = std::ptr::null_mut();
-                // SAFETY: valid out-pointer.
-                let status = unsafe {
-                    sys::hipStreamCreateWithFlags(&mut stream, sys::HIP_STREAM_NON_BLOCKING)
+                let status = if priority == 0 {
+                    // SAFETY: valid out-pointer.
+                    unsafe {
+                        sys::hipStreamCreateWithFlags(&mut stream, sys::HIP_STREAM_NON_BLOCKING)
+                    }
+                } else {
+                    // SAFETY: valid out-pointer.
+                    unsafe {
+                        sys::hipStreamCreateWithPriority(
+                            &mut stream,
+                            sys::HIP_STREAM_NON_BLOCKING,
+                            priority,
+                        )
+                    }
                 };
-                check(status, "hipStreamCreateWithFlags")?;
+                check(
+                    status,
+                    if priority == 0 {
+                        "hipStreamCreateWithFlags"
+                    } else {
+                        "hipStreamCreateWithPriority"
+                    },
+                )?;
                 state.lanes.push(Lane {
                     stream,
                     failed: AtomicBool::new(false),
@@ -757,6 +805,9 @@ impl TransferPool {
                 let status = unsafe { sys::hipEventCreateWithFlags(event, flags) };
                 check(status, "hipEventCreateWithFlags")?;
             }
+            if let Some(engine) = &state.engine {
+                state.fences.push(EngineFence::new(engine)?);
+            }
         }
         Ok(Self {
             state: Arc::new(state),
@@ -772,11 +823,29 @@ impl TransferPool {
         self.state.lanes.len()
     }
 
+    /// Whether leases can copy on a copy engine (Gufo `HasEngine`).
+    pub fn has_engine(&self) -> bool {
+        self.state.engine.is_some()
+    }
+
     /// A free, healthy lease; `None` when every lease is taken or
     /// quarantined. A shared pool exhausted after any quarantine returns a
     /// stream that refuses every transfer instead, so its consumers fail
     /// rather than wait for lost capacity. Creates no HIP object.
     pub fn try_acquire(&self) -> Option<TransferStream> {
+        self.acquire(false)
+    }
+
+    /// [`try_acquire`](Self::try_acquire) of a lease that copies on the
+    /// pool's copy engine where the pool has one, else a plain lease (Gufo
+    /// `TryAcquire(true)`). Only [`TransferStream::upload_settled`] copies
+    /// there; transfers ordered against an execution stream keep HIP
+    /// streams.
+    pub fn try_acquire_engine(&self) -> Option<TransferStream> {
+        self.acquire(true)
+    }
+
+    fn acquire(&self, on_engine: bool) -> Option<TransferStream> {
         let mut status = lock(&self.state.status);
         let lanes = self.state.lanes.len();
         let index = status.iter().enumerate().position(|(i, &(busy, failed))| {
@@ -793,11 +862,14 @@ impl TransferPool {
         Some(TransferStream {
             snapshot: true,
             kernel_copies: 0,
+            engine_copies: 0,
             lease: Arc::new(Lease {
                 state: self.state.clone(),
                 index: index.unwrap_or(0),
                 failed: AtomicBool::new(lost),
                 lost,
+                on_engine: on_engine && !lost && self.state.engine.is_some(),
+                engine_used: AtomicBool::new(false),
                 fence: Mutex::new(Fence::default()),
             }),
             sealed: false,
@@ -813,6 +885,65 @@ impl TransferPool {
         Arc::new(move || {
             pool.try_acquire()
                 .map(|stream| Box::new(stream) as Box<dyn gufo_cache::Stream>)
+        })
+    }
+
+    /// The pool as the cache's stream lease, leasing on the copy engine
+    /// while `on_engine()` holds on the leasing thread (Gufo
+    /// `TryAcquire(cache::CopyingBesideDecode())`).
+    pub fn engine_lease(&self, on_engine: fn() -> bool) -> gufo_cache::StreamLease {
+        let pool = self.clone();
+        Arc::new(move || {
+            pool.acquire(on_engine())
+                .map(|stream| Box::new(stream) as Box<dyn gufo_cache::Stream>)
+        })
+    }
+}
+
+/// Restore leases of a component cache (Gufo #1251). A restore's copies
+/// submit in milliseconds but completed only after other sessions' captures
+/// and persistence queued on the shared FIFO streams (up to 2.9 s measured;
+/// 2.47 GB in 31 ms on the restore streams).
+pub const RESTORE_LEASES: usize = 16;
+/// The native streams the restore leases share.
+pub const RESTORE_STREAMS: usize = 2;
+/// The restore streams' HIP priority: the greatest on gfx1151.
+pub const RESTORE_PRIORITY: i32 = -1;
+/// Disk-persistence leases, on a stream of their own so that writes never
+/// queue in front of a restore or a capture (Gufo #1251).
+pub const BACKGROUND_LEASES: usize = 8;
+/// The native streams the disk-persistence leases share.
+pub const BACKGROUND_STREAMS: usize = 1;
+
+/// The stream classes of a component cache beside its shared pool (Gufo
+/// `restore` and `background` in `CreateHipComponentCacheResources`).
+#[derive(Clone)]
+pub struct StreamClasses {
+    /// Foreground restores. With a copy engine, restores beside decode
+    /// lease on it ([`TransferPool::engine_lease`], Gufo #1291): on these
+    /// streams each copy waited behind a whole decode graph, as HIP pools
+    /// them onto the executor's hardware queue (2.2 GB took 2.6 s beside
+    /// decode, 0.25 s inline). Inline restores keep the copy kernel, faster
+    /// alone (117-124 vs 54-65 GB/s).
+    pub restore: TransferPool,
+    /// Disk persistence.
+    pub background: TransferPool,
+}
+
+impl StreamClasses {
+    /// Both pools, the restore pool with `engine` ([`device_copy_engine`]
+    /// in serving).
+    ///
+    /// [`device_copy_engine`]: crate::copy_engine::device_copy_engine
+    pub fn new(engine: Option<CopyEngine>) -> Result<Self, HipError> {
+        Ok(Self {
+            restore: TransferPool::with_priority(
+                RESTORE_LEASES,
+                RESTORE_STREAMS,
+                RESTORE_PRIORITY,
+                engine,
+            )?,
+            background: TransferPool::with_lanes(BACKGROUND_LEASES, BACKGROUND_STREAMS)?,
         })
     }
 }
@@ -833,6 +964,10 @@ struct Lease {
     failed: AtomicBool,
     /// Capacity lost to quarantine: no lease behind this stream.
     lost: bool,
+    /// Acquired to copy on the pool's copy engine (Gufo `on_engine`).
+    on_engine: bool,
+    /// An engine copy was queued: drains wait for the engine fence.
+    engine_used: AtomicBool,
     /// Serializes drains of the stream and the completion (Gufo's
     /// `drain_mutex`); never held while the pool's status is locked.
     fence: Mutex<Fence>,
@@ -841,6 +976,21 @@ struct Lease {
 impl Lease {
     fn lane(&self) -> &Lane {
         &self.state.lanes[self.index % self.state.lanes.len()]
+    }
+
+    /// This lease's fence on the pool's copy engine, when it copies there.
+    fn engine_fence(&self) -> Option<&EngineFence> {
+        if self.on_engine {
+            self.state.fences.get(self.index)
+        } else {
+            None
+        }
+    }
+
+    /// No engine copy of this lease is in flight (Gufo `EngineDone`).
+    fn engine_done(&self) -> bool {
+        !self.engine_used.load(Ordering::Acquire)
+            || self.engine_fence().is_none_or(EngineFence::done)
     }
 
     fn events(&self) -> &Events {
@@ -879,15 +1029,22 @@ impl Lease {
         fence.settled = false;
     }
 
-    /// Settles all work this lease queued on its lane; reports any failure
-    /// so far. An exclusive lease synchronizes its stream; a shared one
-    /// waits for its own event, recorded behind its work, so it never waits
-    /// for another lease's later work on the lane.
+    /// Settles all work this lease queued on its lane and its copy engine;
+    /// reports any failure so far. An exclusive lease synchronizes its
+    /// stream; a shared one waits for its own event, recorded behind its
+    /// work, so it never waits for another lease's later work on the lane.
     fn drain(&self) -> TransferResult {
         if self.lost {
             return TransferResult::Failed;
         }
         let mut fence = lock(&self.fence);
+        // Engine copies hold their operands until the engine finishes them,
+        // even after a failure elsewhere in the lease.
+        if self.engine_used.load(Ordering::Acquire)
+            && let Some(engine) = self.engine_fence()
+        {
+            engine.wait();
+        }
         if !self.state.shared {
             // SAFETY: a live stream handle of this lease.
             let status = unsafe { sys::hipStreamSynchronize(self.lane().stream) };
@@ -955,16 +1112,20 @@ struct Signal {
     keep: Vec<Keep>,
     /// A bound transfer's home stream, which holds its copies.
     home: Option<Arc<StreamInner>>,
+    /// The completion event was recorded behind work on a HIP stream; false
+    /// for an engine lease that queued work on none.
+    native: bool,
 }
 
 impl Signal {
     /// Settles the transfer: its completion event, and when that fails,
     /// every stream its copies may still run on (a bound transfer's home
-    /// too), so nothing uses the kept memory afterwards. A shared lease's
-    /// completion on its lane is its drain fence.
+    /// too), then its engine copies, so nothing uses the kept memory
+    /// afterwards. A shared lease's completion on its lane is its drain
+    /// fence.
     fn settle(&self) -> TransferResult {
         let on_lane = self.home.is_none();
-        if !self.lease.state.shared || !on_lane {
+        if self.native && (!self.lease.state.shared || !on_lane) {
             // SAFETY: a live event handle of this lease.
             let status = unsafe { sys::hipEventSynchronize(self.lease.events().done) };
             if check(status, "hipEventSynchronize").is_err() {
@@ -981,6 +1142,13 @@ impl Signal {
 
 impl CompletionSignal for Signal {
     fn ready(&self) -> bool {
+        if !self.lease.engine_done() {
+            return false;
+        }
+        // An engine lease without work on a stream records no event.
+        if !self.native {
+            return true;
+        }
         // SAFETY: a live event handle of this lease.
         let status = unsafe { sys::hipEventQuery(self.lease.events().done) };
         if status != sys::HIP_SUCCESS && status != sys::HIP_ERROR_NOT_READY {
@@ -1015,6 +1183,8 @@ pub struct TransferStream {
     snapshot: bool,
     /// Snapshot kernel launches on this lease, for the tests.
     kernel_copies: usize,
+    /// Copies queued on the copy engine, for the tests.
+    engine_copies: usize,
     /// Gufo's `BindTo`: copies run on their memory's home stream.
     bound: bool,
     /// While bound, the home stream the copies were queued on until the
@@ -1027,6 +1197,40 @@ pub struct TransferStream {
 struct HostSide {
     host: *mut u8,
     alias: Option<usize>,
+}
+
+impl HostSide {
+    /// The same pages from byte `offset` on.
+    fn at(&self, offset: usize) -> Self {
+        Self {
+            host: self.host.wrapping_add(offset),
+            alias: self.alias.map(|alias| alias + offset),
+        }
+    }
+}
+
+/// The source of a restore copy: host pages, or the device address of rows
+/// another slot lends ([`DeviceRows`], settled when lent).
+enum UploadSource {
+    Host(HostSide),
+    Rows(usize),
+}
+
+impl UploadSource {
+    fn address(&self) -> usize {
+        match self {
+            Self::Host(host) => host.host as usize,
+            Self::Rows(address) => *address,
+        }
+    }
+
+    /// The same source from byte `offset` on.
+    fn at(&self, offset: usize) -> Self {
+        match self {
+            Self::Host(host) => Self::Host(host.at(offset)),
+            Self::Rows(address) => Self::Rows(address + offset),
+        }
+    }
 }
 
 /// The host side of `region`'s pages, with an access of the range.
@@ -1288,9 +1492,139 @@ impl TransferStream {
         self.snapshot = false;
     }
 
+    /// Whether this lease copies on its pool's copy engine (Gufo
+    /// `OnEngine`): [`TransferPool::try_acquire_engine`] of a pool with one.
+    pub fn on_engine(&self) -> bool {
+        self.lease.on_engine
+    }
+
+    /// Copies queued on the copy engine by this lease so far: which path
+    /// the copies took.
+    #[cfg(feature = "cache-testing")]
+    pub fn engine_copies(&self) -> usize {
+        self.engine_copies
+    }
+
+    /// Queues one copy on the copy engine (Gufo `EngineCopy`), ordered
+    /// against no stream and no other engine copy; the lease's drains and
+    /// completion wait for it. A refusal fails the lease but not its lane:
+    /// it implicates the engine. The caller checked both ranges with
+    /// [`engine_readable`] and holds them as for any copy of the lease.
+    fn engine_copy(
+        &mut self,
+        destination: usize,
+        source: usize,
+        bytes: usize,
+    ) -> Result<(), HipError> {
+        let Some(engine) = self.lease.engine_fence() else {
+            return Err(HipError::refused(
+                "transfer stream cannot copy on an engine",
+            ));
+        };
+        self.lease.engine_used.store(true, Ordering::Release);
+        if bytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: the engine reaches both ranges in place (the caller's
+        // `engine_readable` check); they are `bytes` long and stay allocated,
+        // host pages under their access, until the completion settles, which
+        // waits for this fence. The source is under a read access or settled
+        // lent rows, and nothing else writes the destination meanwhile (the
+        // settled-restore contract of `upload_settled`).
+        let queued = unsafe { engine.copy(destination as *mut u8, source as *const u8, bytes) };
+        if queued {
+            self.engine_copies += 1;
+            return Ok(());
+        }
+        self.lease.fail(false);
+        let _ = self.drain();
+        Err(HipError::refused("the copy engine refused a copy"))
+    }
+
+    /// Gufo's `CopySnapshotToDevice` through a transfer lease: a lease on
+    /// the copy engine copies there what the engine reaches in place from
+    /// the start of the range (device memory, and registered host pages
+    /// whose device alias is their own address); the rest, and every copy of
+    /// another lease, takes the stream path on the lease's lane.
+    fn copy_to_device(
+        &mut self,
+        destination: usize,
+        source: &UploadSource,
+        bytes: usize,
+    ) -> Result<(), HipError> {
+        let from = source.address();
+        let done = if self.lease.on_engine {
+            copy_reachable(
+                bytes,
+                // The engine writes by address too.
+                |offset, left| {
+                    engine_readable(from + offset, left)
+                        .min(engine_readable(destination + offset, left))
+                },
+                |offset, run| self.engine_copy(destination + offset, from + offset, run),
+            )?
+        } else {
+            0
+        };
+        if done == bytes {
+            return Ok(());
+        }
+        self.copy_on_stream(destination + done, &source.at(done), bytes - done)
+    }
+
+    /// A restore copy on the lease's stream (or its bound home stream):
+    /// host pages take the snapshot rule, rows another slot lends copy
+    /// device to device (Gufo keeps HIP's copy for borrowed GPU rows).
+    fn copy_on_stream(
+        &mut self,
+        destination: usize,
+        source: &UploadSource,
+        bytes: usize,
+    ) -> Result<(), HipError> {
+        match source {
+            UploadSource::Host(host) => self.copy_snapshot(destination, host, bytes, false),
+            UploadSource::Rows(address) => self.copy(
+                destination as *mut u8,
+                *address as *const u8,
+                bytes,
+                sys::HIP_MEMCPY_DEVICE_TO_DEVICE,
+            ),
+        }
+    }
+
+    /// The source of a restore copy, held until the completion settles:
+    /// host pages under a read access, or rows another slot lends (settled
+    /// when lent).
+    fn upload_source(&mut self, source: &Region) -> Result<UploadSource, HipError> {
+        if let Some(rows) = device_rows(source) {
+            if source.offset() + source.len() > rows.len {
+                return Err(HipError::refused("device rows range out of bounds"));
+            }
+            let address = rows.address + source.offset();
+            self.keep.push(Box::new(rows));
+            return Ok(UploadSource::Rows(address));
+        }
+        let (host, access) = host_side(source, false)?;
+        self.keep.push(access);
+        Ok(UploadSource::Host(host))
+    }
+
     /// Seals the lease: the completion of everything submitted on it.
     pub fn complete(&mut self) -> Result<Completion, HipError> {
         self.open()?;
+        let native = self.home.is_some() || lock(&self.lease.fence).lane_used;
+        if self.lease.on_engine && !native {
+            // No event: a marker on a native stream that shares a hardware
+            // queue with decode graphs would complete only after them, as
+            // copies there did.
+            self.sealed = true;
+            return Ok(Completion::new(Box::new(Signal {
+                lease: self.lease.clone(),
+                keep: std::mem::take(&mut self.keep),
+                home: None,
+                native: false,
+            })));
+        }
         let (done, stream) = (self.lease.events().done, self.raw());
         // SAFETY: live handles.
         let status = check(
@@ -1310,6 +1644,7 @@ impl TransferStream {
             lease: self.lease.clone(),
             keep: std::mem::take(&mut self.keep),
             home: self.home.take(),
+            native: true,
         })))
     }
 
@@ -1355,39 +1690,15 @@ impl TransferStream {
         if source.len() != destination.len() {
             return Err(HipError::refused("upload length mismatch"));
         }
-        // Rows another slot lends copy device to device (Gufo keeps HIP's
-        // copy for borrowed GPU rows); host pages take the snapshot rule.
-        // Lent rows are settled: their writers finished before the lend.
-        let rows = device_rows(source);
-        let host = match &rows {
-            Some(rows) => {
-                if source.offset() + source.len() > rows.len {
-                    return Err(HipError::refused("device rows range out of bounds"));
-                }
-                self.keep.push(Box::new(rows.clone()));
-                None
-            }
-            None => {
-                let (host, access) = host_side(source, false)?;
-                self.keep.push(access);
-                Some(host)
-            }
-        };
+        // Rows another slot lends copy device to device, host pages take the
+        // snapshot rule (`copy_on_stream`), also on a lease on the copy
+        // engine: this transfer keeps `home`'s order. Lent rows are settled:
+        // their writers finished before the lend.
+        let source = self.upload_source(source)?;
         self.keep.push(Box::new(destination.allocation().clone()));
         self.follow(home)?;
         let bytes = destination.len();
-        match (&rows, host) {
-            (Some(rows), _) => self.copy(
-                destination.as_mut_ptr(),
-                (rows.address + source.offset()) as *const u8,
-                bytes,
-                sys::HIP_MEMCPY_DEVICE_TO_DEVICE,
-            )?,
-            (None, Some(host)) => {
-                self.copy_snapshot(destination.as_mut_ptr() as usize, &host, bytes, false)?;
-            }
-            (None, None) => return Err(HipError::refused("upload without a source")),
-        }
+        self.copy_on_stream(destination.as_mut_ptr() as usize, &source, bytes)?;
         self.join(home)?;
         self.complete()
     }
@@ -1490,10 +1801,13 @@ impl TransferStream {
         self.complete()
     }
 
-    /// Copies host pages into several pieces of settled device memory with
-    /// one completion (a restore): no stream writes or reads the memory
-    /// until the completion settled, which the caller waits for before the
-    /// memory's owner runs again.
+    /// Copies host pages, or rows another slot lends, into several pieces of
+    /// settled device memory with one completion (a restore): no stream
+    /// writes or reads the memory until the completion settled, which the
+    /// caller waits for before the memory's owner runs again. A lease on the
+    /// copy engine copies there whatever the engine reaches in place, the
+    /// rest on its stream (Gufo's `CopySnapshotToDevice` through a
+    /// `TransferStream`).
     pub fn upload_settled(
         &mut self,
         pieces: Vec<(Region, DeviceSliceMut<'_, u8>)>,
@@ -1505,18 +1819,123 @@ impl TransferStream {
         {
             return Err(HipError::refused("upload length mismatch"));
         }
-        let mut hosts = Vec::with_capacity(pieces.len());
+        let mut sources = Vec::with_capacity(pieces.len());
         for (source, destination) in &pieces {
-            let (host, access) = host_side(source, false)?;
-            self.keep.push(access);
+            sources.push(self.upload_source(source)?);
             self.keep.push(Box::new(destination.allocation().clone()));
-            hosts.push(host);
         }
-        for ((_, mut destination), host) in pieces.into_iter().zip(hosts) {
+        for ((_, mut destination), source) in pieces.into_iter().zip(sources) {
             let bytes = destination.len();
-            self.copy_snapshot(destination.as_mut_ptr() as usize, &host, bytes, false)?;
+            self.copy_to_device(destination.as_mut_ptr() as usize, &source, bytes)?;
         }
         self.complete()
+    }
+
+    /// Copies settled device `planes`, each `rows * width` contiguous
+    /// bytes, into host pages `destination` of `rows` rows of
+    /// `planes.len() * width` bytes: plane `i` fills the `i`-th `width`
+    /// bytes of every row (Gufo's per-head `hipMemcpy2DAsync` from
+    /// head-major planes into token-major rows), with one completion on the
+    /// lease's stream. Settled as for
+    /// [`download_settled`](Self::download_settled).
+    pub fn download_interleaved_settled(
+        &mut self,
+        planes: &[DeviceSlice<'_, u8>],
+        destination: &Region,
+        width: usize,
+    ) -> Result<Completion, HipError> {
+        self.open()?;
+        let rows = interleaved_rows(
+            planes.iter().map(DeviceSlice::len),
+            width,
+            destination.len(),
+        )
+        .ok_or(HipError::refused("interleaved download size mismatch"))?;
+        let (host, access) = host_side(destination, true)?;
+        self.keep.push(access);
+        for plane in planes {
+            self.keep.push(Box::new(plane.allocation().clone()));
+        }
+        let pitch = planes.len() * width;
+        for (i, plane) in planes.iter().enumerate() {
+            self.copy_rows(
+                host.host.wrapping_add(i * width) as usize,
+                pitch,
+                plane.address(),
+                width,
+                width,
+                rows,
+                sys::HIP_MEMCPY_DEVICE_TO_HOST,
+            )?;
+        }
+        self.complete()
+    }
+
+    /// The reverse of
+    /// [`download_interleaved_settled`](Self::download_interleaved_settled):
+    /// host pages `source` of token-major rows into settled device
+    /// `planes`, as for [`upload_settled`](Self::upload_settled).
+    pub fn upload_interleaved_settled(
+        &mut self,
+        source: &Region,
+        planes: Vec<DeviceSliceMut<'_, u8>>,
+        width: usize,
+    ) -> Result<Completion, HipError> {
+        self.open()?;
+        let rows = interleaved_rows(planes.iter().map(DeviceSliceMut::len), width, source.len())
+            .ok_or(HipError::refused("interleaved upload size mismatch"))?;
+        let (host, access) = host_side(source, false)?;
+        self.keep.push(access);
+        let pitch = planes.len() * width;
+        for (i, mut plane) in planes.into_iter().enumerate() {
+            self.keep.push(Box::new(plane.allocation().clone()));
+            self.copy_rows(
+                plane.as_mut_ptr() as usize,
+                width,
+                host.host.wrapping_add(i * width) as usize,
+                pitch,
+                width,
+                rows,
+                sys::HIP_MEMCPY_HOST_TO_DEVICE,
+            )?;
+        }
+        self.complete()
+    }
+
+    /// One strided copy of `rows` rows of `width` bytes between ranges the
+    /// caller checked and holds ([`interleaved_rows`]).
+    #[allow(clippy::too_many_arguments)]
+    fn copy_rows(
+        &mut self,
+        destination: usize,
+        destination_pitch: usize,
+        source: usize,
+        source_pitch: usize,
+        width: usize,
+        rows: usize,
+        kind: i32,
+    ) -> Result<(), HipError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        // SAFETY: each side spans `(rows - 1) * pitch + width` bytes inside
+        // a range the caller checked against its region or device slice
+        // (`interleaved_rows`) and keeps (the host range under its access,
+        // the device allocation alive) until the completion settles; the
+        // copy touches exactly `rows` rows of `width` bytes on each side.
+        let status = unsafe {
+            sys::hipMemcpy2DAsync(
+                destination as *mut c_void,
+                destination_pitch,
+                source as *const c_void,
+                source_pitch,
+                width,
+                rows,
+                kind,
+                self.raw(),
+            )
+        };
+        check(status, "hipMemcpy2DAsync").map_err(|error| self.fail(error))
     }
 
     /// Copies lent rows (`source`, a [`DeviceRows`] region, settled when
@@ -1561,6 +1980,26 @@ impl Drop for TransferStream {
     }
 }
 
+/// The rows of an interleaved copy between planes of `lens` bytes and
+/// `host` bytes of token-major rows, `width` bytes per plane in each row:
+/// every plane holds the same whole number of rows, and the host bytes hold
+/// exactly those rows of all planes. `None` otherwise.
+fn interleaved_rows(
+    lens: impl ExactSizeIterator<Item = usize>,
+    width: usize,
+    host: usize,
+) -> Option<usize> {
+    let pitch = width.checked_mul(lens.len()).filter(|&pitch| pitch != 0)?;
+    let mut rows = None;
+    for len in lens {
+        if !len.is_multiple_of(width) || *rows.get_or_insert(len / width) != len / width {
+            return None;
+        }
+    }
+    let rows = rows?;
+    (rows.checked_mul(pitch)? == host).then_some(rows)
+}
+
 /// The cache's observed-row copy: [`TransferStream::download_rows`] on a
 /// leased stream.
 pub fn copy_observed_rows() -> CopyRows {
@@ -1592,18 +2031,34 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
     }
     let pool =
         TransferPool::with_lanes(hooks.leases(), hooks.transfer_streams).map_err(cache_error)?;
+    // Restores and disk writes take their own streams (Gufo #1251); restores
+    // beside decode lease on the copy engine.
+    let classes =
+        StreamClasses::new(crate::copy_engine::device_copy_engine()).map_err(cache_error)?;
     (hooks.info)(&format!(
         "schema=component-cache-v1 event=transfer_resources native_streams={} \
-         event_leases={} allocation=eager",
+         event_leases={} allocation=eager restore_engine={}",
         pool.native_streams(),
-        pool.capacity()
+        pool.capacity(),
+        if classes.restore.has_engine() {
+            "sdma"
+        } else {
+            "none"
+        }
     ));
     let backing = BackingProvider {
         pages: Arc::new(PinnedPageProvider { pin: true }),
         streams: pool.lease(),
+        restore_streams: Some(
+            classes
+                .restore
+                .engine_lease(gufo_cache::streaming::copying_beside_decode),
+        ),
+        background_streams: Some(classes.background.lease()),
+        restore_beside_decode: classes.restore.has_engine(),
         staging: pinned_staging(),
         copy_observed_rows: Some(copy_observed_rows()),
-        owner: Some(Arc::new(pool)),
+        owner: Some(Arc::new((pool, classes))),
     };
     gufo_cache::resources::component_cache_resources(adapter, ledger, hooks, backing)
 }
@@ -1781,29 +2236,80 @@ impl CopyRuns {
     /// destination; false, changing nothing, when one of them cannot be
     /// gathered or the batch has no room for all.
     pub fn download(&mut self, pieces: Vec<(DeviceSlice<'_, u8>, Region)>) -> bool {
+        let home = self.home;
+        match self.download_runs(pieces, |source| {
+            source.home_stream().is_none_or(|stream| stream == home)
+        }) {
+            Some((runs, keep)) => {
+                self.commit(runs, keep);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// [`download`](Self::download) of memory of the stream `fence` was
+    /// recorded on, read on `stream`, the batch's own: `stream` first waits,
+    /// GPU side, for the work the fence holds (`hipStreamWaitEvent`), so a
+    /// later launch of the batch reads the sources after their writers and
+    /// after nothing else queued on their stream (the Gemma 4 extension
+    /// gathers on a copy stream of its own behind per-session fences). The
+    /// holder promises, as for [`Settled::after`], that no work writing the
+    /// sources was queued on their stream since the recording, and that
+    /// none is until the launch's completion settles. `Ok(false)`, changing
+    /// nothing and waiting for nothing, when `download` would refuse or a
+    /// source is not memory of the fence's stream.
+    pub fn download_fenced(
+        &mut self,
+        stream: &Stream,
+        pieces: Vec<(DeviceSlice<'_, u8>, Region)>,
+        fence: &crate::StreamFence,
+    ) -> Result<bool, HipError> {
+        if stream.id() != self.home {
+            return Err(HipError::refused("copy runs of another stream"));
+        }
+        let owner = fence.stream().ok_or(HipError::refused(
+            "copy runs behind an unrecorded stream fence",
+        ))?;
+        // As for lent rows: memory of the fenced stream, not memory a fork
+        // hands over to or lends to a side stream.
+        let Some((runs, keep)) = self.download_runs(pieces, |source| {
+            source.allocation().home_stream() == Some(owner) && source.home_stream() == Some(owner)
+        }) else {
+            return Ok(false);
+        };
+        stream.wait_event(fence.event())?;
+        self.commit(runs, keep);
+        Ok(true)
+    }
+
+    /// The runs of `pieces` with their accesses and memory, each source
+    /// admitted by `owned`; `None` when one cannot be gathered or the batch
+    /// has no room for all.
+    #[allow(clippy::type_complexity)]
+    fn download_runs(
+        &self,
+        pieces: Vec<(DeviceSlice<'_, u8>, Region)>,
+        owned: impl Fn(&DeviceSlice<'_, u8>) -> bool,
+    ) -> Option<(Vec<(usize, usize, usize)>, Vec<Keep>)> {
         if pieces.len() > self.remaining() {
-            return false;
+            return None;
         }
         let mut runs = Vec::with_capacity(pieces.len());
         let mut keep: Vec<Keep> = Vec::with_capacity(2 * pieces.len());
         for (source, destination) in &pieces {
-            if source.home_stream().is_some_and(|home| home != self.home)
-                || source.len() != destination.len()
-            {
-                return false;
+            if !owned(source) || source.len() != destination.len() {
+                return None;
             }
-            let Some((to, access)) = device_side(destination, true) else {
-                return false;
-            };
+            let (to, access) = device_side(destination, true)?;
             if !Self::admits(source.address(), to, source.len()) {
-                return false;
+                return None;
             }
             keep.push(access);
             keep.push(Box::new(source.allocation().clone()));
             runs.push((source.address(), to, source.len()));
         }
-        self.commit(runs, keep);
-        true
+        Some((runs, keep))
     }
 
     /// Adds copies of each source into its destination (memory of the home
@@ -2046,9 +2552,29 @@ impl Drop for RunsSignal {
     }
 }
 
+#[cfg(test)]
+mod host_tests {
+    use super::interleaved_rows;
+
+    /// An interleaved copy moves whole rows: every plane holds the same
+    /// number, and the host bytes hold exactly those rows of all planes.
+    #[test]
+    fn interleaved_rows_need_whole_equal_rows() {
+        assert_eq!(interleaved_rows([8, 8].into_iter(), 4, 16), Some(2));
+        assert_eq!(interleaved_rows([0, 0].into_iter(), 4, 0), Some(0));
+        assert_eq!(interleaved_rows([8, 4].into_iter(), 4, 12), None);
+        assert_eq!(interleaved_rows([6, 6].into_iter(), 4, 12), None);
+        assert_eq!(interleaved_rows([8, 8].into_iter(), 4, 20), None);
+        assert_eq!(interleaved_rows([8, 8].into_iter(), 0, 0), None);
+        assert_eq!(interleaved_rows(std::iter::empty(), 4, 0), None);
+        assert_eq!(interleaved_rows([8, 8].into_iter(), usize::MAX, 0), None);
+    }
+}
+
 #[cfg(all(test, feature = "gpu"))]
 mod tests {
     use super::*;
+    use crate::copy_engine::fake::FakeEngine;
     use crate::fault;
     use crate::memory::DeviceBuffer;
 
@@ -2237,6 +2763,72 @@ mod tests {
         drop(graph);
     }
 
+    /// A batch on a stream of its own takes memory of another stream behind
+    /// a fence of that stream: refused without a recording, on another
+    /// stream than the batch's and for memory of a third stream; accepted,
+    /// the batch's stream waits for the fenced work, GPU side, before
+    /// anything queued on it later, and the batch holds its pages until its
+    /// launch settles.
+    #[test]
+    fn fenced_copy_runs_wait_for_the_fence() {
+        let model = Stream::new().expect("stream");
+        let copies = Stream::new().expect("stream");
+        let other = Stream::new().expect("stream");
+        let device = model.alloc::<u8>(4096).expect("device");
+        let foreign = other.alloc::<u8>(4096).expect("foreign");
+        let mut busy = model.alloc::<u8>(256 << 20).expect("busy");
+        let pages = Region::new(PinnedPages::commit(4096, true).expect("pages"));
+        let mut runs = CopyRuns::new(&copies, 4).expect("runs");
+        let mut fence = crate::StreamFence::new().expect("fence");
+        fn piece<'a>(
+            source: &'a DeviceBuffer<u8>,
+            pages: &Region,
+        ) -> Vec<(DeviceSlice<'a, u8>, Region)> {
+            vec![(source.as_slice(), pages.clone())]
+        }
+        assert!(
+            runs.download_fenced(&copies, piece(&device, &pages), &fence)
+                .is_err(),
+            "an unrecorded fence"
+        );
+        for _ in 0..16 {
+            model.fill_bytes(busy.as_mut_slice(), 1).expect("fill");
+        }
+        fence.record(&model).expect("record");
+        assert!(
+            runs.download_fenced(&model, piece(&device, &pages), &fence)
+                .is_err()
+        );
+        assert!(
+            !runs
+                .download_fenced(&copies, piece(&foreign, &pages), &fence)
+                .expect("checked")
+        );
+        assert!(runs.is_empty());
+        assert!(
+            runs.download_fenced(&copies, piece(&device, &pages), &fence)
+                .expect("fenced")
+        );
+        assert_eq!(runs.len(), 1);
+        let after = Event::new().expect("event");
+        copies.record(&after).expect("record");
+        assert!(
+            !after.query().expect("query"),
+            "the batch's stream waits for the fenced work"
+        );
+        assert!(
+            pages.copy_from(&[1; 4096]).is_err(),
+            "the batch holds the pages"
+        );
+        let prepared = runs.prepare(&copies).expect("prepare").expect("a batch");
+        let mut done = prepared.finish(Ok(())).expect("finish");
+        assert_eq!(done.wait(), TransferResult::Succeeded);
+        drop(done);
+        assert!(after.query().expect("query"));
+        assert!(pages.copy_from(&[1; 4096]).is_ok());
+        drop(busy);
+    }
+
     /// A shared pool maps lease `i` to lane `i % lanes` (Gufo #1195). A
     /// lease's completion waits for its own fence, not for later work of
     /// another lease on the same lane, and its ordered transfers run on
@@ -2349,5 +2941,189 @@ mod tests {
         fault::inject("hipEventSynchronize", 1);
         assert_eq!(completion.wait(), TransferResult::Failed);
         assert!(queued.query().expect("query"), "the home stream drained");
+    }
+
+    /// Performs a fake engine's copy as a blocking HIP copy.
+    ///
+    /// # Safety
+    ///
+    /// Both ranges are `bytes` of live memory HIP can copy between.
+    unsafe fn hip_copy(destination: usize, source: usize, bytes: usize) {
+        // SAFETY: the caller's contract.
+        let status = unsafe {
+            sys::hipMemcpyWithStream(
+                destination as *mut c_void,
+                source as *const c_void,
+                bytes,
+                4, // hipMemcpyDefault
+                std::ptr::null_mut(),
+            )
+        };
+        check(status, "fake engine copy").expect("fake engine copy");
+    }
+
+    fn fake_engine_pool(engine: &Arc<FakeEngine>, capacity: usize, lanes: usize) -> TransferPool {
+        let engine = CopyEngine {
+            engine: engine.clone(),
+        };
+        TransferPool::with_priority(capacity, lanes, RESTORE_PRIORITY, Some(engine)).expect("pool")
+    }
+
+    fn device_bytes(stream: &Stream, device: &DeviceBuffer<u8>) -> Vec<u8> {
+        let mut bytes = vec![0; device.len()];
+        stream
+            .download_blocking(device.as_slice(), &mut bytes)
+            .expect("download");
+        bytes
+    }
+
+    /// Engine leases complete when their engine copies do, with no event on
+    /// a native stream, so nothing waits behind work queued there; native
+    /// work in the same lease is covered too. Releasing a lease waits for
+    /// its engine copies, a refused copy fails the lease but not its lane,
+    /// and the pool's fences go with the pool (Gufo `EngineTransfers`).
+    #[test]
+    fn engine_leases_complete_with_their_engine_copies() {
+        const BYTES: usize = 8192;
+        let engine = Arc::new(FakeEngine::new(hip_copy));
+        let pool = fake_engine_pool(&engine, 4, 1);
+        assert!(pool.has_engine());
+        assert_eq!(engine.live(), 4);
+        // Without asking, a lease copies on its stream.
+        assert!(!pool.try_acquire().expect("plain").on_engine());
+
+        let home = Stream::new().expect("stream");
+        let mut device = home.alloc::<u8>(BYTES).expect("device");
+        let mut second = home.alloc::<u8>(BYTES).expect("second");
+        home.fill_bytes(device.as_mut_slice(), 0).expect("fill");
+        home.fill_bytes(second.as_mut_slice(), 0).expect("fill");
+        home.synchronize().expect("settle");
+        let source = Region::new(PinnedPages::commit(BYTES, true).expect("pages"));
+        source.copy_from(&[7; BYTES]).expect("write");
+        let pageable = Region::new(PinnedPages::commit(BYTES, false).expect("pageable"));
+        pageable.copy_from(&[9; BYTES]).expect("write");
+
+        let mut lease = pool.try_acquire_engine().expect("engine lease");
+        assert!(lease.on_engine());
+        fault::inject("hipEventRecord", 1);
+        let mut done = lease
+            .upload_settled(vec![(source.clone(), device.as_mut_slice())])
+            .expect("upload");
+        assert!(
+            fault::take("hipEventRecord").is_some(),
+            "an engine-only completion recorded an event"
+        );
+        assert_eq!((lease.engine_copies, lease.kernel_copies), (1, 0));
+        assert!(!done.ready());
+        engine.finish_all();
+        assert!(done.ready());
+        assert_eq!(done.wait(), TransferResult::Succeeded);
+        drop((done, lease));
+        assert!(device_bytes(&home, &device).iter().all(|&b| b == 7));
+
+        // Engine and stream work in one lease: both land. Pageable pages are
+        // out of the engine's reach.
+        home.fill_bytes(device.as_mut_slice(), 0).expect("fill");
+        home.synchronize().expect("settle");
+        let mut lease = pool.try_acquire_engine().expect("engine lease");
+        let mut done = lease
+            .upload_settled(vec![
+                (source.clone(), device.as_mut_slice()),
+                (pageable.clone(), second.as_mut_slice()),
+            ])
+            .expect("upload");
+        assert_eq!(lease.engine_copies, 1);
+        engine.finish_all();
+        assert_eq!(done.wait(), TransferResult::Succeeded);
+        drop((done, lease));
+        assert!(device_bytes(&home, &device).iter().all(|&b| b == 7));
+        assert!(device_bytes(&home, &second).iter().all(|&b| b == 9));
+
+        // Releasing the completion waits for the engine copies.
+        home.fill_bytes(device.as_mut_slice(), 0).expect("fill");
+        home.synchronize().expect("settle");
+        let waits = engine.state().waits;
+        let mut lease = pool.try_acquire_engine().expect("engine lease");
+        let done = lease
+            .upload_settled(vec![(source.clone(), device.as_mut_slice())])
+            .expect("upload");
+        drop(done);
+        assert!(engine.state().waits > waits);
+        drop(lease);
+        assert!(device_bytes(&home, &device).iter().all(|&b| b == 7));
+
+        // A refused copy fails the lease, not the native lane.
+        engine.state().refuse = true;
+        let mut lease = pool.try_acquire_engine().expect("engine lease");
+        assert!(
+            lease
+                .upload_settled(vec![(source.clone(), device.as_mut_slice())])
+                .is_err()
+        );
+        assert_eq!(
+            gufo_cache::Stream::synchronize(&mut lease),
+            TransferResult::Failed
+        );
+        engine.state().refuse = false;
+        let mut other = pool.try_acquire_engine().expect("a healthy lease");
+        assert_eq!(
+            gufo_cache::Stream::synchronize(&mut other),
+            TransferResult::Succeeded
+        );
+        drop((lease, other));
+
+        // The cache's lease asks the leasing thread whether to copy on the
+        // engine (Gufo `TryAcquire(cache::CopyingBesideDecode())`).
+        thread_local! {
+            static BESIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let leases = pool.engine_lease(|| BESIDE.with(std::cell::Cell::get));
+        let on_engine = |mut stream: Box<dyn gufo_cache::Stream>| {
+            stream
+                .downcast_mut::<TransferStream>()
+                .expect("a HIP transfer stream")
+                .on_engine()
+        };
+        assert!(!on_engine(leases().expect("lease")));
+        BESIDE.with(|beside| beside.set(true));
+        assert!(on_engine(leases().expect("lease")));
+        BESIDE.with(|beside| beside.set(false));
+        drop((leases, pool));
+        assert_eq!(engine.live(), 0);
+
+        // A pool without an engine leases stream copies only.
+        let plain = TransferPool::with_lanes(2, 1).expect("pool");
+        assert!(!plain.has_engine());
+        assert!(!plain.try_acquire_engine().expect("lease").on_engine());
+    }
+
+    /// The stream classes: restores on two greatest-priority streams, disk
+    /// writes on one of their own. A pool whose stream or fence cannot be
+    /// created fails, and the fences it created go with it.
+    #[test]
+    fn stream_classes_and_priority_pools() {
+        let classes = StreamClasses::new(None).expect("classes");
+        let restore = (classes.restore.capacity(), classes.restore.native_streams());
+        let background = (
+            classes.background.capacity(),
+            classes.background.native_streams(),
+        );
+        assert_eq!((restore, background), ((16, 2), (8, 1)));
+        assert!(!classes.restore.has_engine() && !classes.background.has_engine());
+        fault::inject("hipStreamCreateWithPriority", 1);
+        assert!(TransferPool::with_priority(2, 1, RESTORE_PRIORITY, None).is_err());
+        assert!(fault::take("hipStreamCreateWithPriority").is_none());
+        let engine = Arc::new(FakeEngine::new(hip_copy));
+        engine.state().fence_limit = Some(2);
+        let refused = TransferPool::with_priority(
+            4,
+            1,
+            0,
+            Some(CopyEngine {
+                engine: engine.clone(),
+            }),
+        );
+        assert!(refused.is_err());
+        assert_eq!(engine.live(), 0);
     }
 }

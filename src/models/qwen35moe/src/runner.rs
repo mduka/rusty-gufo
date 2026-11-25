@@ -1006,6 +1006,7 @@ impl<D: ServeDraft> QwenState<D> {
 
 impl<D: ServeDraft> text::TextRunnerState for QwenState<D> {
     fn invalidate(&mut self) {
+        self.component.fence.clear();
         self.logits_valid = false;
         if let Some(verifier) = self.verifier.as_mut() {
             verifier.reset();
@@ -1873,15 +1874,17 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
         state: &mut QwenState<D>,
         context: Option<&Arc<ImageContext>>,
     ) -> Result<()> {
-        let exec = self.exec();
-        self.reset_if_pending(&exec.model, state)?;
-        exec.model
-            .configure_vision(
-                &mut state.session,
-                context.map(|c| Arc::clone(&c.prompt)),
-                self.vision.clone(),
-            )
-            .map_err(Error::invalid)
+        self.fenced(state, |state| {
+            let exec = self.exec();
+            self.reset_if_pending(&exec.model, state)?;
+            exec.model
+                .configure_vision(
+                    &mut state.session,
+                    context.map(|c| Arc::clone(&c.prompt)),
+                    self.vision.clone(),
+                )
+                .map_err(Error::invalid)
+        })
     }
 
     fn tool_format(&self) -> ToolFormat {
@@ -1921,30 +1924,32 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
         state: &mut QwenState<D>,
         sampler: &mut SamplerState,
     ) -> Result<Option<TextDecodeSelection>> {
-        self.select_next(state, sampler).map(Some)
+        self.fenced(state, |state| self.select_next(state, sampler).map(Some))
     }
 
     fn prepare_prefix_reuse(&self, state: &mut QwenState<D>, prefix: &[Token]) -> Result<()> {
-        if state.position != prefix.len() || state.frontier.is_none() {
-            return Err(Error::logic(
-                "Qwen retained prefix does not match its target state",
-            ));
-        }
-        if let Some(verifier) = state.verifier.as_mut() {
-            verifier.begin_request();
-            state.sequence.clear();
-            state.sequence.extend_from_slice(prefix);
-            // Verification's frontier may be a sampled draw. A new request
-            // selects from its distribution again, including when it
-            // switches to greedy or omits the published pending token.
-            if !state.resume_tokens.is_empty() && !state.frontier_logits.is_empty() {
-                let mut greedy = SamplerState::new(SamplingConfig::default(), &[])?;
-                state.frontier = Some(greedy.sample(&state.frontier_logits)?);
+        self.fenced(state, |state| {
+            if state.position != prefix.len() || state.frontier.is_none() {
+                return Err(Error::logic(
+                    "Qwen retained prefix does not match its target state",
+                ));
             }
-        }
-        state.frontier_published = false;
-        state.rollback_position = None;
-        Ok(())
+            if let Some(verifier) = state.verifier.as_mut() {
+                verifier.begin_request();
+                state.sequence.clear();
+                state.sequence.extend_from_slice(prefix);
+                // Verification's frontier may be a sampled draw. A new request
+                // selects from its distribution again, including when it
+                // switches to greedy or omits the published pending token.
+                if !state.resume_tokens.is_empty() && !state.frontier_logits.is_empty() {
+                    let mut greedy = SamplerState::new(SamplingConfig::default(), &[])?;
+                    state.frontier = Some(greedy.sample(&state.frontier_logits)?);
+                }
+            }
+            state.frontier_published = false;
+            state.rollback_position = None;
+            Ok(())
+        })
     }
 
     fn prefill(
@@ -1954,12 +1959,14 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
         offset: usize,
         max_input_tokens: usize,
     ) -> Result<TextPrefillStep> {
-        match self.prefill_step(state, prompt, offset, max_input_tokens)? {
-            TextPrefillProgress::Done(step) => Ok(step),
-            // Rolled back to its entry, which stays valid.
-            TextPrefillProgress::Interrupted => Err(Error::runtime("Qwen prefill cancelled")),
-            _ => Err(Error::logic("Qwen prefill stopped inside its step")),
-        }
+        self.fenced(state, |state| {
+            match self.prefill_step(state, prompt, offset, max_input_tokens)? {
+                TextPrefillProgress::Done(step) => Ok(step),
+                // Rolled back to its entry, which stays valid.
+                TextPrefillProgress::Interrupted => Err(Error::runtime("Qwen prefill cancelled")),
+                _ => Err(Error::logic("Qwen prefill stopped inside its step")),
+            }
+        })
     }
 
     fn begin_prefill(
@@ -1967,12 +1974,14 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
         state: &mut QwenState<D>,
         pass: TextPrefillPass<'_>,
     ) -> Result<TextPrefillProgress> {
-        if !pass.boundaries.is_empty() {
-            return Err(Error::logic(
-                "text runner does not support in-pass checkpoints",
-            ));
-        }
-        self.prefill_step(state, pass.prompt, pass.offset, pass.max_input_tokens)
+        self.fenced(state, |state| {
+            if !pass.boundaries.is_empty() {
+                return Err(Error::logic(
+                    "text runner does not support in-pass checkpoints",
+                ));
+            }
+            self.prefill_step(state, pass.prompt, pass.offset, pass.max_input_tokens)
+        })
     }
 
     fn select_next(
@@ -1980,58 +1989,62 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
         state: &mut QwenState<D>,
         sampler: &mut SamplerState,
     ) -> Result<TextDecodeSelection> {
-        let (token, logprobs) = {
-            let model = &mut self.exec().model;
-            let token = Self::select_frontier(model, state, sampler)?;
-            (
+        self.fenced(state, |state| {
+            let (token, logprobs) = {
+                let model = &mut self.exec().model;
+                let token = Self::select_frontier(model, state, sampler)?;
+                (
+                    token,
+                    Self::frontier_logprobs(model, state, token, sampler)?,
+                )
+            };
+            if state.stop_at_eos && self.stop_tokens().contains(token) {
+                return Ok(TextDecodeSelection {
+                    stop: true,
+                    token,
+                    piece: Vec::new(),
+                    logprobs,
+                });
+            }
+            // Keep the selected token apart from the argmax frontier: sampled
+            // cancellation and prompt snapshot restore must not replace it.
+            state.set_pending_token(Some(token));
+            Ok(TextDecodeSelection {
+                stop: false,
                 token,
-                Self::frontier_logprobs(model, state, token, sampler)?,
-            )
-        };
-        if state.stop_at_eos && self.stop_tokens().contains(token) {
-            return Ok(TextDecodeSelection {
-                stop: true,
-                token,
-                piece: Vec::new(),
+                piece: self.tokenizer.decode(&[token]),
                 logprobs,
-            });
-        }
-        // Keep the selected token apart from the argmax frontier: sampled
-        // cancellation and prompt snapshot restore must not replace it.
-        state.set_pending_token(Some(token));
-        Ok(TextDecodeSelection {
-            stop: false,
-            token,
-            piece: self.tokenizer.decode(&[token]),
-            logprobs,
+            })
         })
     }
 
     fn advance(&self, state: &mut QwenState<D>, token: Token) -> Result<()> {
-        if state.verifier.is_some() {
-            return Err(Error::logic(
-                "Qwen speculative decoding requires a multi-token decode step",
-            ));
-        }
-        if state.frontier.is_none() {
-            return Err(Error::logic("Qwen decode state has no retained frontier"));
-        }
-        if state.position >= self.max_context as usize {
-            return Err(Error::length(TOKEN_BEYOND_CONTEXT));
-        }
-        let position =
-            u32::try_from(state.position).map_err(|_| Error::length(TOKEN_BEYOND_CONTEXT))?;
-        continuation::guard_writes(state, state.position, state.position + 1)?;
-        let frontier = self
-            .exec()
-            .model
-            .forward_token(&mut state.session, token, position, true)
-            .map_err(engine)?
-            .ok_or_else(|| Error::runtime("decode returned no token"))?;
-        state.position += 1;
-        state.logits_valid = true;
-        state.set_frontier(frontier);
-        Ok(())
+        self.fenced(state, |state| {
+            if state.verifier.is_some() {
+                return Err(Error::logic(
+                    "Qwen speculative decoding requires a multi-token decode step",
+                ));
+            }
+            if state.frontier.is_none() {
+                return Err(Error::logic("Qwen decode state has no retained frontier"));
+            }
+            if state.position >= self.max_context as usize {
+                return Err(Error::length(TOKEN_BEYOND_CONTEXT));
+            }
+            let position =
+                u32::try_from(state.position).map_err(|_| Error::length(TOKEN_BEYOND_CONTEXT))?;
+            continuation::guard_writes(state, state.position, state.position + 1)?;
+            let frontier = self
+                .exec()
+                .model
+                .forward_token(&mut state.session, token, position, true)
+                .map_err(engine)?
+                .ok_or_else(|| Error::runtime("decode returned no token"))?;
+            state.position += 1;
+            state.logits_valid = true;
+            state.set_frontier(frontier);
+            Ok(())
+        })
     }
 
     fn decode_step(
@@ -2040,10 +2053,12 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
         max_tokens: usize,
         sampler: &mut SamplerState,
     ) -> Result<TextDecodeStep> {
-        if state.verifier.is_none() {
-            return default_decode_step(self, state, max_tokens, sampler);
-        }
-        self.decode_speculative(state, max_tokens, sampler)
+        self.fenced(state, |state| {
+            if state.verifier.is_none() {
+                return default_decode_step(self, state, max_tokens, sampler);
+            }
+            self.decode_speculative(state, max_tokens, sampler)
+        })
     }
 
     /// Verification steps of two to eight speculative states in shared
@@ -2052,138 +2067,157 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
         &self,
         decodes: &mut [TextRunnerDecode<'_, QwenState<D>, SamplerState>],
     ) -> Result<Vec<Result<TextDecodeStep>>> {
-        if self.draft.is_none()
-            || decodes.len() < 2
-            || decodes.len() > self.maximum_decode_batch_width()
-        {
-            return Ok(default_decode_batch(self, decodes));
+        for item in decodes.iter_mut() {
+            item.state.component.fence.clear();
         }
-        let mut steps: Vec<TextDecodeStep> =
-            decodes.iter().map(|_| TextDecodeStep::default()).collect();
-        let mut samplers: Vec<SamplerState> = decodes.iter().map(|d| d.sampler.clone()).collect();
-        let mut ready = vec![false; decodes.len()];
-        for decode in decodes.iter_mut() {
-            let position = decode.state.position;
-            continuation::guard_writes(decode.state, position, position + MAX_WIDE_VERIFY_ROWS)?;
-            decode.state.logits_valid = false;
-        }
-        let mut exec = self.exec();
-        for (index, decode) in decodes.iter_mut().enumerate() {
-            ready[index] = self.prepare_speculative_decode(
-                &mut exec.model,
-                decode.state,
-                decode.max_tokens,
-                &mut samplers[index],
-                &mut steps[index],
-            )?;
-        }
-        // A single step verifies like `decode_step`; several fail in the
-        // batched verification at the end of a context.
-        let verifying = ready.iter().filter(|&&r| r).count();
-        if decodes
-            .iter()
-            .zip(&ready)
-            .any(|(d, &r)| r && d.state.position >= self.max_context as usize)
-        {
-            return Err(Error::length(if verifying == 1 {
-                TOKEN_BEYOND_CONTEXT
-            } else {
-                VERIFICATION_BEYOND_CONTEXT
-            }));
-        }
-        let verified = {
-            let mut requests = Vec::with_capacity(decodes.len());
-            for (((decode, sampler), step), &ready) in decodes
-                .iter_mut()
-                .zip(samplers.iter_mut())
-                .zip(&steps)
-                .zip(&ready)
+        let result = (|| {
+            if self.draft.is_none()
+                || decodes.len() < 2
+                || decodes.len() > self.maximum_decode_batch_width()
             {
-                if ready {
-                    let cap = self.draft_cap(sampler, verifying);
-                    decode.state.verifier()?.set_step_draft_cap(cap);
-                    requests.push(decode.state.verification_request(
-                        decode.max_tokens - step.selections.len(),
-                        sampler,
-                        self.stop_tokens(),
-                    )?);
+                return Ok(default_decode_batch(self, decodes));
+            }
+            let mut steps: Vec<TextDecodeStep> =
+                decodes.iter().map(|_| TextDecodeStep::default()).collect();
+            let mut samplers: Vec<SamplerState> =
+                decodes.iter().map(|d| d.sampler.clone()).collect();
+            let mut ready = vec![false; decodes.len()];
+            for decode in decodes.iter_mut() {
+                let position = decode.state.position;
+                continuation::guard_writes(
+                    decode.state,
+                    position,
+                    position + MAX_WIDE_VERIFY_ROWS,
+                )?;
+                decode.state.logits_valid = false;
+            }
+            let mut exec = self.exec();
+            for (index, decode) in decodes.iter_mut().enumerate() {
+                ready[index] = self.prepare_speculative_decode(
+                    &mut exec.model,
+                    decode.state,
+                    decode.max_tokens,
+                    &mut samplers[index],
+                    &mut steps[index],
+                )?;
+            }
+            // A single step verifies like `decode_step`; several fail in the
+            // batched verification at the end of a context.
+            let verifying = ready.iter().filter(|&&r| r).count();
+            if decodes
+                .iter()
+                .zip(&ready)
+                .any(|(d, &r)| r && d.state.position >= self.max_context as usize)
+            {
+                return Err(Error::length(if verifying == 1 {
+                    TOKEN_BEYOND_CONTEXT
+                } else {
+                    VERIFICATION_BEYOND_CONTEXT
+                }));
+            }
+            let verified = {
+                let mut requests = Vec::with_capacity(decodes.len());
+                for (((decode, sampler), step), &ready) in decodes
+                    .iter_mut()
+                    .zip(samplers.iter_mut())
+                    .zip(&steps)
+                    .zip(&ready)
+                {
+                    if ready {
+                        let cap = self.draft_cap(sampler, verifying);
+                        decode.state.verifier()?.set_step_draft_cap(cap);
+                        requests.push(decode.state.verification_request(
+                            decode.max_tokens - step.selections.len(),
+                            sampler,
+                            self.stop_tokens(),
+                        )?);
+                    }
                 }
+                let mut spec = self.spec(&mut exec)?;
+                Verifier::<D>::verify_batch(&mut spec, &mut requests).map_err(engine)?
+            };
+            let mut verified = verified.into_iter();
+            for (index, decode) in decodes.iter_mut().enumerate() {
+                if !ready[index] {
+                    continue;
+                }
+                let verification = verified.next().ok_or_else(|| {
+                    Error::runtime("target returned an incomplete verification batch")
+                })?;
+                self.finish_speculative_decode(
+                    decode.state,
+                    verification,
+                    &mut samplers[index],
+                    &mut steps[index],
+                )?;
             }
-            let mut spec = self.spec(&mut exec)?;
-            Verifier::<D>::verify_batch(&mut spec, &mut requests).map_err(engine)?
-        };
-        let mut verified = verified.into_iter();
-        for (index, decode) in decodes.iter_mut().enumerate() {
-            if !ready[index] {
-                continue;
+            for (decode, sampler) in decodes.iter_mut().zip(&samplers) {
+                decode.sampler.set_rng_state(sampler.rng_state());
             }
-            let verification = verified.next().ok_or_else(|| {
-                Error::runtime("target returned an incomplete verification batch")
-            })?;
-            self.finish_speculative_decode(
-                decode.state,
-                verification,
-                &mut samplers[index],
-                &mut steps[index],
-            )?;
-        }
-        for (decode, sampler) in decodes.iter_mut().zip(&samplers) {
-            decode.sampler.set_rng_state(sampler.rng_state());
-        }
-        Ok(steps.into_iter().map(Ok).collect())
+            Ok(steps.into_iter().map(Ok).collect())
+        })();
+        self.record_fences(decodes.iter_mut().map(|item| &mut *item.state));
+        result
     }
 
     fn advance_batch(
         &self,
         advances: &mut [TextRunnerAdvance<'_, QwenState<D>>],
     ) -> Result<Vec<Result<()>>> {
-        if self.draft.is_some() {
-            return Err(Error::logic(
-                "Qwen speculative sessions do not support batch advance",
-            ));
+        for item in advances.iter_mut() {
+            item.state.component.fence.clear();
         }
-        if advances.len() < 2 || advances.len() > 8 {
-            return Err(Error::invalid(
-                "Qwen batched decode requires two to eight sessions",
-            ));
-        }
-        for advance in advances.iter() {
-            let position = advance.state.position;
-            continuation::guard_writes(advance.state, position, position + 1)?;
-        }
-        let mut items = Vec::with_capacity(advances.len());
-        for advance in advances.iter_mut() {
-            let state = &mut *advance.state;
-            if state.frontier.is_none() {
-                return Err(Error::logic("Qwen batched state has no retained frontier"));
-            }
-            if state.position >= self.max_context as usize {
-                return Err(Error::length(
-                    "token position exceeds a batched Qwen session context",
+        let result = (|| {
+            if self.draft.is_some() {
+                return Err(Error::logic(
+                    "Qwen speculative sessions do not support batch advance",
                 ));
             }
-            let position = u32::try_from(state.position).map_err(|_| {
-                Error::length("token position exceeds a batched Qwen session context")
-            })?;
-            items.push((&mut state.session, advance.token, position));
-        }
-        let frontiers = self
-            .exec()
-            .model
-            .forward_token_batch(&mut items)
-            .map_err(engine)?;
-        drop(items);
-        if frontiers.len() != advances.len() {
-            return Err(Error::runtime(
-                "Qwen batched decode returned an invalid frontier count",
-            ));
-        }
-        for (advance, frontier) in advances.iter_mut().zip(frontiers) {
-            advance.state.position += 1;
-            advance.state.logits_valid = true;
-            advance.state.set_frontier(frontier);
-        }
-        Ok(advances.iter().map(|_| Ok(())).collect())
+            if advances.len() < 2 || advances.len() > 8 {
+                return Err(Error::invalid(
+                    "Qwen batched decode requires two to eight sessions",
+                ));
+            }
+            for advance in advances.iter() {
+                let position = advance.state.position;
+                continuation::guard_writes(advance.state, position, position + 1)?;
+            }
+            let mut items = Vec::with_capacity(advances.len());
+            for advance in advances.iter_mut() {
+                let state = &mut *advance.state;
+                if state.frontier.is_none() {
+                    return Err(Error::logic("Qwen batched state has no retained frontier"));
+                }
+                if state.position >= self.max_context as usize {
+                    return Err(Error::length(
+                        "token position exceeds a batched Qwen session context",
+                    ));
+                }
+                let position = u32::try_from(state.position).map_err(|_| {
+                    Error::length("token position exceeds a batched Qwen session context")
+                })?;
+                items.push((&mut state.session, advance.token, position));
+            }
+            let frontiers = self
+                .exec()
+                .model
+                .forward_token_batch(&mut items)
+                .map_err(engine)?;
+            drop(items);
+            if frontiers.len() != advances.len() {
+                return Err(Error::runtime(
+                    "Qwen batched decode returned an invalid frontier count",
+                ));
+            }
+            for (advance, frontier) in advances.iter_mut().zip(frontiers) {
+                advance.state.position += 1;
+                advance.state.logits_valid = true;
+                advance.state.set_frontier(frontier);
+            }
+            Ok(advances.iter().map(|_| Ok(())).collect())
+        })();
+        self.record_fences(advances.iter_mut().map(|item| &mut *item.state));
+        result
     }
 
     fn checkpoint_position(&self, state: &QwenState<D>) -> Result<usize> {
@@ -2220,11 +2254,13 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
     /// `ReconcileComponentState`: the restored position; a partial prefill
     /// computes its frontier from the suffix.
     fn reconcile_state(&self, state: &mut QwenState<D>, position: usize) -> Result<()> {
-        state.position = position;
-        if state.frontier.is_none() {
-            state.set_frontier(0);
-        }
-        Ok(())
+        self.fenced(state, |state| {
+            state.position = position;
+            if state.frontier.is_none() {
+                state.set_frontier(0);
+            }
+            Ok(())
+        })
     }
 
     fn has_decode_frontier(&self, state: &QwenState<D>) -> bool {
@@ -2234,36 +2270,65 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
     /// `PrepareCancellation`: returns to the frontier before an unfinished
     /// verification; its tokens become pending again.
     fn prepare_cancellation(&self, state: &mut QwenState<D>) -> Result<()> {
-        let Some(rollback) = state.rollback_position else {
-            return Ok(());
-        };
-        if state.rollback_tokens.is_empty()
-            || state.rollback_tokens.len() > MAX_RESUME_TOKENS
-            || state.rollback_logits.is_empty()
-        {
-            return Err(Error::logic(
-                "Qwen cancelled verification has no exact frontier",
-            ));
-        }
-        // Verification already saved the target state; its features are
-        // still pending in the draft.
+        self.fenced(state, |state| {
+            let Some(rollback) = state.rollback_position else {
+                return Ok(());
+            };
+            if state.rollback_tokens.is_empty()
+                || state.rollback_tokens.len() > MAX_RESUME_TOKENS
+                || state.rollback_logits.is_empty()
+            {
+                return Err(Error::logic(
+                    "Qwen cancelled verification has no exact frontier",
+                ));
+            }
+            // Verification already saved the target state; its features are
+            // still pending in the draft.
+            let exec = self.exec();
+            let position = u32::try_from(rollback)
+                .map_err(|_| Error::length("token position exceeds the GPU context length"))?;
+            D::discard_pending(state.verifier()?, position).map_err(engine)?;
+            exec.model
+                .restore_state(&mut state.session)
+                .map_err(engine)?;
+            state.position = rollback;
+            state.logits_valid = false;
+            state.sequence.resize(rollback, 0);
+            state.frontier_logits = std::mem::take(&mut state.rollback_logits);
+            let mut greedy = SamplerState::new(SamplingConfig::default(), &[])?;
+            state.frontier = Some(greedy.sample(&state.frontier_logits)?);
+            state.frontier_published = false;
+            state.resume_tokens = std::mem::take(&mut state.rollback_tokens);
+            state.rollback_position = None;
+            Ok(())
+        })
+    }
+}
+
+/// The runner calls on states, between clearing their capture fences and
+/// recording them again (`continuation::CaptureFence`): every trait method
+/// that may queue work for a state goes through [`QwenRunner::fenced`] or
+/// [`QwenRunner::record_fences`].
+impl<D: ServeDraft> QwenRunner<D> {
+    fn fenced<T>(&self, state: &mut QwenState<D>, run: impl FnOnce(&mut QwenState<D>) -> T) -> T {
+        state.component.fence.clear();
+        let result = run(state);
+        self.record_fences(std::iter::once(state));
+        result
+    }
+
+    /// Fences everything queued so far for `states`; a fence that cannot be
+    /// recorded stays clear, so its capture waits behind the lock instead.
+    fn record_fences<'a>(&self, states: impl Iterator<Item = &'a mut QwenState<D>>)
+    where
+        D: 'a,
+    {
         let exec = self.exec();
-        let position = u32::try_from(rollback)
-            .map_err(|_| Error::length("token position exceeds the GPU context length"))?;
-        D::discard_pending(state.verifier()?, position).map_err(engine)?;
-        exec.model
-            .restore_state(&mut state.session)
-            .map_err(engine)?;
-        state.position = rollback;
-        state.logits_valid = false;
-        state.sequence.resize(rollback, 0);
-        state.frontier_logits = std::mem::take(&mut state.rollback_logits);
-        let mut greedy = SamplerState::new(SamplingConfig::default(), &[])?;
-        state.frontier = Some(greedy.sample(&state.frontier_logits)?);
-        state.frontier_published = false;
-        state.resume_tokens = std::mem::take(&mut state.rollback_tokens);
-        state.rollback_position = None;
-        Ok(())
+        for state in states {
+            if state.component.fence.record(&exec).is_err() {
+                state.component.fence.clear();
+            }
+        }
     }
 }
 

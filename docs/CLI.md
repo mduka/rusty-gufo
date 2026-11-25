@@ -112,7 +112,7 @@ of text, images, video and audio.
   much faster; costs disk space. One server owns a directory at a time.
 - `--cache-disk-bytes` — the maximum size of that cache on disk.
 - `--cache-disk-staging-bytes` — ignored, with a warning: disk writes and
-  restores stream every checkpoint through an internal 1 MiB buffer. Kept so
+  restores stream every checkpoint through an internal 8 MiB buffer. Kept so
   existing command lines still start.
 
 **Speculative decoding**

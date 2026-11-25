@@ -464,6 +464,174 @@ fn restore_groups_adjacent_files_within_staging() {
     );
 }
 
+/// A restore that must fail: the reported dependency and an empty slot.
+fn restore_fails_at(
+    fixture: &Fixture,
+    streams: &StreamedStore,
+    file: gufo_cache::disk::DiskFileId,
+) {
+    let mut destination = fixture.create_slot();
+    let mut failed = TransferTiming::default();
+    let mut reported = None;
+    let mut report = |private_file: bool, id: gufo_cache::disk::DiskFileId| {
+        reported = Some((private_file, id));
+    };
+    assert!(
+        !streams
+            .restore(
+                CheckpointId(1),
+                fixture.manifest.compatibility,
+                &*fixture.adapter,
+                &mut destination,
+                &mut failed,
+                &StopToken::none(),
+                None,
+                Some(&mut report),
+            )
+            .expect("restore settles")
+    );
+    assert_eq!(reported, Some((false, file)));
+    assert!(
+        fixture
+            .adapter
+            .positions(&destination)
+            .iter()
+            .all(|p| p.valid_rows == 0)
+    );
+}
+
+/// Readers fill eight 35-byte pieces in parallel. The copies, their
+/// grouping and the restored state equal those of one 35-byte piece; a
+/// corrupt file fails the whole restore after every copy settles, and a
+/// stop cancels it.
+#[test]
+fn restore_reads_groups_in_parallel() {
+    const PIECE: usize = 35;
+    const STAGING: usize = 9 * PIECE;
+    let dir = directory();
+    let ledger = ledger(1 << 22, 1 << 21, STAGING, 4096);
+    let disk = disk(&ledger, dir.path());
+    let stop = Arc::new(StopSource::new());
+    let leases = Arc::new(AtomicU32::new(0));
+    let stop_at = Arc::new(AtomicU32::new(0));
+    let lease = {
+        let (stop, leases, stop_at) = (stop.clone(), leases.clone(), stop_at.clone());
+        Arc::new(move || {
+            if leases.fetch_add(1, Ordering::SeqCst) + 1 == stop_at.load(Ordering::SeqCst) {
+                stop.request_stop();
+            }
+            Some(Box::new(FakeStream::delayed()) as Box<dyn Stream>)
+        })
+    };
+    let streams =
+        StreamedStore::with_pieces(&ledger, disk.clone(), STAGING, PIECE, allocate(), lease)
+            .expect("streams");
+    let mut fixture = Fixture::with(&ledger, 1, 0, 43);
+    let mut sources = fixture.sources();
+    let written = write(&streams, 100, &fixture.manifest, &mut sources).expect("write");
+    assert_ne!(written.pieces, 0);
+    for _ in 0..20 {
+        let mut destination = fixture.create_slot();
+        let mut restored = TransferTiming::default();
+        assert!(fixture.restore(&streams, 1, &mut destination, &mut restored));
+        assert_eq!((restored.pieces, restored.bytes), (12, 360));
+        assert_eq!(fixture.adapter.recurrent_hash(&destination), fixture.hash);
+    }
+    {
+        let mut destination = fixture.create_slot();
+        let mut restored = TransferTiming::default();
+        assert!(fixture.restore(&streams, 1, &mut destination, &mut restored));
+        let next = [88, 91];
+        fixture
+            .adapter
+            .append(&mut destination, &next, &next)
+            .expect("append");
+        fixture
+            .adapter
+            .append(&mut fixture.source, &next, &next)
+            .expect("append");
+        assert_eq!(
+            fixture.adapter.recurrent_hash(&destination),
+            fixture.adapter.recurrent_hash(&fixture.source)
+        );
+    }
+    assert_eq!(staging_peak(&ledger), STAGING);
+    // Stopped after its third copy: nothing restored, no fallback.
+    {
+        leases.store(0, Ordering::SeqCst);
+        stop_at.store(3, Ordering::SeqCst);
+        let mut destination = fixture.create_slot();
+        let mut cancelled = TransferTiming::default();
+        let mut fallback = false;
+        let mut fall_back = |_: &mut FakeSlot| fallback = true;
+        assert!(
+            !streams
+                .restore(
+                    CheckpointId(1),
+                    fixture.manifest.compatibility,
+                    &*fixture.adapter,
+                    &mut destination,
+                    &mut cancelled,
+                    &stop.token(),
+                    Some(&mut fall_back),
+                    None,
+                )
+                .expect("restore settles")
+        );
+        assert!(!fallback && destination.is_valid());
+        assert!(
+            fixture
+                .adapter
+                .positions(&destination)
+                .iter()
+                .all(|p| p.valid_rows == 0)
+        );
+        stop_at.store(0, Ordering::SeqCst);
+    }
+    // A corrupt file in a later group fails after earlier groups were
+    // copied.
+    let file = fixture.manifest.components[0].chunks[7].file;
+    corrupt(&chunk_path(dir.path(), file), 0xff);
+    restore_fails_at(&fixture, &streams, file);
+}
+
+/// Pieces smaller than a file: readers read every chunk and the private
+/// state piece by piece into successive pieces, which the restoring thread
+/// copies.
+#[test]
+fn restore_reads_large_files_in_pieces() {
+    const PIECE: usize = 8;
+    const STAGING: usize = 8 * PIECE;
+    let dir = directory();
+    let ledger = ledger(1 << 22, 1 << 21, STAGING, 4096);
+    let disk = disk(&ledger, dir.path());
+    let streams =
+        StreamedStore::with_pieces(&ledger, disk.clone(), STAGING, PIECE, allocate(), lease())
+            .expect("streams");
+    let fixture = Fixture::with(&ledger, 1, 0, 43);
+    let mut sources = fixture.sources();
+    write(&streams, 100, &fixture.manifest, &mut sources).expect("write");
+    for _ in 0..20 {
+        let mut destination = fixture.create_slot();
+        let mut restored = TransferTiming::default();
+        assert!(fixture.restore(&streams, 1, &mut destination, &mut restored));
+        assert!(restored.bytes == 360 && restored.pieces > 12);
+        assert_eq!(fixture.adapter.recurrent_hash(&destination), fixture.hash);
+    }
+    let file = fixture.manifest.components[0].chunks[5].file;
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut corrupted = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(chunk_path(dir.path(), file))
+            .expect("open file to corrupt");
+        corrupted.seek(SeekFrom::Start(9)).expect("seek");
+        corrupted.write_all(&[0xff]).expect("corrupt");
+    }
+    restore_fails_at(&fixture, &streams, file);
+}
+
 #[test]
 fn round_trip_and_failures() {
     let dir = directory();

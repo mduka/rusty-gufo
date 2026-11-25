@@ -24,6 +24,8 @@ use gufo_cache::{
 };
 use gufo_core::sampling::{SamplerState, SamplingConfig, TokenLogprobs};
 use gufo_core::text::{ComponentCacheResources, TextModelRunner, Token};
+use gufo_hip::cache_backing::{RESTORE_LEASES, RESTORE_PRIORITY, RESTORE_STREAMS, TransferPool};
+use gufo_hip::copy_engine::device_copy_engine;
 use gufo_nemotron::engine::{Model, ModelOptions};
 use gufo_nemotron::runner::{NemotronRunner, NemotronState};
 
@@ -59,6 +61,10 @@ fn prompt(runner: &NemotronRunner) -> Vec<Token> {
 struct Cache {
     resources: ComponentCacheResources<NemotronState>,
     ledger: ResourceLedger,
+    /// Restore leases on the device's copy engine, as a restore beside
+    /// decode takes them (Gufo #1291), while `on_engine` is set.
+    engine: TransferPool,
+    on_engine: std::cell::Cell<bool>,
 }
 
 fn cache(runner: &NemotronRunner) -> Cache {
@@ -68,7 +74,19 @@ fn cache(runner: &NemotronRunner) -> Cache {
     if let Some(commit) = &resources.commit_backing {
         commit(budget).unwrap();
     }
-    Cache { resources, ledger }
+    let engine = TransferPool::with_priority(
+        RESTORE_LEASES,
+        RESTORE_STREAMS,
+        RESTORE_PRIORITY,
+        Some(device_copy_engine().expect("gfx1151 has an SDMA copy engine")),
+    )
+    .unwrap();
+    Cache {
+        resources,
+        ledger,
+        engine,
+        on_engine: std::cell::Cell::new(false),
+    }
 }
 
 impl Cache {
@@ -78,6 +96,31 @@ impl Cache {
 
     fn stream(&self) -> Box<dyn gufo_cache::Stream> {
         (self.resources.stream)().expect("a free transfer stream")
+    }
+
+    /// A restore's stream: on the copy engine while `on_engine` is set.
+    fn restore_stream(&self) -> Box<dyn gufo_cache::Stream> {
+        if !self.on_engine.get() {
+            return self.stream();
+        }
+        let stream = self
+            .engine
+            .try_acquire_engine()
+            .expect("a free restore lease");
+        assert!(stream.on_engine());
+        Box::new(stream)
+    }
+
+    /// [`Cache::restore`] on the copy engine, as a restore beside decode.
+    fn restore_on_engine(
+        &self,
+        runner: &NemotronRunner,
+        lease: &mut SlotLease<NemotronAdapter>,
+        checkpoint: &Checkpoint,
+    ) {
+        self.on_engine.set(true);
+        self.restore(runner, lease, checkpoint);
+        self.on_engine.set(false);
     }
 
     fn slot(&self, id: u64) -> LeasedSlot<NemotronAdapter> {
@@ -170,7 +213,7 @@ impl Cache {
             if let Some(private) = &c.private_state {
                 let pin = private.pin_rows(&StopToken::none()).unwrap();
                 let source = pin.bytes().unwrap().prefix(d.state_bytes).unwrap();
-                let mut stream = self.stream();
+                let mut stream = self.restore_stream();
                 let mut done = adapter
                     .load_private(lease.execution().unwrap(), d.id, &source, stream.as_mut())
                     .unwrap();
@@ -180,7 +223,7 @@ impl Cache {
                 let pin = payload.pin_rows(&StopToken::none()).unwrap();
                 let bytes = (end - first) as usize * d.row_bytes;
                 let source = pin.bytes().unwrap().prefix(bytes).unwrap();
-                let mut stream = self.stream();
+                let mut stream = self.restore_stream();
                 let mut done = adapter
                     .copy_rows_in(
                         lease.execution().unwrap(),
@@ -363,6 +406,23 @@ fn conformance(name: &str, runner: &NemotronRunner) {
         .unwrap();
     compare(
         &format!("{name} prompt end over a longer frontier"),
+        &end_expected,
+        &decode(runner, lease.execution().unwrap(), &prompt),
+    );
+    // A restore beside decode copies on the copy engine (Gufo #1291): the
+    // same continuations.
+    cache.restore_on_engine(runner, &mut lease, &inner);
+    compare(
+        &format!("{name} inner boundary on the copy engine"),
+        &inner_expected,
+        &continue_from(runner, lease.execution().unwrap(), &prompt, INNER),
+    );
+    cache.restore_on_engine(runner, &mut lease, &end);
+    runner
+        .prepare_prefix_reuse(lease.execution().unwrap(), &prompt)
+        .unwrap();
+    compare(
+        &format!("{name} prompt end on the copy engine"),
         &end_expected,
         &decode(runner, lease.execution().unwrap(), &prompt),
     );

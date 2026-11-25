@@ -66,6 +66,8 @@ pub mod blas;
 #[cfg(feature = "cache")]
 pub mod cache_backing;
 mod code_objects;
+#[cfg(feature = "cache")]
+pub mod copy_engine;
 mod deferred;
 mod device;
 mod error;

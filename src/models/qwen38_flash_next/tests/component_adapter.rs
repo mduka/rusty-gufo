@@ -30,7 +30,10 @@ use gufo_core::text::{
     Error, TextModelRunner, TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextRunnerState,
     Token,
 };
-use gufo_hip::cache_backing::{PinnedPages, TransferPool};
+use gufo_hip::cache_backing::{
+    PinnedPages, RESTORE_LEASES, RESTORE_PRIORITY, RESTORE_STREAMS, TransferPool,
+};
+use gufo_hip::copy_engine::device_copy_engine;
 use gufo_qwen38_flash_next::continuation::FlashNextAdapter;
 use gufo_qwen38_flash_next::engine::{Model, ModelOptions};
 use gufo_qwen38_flash_next::rope_scaling::RopeScaling;
@@ -148,7 +151,8 @@ fn capture(adapter: &FlashAdapter, state: &FlashNextState, streams: &TransferPoo
 
 /// Restores `checkpoint` in reverse component and piece order (metadata
 /// after the device state, each tensor's first piece last); `omit_last`
-/// leaves out the logits' last byte.
+/// leaves out the logits' last byte. Leases of a pool with a copy engine
+/// copy there, as a restore beside decode.
 fn load(
     adapter: &FlashAdapter,
     state: &mut FlashNextState,
@@ -177,7 +181,7 @@ fn load(
                         (end - first) as usize * d.row_bytes,
                     )
                     .unwrap();
-                let mut stream = streams.try_acquire().unwrap();
+                let mut stream = streams.try_acquire_engine().unwrap();
                 wait(
                     adapter
                         .copy_rows_in(state, d.id, first, end, &part, &mut stream)
@@ -194,7 +198,7 @@ fn load(
                     count -= 1;
                 }
                 let part = source.sub(first, count).unwrap();
-                let mut stream = streams.try_acquire().unwrap();
+                let mut stream = streams.try_acquire_engine().unwrap();
                 wait(
                     adapter
                         .load_private_piece(state, d.id, first, &part, &mut stream)
@@ -304,13 +308,31 @@ struct Fixture {
 
 impl Fixture {
     fn new(mtp: bool) -> Self {
+        Self::with_streams(mtp, TransferPool::new(2).unwrap())
+    }
+
+    /// A fixture whose restores copy on the device's copy engine, as a
+    /// restore beside decode (Gufo #1291).
+    fn on_engine(mtp: bool) -> Self {
+        let engine = device_copy_engine().expect("gfx1151 has an SDMA copy engine");
+        let streams = TransferPool::with_priority(
+            RESTORE_LEASES,
+            RESTORE_STREAMS,
+            RESTORE_PRIORITY,
+            Some(engine),
+        )
+        .unwrap();
+        Self::with_streams(mtp, streams)
+    }
+
+    fn with_streams(mtp: bool, streams: TransferPool) -> Self {
         let runner = runner(mtp);
         let ledger = ResourceLedger::new(ResourceLimits::UNLIMITED);
         let resources = runner.create_cache_resources(&ledger, 8 << 30).unwrap();
         Self {
             runner,
             adapter: resources.adapter.clone(),
-            streams: TransferPool::new(2).unwrap(),
+            streams,
             _ledger: ledger,
         }
     }
@@ -1635,6 +1657,36 @@ fn mtp_in_pass_checkpoints_equal_split_passes() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     check_in_pass(true);
     check_in_pass_many(true);
+}
+
+/// Restores on the copy engine, as beside decode (Gufo #1291): the state
+/// round-trips byte for byte and continues exactly as its source.
+fn check_engine(mtp: bool) {
+    let name = if mtp { "MTP" } else { "AR" };
+    let f = Fixture::on_engine(mtp);
+    let prompt = prompt(&f.runner);
+    let (mut a, _guard_a) = f.slot();
+    let (mut b, _guard_b) = f.slot();
+    f.sync(&mut a, &prompt[..2047], 0);
+    let checkpoint = f.capture(&a);
+    f.restore(&mut b, &checkpoint);
+    assert!(
+        f.capture(&b) == checkpoint,
+        "{name}: engine restore round trip differs"
+    );
+    same_logits(&a, &b);
+    assert_eq!(
+        f.decode(&mut a, 24, false),
+        f.decode(&mut b, 24, false),
+        "{name}: continuation after an engine restore differs"
+    );
+}
+
+#[test]
+fn engine_restores_continue_exactly() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    check_engine(false);
+    check_engine(true);
 }
 
 #[test]
