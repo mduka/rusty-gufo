@@ -14,16 +14,27 @@
 //! session. The [`RemapBarrier`] says when a device address that lost its
 //! mapping may be mapped and used again.
 //!
-//! The device side (regions, the page pool, the lendable range of the RAM
-//! cache, shared pages) is a backend: it implements [`LendableRange`] and
-//! [`SharedRows`] and installs their factories and the barrier's device
-//! drain. This crate holds no `unsafe` code and no device calls.
+//! A [`Region`] is one buffer of session state at a fixed address whose
+//! pages a [`PagePool`] maps as rows are written, or its whole allocation
+//! where state is not demand-mapped. The device calls behind them are a
+//! [`StateBackend`] (gufo-hip implements it), which also installs the
+//! barrier's device drain. A [`LendingRange`] holds the RAM cache's payloads
+//! in pool pages that the device and the CPU map at one address (the
+//! backend's [`LendBackend`] view) and lends them to regions when the host
+//! is at its floor ([`PageLender`]). Pitched copies over a region
+//! stay inside its pages ([`page_pieces`]). This crate holds no `unsafe`
+//! code and no device calls.
 
 #![forbid(unsafe_code)]
 
 pub mod account;
+pub mod backend;
 pub mod ledger;
 pub mod lendable;
+pub mod lending;
+pub mod page_pool;
+pub mod page_split;
+pub mod region;
 pub mod remap_barrier;
 pub mod shared_rows;
 pub mod state_declaration;
@@ -31,6 +42,7 @@ pub mod state_declaration;
 pub use account::{
     FitKind, RegionShape, SessionFit, StateAccount, StateReservation, TrimRows, fit_sessions,
 };
+pub use backend::{LendBackend, ReleasedPages, StateBackend, ViewMapError};
 pub use ledger::{
     PAGE_BYTES, StateLedger, StateMemoryTotals, background_floor_bytes,
     can_create_pages_without_reclaim, heap_covers_host, host_available_bytes, host_floor_bytes,
@@ -41,6 +53,10 @@ pub use lendable::{
     Decommitted, LendableRange, LendableRangeFactory, RestorePage, SelectPages,
     create_lendable_range, set_lendable_range_factory,
 };
+pub use lending::{LendingRange, maps_cover};
+pub use page_pool::{HostAvailable, MayCreate, PageLender, PagePool, PagePoolStats};
+pub use page_split::{PagePiece, page_pieces};
+pub use region::{Region, RegionError};
 pub use remap_barrier::{DeviceWorkScope, RemapBarrier, RemapCounts};
 pub use shared_rows::{
     SharedRows, SharedRowsFactory, SharedRowsView, create_shared_rows, set_shared_rows_factory,

@@ -284,6 +284,7 @@ dependencies = [
  "gufo-hip",
  "gufo-kernel-build",
  "gufo-loom",
+ "gufo-mem",
  "gufo-model",
  "gufo-nemotron",
  "gufo-nemotron-asr",
@@ -325,6 +326,7 @@ version = "0.1.0"
 dependencies = [
  "gufo-cache",
  "gufo-cache-manifest",
+ "gufo-mem",
  "rustix",
  "tempfile",
 ]
@@ -354,6 +356,7 @@ dependencies = [
  "gufo-jpeg-decode",
  "gufo-json",
  "gufo-json-schema",
+ "gufo-mem",
  "gufo-png-decode",
  "image-webp",
  "memchr",
@@ -374,6 +377,7 @@ dependencies = [
  "gufo-deepseek-v4-flash-kernels",
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-mem",
  "gufo-serve",
  "rustix",
  "sha2",
@@ -386,6 +390,7 @@ version = "0.1.0"
 dependencies = [
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-mem",
  "tempfile",
 ]
 
@@ -468,6 +473,7 @@ dependencies = [
  "gufo-cache",
  "gufo-formats",
  "gufo-kernel-build",
+ "gufo-mem",
  "libc",
 ]
 
@@ -714,6 +720,7 @@ dependencies = [
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-mem",
  "gufo-qwen",
  "gufo-qwen-kernels",
  "gufo-serve",
@@ -755,6 +762,7 @@ dependencies = [
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-mem",
  "gufo-qwen",
  "gufo-qwen-kernels",
  "gufo-qwen38-flash-next-kernels",

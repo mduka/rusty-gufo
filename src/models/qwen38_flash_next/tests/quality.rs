@@ -4,7 +4,8 @@
 //! boundaries with sampled MTP replay, seeded MTP replay across cache reuse
 //! and snapshot restore, recovery from cancelled mutations, bounded rollback reuse,
 //! image snapshot attachment, failure isolation in batches, batched against
-//! isolated sessions at C2 to C8 with sampling, MTP against AR at depths 16
+//! isolated sessions at C2 to C8 with sampling (the isolated steps priced at
+//! the cohort width), prompt lookup beside batch peers, MTP against AR at depths 16
 //! and 4096, and bitwise replay after a fresh load. One test runs them in
 //! order on one model (two 80 GiB loads must not overlap):
 //! cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu \
@@ -23,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use gufo_core::image::Image;
 use gufo_core::sampling::{SamplerState, SamplingConfig};
+use gufo_qwen::draft_vocab::DRAFT_VOCAB_PREFIX;
 use gufo_qwen::vision::{IMAGE_TOKEN, ImageGrid, PreparedImage, Prompt, RopeLayout};
 use gufo_qwen38_flash_next::engine::{
     AdvanceRequest, DecodeRequest, DecodeResult, Model, ModelOptions, Session,
@@ -41,6 +43,9 @@ fn load() -> Model {
             max_context: CONTEXT,
             mtp_model_path: Some(mtp_path()),
             max_draft_tokens: 7,
+            // The C++ checks' eight-session model: batches up to C8, and
+            // greedy requests on the small head only alone or planned.
+            decode_concurrency: 8,
             vision_model_path: vision.is_file().then_some(vision),
             ..ModelOptions::default()
         },
@@ -196,7 +201,9 @@ fn execution_modes(model: &mut Model) {
         "mixed execution modes contaminate target logits",
     );
     let mut sampler = SamplerState::new(SamplingConfig::default(), &[]).unwrap();
-    let step = model.decode_step(&mut ar, 8, &mut sampler, false).unwrap();
+    let step = model
+        .decode_step(&mut ar, 8, &mut sampler, false, 1)
+        .unwrap();
     assert!(
         step.tokens.len() == 1 && ar.statistics().drafted == 0,
         "AR session with a resident sidecar executed speculative decoding"
@@ -259,10 +266,10 @@ fn prefill_chunks(model: &mut Model) {
             let mut count = 0;
             while count < 16 {
                 let first = model
-                    .decode_step(&mut bulk, 16 - count, &mut a, false)
+                    .decode_step(&mut bulk, 16 - count, &mut a, false, 1)
                     .unwrap();
                 let second = model
-                    .decode_step(&mut split, 16 - count, &mut b, false)
+                    .decode_step(&mut split, 16 - count, &mut b, false, 1)
                     .unwrap();
                 assert!(
                     !first.tokens.is_empty()
@@ -347,7 +354,7 @@ fn mtp_cache_replay(model: &mut Model) {
                 let (mut tokens, mut widths) = (Vec::new(), Vec::new());
                 while tokens.len() < 200 {
                     let step = model
-                        .decode_step(&mut session, 200 - tokens.len(), &mut sampler, false)
+                        .decode_step(&mut session, 200 - tokens.len(), &mut sampler, false, 1)
                         .unwrap();
                     assert!(!step.tokens.is_empty(), "MTP replay made no progress");
                     widths.push(step.tokens.len());
@@ -443,7 +450,7 @@ fn rollback_reuse(model: &mut Model) {
     };
     let mut sampler = SamplerState::new(config, &history(&prompt)).unwrap();
     model
-        .decode_step(&mut session, 2, &mut sampler, false)
+        .decode_step(&mut session, 2, &mut sampler, false, 1)
         .unwrap();
     let warm_bytes = session.allocated_bytes();
     assert!(
@@ -460,12 +467,12 @@ fn rollback_reuse(model: &mut Model) {
     );
     let mut replay_sampler = sampler.clone();
     let expected = model
-        .decode_step(&mut session, 2, &mut sampler, false)
+        .decode_step(&mut session, 2, &mut sampler, false, 1)
         .unwrap();
     let logits = session.logits().to_vec();
     model.restore_snapshot(&mut session, &warm).unwrap();
     let actual = model
-        .decode_step(&mut session, 2, &mut replay_sampler, false)
+        .decode_step(&mut session, 2, &mut replay_sampler, false, 1)
         .unwrap();
     assert!(
         actual.tokens == expected.tokens && sampler.rng_state() == replay_sampler.rng_state(),
@@ -633,7 +640,7 @@ fn batch_failure_isolation(model: &mut Model) {
         let sampler = || SamplerState::new(config.clone(), &[]).unwrap();
         let (mut control, mut a, mut b) = (sampler(), sampler(), sampler());
         let reference = model
-            .decode_step(&mut second, 3, &mut control, false)
+            .decode_step(&mut second, 3, &mut control, false, 1)
             .unwrap();
         let speculative_logits = second.logits().to_vec();
         model.restore_snapshot(&mut second, &snapshot).unwrap();
@@ -712,9 +719,26 @@ fn batched_sessions(model: &mut Model) {
     let (mut serial, mut batched) = (Vec::new(), Vec::new());
     let (mut serial_samplers, mut batch_samplers) = (Vec::new(), Vec::new());
     for i in 0..8 {
-        let mut prompt = model.tokenize(&format!(
-            "Batch request {i}: Continue red, blue, blue, red,"
-        ));
+        // Thai members start on the full head (their prompts bring new
+        // tokens above the draft prefix) and table those tokens, while the
+        // others use the small draft head from the start, so cohorts mix
+        // both heads.
+        let thai = i == 3 || i == 6;
+        let mut prompt = model.tokenize(&if thai {
+            format!(
+                "\u{e04}\u{e33}\u{e02}\u{e2d} {i}: \u{e15}\u{e48}\u{e2d}\u{e44}\u{e1b} \
+                 \u{e41}\u{e14}\u{e07}, \u{e19}\u{e49}\u{e33}\u{e40}\u{e07}\u{e34}\u{e19}, \
+                 \u{e19}\u{e49}\u{e33}\u{e40}\u{e07}\u{e34}\u{e19}, \u{e41}\u{e14}\u{e07},"
+            )
+        } else {
+            format!("Batch request {i}: Continue red, blue, blue, red,")
+        });
+        if thai {
+            assert!(
+                prompt.iter().any(|&t| t >= DRAFT_VOCAB_PREFIX as i32),
+                "Thai batch prompt stays inside the draft vocabulary"
+            );
+        }
         // One member crosses the sparse-attention boundary while the others
         // remain short; interleaving must not share positions or pooling.
         if i == 1 {
@@ -739,7 +763,8 @@ fn batched_sessions(model: &mut Model) {
         serial.push(s);
         batched.push(b);
     }
-    let (mut sampled_acceptances, mut sampled_rejections) = (0u64, 0u64);
+    let (mut sampled_acceptances, mut sampled_rejections, mut sampled_small_head) =
+        (0u64, 0u64, 0u64);
     for width in [2usize, 4, 6, 8] {
         // The AR entry point, reusing cohorts at other tokens and positions.
         for _ in 0..2 {
@@ -781,9 +806,16 @@ fn batched_sessions(model: &mut Model) {
             let mut before = Vec::new();
             for i in 0..width {
                 before.push(serial[i].statistics());
+                // Unplanned greedy rows price drafts at the cohort width.
                 expected.push(
                     model
-                        .decode_step(&mut serial[i], budgets[i], &mut serial_samplers[i], false)
+                        .decode_step(
+                            &mut serial[i],
+                            budgets[i],
+                            &mut serial_samplers[i],
+                            false,
+                            width as u32,
+                        )
                         .unwrap(),
                 );
             }
@@ -843,6 +875,7 @@ fn batched_sessions(model: &mut Model) {
                     let drafted = a.drafted - before[i].drafted;
                     let accepted = a.accepted - before[i].accepted;
                     sampled_acceptances += accepted;
+                    sampled_small_head += a.small_head_cycles - before[i].small_head_cycles;
                     if accepted < drafted {
                         sampled_rejections += 1;
                         // A sampled rejection defers its correction; taking
@@ -862,8 +895,15 @@ fn batched_sessions(model: &mut Model) {
         sampled_acceptances > 0 && sampled_rejections > 0,
         "batch test must exercise sampled acceptance and residual correction"
     );
+    // Sampled members draft through the small head on this eight-session
+    // model.
+    assert!(
+        sampled_small_head > 0,
+        "batched sampled members never used the small draft head"
+    );
     println!(
-        "batch sampled_accepted={sampled_acceptances} rejected_cycles={sampled_rejections} history_and_residual_exact=1"
+        "batch sampled_accepted={sampled_acceptances} rejected_cycles={sampled_rejections} \
+         sampled_small_head_cycles={sampled_small_head} history_and_residual_exact=1"
     );
     for i in 0..serial.len() {
         let (a, b) = (
@@ -873,6 +913,224 @@ fn batched_sessions(model: &mut Model) {
         assert!(a == b, "batched snapshot state differs: {i}");
     }
     println!("batch independent_state_exact=1");
+}
+
+/// Prompt lookup beside batch peers (`CheckLookupBatch`): eight sessions on
+/// prompts asking to repeat a list, greedy and sampled (default and bounded
+/// sampled verification), decode the same tokens, RNG, proposals, copies and
+/// logits in batches of C2 to C8 as alone priced at the cohort width; a
+/// reset request policy skips lookup on exactly its first speculative step,
+/// and a restore into a used session rewinds a sampled copy exactly.
+fn lookup_batch(model: &mut Model) {
+    use gufo_core::text::{ChatMessage, ChatRole};
+    use gufo_qwen::chat_template::{ChatTemplateOptions, render_and_tokenize};
+    let (mut serial, mut batched) = (Vec::new(), Vec::new());
+    let (mut samplers, mut twins) = (Vec::new(), Vec::new());
+    for i in 0..8usize {
+        let mut text = String::from(
+            "Repeat the following text exactly, without an introduction or a code fence:\n\n",
+        );
+        for _ in 0..24 {
+            text += if i % 2 != 0 {
+                "Monday, Tuesday, Wednesday, Thursday, Friday, "
+            } else {
+                "red, blue, green, yellow, orange, purple, "
+            };
+        }
+        let options = ChatTemplateOptions {
+            enable_thinking: false,
+            ..ChatTemplateOptions::default()
+        };
+        let prompt: Vec<i32> = render_and_tokenize(
+            model.tokenizer(),
+            &[ChatMessage::new(ChatRole::User, text)],
+            &[],
+            &options,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|t| t as i32)
+        .collect();
+        let mut s = model
+            .create_session(SessionMode::Speculative, 2048)
+            .unwrap();
+        let mut b = model
+            .create_session(SessionMode::Speculative, 2048)
+            .unwrap();
+        model.sync(&mut s, &prompt).unwrap();
+        let snapshot = model.save_snapshot(&s).unwrap();
+        model.restore_snapshot(&mut b, &snapshot).unwrap();
+        let mut config = SamplingConfig {
+            temperature: if i % 2 != 0 { 0.7 } else { 0.0 },
+            seed: 19 + i as i64,
+            repeat_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            ..SamplingConfig::default()
+        };
+        if i % 4 == 1 {
+            // Default sampled verification beside unbounded sampling and
+            // greedy peers.
+            config.top_k = 20;
+            config.top_p = 0.8;
+            config.presence_penalty = 1.5;
+        }
+        let sampler = SamplerState::new(config, &history(&prompt)).unwrap();
+        twins.push(sampler.clone());
+        samplers.push(sampler);
+        serial.push(s);
+        batched.push(b);
+    }
+    for width in [2usize, 4, 6, 8] {
+        for cycle in 0..4usize {
+            let budgets: Vec<usize> = (0..width)
+                .map(|i| if cycle == 2 && i % 3 == 0 { 3 } else { 8 })
+                .collect();
+            let mut expected = Vec::new();
+            for i in 0..width {
+                // Unplanned greedy rows price drafts at the cohort width.
+                expected.push(
+                    model
+                        .decode_step(
+                            &mut serial[i],
+                            budgets[i],
+                            &mut samplers[i],
+                            false,
+                            width as u32,
+                        )
+                        .unwrap(),
+                );
+            }
+            let mut order: Vec<usize> = (0..width).collect();
+            if cycle % 2 != 0 {
+                order.reverse();
+            }
+            let mut slots: Vec<Option<(&mut Session, &mut SamplerState)>> = batched[..width]
+                .iter_mut()
+                .zip(twins[..width].iter_mut())
+                .map(Some)
+                .collect();
+            let mut requests = Vec::new();
+            for &i in &order {
+                let (session, sampler) = slots[i].take().unwrap();
+                requests.push(DecodeRequest {
+                    session,
+                    max_tokens: budgets[i],
+                    sampler,
+                    stop_at_eos: false,
+                });
+            }
+            let results = model.decode_batch(&mut requests);
+            drop(requests);
+            let mut actual: Vec<DecodeResult> = vec![DecodeResult::default(); width];
+            for (&i, result) in order.iter().zip(results) {
+                actual[i] = result.unwrap();
+            }
+            for i in 0..width {
+                let (a, b) = (serial[i].statistics(), batched[i].statistics());
+                assert!(
+                    expected[i].tokens == actual[i].tokens
+                        && expected[i].stop == actual[i].stop
+                        && samplers[i].rng_state() == twins[i].rng_state()
+                        && a.drafted == b.drafted
+                        && a.accepted == b.accepted
+                        && a.lookup == b.lookup
+                        && a.lookup_accepted == b.lookup_accepted,
+                    "lookup changed tokens, RNG or proposals with batch peers: C{width} row {i}"
+                );
+                exact(
+                    serial[i].logits(),
+                    batched[i].logits(),
+                    "lookup changed batched target logits",
+                );
+                let (mut left, mut right) = (samplers[i].clone(), twins[i].clone());
+                assert!(
+                    left.sample(serial[i].logits()).unwrap()
+                        == right.sample(batched[i].logits()).unwrap()
+                        && left.rng_state() == right.rng_state(),
+                    "lookup changed the deferred sampled correction"
+                );
+            }
+        }
+        println!("lookup C{width} tokens_logits_RNG_exact=1");
+    }
+    let (mut sampled_copies, mut greedy_copies) = (0u64, 0u64);
+    for (i, (s, b)) in serial.iter().zip(&batched).enumerate() {
+        let copies = s.statistics().lookup_accepted;
+        if i % 2 != 0 {
+            sampled_copies += copies;
+        } else {
+            greedy_copies += copies;
+        }
+        assert!(
+            model.save_snapshot(s).unwrap() == model.save_snapshot(b).unwrap(),
+            "lookup batched snapshot state differs"
+        );
+    }
+    assert!(
+        sampled_copies != 0 && greedy_copies != 0,
+        "lookup batch check did not accept sampled and greedy copies"
+    );
+    println!(
+        "lookup sampled_copies={sampled_copies} greedy_copies={greedy_copies} snapshots_exact=1"
+    );
+    // Serving can reuse the entire prefix without another sync. Resetting
+    // the request policy skips lookup for exactly the first speculative
+    // step.
+    serial[0].reset_draft_policy();
+    batched[0].reset_draft_policy();
+    let mut resumed_lookup = false;
+    for step in 0..32 {
+        let before = serial[0].statistics().lookup;
+        let a = model
+            .decode_step(&mut serial[0], 8, &mut samplers[0], false, 1)
+            .unwrap();
+        let b = model
+            .decode_step(&mut batched[0], 8, &mut twins[0], false, 1)
+            .unwrap();
+        assert!(
+            a.tokens == b.tokens && samplers[0].rng_state() == twins[0].rng_state(),
+            "lookup request reset changed replay"
+        );
+        let copied = serial[0].statistics().lookup - before;
+        if step == 0 {
+            assert_eq!(copied, 0, "a reused request copied on its first step");
+        } else if copied != 0 {
+            resumed_lookup = true;
+            break;
+        }
+    }
+    assert!(resumed_lookup, "request reset permanently disabled lookup");
+    // Reuse a session whose old lookup index holds another passage, then
+    // rewind both into the middle of a sampled copy: a restore into a fresh
+    // session alone would miss stale index and resume state.
+    let checkpoint = model.save_snapshot(&serial[1]).unwrap();
+    let saved = samplers[1].clone();
+    for _ in 0..2 {
+        model.restore_snapshot(&mut serial[1], &checkpoint).unwrap();
+        model
+            .restore_snapshot(&mut batched[0], &checkpoint)
+            .unwrap();
+        let (mut left, mut right) = (saved.clone(), saved.clone());
+        for budget in [1usize, 2, 8, 3, 8] {
+            let a = model
+                .decode_step(&mut serial[1], budget, &mut left, false, 1)
+                .unwrap();
+            let b = model
+                .decode_step(&mut batched[0], budget, &mut right, false, 1)
+                .unwrap();
+            assert!(
+                a.tokens == b.tokens && a.stop == b.stop && left.rng_state() == right.rng_state(),
+                "lookup restore into a used session changed sampled replay"
+            );
+            exact(
+                serial[1].logits(),
+                batched[0].logits(),
+                "lookup restore changed target logits",
+            );
+        }
+    }
+    println!("lookup restore_used_session_and_rewind_exact=1");
 }
 
 /// One greedy or seeded replay kept for the fresh load.
@@ -961,7 +1219,7 @@ fn mtp_against_ar(model: &mut Model, prompt: &[i32]) -> Vec<Replay> {
             let count = if c <= 1 || c == 4 { 32 } else { 8 };
             while candidate.len() < count {
                 let decoded = model
-                    .decode_step(&mut mtp, count - candidate.len(), &mut b, false)
+                    .decode_step(&mut mtp, count - candidate.len(), &mut b, false, 1)
                     .unwrap();
                 assert!(!decoded.tokens.is_empty(), "empty MTP step");
                 widths.push(decoded.tokens.len());
@@ -976,7 +1234,7 @@ fn mtp_against_ar(model: &mut Model, prompt: &[i32]) -> Vec<Replay> {
                         a.accept(token as u32).unwrap();
                         continue;
                     }
-                    let single = model.decode_step(&mut ar, 1, &mut a, false).unwrap();
+                    let single = model.decode_step(&mut ar, 1, &mut a, false, 1).unwrap();
                     reference.extend_from_slice(&single.tokens);
                 }
                 assert!(
@@ -1003,7 +1261,13 @@ fn mtp_against_ar(model: &mut Model, prompt: &[i32]) -> Vec<Replay> {
             let (mut replay, mut isolated) = (Vec::new(), Vec::new());
             while replay.len() < count {
                 let decoded = model
-                    .decode_step(&mut mtp, count - replay.len(), &mut replay_sampler, false)
+                    .decode_step(
+                        &mut mtp,
+                        count - replay.len(),
+                        &mut replay_sampler,
+                        false,
+                        1,
+                    )
                     .unwrap();
                 assert!(!decoded.tokens.is_empty(), "empty replay step");
                 isolated.push(decoded.tokens.len());
@@ -1075,7 +1339,7 @@ fn fresh_load(model: &mut Model, prompt: &[i32], mut replays: Vec<Replay>) {
                     1
                 };
                 let decoded = model
-                    .decode_step(&mut session, budget.min(remaining), &mut sampler, false)
+                    .decode_step(&mut session, budget.min(remaining), &mut sampler, false, 1)
                     .unwrap();
                 assert!(!decoded.tokens.is_empty(), "empty fresh-load replay step");
                 tokens.extend_from_slice(&decoded.tokens);
@@ -1132,6 +1396,7 @@ fn quality_checks_pass() {
         image_snapshot_attachment(&mut model);
         batch_failure_isolation(&mut model);
         batched_sessions(&mut model);
+        lookup_batch(&mut model);
     }
     if part == "batch" {
         return;

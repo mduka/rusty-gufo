@@ -1,0 +1,482 @@
+//! Device checks of demand-mapped state regions (Gufo's
+//! `tests/mem/region_test.cpp` cases without remapping, and
+//! `tests/mem/session_state_test.cpp`): the whole-buffer fallback cleared
+//! before its first write, segment growth, the ledger and the device's free
+//! memory, capped accounts, map-ahead, recycled pages, a session's declared
+//! buffers, and graphs replayed over rows mapped after their capture.
+//! cargo test --profile gpu-test -p gufo-hip --features gpu --test state_region
+//!
+//! Map pages only with the user at the machine: a missed mapping faults the
+//! GPU. Remapping (trimming, address reuse) stays off here; its kernel-read
+//! probes come separately.
+
+#![cfg(feature = "gpu")]
+#![allow(clippy::unwrap_used)]
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use gufo_hip::vmm::{self, SessionState, StateRegion};
+use gufo_hip::{DeviceBuffer, Event, Graph, Stream};
+use gufo_mem::{
+    PAGE_BYTES, RegionError, RegionShape, StateAccount, StateBytes, StateDeclaration, StateLedger,
+    round_up_to_page,
+};
+
+/// One test at a time: the pool, the ledger and the device are shared.
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The process's pool with demand mapping on, or `None` where the device
+/// has no virtual memory management (then only the fallback is checked).
+fn pool() -> Option<Arc<vmm::StatePool>> {
+    vmm::enable_demand_mapping();
+    vmm::state_pool()
+}
+
+fn shape(row_bytes: usize, rows: usize, segments: usize) -> RegionShape {
+    RegionShape {
+        segments,
+        ..RegionShape::new(row_bytes, rows)
+    }
+}
+
+/// `FillRows`' pattern: word `i` of segment `segment` holds
+/// `salt ^ (segment * 1000003 + i)`.
+fn pattern(segment: usize, words: usize, salt: u32) -> Vec<u8> {
+    (0..words)
+        .flat_map(|i| {
+            (salt
+                ^ (segment as u32)
+                    .wrapping_mul(1_000_003)
+                    .wrapping_add(i as u32))
+            .to_le_bytes()
+        })
+        .collect()
+}
+
+/// Writes the pattern into the first `rows` rows of every segment.
+fn fill_rows(region: &StateRegion, rows: usize, salt: u32) {
+    let backend = vmm::state_backend().unwrap();
+    let range = region.range().unwrap();
+    let shape = region.shape();
+    let stride = shape.stride();
+    for segment in 0..shape.segments {
+        let bytes = pattern(segment, rows * shape.row_bytes / 4, salt);
+        backend.upload(range, segment * stride, &bytes).unwrap();
+    }
+}
+
+/// Whether the first `rows` rows of every segment hold the pattern.
+fn rows_match(region: &StateRegion, rows: usize, salt: u32) -> bool {
+    let backend = vmm::state_backend().unwrap();
+    let range = region.range().unwrap();
+    let shape = region.shape();
+    let stride = shape.stride();
+    (0..shape.segments).all(|segment| {
+        let expected = pattern(segment, rows * shape.row_bytes / 4, salt);
+        let mut back = vec![0; expected.len()];
+        backend
+            .download(range, segment * stride, &mut back)
+            .unwrap();
+        back == expected
+    })
+}
+
+/// Bytes of `buffer` that are not zero.
+fn non_zero(home: &Stream, buffer: &DeviceBuffer<u8>) -> usize {
+    let mut back = vec![0xa5; buffer.len()];
+    home.download(buffer.as_slice(), &mut back).unwrap();
+    back.iter().filter(|&&byte| byte != 0).count()
+}
+
+/// A consumer on another stream can write as soon as the fallback region
+/// exists: its clear finished before it was published (Gufo #1311).
+#[test]
+fn whole_region_is_cleared_before_its_first_write() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    let bytes = 4096;
+    let mut declaration = StateDeclaration::new(0);
+    let id = declaration.context(RegionShape::new(bytes, 1), 1).unwrap();
+    let mut state = SessionState::create_in(None, &home, &declaration, true).unwrap();
+    let mut whole = state.take::<u8>(id).unwrap();
+    {
+        let region = whole.state_region().unwrap();
+        assert!(!region.demand_mapped());
+        assert_eq!(region.backed_rows(), 1);
+    }
+    let mut back = vec![0xa5; bytes];
+    home.download_bytes(whole.as_slice(), &mut back).unwrap();
+    assert!(back.iter().all(|&byte| byte == 0));
+    let (side, start, done) = (
+        Stream::new().unwrap(),
+        Event::new().unwrap(),
+        Event::new().unwrap(),
+    );
+    {
+        let fork = home.fork(&side, &start, &done).unwrap();
+        fork.hand_over(whole.allocation()).unwrap();
+        side.upload_bytes(&vec![0x5a; bytes], whole.as_mut_slice())
+            .unwrap();
+        fork.join().unwrap();
+    }
+    home.download_bytes(whole.as_slice(), &mut back).unwrap();
+    assert!(back.iter().all(|&byte| byte == 0x5a));
+}
+
+/// Layer-major growth: every segment backs its first rows, odd strides share
+/// boundary pages, and the address never moves.
+#[test]
+fn segments_grow_in_place() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    let Some(_pool) = pool() else {
+        eprintln!("no demand mapping on this device: the whole-buffer path only");
+        let region = vmm::create_state_region(&home, shape(3 * 1024, 5000, 7), None, 1).unwrap();
+        assert!(!region.demand_mapped());
+        assert_eq!(region.backed_rows(), 5000);
+        return;
+    };
+    let (row_bytes, rows, segments) = (3 * 1024, 5000, 7);
+    let region =
+        vmm::create_state_region(&home, shape(row_bytes, rows, segments), None, 1).unwrap();
+    assert!(region.demand_mapped());
+    assert_eq!(region.bytes(), segments * rows * row_bytes);
+    let base = region.address();
+    for backed in [1, 700, 2049, rows] {
+        region.ensure(backed).unwrap();
+        assert!(region.backed_rows() >= backed);
+        assert_eq!(region.address(), base);
+        fill_rows(&region, backed, 7);
+        assert!(rows_match(&region, backed, 7), "{backed} rows");
+    }
+    // Rows past the shape clamp instead of failing.
+    region.ensure(rows * 4).unwrap();
+    assert!(region.mapped_bytes() <= round_up_to_page(region.bytes()));
+}
+
+/// The ledger promises the whole region at creation and moves bytes from
+/// outstanding to mapped as rows are backed; release returns everything.
+/// The device's free memory as callers read it leaves the outstanding
+/// promise out.
+#[test]
+fn ledger_and_free_memory_follow_the_region() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    if pool().is_none() {
+        return;
+    }
+    let ledger = StateLedger::process();
+    let before = ledger.totals();
+    {
+        let region =
+            vmm::create_state_region(&home, RegionShape::new(4096, 4096), None, 1).unwrap(); // 16 MiB
+        assert!(region.demand_mapped());
+        assert_eq!(
+            ledger.totals().reserved_bytes,
+            before.reserved_bytes + (16 << 20)
+        );
+        region.ensure(512).unwrap(); // one page
+        let mapped = ledger.totals();
+        assert_eq!(mapped.mapped_bytes, before.mapped_bytes + PAGE_BYTES);
+        let (free_less, _) = gufo_hip::device_memory().unwrap();
+        let (free_raw, _) = gufo_hip::device_memory_raw().unwrap();
+        assert!(free_less + mapped.outstanding_bytes >= free_raw.saturating_sub(64 << 20));
+    }
+    let after = ledger.totals();
+    assert_eq!(after.reserved_bytes, before.reserved_bytes);
+    assert_eq!(after.mapped_bytes, before.mapped_bytes);
+}
+
+/// A session's account charges its regions' pages under a promise cap:
+/// writes past it fail and map nothing more, map-ahead stops at the need,
+/// and trimming keeps every page while remapping is off.
+#[test]
+fn capped_accounts_map_only_their_need() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    let Some(pool) = pool() else {
+        return;
+    };
+    let ledger = StateLedger::process();
+    let charged_before = ledger.charged_bytes();
+    {
+        let account = Arc::new(StateAccount::new(0));
+        // Two segments of 8 MiB, rows of 2 KiB: 1,024 rows per page.
+        let region =
+            vmm::create_state_region(&home, shape(2048, 4096, 2), Some(&account), 1).unwrap();
+        assert!(region.demand_mapped());
+        assert_eq!(account.full_bytes(), 8 * PAGE_BYTES);
+        ledger.set_promise_cap(charged_before + 4 * PAGE_BYTES);
+        assert!(account.claim(2048, None)); // two pages per segment
+        assert_eq!(account.charged_bytes(), 4 * PAGE_BYTES);
+        region.map_ahead(4096);
+        pool.drain();
+        assert_eq!(region.backed_rows(), 2048);
+        assert_eq!(region.ensure(3000), Err(RegionError::Exhausted));
+        assert_eq!(region.mapped_bytes(), 4 * PAGE_BYTES);
+        fill_rows(&region, 2048, 11);
+        if !vmm::REMAPPING {
+            assert_eq!(account.trim_to(1024), 0);
+            assert_eq!(region.mapped_bytes(), 4 * PAGE_BYTES);
+        }
+        assert!(rows_match(&region, 2048.min(region.backed_rows()), 11));
+        ledger.set_promise_cap(0);
+    }
+    assert_eq!(ledger.charged_bytes(), charged_before);
+}
+
+/// The pool thread maps ahead; a writer then finds its rows backed.
+#[test]
+fn map_ahead_backs_rows_on_the_pool_thread() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    let Some(pool) = pool() else {
+        return;
+    };
+    let region = vmm::create_state_region(&home, shape(2048, 1 << 16, 4), None, 1).unwrap();
+    region.ensure(16).unwrap();
+    region.map_ahead(40_000);
+    pool.drain();
+    assert!(region.backed_rows() >= 40_000);
+    region.ensure(40_000).unwrap();
+    fill_rows(&region, 40_000, 5);
+    assert!(rows_match(&region, 40_000, 5));
+}
+
+/// Pages recycled from a released region come back zeroed, as new ones do.
+#[test]
+fn recycled_pages_come_back_zeroed() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    if pool().is_none() {
+        return;
+    }
+    let backend = vmm::state_backend().unwrap();
+    let rows = 8 * PAGE_BYTES / 4096;
+    {
+        let dirty = vmm::create_state_region(&home, RegionShape::new(4096, rows), None, 1).unwrap();
+        dirty.ensure(rows).unwrap();
+        backend
+            .upload(dirty.range().unwrap(), 0, &vec![0xff; dirty.bytes()])
+            .unwrap();
+    }
+    let clean = vmm::create_state_region(&home, RegionShape::new(4096, rows), None, 1).unwrap();
+    clean.ensure(rows).unwrap();
+    let mut back = vec![0xa5; clean.bytes()];
+    backend
+        .download(clean.range().unwrap(), 0, &mut back)
+        .unwrap();
+    assert!(back.iter().all(|&byte| byte == 0));
+}
+
+/// Copies outside the mapped pages are refused, not sent to the device.
+#[test]
+fn copies_stay_inside_mapped_pages() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    if pool().is_none() {
+        return;
+    }
+    let backend = vmm::state_backend().unwrap();
+    let region = vmm::create_state_region(
+        &home,
+        RegionShape::new(4096, 4 * PAGE_BYTES / 4096),
+        None,
+        1,
+    )
+    .unwrap();
+    region.ensure(1).unwrap();
+    let range = region.range().unwrap();
+    let mut page = vec![0; PAGE_BYTES];
+    backend.download(range, 0, &mut page).unwrap();
+    assert!(backend.download(range, 1, &mut page).is_err());
+    assert!(backend.upload(range, PAGE_BYTES, &[1]).is_err());
+    assert!(backend.download(range, usize::MAX, &mut [0]).is_err());
+}
+
+/// Every kind of a declared session state lands where the declaration says:
+/// fixed buffers and whole regions read zero and are backed at once,
+/// context regions map pages only as rows are claimed and backed, and the
+/// state gives every reservation and mapping back with its buffers.
+#[test]
+fn session_state_buffers_land_where_declared() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    let demand = pool().is_some();
+    let ledger = StateLedger::process();
+    let before = ledger.totals();
+    let mut declaration = StateDeclaration::new(32);
+    // K/V-like rows: two planes of 3 MiB.
+    let kv = declaration.context(shape(1536, 2048, 2), 1).unwrap();
+    // Compressed rows, four tokens each.
+    let compressed = declaration
+        .context(RegionShape::new(2048, 1026), 4)
+        .unwrap();
+    let whole = declaration.whole(RegionShape::new(256, 4097)).unwrap();
+    let fixed = declaration.fixed(12345);
+    {
+        let mut state = SessionState::create(&home, &declaration, true).unwrap();
+        assert_eq!(state.allocated_bytes(), declaration.bytes(StateBytes::Size));
+        let account = state.account().unwrap().clone();
+        let mut kv = state.take::<u8>(kv).unwrap();
+        let compressed = state.take::<u8>(compressed).unwrap();
+        let whole = state.take::<u8>(whole).unwrap();
+        let fixed_buffer = state.take::<u8>(fixed).unwrap();
+        assert!(state.take::<u8>(fixed).is_err(), "a buffer is taken once");
+        assert!(fixed_buffer.state_region().is_none());
+        assert_eq!(fixed_buffer.len(), 12345);
+        let kv_region = kv.state_region().unwrap().clone();
+        assert_eq!(kv_region.demand_mapped(), demand);
+        assert_eq!(kv_region.shape().segments, 2);
+        assert_eq!(kv.as_slice().address(), kv_region.address());
+        // Every buffer reads zero before its first write.
+        assert_eq!(non_zero(&home, &fixed_buffer), 0);
+        assert_eq!(non_zero(&home, &whole), 0);
+        assert_eq!(whole.state_region().unwrap().backed_rows(), 4097);
+        if demand {
+            assert_eq!(
+                account.full_bytes(),
+                declaration.context_bytes(StateBytes::Pages)
+            );
+            assert_eq!(kv_region.backed_rows(), 0);
+            assert_eq!(compressed.state_region().unwrap().backed_rows(), 0);
+            assert_eq!(account.mapped_bytes(), 0);
+            // The ledger holds every region's pages as reserved.
+            assert_eq!(
+                ledger.totals().reserved_bytes - before.reserved_bytes,
+                declaration.bytes(StateBytes::Pages)
+                    - declaration.buffer_bytes(fixed, StateBytes::Pages).unwrap()
+            );
+            // A claim of 100 tokens backs 100 + 32 rows of K/V and 33
+            // compressed rows: three pages.
+            assert!(account.claim(100, None));
+            kv_region.ensure(132).unwrap();
+            compressed.state_region().unwrap().ensure(33).unwrap();
+            assert_eq!(account.mapped_bytes(), 3 * PAGE_BYTES);
+            home.fill_bytes(kv.slice_mut(0..132 * 1536), 0x5a).unwrap();
+            home.synchronize().unwrap();
+        }
+    }
+    let after = ledger.totals();
+    assert_eq!(after.reserved_bytes, before.reserved_bytes);
+    assert_eq!(after.mapped_bytes, before.mapped_bytes);
+}
+
+/// Without context buffers there is nothing to charge: no account. A buffer
+/// is taken only as whole values of its type.
+#[test]
+fn session_state_without_context_has_no_account() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    let mut declaration = StateDeclaration::new(0);
+    let a = declaration.fixed(64);
+    let b = declaration.whole(RegionShape::new(64, 64)).unwrap();
+    let odd = declaration.fixed(3);
+    let mut state = SessionState::create(&home, &declaration, true).unwrap();
+    assert!(state.account().is_none());
+    let (a, b) = (state.take::<u32>(a).unwrap(), state.take::<u32>(b).unwrap());
+    assert_eq!((a.len(), b.len()), (16, 1024));
+    assert_ne!(a.as_slice().address(), b.as_slice().address());
+    assert!(state.take::<u32>(odd).is_err());
+}
+
+/// Sessions come and go between requests: their pages return to the pool
+/// and the next session's rows read zero again.
+#[test]
+fn repeated_sessions_read_zero() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    let _pool = pool();
+    let mut declaration = StateDeclaration::new(0);
+    let rows = declaration
+        .context(RegionShape::new(4096, 1024), 1)
+        .unwrap();
+    for round in 0..4 {
+        let mut state = SessionState::create(&home, &declaration, true).unwrap();
+        assert!(state.account().unwrap().claim(1024, None));
+        let mut buffer = state.take::<u8>(rows).unwrap();
+        buffer.state_region().unwrap().ensure(1024).unwrap();
+        assert_eq!(non_zero(&home, &buffer), 0, "round {round}");
+        home.fill_bytes(buffer.as_mut_slice(), 0x5a).unwrap();
+        home.synchronize().unwrap();
+    }
+}
+
+/// A graph captured before growth replays over rows mapped after it
+/// (Gufo's `GraphAcrossGrowth`, with a copy node for the kernel).
+#[test]
+fn graphs_replay_over_rows_mapped_after_their_capture() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    if pool().is_none() {
+        return;
+    }
+    let (rows, row_bytes) = (1usize << 15, 1024usize);
+    let mut declaration = StateDeclaration::new(0);
+    let id = declaration
+        .context(RegionShape::new(row_bytes, rows), 1)
+        .unwrap();
+    let mut state = SessionState::create(&home, &declaration, true).unwrap();
+    let mut target = state.take::<u8>(id).unwrap();
+    let region = target.state_region().unwrap().clone();
+    region.ensure(64).unwrap();
+    let expected = pattern(0, rows * row_bytes / 4, 3);
+    let mut source = home.alloc::<u8>(expected.len()).unwrap();
+    home.upload(&expected, source.as_mut_slice()).unwrap();
+    let graph = Graph::capture(&home, |s| {
+        // The pool thread maps while this thread captures.
+        region.map_ahead(rows);
+        s.graph_copy(source.as_slice(), target.as_mut_slice())
+    })
+    .unwrap();
+    region.ensure(rows).unwrap();
+    graph.launch(&home).unwrap();
+    home.synchronize().unwrap();
+    let mut back = vec![0; expected.len()];
+    home.download(target.as_slice(), &mut back).unwrap();
+    assert!(back == expected);
+}
+
+/// Copies from or to another stream (`copy_across`) span a region's
+/// separately mapped pages: one plain copy, which HIP accepts, where a
+/// one-row 2D copy was refused (`hipErrorInvalidValue`, Gufo #1310).
+#[test]
+fn copies_across_streams_span_mapped_pages() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    let _pool = pool();
+    let bytes = 4 * PAGE_BYTES;
+    let mut declaration = StateDeclaration::new(0);
+    let id = declaration
+        .context(RegionShape::new(4096, bytes / 4096), 1)
+        .unwrap();
+    let mut state = SessionState::create(&home, &declaration, true).unwrap();
+    let mut rows = state.take::<u8>(id).unwrap();
+    rows.state_region().unwrap().ensure(bytes / 4096).unwrap();
+    let expected = pattern(0, bytes / 4, 9);
+    home.upload(&expected, rows.as_mut_slice()).unwrap();
+    // Off page boundaries on both sides.
+    let span = 1000..bytes - 3000;
+    let side = Stream::new().unwrap();
+    let mut copy = side.alloc_persistent::<u8>(span.len()).unwrap();
+    side.copy_across(rows.slice(span.clone()), copy.as_mut_slice())
+        .unwrap();
+    let mut back = vec![0; span.len()];
+    side.download(copy.as_slice(), &mut back).unwrap();
+    assert!(back == expected[span.clone()]);
+    home.fill_bytes(rows.as_mut_slice(), 0).unwrap();
+    home.copy_across(copy.as_slice(), rows.slice_mut(span.clone()))
+        .unwrap();
+    let mut all = vec![0xa5; bytes];
+    home.download(rows.as_slice(), &mut all).unwrap();
+    assert!(all[span.clone()] == expected[span.clone()]);
+    assert!(
+        all[..span.start]
+            .iter()
+            .chain(&all[span.end..])
+            .all(|&b| b == 0)
+    );
+}

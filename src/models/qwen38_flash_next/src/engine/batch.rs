@@ -55,7 +55,7 @@ impl Model {
                     r.session.valid = true;
                     r.sampler.restore_draw_state(draws[i]);
                     r.session.lookup.restore(lookups[i]);
-                    match self.decode_step(r.session, r.max_tokens, r.sampler, r.stop_at_eos) {
+                    match self.decode_step(r.session, r.max_tokens, r.sampler, r.stop_at_eos, 1) {
                         Ok(result) => {
                             outcome.completed = true;
                             outcome.result = result;
@@ -203,7 +203,7 @@ impl Model {
         let ids: Vec<usize> = (0..requests.len()).filter(|&i| active[i]).collect();
         if let [only] = ids[..] {
             let r = &mut requests[only];
-            match self.decode_step(r.session, r.max_tokens, r.sampler, r.stop_at_eos) {
+            match self.decode_step(r.session, r.max_tokens, r.sampler, r.stop_at_eos, 1) {
                 Ok(result) => {
                     outcomes[only].completed = true;
                     outcomes[only].result = result;

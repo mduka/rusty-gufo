@@ -8,12 +8,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use gufo_hip::blas::{Blas, BlasLt};
+use gufo_hip::vmm::{self, SessionState};
 use gufo_hip::{DeviceSlice, Launch, MappedFile, PinnedBuffer, Placement, Stream, WeightLoader};
+use gufo_mem::{StateBufferId, StateDeclaration};
 
 use crate::ops::Projections;
 use crate::tensor::{DeviceTensor, Input, Output};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// While set, [`Backend::alloc`] adds each allocation's bytes here
+    /// (`ds4_gpu_tally_allocations`): a session's fixed state, measured as
+    /// it is created.
+    static TALLY: Cell<Option<u64>> = const { Cell::new(None) };
+}
 
 /// A failed DS4 operation; its reason went to stderr, as in C++.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -585,10 +594,68 @@ impl Backend {
         const OP: &str = "tensor alloc";
         // As `ds4_gpu_tensor_alloc`: an exact allocation, one byte for none.
         let bytes = usize::try_from(bytes.max(1)).map_err(|_| Error { op: OP })?;
-        self.stream
+        let tensor = self
+            .stream
             .alloc_persistent::<u8>(bytes)
             .map(DeviceTensor::from_buffer)
-            .map_err(|_| Error { op: OP })
+            .map_err(|_| Error { op: OP })?;
+        TALLY.with(|tally| {
+            if let Some(total) = tally.get() {
+                tally.set(Some(total.saturating_add(bytes as u64)));
+            }
+        });
+        Ok(tensor)
+    }
+
+    /// Runs `work` and returns the bytes [`Self::alloc`] allocated on this
+    /// thread meanwhile (`ds4_gpu_tally_allocations`): what a session
+    /// allocates whole. Managed memory and state regions are not counted.
+    pub fn tally_allocations<T>(work: impl FnOnce() -> T) -> (T, u64) {
+        let outer = TALLY.with(|tally| tally.replace(Some(0)));
+        let result = work();
+        let bytes = TALLY.with(|tally| tally.replace(outer)).unwrap_or(0);
+        if let Some(outer) = outer {
+            TALLY.with(|tally| tally.set(Some(outer.saturating_add(bytes))));
+        }
+        (result, bytes)
+    }
+
+    /// The memory of `declaration` on the backend's stream
+    /// (`ds4_gpu_session_state_create`): regions that keep one address each
+    /// for their whole size and take pages as rows are backed, charged to
+    /// the state's account when `charged`. `None` where state is not
+    /// demand-mapped, or when a region could not reserve its addresses and
+    /// allocated its whole size, far more at a long context than a session
+    /// writes: the session then allocates its rows whole.
+    pub fn session_state(
+        &self,
+        declaration: &StateDeclaration,
+        charged: bool,
+    ) -> Option<SessionState> {
+        if !vmm::demand_mapped() {
+            return None;
+        }
+        let state = SessionState::create(&self.stream, declaration, charged).ok()?;
+        state.demand_mapped().then_some(state)
+    }
+
+    /// Buffer `buffer` of `state` as a tensor of its rows with the first
+    /// `initial_rows` (at least one) backed (`ds4_gpu_tensor_from_state`);
+    /// it grows in place ([`DeviceTensor::ensure_rows`]).
+    pub fn tensor_from_state(
+        &self,
+        state: &mut SessionState,
+        buffer: StateBufferId,
+        initial_rows: u64,
+    ) -> Result<DeviceTensor> {
+        const OP: &str = "state rows";
+        let buffer = state.take::<u8>(buffer).map_err(|_| Error { op: OP })?;
+        let row_bytes = buffer
+            .state_region()
+            .ok_or(Error { op: OP })?
+            .shape()
+            .row_bytes as u64;
+        DeviceTensor::from_region(buffer, row_bytes, initial_rows.max(1))
     }
 
     /// A managed allocation of `bytes` (at least one), for KV caches the
@@ -606,13 +673,28 @@ impl Backend {
     /// where device-only allocations can make a unified-memory machine
     /// unresponsive, so they, and caches of large contexts that would leave
     /// less free memory than a quarter of the device (8 to 40 GiB), are
-    /// demand-paged managed memory.
-    pub fn should_use_managed_kv_cache(&self, kv_cache_bytes: u64, context_bytes: u64) -> bool {
+    /// demand-paged managed memory. With `regions` (rows charged to the
+    /// session in demand-mapped state) never: regions take pages only as
+    /// rows are written, which is what managed memory was for, at device
+    /// memory's speed. A forced policy ([`Self::force_managed_kv_cache`])
+    /// wins.
+    pub fn should_use_managed_kv_cache(
+        &self,
+        kv_cache_bytes: u64,
+        context_bytes: u64,
+        regions: bool,
+    ) -> bool {
         const GIB: u64 = 1 << 30;
         if kv_cache_bytes == 0 {
             return false;
         }
-        if self.force_managed_kv.get() || kv_cache_bytes >= 8 * GIB {
+        if self.force_managed_kv.get() {
+            return true;
+        }
+        if regions && vmm::demand_mapped() {
+            return false;
+        }
+        if kv_cache_bytes >= 8 * GIB {
             return true;
         }
         if context_bytes < 8 * GIB {

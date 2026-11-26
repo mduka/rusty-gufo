@@ -31,7 +31,12 @@ and session state, and served tokens and log probabilities stay as they are
 alone. Serving continues through the component cache: the adapter test
 (`--lib continuation::gpu`) restores checkpoints captured and loaded in pieces
 that straddle every tensor and ring boundary byte for byte and decodes on
-exactly, autoregressive and with DSpark. Gufo's
+exactly, autoregressive and with DSpark. `tests/state.rs` keeps the
+compressed rows and the indexer score scratch in demand-mapped state (Gufo
+0.36.0's #1264): the session's account covers the bytes a runner claims, and
+the session computes the logits and greedy tokens of a 10K-token prompt bit
+for bit as when reused, with the indexer scores taken in slices, unclaimed
+and on managed memory. Gufo's
 [quality report](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/deepseek-v4-flash/QUALITY.md)
 has the measured values and limits.
 

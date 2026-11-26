@@ -7,10 +7,12 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
+use gufo_hip::vmm::SessionState;
 use gufo_hip::{
     DeviceBuffer, DeviceCopy, DeviceIndices, F16, GraphCache, HipError, IndexSpec, PinnedBuffer,
     Stream,
 };
+use gufo_mem::{RegionShape, StateBufferId, StateDeclaration};
 use gufo_qwen::vision::VisionInput;
 use gufo_qwen38_flash_next_kernels as k;
 
@@ -34,6 +36,150 @@ pub(crate) const ROLLBACK_ROWS: u32 = 7;
 /// Rows of one draft head projection: a batch drafts at most eight
 /// sessions.
 pub(crate) const DRAFT_HEAD_ROWS: u32 = 8;
+/// K/V rows backed past a frontier (`kKvTileRows`): tile-rounded attention
+/// reads and the next steps' writes; the margin of the session's account.
+pub(crate) const KV_TILE_ROWS: usize = 2048;
+/// K/V rows past a frontier the page pool's thread maps ahead
+/// (`kKvAheadRows`), off the scheduler thread: a prefill pass and more, so
+/// a writer normally finds its pages mapped.
+const KV_AHEAD_ROWS: usize = 8192;
+/// Bytes of Gufo's session control block, which its declared state holds;
+/// rusty keeps the control values in their own index buffers ([`Control`]),
+/// counted as Gufo counts its block.
+pub(crate) const CONTROL_BYTES: usize = 20;
+
+/// The buffers of one attention layer, or of the MTP block, in a session's
+/// declared state.
+#[derive(Clone, Copy)]
+struct AttentionIds {
+    k: StateBufferId,
+    v: StateBufferId,
+    index_k: StateBufferId,
+    block_k: StateBufferId,
+}
+
+#[derive(Clone, Copy)]
+enum LayerIds {
+    Linear {
+        conv: StateBufferId,
+        state: StateBufferId,
+    },
+    Attention(AttentionIds),
+}
+
+/// The MTP block's buffers: its attention caches, the kept trunk rows, the
+/// draft residual and the draft table.
+#[derive(Clone, Copy)]
+struct MtpIds {
+    attention: AttentionIds,
+    target_hidden: StateBufferId,
+    h: StateBufferId,
+    draft: Option<(StateBufferId, StateBufferId)>,
+}
+
+/// One session's state as the core allocates it (`SessionStateLayout`),
+/// and the buffer each of the session's caches takes.
+pub(crate) struct SessionStateLayout {
+    pub(crate) declaration: StateDeclaration,
+    layers: Vec<LayerIds>,
+    ple_history: Option<StateBufferId>,
+    mtp: Option<MtpIds>,
+}
+
+/// The state a session allocates and its size counts
+/// (`Executor::DeclareSessionState`): per linear layer its convolution
+/// history and recurrent state; per attention layer its K and V, rows of
+/// the context that take pages as positions are written, charged to the
+/// session's account; the raw indexer ring; the pooled block keys, one row
+/// per compressed block, backed whole; the PLE history; and for an MTP
+/// session the kept trunk rows, the MTP block's caches, its residual and the
+/// draft table. Gufo also declares its 20-byte control block
+/// ([`CONTROL_BYTES`]) and keeps `max(max_speculative, max_copy_rows)` trunk
+/// rows for its wide copy verification, which rusty does not run: it keeps
+/// `max_speculative`.
+pub(crate) fn declare_session_state(
+    c: &Config,
+    max_context: u32,
+    max_batch: u32,
+    max_speculative: u32,
+    mtp_enabled: bool,
+    draft_row_bytes: Option<usize>,
+) -> Result<SessionStateLayout, String> {
+    let error = |e: gufo_mem::ShapeError| format!("session state: {e}");
+    let mut state = StateDeclaration::new(KV_TILE_ROWS);
+    let kv_row = c.attention_kv_dim() as usize * 2;
+    let indexer_dim = c.indexer_head_dim as usize;
+    let index_bytes = indexer_capacity(c, max_batch, max_context) as usize * indexer_dim * 4;
+    // Before sparse attention starts, pooling can lag by indexer_top_k rows
+    // (the raw ring, index_k). Afterwards only an incomplete block precedes
+    // the current batch; completed block keys stay in block_k, one row per
+    // compressed block.
+    let pooled = RegionShape::new(
+        indexer_dim * 2,
+        (max_context / c.compress_ratio + 1) as usize,
+    );
+    let attention = |state: &mut StateDeclaration| -> Result<AttentionIds, String> {
+        Ok(AttentionIds {
+            k: state
+                .context(RegionShape::new(kv_row, max_context as usize), 1)
+                .map_err(error)?,
+            v: state
+                .context(RegionShape::new(kv_row, max_context as usize), 1)
+                .map_err(error)?,
+            index_k: state.fixed(index_bytes),
+            block_k: state.whole(pooled).map_err(error)?,
+        })
+    };
+    let channels = c.ssm_conv_channels() as usize;
+    let mut layers = Vec::with_capacity(c.num_layers as usize);
+    for il in 0..c.num_layers {
+        layers.push(if c.is_linear_layer(il) {
+            LayerIds::Linear {
+                conv: state.fixed((c.ssm_conv_kernel as usize - 1) * channels * 4),
+                state: state
+                    .fixed(c.ssm_num_v_heads as usize * (c.ssm_head_dim as usize).pow(2) * 4),
+            }
+        } else {
+            LayerIds::Attention(attention(&mut state)?)
+        });
+    }
+    let ple_history = c
+        .ple_layer
+        .map(|_| state.fixed(c.ple_conv_history() as usize * c.hc_dim() as usize * 4));
+    let mtp = if mtp_enabled {
+        let hc = c.hc_dim() as usize * 4;
+        let target_hidden = state.fixed(max_speculative as usize * hc);
+        let attention = attention(&mut state)?;
+        let h = state.fixed(hc);
+        let draft = draft_row_bytes.map(|row_bytes| {
+            let rows = DRAFT_VOCAB_EXTRA_ROWS as usize;
+            (state.fixed(rows * row_bytes + TAIL), state.fixed(rows * 4))
+        });
+        Some(MtpIds {
+            attention,
+            target_hidden,
+            h,
+            draft,
+        })
+    } else {
+        None
+    };
+    Ok(SessionStateLayout {
+        declaration: state,
+        layers,
+        ple_history,
+        mtp,
+    })
+}
+
+/// Elements of `buffer` a copy may reach: all of them, or for rows of a
+/// state region those backed so far (a copy past them would fault the
+/// device).
+pub(crate) fn backed_len<T: DeviceCopy>(buffer: &DeviceBuffer<T>) -> usize {
+    buffer.state_region().map_or(buffer.len(), |region| {
+        (region.backed_rows() * region.shape().row_bytes / size_of::<T>()).min(buffer.len())
+    })
+}
 
 /// A zeroed buffer of the scratch or of a session, exactly sized like the
 /// C++ `Alloc`. Both live as long as the executor or a server slot. The
@@ -751,6 +897,9 @@ pub struct Session {
 pub type Cancel = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl Session {
+    /// The session's declared state ([`declare_session_state`]), allocated
+    /// on `stream` and cleared before it returns: K and V take pages as
+    /// positions are written ([`Session::ensure_kv`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         stream: &Stream,
@@ -761,96 +910,89 @@ impl Session {
         max_speculative: u32,
         mtp_enabled: bool,
         draft_row_bytes: Option<usize>,
-    ) -> Result<Self, HipError> {
+    ) -> Result<Self, String> {
         let index_capacity = indexer_capacity(c, max_batch, max_context);
-        let channels = c.ssm_conv_channels() as usize;
-        let conv = (c.ssm_conv_kernel as usize - 1) * channels;
-        let state = c.ssm_num_v_heads as usize * (c.ssm_head_dim as usize).pow(2);
-        let kv_row = c.attention_kv_dim() as usize;
-        let indexer_dim = c.indexer_head_dim as usize;
-        let blocks = (max_context / c.compress_ratio + 1) as usize;
-        let mut bytes = 0usize;
-        let mut count = |n: usize, width: usize| {
-            bytes += n.max(1) * width;
-        };
+        let layout = declare_session_state(
+            c,
+            max_context,
+            max_batch,
+            max_speculative,
+            mtp_enabled,
+            draft_row_bytes,
+        )?;
+        let mut state =
+            SessionState::create(stream, &layout.declaration, true).map_err(|e| e.to_string())?;
+        let bytes = state.allocated_bytes() + CONTROL_BYTES;
+        fn take<T: DeviceCopy>(
+            state: &mut SessionState,
+            id: StateBufferId,
+        ) -> Result<DeviceBuffer<T>, String> {
+            state.take(id).map_err(|e| e.to_string())
+        }
         let attention_state =
-            |count: &mut dyn FnMut(usize, usize)| -> Result<AttentionState, HipError> {
-                count(max_context as usize * kv_row, 2);
-                count(max_context as usize * kv_row, 2);
-                count(index_capacity as usize * indexer_dim, 4);
-                count(blocks * indexer_dim, 2);
+            |state: &mut SessionState, ids: AttentionIds| -> Result<AttentionState, String> {
                 Ok(AttentionState {
-                    k_cache: alloc::<F16>(stream, max_context as usize * kv_row)?,
-                    v_cache: alloc::<F16>(stream, max_context as usize * kv_row)?,
-                    index_k: alloc::<f32>(stream, index_capacity as usize * indexer_dim)?,
-                    block_k: alloc::<F16>(stream, blocks * indexer_dim)?,
+                    k_cache: take(state, ids.k)?,
+                    v_cache: take(state, ids.v)?,
+                    index_k: take(state, ids.index_k)?,
+                    block_k: take(state, ids.block_k)?,
                 })
             };
         let mut linear = Vec::with_capacity(c.num_layers as usize);
         let mut attention = Vec::with_capacity(c.num_layers as usize);
-        for il in 0..c.num_layers {
-            if c.is_linear_layer(il) {
-                count(conv, 4);
-                count(state, 4);
-                linear.push(Some(LinearState {
-                    conv_state: alloc::<f32>(stream, conv)?,
-                    state: alloc::<f32>(stream, state)?,
-                }));
-                attention.push(None);
-            } else {
-                linear.push(None);
-                attention.push(Some(attention_state(&mut count)?));
+        for ids in &layout.layers {
+            match *ids {
+                LayerIds::Linear {
+                    conv,
+                    state: recurrent,
+                } => {
+                    linear.push(Some(LinearState {
+                        conv_state: take(&mut state, conv)?,
+                        state: take(&mut state, recurrent)?,
+                    }));
+                    attention.push(None);
+                }
+                LayerIds::Attention(ids) => {
+                    linear.push(None);
+                    attention.push(Some(attention_state(&mut state, ids)?));
+                }
             }
         }
-        let ple_history = match c.ple_layer {
-            Some(_) => {
-                let hist = c.ple_conv_history() as usize * c.hc_dim() as usize;
-                count(hist, 4);
-                Some(alloc::<f32>(stream, hist)?)
+        let ple_history = layout
+            .ple_history
+            .map(|id| take(&mut state, id))
+            .transpose()?;
+        let mtp = match layout.mtp {
+            Some(ids) => {
+                let draft = match ids.draft {
+                    Some((rows, table_ids)) => Some(DraftTable {
+                        rows: take(&mut state, rows)?,
+                        ids: stream
+                            .zeroed_indices_with(
+                                take(&mut state, table_ids)?,
+                                IndexSpec::below(c.vocab_size).padded().signed(),
+                            )
+                            .map_err(|e| e.to_string())?,
+                        host: PinnedBuffer::zeroed(DRAFT_VOCAB_EXTRA_ROWS as usize)
+                            .map_err(|e| e.to_string())?,
+                    }),
+                    None => None,
+                };
+                Some(MtpState {
+                    attention: attention_state(&mut state, ids.attention)?,
+                    blocks: 0,
+                    h: take(&mut state, ids.h)?,
+                    target_hidden: take(&mut state, ids.target_hidden)?,
+                    position: 0,
+                    residual_valid: false,
+                    draft,
+                })
             }
             None => None,
         };
-        // The C++ control block.
-        count(5, 4);
-        let mtp = if mtp_enabled {
-            let hc_dim = c.hc_dim() as usize;
-            count(max_speculative as usize * hc_dim, 4);
-            let target_hidden = alloc::<f32>(stream, max_speculative as usize * hc_dim)?;
-            let attention = attention_state(&mut count)?;
-            count(hc_dim, 4);
-            let draft = match draft_row_bytes {
-                Some(row_bytes) => {
-                    let rows = DRAFT_VOCAB_EXTRA_ROWS as usize;
-                    count(rows * row_bytes + TAIL, 1);
-                    count(rows, 4);
-                    let ids = zeroed_indices(
-                        stream,
-                        rows,
-                        IndexSpec::below(c.vocab_size).padded().signed(),
-                    )?;
-                    Some(DraftTable {
-                        rows: alloc::<u8>(stream, rows * row_bytes + TAIL)?,
-                        ids,
-                        host: PinnedBuffer::zeroed(rows)?,
-                    })
-                }
-                None => None,
-            };
-            Some(MtpState {
-                attention,
-                blocks: 0,
-                h: alloc::<f32>(stream, hc_dim)?,
-                target_hidden,
-                position: 0,
-                residual_valid: false,
-                draft,
-            })
-        } else {
-            None
-        };
-        // The zero fills above ran on this stream; nothing may read the new
-        // buffers before they land.
-        stream.synchronize()?;
+        // Every buffer was cleared and synchronized as the state was
+        // created; the draft table's IDs were zeroed on this stream.
+        stream.synchronize().map_err(|e| e.to_string())?;
         Ok(Self {
             owner,
             mtp_enabled,
@@ -866,7 +1008,7 @@ impl Session {
             spec_base: 0,
             spec_tokens: 0,
             mtp,
-            control: Control::new(stream, c, max_context)?,
+            control: Control::new(stream, c, max_context).map_err(|e| e.to_string())?,
             blocks: 0,
             graphs: GraphCache::new(),
             rollback: Vec::new(),
@@ -899,6 +1041,39 @@ impl Session {
                 .as_ref()
                 .map_or(0, |m| m.blocks.min(mtp_position / ratio)),
         })
+    }
+
+    /// Backs the K/V rows of trunk positions below `trunk_end` and MTP
+    /// positions below `mtp_end`, plus a tile of rows past each, before they
+    /// are written or read, and asks the page pool's thread to map further
+    /// ahead (`EnsureKv`). Every K/V writer calls it first, cache restores
+    /// included. Lock-free once the rows are backed; an error when no memory
+    /// is left.
+    pub(crate) fn ensure_kv(&self, trunk_end: u32, mtp_end: u32) -> Result<(), String> {
+        let ensure = |cache: &AttentionState, end: u32| -> Result<(), String> {
+            for buffer in [&cache.k_cache, &cache.v_cache] {
+                if let Some(region) = buffer.state_region() {
+                    region
+                        .ensure(end as usize + KV_TILE_ROWS)
+                        .map_err(|e| format!("K/V rows: {e}"))?;
+                    region.map_ahead(end as usize + KV_AHEAD_ROWS);
+                }
+            }
+            // Pooled keys stay backed whole.
+            if let Some(region) = cache.block_k.state_region() {
+                region
+                    .ensure(region.shape().rows)
+                    .map_err(|e| format!("pooled key rows: {e}"))?;
+            }
+            Ok(())
+        };
+        for cache in self.attention.iter().flatten() {
+            ensure(cache, trunk_end)?;
+        }
+        if let Some(mtp) = &self.mtp {
+            ensure(&mtp.attention, mtp_end)?;
+        }
+        Ok(())
     }
 
     pub fn position(&self) -> u32 {
@@ -1063,6 +1238,60 @@ impl Drop for Session {
         // whose snapshots then refuse their rows.
         if let Some(registry) = self.snapshots.get() {
             let _ = registry.preserve(Keep::default());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gufo_mem::{StateBytes, StateKind};
+
+    use super::*;
+    use crate::config::tests_support::flash_next;
+
+    /// The declared state holds exactly the bytes the sessions allocated and
+    /// the hand-written size counted before (Gufo #1333 keeps them
+    /// byte-identical), Gufo's control block apart; only the K/V is context
+    /// state, and the pooled keys are backed whole.
+    #[test]
+    fn declared_state_counts_what_sessions_allocate() {
+        let c = flash_next();
+        let attention = (c.num_layers / c.full_attention_interval) as usize;
+        let linear = c.num_layers as usize - attention;
+        let conv = (c.ssm_conv_kernel as usize - 1) * c.ssm_conv_channels() as usize;
+        let state = c.ssm_num_v_heads as usize * (c.ssm_head_dim as usize).pow(2);
+        let ple = c.ple_conv_history() as usize * c.hc_dim() as usize;
+        let hc = c.hc_dim() as usize;
+        for context in [1u32, 1000, 4096, 65_537, 262_144] {
+            let batch = 4224.min(context);
+            for (mtp, draft) in [(false, None), (true, None), (true, Some(5120))] {
+                let speculative = if mtp { 8 } else { 1 };
+                let layout =
+                    declare_session_state(&c, context, batch, speculative, mtp, draft).unwrap();
+                let d = &layout.declaration;
+                let kv = 2 * context as usize * c.attention_kv_dim() as usize * 2;
+                let index = indexer_capacity(&c, batch, context) as usize
+                    * c.indexer_head_dim as usize
+                    * 4
+                    + (context / c.compress_ratio + 1) as usize * c.indexer_head_dim as usize * 2;
+                let draft_bytes = draft.map_or(0, |row: usize| {
+                    DRAFT_VOCAB_EXTRA_ROWS as usize * (row + 4) + TAIL
+                });
+                let extra = if mtp {
+                    kv + index + (speculative as usize + 1) * hc * 4 + draft_bytes
+                } else {
+                    0
+                };
+                let expected =
+                    (linear * conv + ple + linear * state) * 4 + attention * (kv + index) + extra;
+                assert_eq!(d.bytes(StateBytes::Size), expected, "context {context}");
+                let kv_buffers = attention + usize::from(mtp);
+                assert_eq!(d.context_bytes(StateBytes::Size), kv_buffers * kv);
+                let count = |kind| d.buffers().iter().filter(|b| b.kind == kind).count();
+                assert_eq!(count(StateKind::Context), 2 * kv_buffers);
+                assert_eq!(count(StateKind::Whole), kv_buffers);
+                assert_eq!(d.margin_tokens(), KV_TILE_ROWS);
+            }
         }
     }
 }

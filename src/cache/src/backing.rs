@@ -20,11 +20,23 @@
 //! payload never spans two segments, and adjacent block regions join only
 //! within one segment, so a joined transfer never crosses a registration
 //! (Gufo #1117).
+//!
+//! With [`StatePages`] (Gufo #1251), a segment may instead take pages of the
+//! state pool that the CPU and the device reach at one address, when its own
+//! admission rule allows; only those pages are lent back to sessions, whole
+//! pages whose blocks are all free, evicting retained checkpoints
+//! ([`BackingPoolConfig::shed`]) while too few are. A lent page's blocks
+//! stay reserved until it comes back. Segments of state pages are never
+//! released (idle, trim, host pressure): giving a page back and committing
+//! another at its address later is a remap, which stays off (Gufo #1275's
+//! state-page surrender is left out until remapping is decided).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use gufo_mem::LendableRange;
 
 use crate::adapter::Adapter;
 use crate::checkpoint::{Payload, PayloadRequest};
@@ -85,6 +97,26 @@ pub fn registration_charged(bytes: u64, free_before: u64, free_after: u64) -> bo
     free_before > free_after && free_before - free_after >= bytes / 2
 }
 
+/// State pages a pool's segments can be committed from (Gufo's
+/// `BackingPoolConfig::lendable`): a [`LendableRange`] whose pages the CPU
+/// and the device reach at one address, and the cache memory over them.
+pub trait StatePages: LendableRange + std::fmt::Debug {
+    /// Cache memory over pages `[first, first + count)`. Only committed
+    /// pages that are not lent may be read, written or copied; the memory
+    /// refuses the rest.
+    fn memory(self: Arc<Self>, first: usize, count: usize) -> Result<Arc<dyn Memory>>;
+}
+
+/// Asked whether a segment of the given bytes may take state pages.
+pub type AdmitStatePages = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+
+/// Evicts one retained checkpoint so sessions can borrow its pages back;
+/// false when none can go.
+pub type Shed = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Asked before lending any page; false lends none.
+pub type MayLend = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Commits host pages for payload backing.
 pub trait PageProvider: Send + Sync {
     /// At least `bytes` of zeroed host memory: pinned when possible, pageable
@@ -114,6 +146,8 @@ pub struct SegmentMemory {
     pages: Arc<dyn Memory>,
     blocks: Vec<ResourceCharge>,
     bytes: usize,
+    /// State pages of the pool's range, never released.
+    state_pages: bool,
 }
 
 impl SegmentMemory {
@@ -272,6 +306,20 @@ pub struct BackingPoolConfig {
     pub idle_release: Option<Duration>,
     /// Info log lines: growth ahead of a prefill and idle releases.
     pub on_event: Option<BackingEvent>,
+    /// State pages to commit segments from, so sessions can borrow whole
+    /// free pages back. Needs on-demand segments and blocks that divide a
+    /// page; otherwise ignored. A segment takes state pages when
+    /// `admit_state_pages` allows them, else host pages under
+    /// `admit_segment`, as without state pages; only state pages are lent.
+    pub lendable: Option<Arc<dyn StatePages>>,
+    pub admit_state_pages: Option<AdmitStatePages>,
+    /// Evicts one retained checkpoint when too few pages are free; runs on
+    /// the state pool's thread without any lock of this pool.
+    pub shed: Option<Shed>,
+    /// Asked before lending any page; `None` always lends. A backing that
+    /// only stages captures on their way to disk has nothing to shed, and
+    /// every page lent away refuses a capture (Gufo #1272).
+    pub may_lend: Option<MayLend>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -320,7 +368,25 @@ struct Shared {
     idle_changed: Condvar,
     idle_release: Duration,
     on_event: Option<BackingEvent>,
+    lending: Option<Lending>,
+    /// Set once loading ends: state pages then come only from free host
+    /// memory, never from reclaim.
+    serving: AtomicBool,
     _metadata: ResourceCharge,
+}
+
+/// The pool's state pages and what it lent of them.
+struct Lending {
+    range: Arc<dyn StatePages>,
+    /// Blocks per state page.
+    page_blocks: usize,
+    admit: Option<AdmitStatePages>,
+    shed: Option<Shed>,
+    may_lend: Option<MayLend>,
+    /// Per state page: the reservation of its blocks while it is lent.
+    lent: Mutex<Vec<Option<ResourceReservation>>>,
+    lent_pages: AtomicUsize,
+    lent_total: AtomicUsize,
 }
 
 struct Idle {
@@ -373,11 +439,36 @@ impl CommittedBackingPool {
             ResourceCategory::Metadata,
             config.metadata_headroom_bytes,
         )?;
-        let segment_blocks = if config.segment_bytes != 0 {
+        let mut segment_blocks = if config.segment_bytes != 0 {
             config.segment_bytes / config.block_bytes
         } else {
             capacity.max(1)
         };
+        // State pages need on-demand segments of whole pages, blocks that
+        // divide a page, and a range that holds the whole capacity.
+        let lending = config.lendable.filter(|range| {
+            let page = range.page_bytes();
+            config.segment_bytes != 0
+                && capacity != 0
+                && page != 0
+                && page.is_multiple_of(config.block_bytes)
+                && range.bytes() >= (capacity * config.block_bytes).div_ceil(page) * page
+        });
+        let lending = lending.map(|range| {
+            let page_blocks = range.page_bytes() / config.block_bytes;
+            // Segments in whole pages, so each starts on a page of its own.
+            segment_blocks = segment_blocks.div_ceil(page_blocks) * page_blocks;
+            Lending {
+                range,
+                page_blocks,
+                admit: config.admit_state_pages,
+                shed: config.shed,
+                may_lend: config.may_lend,
+                lent: Mutex::new((0..capacity.div_ceil(page_blocks)).map(|_| None).collect()),
+                lent_pages: AtomicUsize::new(0),
+                lent_total: AtomicUsize::new(0),
+            }
+        });
         let segment_count = capacity.div_ceil(segment_blocks);
         let shared = Arc::new(Shared {
             ledger: ledger.clone(),
@@ -405,8 +496,26 @@ impl CommittedBackingPool {
             idle_changed: Condvar::new(),
             idle_release: config.idle_release.unwrap_or(IDLE_RELEASE),
             on_event: config.on_event,
+            lending,
+            serving: AtomicBool::new(false),
             _metadata: metadata,
         });
+        if let Some(lending) = &shared.lending {
+            let select = Arc::downgrade(&shared);
+            let restore = select.clone();
+            lending.range.set_owner(
+                Arc::new(move |pages, out: &mut Vec<usize>| {
+                    select
+                        .upgrade()
+                        .map_or(0, |shared| shared.select_pages(pages, out))
+                }),
+                Arc::new(move |page| {
+                    if let Some(shared) = restore.upgrade() {
+                        shared.restore_page(page);
+                    }
+                }),
+            );
+        }
         let idle = {
             let shared = shared.clone();
             std::thread::Builder::new()
@@ -597,10 +706,11 @@ impl CommittedBackingPool {
     }
 
     /// Gives up to about `bytes` of committed backing whose blocks are all
-    /// free back to the host, whole segments from the top, the reserve
-    /// included, and returns the bytes released (`Surrender`, host memory
-    /// pressure). Nothing is evicted here. Released backing comes back as
-    /// captures need it, under the usual growth rules.
+    /// free back to the host, whole segments of host pages from the top,
+    /// the reserve included, and returns the bytes released (`Surrender`,
+    /// host memory pressure). Nothing is evicted here. Released backing
+    /// comes back as captures need it, under the usual growth rules. State
+    /// pages stay committed while remapping is off.
     pub fn surrender(&self, bytes: usize) -> usize {
         if bytes == 0 {
             return 0;
@@ -617,10 +727,11 @@ impl CommittedBackingPool {
                     if released >= bytes {
                         break;
                     }
-                    if slot
-                        .as_ref()
-                        .is_some_and(|segment| Arc::strong_count(segment) == 1)
-                        && let Some(segment) = slot.take()
+                    // State pages stay: a page given back would later be
+                    // committed again at its address (a remap).
+                    if slot.as_ref().is_some_and(|segment| {
+                        Arc::strong_count(segment) == 1 && !segment.state_pages
+                    }) && let Some(segment) = slot.take()
                     {
                         released += segment.bytes;
                         taken.push(segment);
@@ -640,6 +751,45 @@ impl CommittedBackingPool {
             ));
         }
         released
+    }
+
+    /// Ends loading: with state pages, later segments take free host pages
+    /// only, since a page made by reclaim may compact beside running work.
+    pub fn start_serving(&self) {
+        self.shared.serving.store(true, Ordering::Release);
+    }
+
+    /// True when segments may be state pages that sessions can borrow.
+    pub fn lends(&self) -> bool {
+        self.shared.lending.is_some()
+    }
+
+    /// Pages lent to sessions now.
+    pub fn lent_pages(&self) -> usize {
+        self.shared
+            .lending
+            .as_ref()
+            .map_or(0, |lending| lending.lent_pages.load(Ordering::Relaxed))
+    }
+
+    /// Pages lent to sessions since the pool was created.
+    pub fn lent_pages_total(&self) -> usize {
+        self.shared
+            .lending
+            .as_ref()
+            .map_or(0, |lending| lending.lent_total.load(Ordering::Relaxed))
+    }
+
+    /// Committed bytes of segments of host pages: what releases and
+    /// [`surrender`](Self::surrender) can give back once their payloads are
+    /// gone. Segments of state pages stay committed.
+    pub fn host_page_bytes(&self) -> usize {
+        lock(&self.shared.segments)
+            .iter()
+            .flatten()
+            .filter(|segment| !segment.state_pages)
+            .map(|segment| segment.bytes)
+            .sum()
     }
 
     /// Rejects a whole capture only when its rounded payloads exceed free
@@ -808,6 +958,7 @@ impl Shared {
                 }
                 if slot.as_ref().is_some_and(|segment| {
                     Arc::strong_count(segment) == 1
+                        && !segment.state_pages
                         && free.saturating_sub(segment.bytes) >= keep_bytes
                 }) && let Some(segment) = slot.take()
                 {
@@ -1016,7 +1167,14 @@ impl Shared {
         };
         let count = self.segment_len(index);
         let bytes = count * self.block_bytes;
-        if let Some(admit) = &self.admit_segment
+        // State pages first, when their own rule admits them; otherwise
+        // host pages under `admit_segment`, as without state pages.
+        let state_pages = self
+            .lending
+            .as_ref()
+            .is_some_and(|lending| lending.admit.as_ref().is_some_and(|admit| admit(bytes)));
+        if !state_pages
+            && let Some(admit) = &self.admit_segment
             && !admit(bytes)
         {
             return Ok(Growth::Refused);
@@ -1030,6 +1188,27 @@ impl Shared {
                 Ok(reservation) => reservations.push(reservation),
                 Err(error) if error.is_alloc() => return Ok(Growth::Refused),
                 Err(error) => return Err(error),
+            }
+        }
+        if let Some(lending) = self.lending.as_ref().filter(|_| state_pages) {
+            // Whole pages; segments start on page boundaries. The pages are
+            // the device heap's own, so the rule has checked its reserve.
+            let page = lending.range.page_bytes();
+            let first = index * self.segment_blocks * self.block_bytes / page;
+            let pages = bytes.div_ceil(page);
+            if lending
+                .range
+                .commit(first, pages, !self.serving.load(Ordering::Acquire))
+            {
+                let memory = lending.range.clone().memory(first, pages)?;
+                return self.install(index, memory, &mut reservations, bytes, true);
+            }
+            // Pages a partial commit made stay in the range for a later
+            // segment.
+            if let Some(admit) = &self.admit_segment
+                && !admit(bytes)
+            {
+                return Ok(Growth::Refused);
             }
         }
         let heap_before = match &self.keep_segment {
@@ -1057,8 +1236,20 @@ impl Shared {
                 }
             }
         }
-        let mut charges = Vec::with_capacity(count);
-        for reservation in &mut reservations {
+        self.install(index, pages, &mut reservations, bytes, false)
+    }
+
+    /// Converts a new segment's block reservations and publishes it.
+    fn install(
+        &self,
+        index: usize,
+        pages: Arc<dyn Memory>,
+        reservations: &mut [ResourceReservation],
+        bytes: usize,
+        state_pages: bool,
+    ) -> Result<Growth> {
+        let mut charges = Vec::with_capacity(reservations.len());
+        for reservation in reservations {
             match reservation.convert() {
                 Ok(charge) => charges.push(charge),
                 Err(error) if error.is_alloc() => {
@@ -1074,11 +1265,105 @@ impl Shared {
             pages,
             blocks: charges,
             bytes,
+            state_pages,
         });
         lock(&self.segments)[index] = Some(segment);
         self.commits.fetch_add(1, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::Release);
         Ok(Growth::Committed)
+    }
+
+    /// Up to `want` committed state pages whose blocks are all free,
+    /// reserved for sessions until [`Shared::restore_page`] (`SelectPages`):
+    /// evicts one retained checkpoint at a time while too few are free. Runs
+    /// on the state pool's thread.
+    fn select_pages(&self, want: usize, out: &mut Vec<usize>) -> usize {
+        // Bounds one pass: a few evictions free whole pages unless payloads
+        // are fragmented, and the pool asks again while it is short.
+        const MAX_SHEDS: usize = 16;
+        let Some(lending) = &self.lending else {
+            return 0;
+        };
+        if lending
+            .may_lend
+            .as_ref()
+            .is_some_and(|may_lend| !may_lend())
+        {
+            return 0;
+        }
+        let start = out.len();
+        for sheds in 0.. {
+            {
+                let segments = lock(&self.segments);
+                let mut lent = lock(&lending.lent);
+                // From the top: the forward cursor refills low blocks first.
+                for p in (0..lent.len()).rev() {
+                    if out.len() - start >= want {
+                        break;
+                    }
+                    if lent[p].is_some() {
+                        continue;
+                    }
+                    let first = p * lending.page_blocks;
+                    let index = first / self.segment_blocks;
+                    let Some(segment) = segments[index]
+                        .as_ref()
+                        .filter(|segment| segment.state_pages)
+                    else {
+                        continue; // Not committed, or host pages.
+                    };
+                    let local = first - index * self.segment_blocks;
+                    let Some(blocks) = segment.blocks.get(local..local + lending.page_blocks)
+                    else {
+                        continue; // A partial last page.
+                    };
+                    if ResourceCharge::find_free_backing(blocks, blocks.len(), false)
+                        .map_or(true, |offset| offset != 0)
+                    {
+                        continue;
+                    }
+                    // A capture may take one of them meanwhile.
+                    let Ok(reservation) = ResourceCharge::reserve_backing_group(
+                        blocks,
+                        ResourceCategory::BackingAssigned,
+                    ) else {
+                        continue;
+                    };
+                    lent[p] = Some(reservation);
+                    out.push(p);
+                    lending.lent_pages.fetch_add(1, Ordering::Relaxed);
+                    lending.lent_total.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if out.len() - start >= want
+                || sheds == MAX_SHEDS
+                || !lending.shed.as_ref().is_some_and(|shed| shed())
+            {
+                break;
+            }
+        }
+        out.len() - start
+    }
+
+    /// A lent page is back: its blocks are free again.
+    fn restore_page(&self, page: usize) {
+        let Some(lending) = &self.lending else {
+            return;
+        };
+        let reservation = lock(&lending.lent).get_mut(page).and_then(Option::take);
+        if reservation.is_some() {
+            lending.lent_pages.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Some(lending) = &self.lending {
+            lending.range.clear_owner();
+            // Lent reservations go before the blocks they hold.
+            lock(&lending.lent).clear();
+        }
     }
 }
 

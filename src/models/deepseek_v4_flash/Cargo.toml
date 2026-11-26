@@ -23,6 +23,9 @@ gufo-core.workspace = true
 # Transfers and backing of the component cache.
 gufo-hip = { workspace = true, features = ["cache"] }
 gufo-deepseek-v4-flash-kernels.workspace = true
+# Session state declarations, accounts and session fits of the
+# demand-mapped compressed rows.
+gufo-mem.workspace = true
 # The engine's process lock (flock).
 rustix.workspace = true
 # The pinned chat template's digest.

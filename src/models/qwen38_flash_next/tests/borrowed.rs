@@ -58,7 +58,7 @@ fn decode(model: &mut Model, session: &mut Session, count: usize) {
     let mut decoded = 0;
     while decoded < count {
         let step = model
-            .decode_step(session, 8.min(count - decoded), &mut sampler, false)
+            .decode_step(session, 8.min(count - decoded), &mut sampler, false, 1)
             .unwrap();
         assert!(!step.tokens.is_empty(), "empty decode step");
         decoded += step.tokens.len();

@@ -19,6 +19,9 @@ cache-testing = ["gufo-cache/testing"]
 [dependencies]
 gufo-cache.workspace = true
 gufo-formats.workspace = true
+# The state promised to sessions but not committed, which host budgets hold
+# back (Gufo's mem::StateLedger).
+gufo-mem.workspace = true
 gufo-gguf.workspace = true
 gufo-json.workspace = true
 gufo-json-schema.workspace = true

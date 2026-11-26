@@ -16,6 +16,7 @@ pub mod continuation;
 mod decode;
 pub mod dflash;
 pub mod engine;
+mod kv_copy;
 pub mod mtp;
 mod pack;
 pub mod persistent;
@@ -28,7 +29,9 @@ pub mod verifier;
 mod verify;
 pub mod weights;
 
-pub use arena::{MAX_PROMPT_BATCH, MAX_TARGET_TAPS, MAX_VERIFY_ROWS};
+pub use arena::{
+    KV_TILE_ROWS, MAX_PROMPT_BATCH, MAX_TARGET_TAPS, MAX_VERIFY_ROWS, declare_state, kv_bytes,
+};
 pub use config::ModelConfig;
 pub use engine::{Engine, Model, Session, Snapshot, Verification, VerifyRequest};
 pub use speculative::{Speculative, Step};

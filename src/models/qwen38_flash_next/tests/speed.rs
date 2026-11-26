@@ -95,7 +95,7 @@ fn session_speed() {
         }
         if k == 1 {
             let result = model
-                .decode_step(&mut sessions[0], 8, &mut samplers[0], false)
+                .decode_step(&mut sessions[0], 8, &mut samplers[0], false, 1)
                 .unwrap();
             generated += result.tokens.len();
         } else {

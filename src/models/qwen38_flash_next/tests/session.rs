@@ -171,7 +171,7 @@ fn run_single(
     let (mut tokens, mut counts) = (Vec::new(), Vec::new());
     for _ in 0..steps {
         let result = model
-            .decode_step(&mut session, 8, &mut sampler, false)
+            .decode_step(&mut session, 8, &mut sampler, false, 1)
             .unwrap();
         counts.push(result.tokens.len() as u32);
         tokens.extend(result.tokens.iter().map(|&t| t as u32));
@@ -199,9 +199,11 @@ fn run_single(
         &snapshot,
     );
     let mut a = sampler.clone();
-    let first = model.decode_step(&mut session, 8, &mut a, false).unwrap();
+    let first = model
+        .decode_step(&mut session, 8, &mut a, false, 1)
+        .unwrap();
     let second = model
-        .decode_step(&mut restored, 8, &mut sampler, false)
+        .decode_step(&mut restored, 8, &mut sampler, false, 1)
         .unwrap();
     assert_eq!(first, second, "{name}: decode after restore");
 }
@@ -347,10 +349,10 @@ fn check_logprobs(model: &mut Model) {
             while generated < 32 {
                 let budget = (if mtp { 8 } else { 1 }).min(32 - generated);
                 let expected = model
-                    .decode_step(&mut plain, budget, &mut a, false)
+                    .decode_step(&mut plain, budget, &mut a, false, 1)
                     .unwrap();
                 let actual = model
-                    .decode_step(&mut observed, budget, &mut b, false)
+                    .decode_step(&mut observed, budget, &mut b, false, 1)
                     .unwrap();
                 assert!(
                     expected.tokens == actual.tokens && a.rng_state() == b.rng_state(),

@@ -4,15 +4,17 @@
 //! Needs the Qwen3.8 27B GGUF (`GUFO_QWEN27B_MODEL`, else the pinned file in
 //! the Hugging Face cache) and fails without it. The session fixture comes
 //! from `tests/reference/cpp_decode_dump.cpp session`; the snapshot test reuses the
-//! prefill fixture.
+//! prefill fixture. The K/V takes demand-mapped state pages: run these only
+//! with the user at the machine (a row backed too late faults the GPU).
 
 #![cfg(feature = "gpu")]
 #![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;
 
-use gufo_qwen35::Engine;
+use gufo_hip::{DeviceSlice, Stream};
 use gufo_qwen35::engine::RecurrentCapture;
+use gufo_qwen35::{Engine, Model, Session};
 use serde_json::Value;
 
 fn model() -> PathBuf {
@@ -130,4 +132,108 @@ fn snapshots_and_retained_sequences_match_the_cpp_engine() {
         );
     }
     assert_eq!(engine.graph_mismatches(), 0);
+}
+
+/// Tokens and logits digests of `steps` decode steps from `token` at
+/// `position`.
+fn continue_from(
+    model: &mut Model,
+    session: &mut Session,
+    mut token: u32,
+    position: usize,
+    steps: usize,
+) -> Vec<(u32, String)> {
+    (position..position + steps)
+        .map(|pos| {
+            token = model
+                .forward_token(session, token, pos as u32, true)
+                .unwrap()
+                .unwrap();
+            (token, fnv1a64(&model.logits(session).unwrap()))
+        })
+        .collect()
+}
+
+/// Snapshots of K/V planes on demand-mapped state pages whose layers start
+/// off page boundaries (gufo-org/gufo#1310, #1368): at 100 positions ten
+/// layers' rows share a page, at 1000 a layer's rows straddle one. Captures
+/// on the model's stream and on a transfer stream, restores into the same
+/// and into another session and a compact restore from host bytes all
+/// continue exactly as the uninterrupted sequence.
+#[test]
+fn snapshots_across_state_pages_continue_exactly() {
+    let prefill: Value =
+        serde_json::from_str(include_str!("fixtures/qwen3.8-27b-prefill.json")).unwrap();
+    const STEPS: usize = 4;
+    for (max_context, bodies) in [(100u32, &[7usize][..]), (1000, &[7, 700])] {
+        let mut engine = Engine::load(&model(), max_context).unwrap();
+        assert!(
+            gufo_hip::vmm::demand_mapped(),
+            "state pages are demand-mapped"
+        );
+        let transfer = Stream::new().unwrap();
+        for &body in bodies {
+            let prompt = synthetic(&prefill, body);
+            let valid = prompt.len();
+            assert!(valid + STEPS <= max_context as usize);
+            engine.reset().unwrap();
+            let first = engine.forward_prompt(&prompt, 0, true).unwrap().unwrap();
+            let expected = {
+                let (model, session) = engine.parts_mut();
+                continue_from(model, session, first, valid, STEPS)
+            };
+
+            engine.reset().unwrap();
+            assert_eq!(
+                engine.forward_prompt(&prompt, 0, true).unwrap(),
+                Some(first)
+            );
+            let own = engine.save_snapshot(valid as u32).unwrap();
+            let (model, session) = engine.parts_mut();
+            let across = session.capture(&transfer, valid as u32).unwrap();
+            let host = |bytes: DeviceSlice<'_, u8>| {
+                let mut host = vec![0u8; bytes.len()];
+                model.stream().download_bytes(bytes, &mut host).unwrap();
+                host
+            };
+            let kv = host(across.kv().view().cast().unwrap());
+            let conv = host(across.conv().view().cast().unwrap());
+            let deltanet = host(across.deltanet().view().cast().unwrap());
+            let (k, v) = kv.split_at(kv.len() / 2);
+            let layout = across.vision_layout().clone();
+
+            for (name, snapshot) in [("own stream", &own), ("transfer stream", &across)] {
+                engine
+                    .generate(&synthetic(&prefill, 30), 4, |_| true)
+                    .unwrap();
+                engine.restore_snapshot(snapshot).unwrap();
+                let (model, session) = engine.parts_mut();
+                assert_eq!(
+                    continue_from(model, session, first, valid, STEPS),
+                    expected,
+                    "context {max_context}, {valid} positions, {name}"
+                );
+            }
+            engine
+                .generate(&synthetic(&prefill, 30), 4, |_| true)
+                .unwrap();
+            let (model, session) = engine.parts_mut();
+            model
+                .restore_compact(session, k, v, &conv, &deltanet, valid as u32, &layout)
+                .unwrap();
+            assert_eq!(
+                continue_from(model, session, first, valid, STEPS),
+                expected,
+                "context {max_context}, {valid} positions, compact"
+            );
+            let mut other = model.new_session().unwrap();
+            model.restore_snapshot(&mut other, &own).unwrap();
+            assert_eq!(
+                continue_from(model, &mut other, first, valid, STEPS),
+                expected,
+                "context {max_context}, {valid} positions, another session"
+            );
+        }
+        assert_eq!(engine.graph_mismatches(), 0);
+    }
 }

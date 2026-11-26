@@ -830,6 +830,9 @@ pub(crate) fn cache_resources<E: TextEmbed>(
         transfer_batch_size: 1,
         reassignment_batch_size: 1,
         release_host: None,
+        host_releasable: None,
+        set_shed: None,
+        start_serving: None,
     })
 }
 

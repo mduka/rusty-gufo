@@ -1740,7 +1740,9 @@ The `debug` tier adds:
 
 Loader phases stay at INFO. The DeepSeek V4 Flash runtime writes its
 informational startup lines (the ROCm model-cache and managed-KV lines, DSpark
-attachment, the shared batch workspace) to stderr directly, so
+attachment, the shared batch workspace, the measured session state
+`event=session_state` and the `event=state_unclaimed` fallback) to stderr
+directly, so
 `--log-level=warn`/`error` does not suppress them.
 
 Prompt text, message bodies and API keys stay unlogged at every level, and debug
@@ -1783,7 +1785,11 @@ Loading logs report elapsed time, model, context and session capacity,
 speculative mode and memory. `rss_mib` is process resident memory;
 `host_available_mib` is available system memory. At load completion,
 `gpu_device_used_mib` is device-wide HIP usage. These overlap on unified memory
-and must not be added together.
+and must not be added together. Where sessions map their state as rows are
+written, the line also reports `state_reserved_mib` (promised to sessions at
+full context), `state_mapped_mib`, `state_pooled_mib` (pages made ahead) and
+`state_outstanding_mib` (promised but not committed, which budgets leave
+out).
 With disk caching enabled, loading hashes the full model files with SHA-256.
 Digests are cached against the open file's identity, size and
 modification/change timestamps; unchanged artifacts avoid another scan.

@@ -28,15 +28,18 @@ use crate::arena::{
 use crate::batch::{Row, decode_rows};
 use crate::config::ModelConfig;
 use crate::decode::{decode_step, split_k_attention};
+use crate::kv_copy;
 use crate::prefill::{ChunkPass, PrefillError, reborrow};
 use crate::verify::{Item, verify_batch};
 use crate::weights::{Mixer, Weights};
 use gufo_qwen::vision::{Encoder, Prompt, RopeLayout, VisionInput};
 
 /// Copies the valid KV rows of both planes between the cache (`max_context`
-/// rows per attention layer) and a snapshot (`valid` rows per layer) with one
-/// 2D copy per plane, like the C++ arena. `across` lets the source belong to
-/// another stream (a capture on a transfer stream), waiting for the copy.
+/// rows per attention layer) and a snapshot (`valid` rows per layer) as the
+/// C++ arena does: each plane's layers as pitched rows, split so that no
+/// copy reaches across a 2 MiB page of either side (`CopyKvRows`). `across`
+/// lets the source belong to another stream (a capture on a transfer
+/// stream), waiting for the copies.
 fn copy_kv_rows(
     s: &Stream,
     from: DeviceSlice<'_, F16>,
@@ -45,18 +48,29 @@ fn copy_kv_rows(
     to_pitch: usize,
     (layers, width, valid): (usize, usize, usize),
     across: bool,
-) -> Result<(), gufo_hip::HipError> {
+) -> Result<(), String> {
+    let unaddressable = || "Qwen KV cache is not byte addressable".to_string();
     let (from_plane, to_plane) = (layers * from_pitch, layers * to_pitch);
+    let bytes = size_of::<F16>();
     for plane in 0..2 {
-        let from = from.range(plane * from_plane..(plane + 1) * from_plane);
+        let from = from
+            .range(plane * from_plane..(plane + 1) * from_plane)
+            .cast::<u8>()
+            .ok_or_else(unaddressable)?;
         let to = to
             .reborrow()
-            .range(plane * to_plane..(plane + 1) * to_plane);
-        if across {
-            s.copy_2d_across(from, from_pitch, to, to_pitch, valid * width, layers)?;
-        } else {
-            s.copy_2d(from, from_pitch, to, to_pitch, valid * width, layers)?;
-        }
+            .range(plane * to_plane..(plane + 1) * to_plane)
+            .cast::<u8>()
+            .ok_or_else(unaddressable)?;
+        kv_copy::copy_rows(
+            s,
+            from,
+            from_pitch * bytes,
+            to,
+            to_pitch * bytes,
+            (valid * width * bytes, layers),
+            across,
+        )?;
     }
     Ok(())
 }
@@ -494,6 +508,7 @@ impl Session {
         if valid_context > self.max_context {
             return Err("Qwen snapshot exceeds the context length".into());
         }
+        self.buffers.check_kv_backed(valid_context as usize)?;
         let (layers, width, valid) = (self.layers, self.width, valid_context as usize);
         let error = |e| format!("Qwen snapshot: {e}");
         let across = transfer.id() != self.stream_id;
@@ -521,7 +536,7 @@ impl Session {
             (layers, width, valid),
             across,
         )
-        .map_err(error)?;
+        .map_err(|e| format!("Qwen snapshot: {e}"))?;
         if across {
             transfer
                 .copy_across(state.conv.as_slice(), conv.as_mut_slice())
@@ -703,6 +718,9 @@ impl Model {
             return Err("Requested GPU context exceeds the model context length".into());
         }
         shape_supported(c)?;
+        // Sessions' K/V take pages as their rows are written, where the
+        // device supports it (Gufo's demand-mapped state).
+        gufo_hip::vmm::enable_demand_mapping();
         let scratch = Scratch::new(&stream, c, max_context)?;
         Ok(Self {
             stream,
@@ -824,6 +842,7 @@ impl Model {
         if token >= vocab {
             return Err(format!("token {token} is outside the vocabulary"));
         }
+        st.buffers.ensure_kv_rows(pos + 1)?;
         // A committed row after a rollback replays the recorded recurrence
         // instead of running the layers (its KV rows are already written).
         if st.replaying {
@@ -1018,6 +1037,8 @@ impl Model {
                 let first = pass.next;
                 let rows = (pass.tokens.len() - first).min(max_batch);
                 let last = first + rows == pass.tokens.len();
+                st.buffers
+                    .ensure_kv_rows(pass.start_pos + (first + rows) as u32)?;
                 let cancel = st.buffers.cancel.clone();
                 st.buffers
                     .vision
@@ -1140,6 +1161,9 @@ impl Model {
                 .prepare(*position, 1, None)
                 .map_err(|e| e.message().to_string())?;
         }
+        for (st, _, position) in items.iter() {
+            st.buffers.ensure_kv_rows(*position + 1)?;
+        }
         let tokens: Vec<u32> = items.iter().map(|(_, token, _)| *token).collect();
         let positions: Vec<u32> = items.iter().map(|(_, _, position)| *position).collect();
         let error = |e| format!("Qwen batched decode input: {e}");
@@ -1216,6 +1240,7 @@ impl Model {
         }
         // Like `RestoreSnapshot`: a fresh sequence state first.
         self.reset(st)?;
+        st.buffers.ensure_kv_rows(snapshot.valid_context)?;
         let error = |e| format!("Qwen snapshot restore: {e}");
         let (s, b) = (&self.stream, &mut st.buffers);
         copy_kv_rows(
@@ -1227,7 +1252,7 @@ impl Model {
             (layers, width, valid),
             false,
         )
-        .map_err(error)?;
+        .map_err(|e| format!("Qwen snapshot restore: {e}"))?;
         let state = b.recurrent.live_mut();
         s.copy(snapshot.conv.view(), state.conv.as_mut_slice())
             .map_err(error)?;
@@ -1286,6 +1311,7 @@ impl Model {
             return Err("Qwen compact snapshot is incompatible with the arena".into());
         }
         self.reset(st)?;
+        st.buffers.ensure_kv_rows(valid_context)?;
         let error = |e| format!("Qwen compact snapshot restore: {e}");
         let s = &self.stream;
         let pitch = self.max_context as usize * width * 2;
@@ -1296,8 +1322,8 @@ impl Model {
                 b.kv.slice_mut(index * plane..(index + 1) * plane)
                     .cast::<u8>()
                     .ok_or("Qwen KV cache is not byte addressable")?;
-            s.upload_2d(rows, row, target, pitch, row, layers)
-                .map_err(error)?;
+            kv_copy::upload_rows(s, rows, row, target, pitch, (row, layers))
+                .map_err(|e| format!("Qwen compact snapshot restore: {e}"))?;
         }
         let unaddressable = "Qwen recurrent state is not byte addressable";
         let state = b.recurrent.live_mut();
@@ -1573,6 +1599,12 @@ impl Model {
                 st.graphs.clear();
             }
         }
+        for request in requests.iter() {
+            request
+                .session
+                .buffers
+                .ensure_kv_rows(request.position + request.tokens.len() as u32)?;
+        }
         let mut tokens = Vec::new();
         let mut positions = Vec::new();
         for request in requests.iter_mut() {
@@ -1725,6 +1757,11 @@ impl Model {
         tokens: &[u32],
         start_pos: u32,
     ) -> Result<(), String> {
+        let end = (start_pos as usize)
+            .checked_add(tokens.len())
+            .filter(|&end| end <= self.max_context as usize)
+            .ok_or("committed Qwen chunk exceeds context")?;
+        st.buffers.ensure_kv_rows(end as u32)?;
         let mut replayed = 0;
         if st.replaying {
             while replayed < tokens.len() && st.can_replay(start_pos + replayed as u32) {
@@ -2417,6 +2454,7 @@ impl Session {
         if layer >= self.layers || first > end || end > self.max_context as usize {
             return Err("Qwen KV component range is out of bounds".into());
         }
+        self.buffers.check_kv_backed(end)?;
         let plane = self.layers * self.max_context as usize * self.width;
         let base = usize::from(value) * plane + layer * self.max_context as usize * self.width;
         Ok(base + first * self.width..base + end * self.width)
@@ -2548,18 +2586,27 @@ impl Model {
     /// exactly (checked here), the adapter loads a component only into a
     /// slice of its size, and validation refuses a restore that did not
     /// cover every component whole; a refused or failed restore invalidates
-    /// the state, which zeroes it ([`Model::reset`]).
-    pub(crate) fn begin_component_restore(&self, st: &mut Session) -> Result<(), String> {
+    /// the state, which zeroes it ([`Model::reset`]). Restores write K/V
+    /// rows without a forward pass: the first `rows` are backed here.
+    pub(crate) fn begin_component_restore(
+        &self,
+        st: &mut Session,
+        rows: u32,
+    ) -> Result<(), String> {
         let layers = st.layers_ssm()?;
         let state = st.buffers.recurrent.live();
         if !state.conv.len().is_multiple_of(layers) || !state.deltanet.len().is_multiple_of(layers)
         {
             return Err("Qwen recurrent state does not split into its layers".into());
         }
+        if rows > st.max_context {
+            return Err("Qwen component restore exceeds the context length".into());
+        }
         self.forget_sequence(st)?;
         self.stream
             .synchronize()
-            .map_err(|e| format!("Qwen component restore: {e}"))
+            .map_err(|e| format!("Qwen component restore: {e}"))?;
+        st.buffers.ensure_kv_rows(rows)
     }
 
     /// After every component loaded: the retained frontier token and the

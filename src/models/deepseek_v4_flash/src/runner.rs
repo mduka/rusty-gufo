@@ -50,6 +50,9 @@ pub struct RunnerOptions {
     /// At most this many support tokens per DSpark cycle; also part of the
     /// durable identity without DSpark, as in the C++ runner.
     pub max_draft_tokens: u32,
+    /// Sessions the server creates (`--sessions`): whether they fit at full
+    /// context decides how they keep their compressed rows.
+    pub sessions: usize,
 }
 
 /// Whether the model at `path` is a DeepSeek V4 Flash (`deepseek4`)
@@ -136,6 +139,54 @@ fn process_identity(
     .into_bytes()
 }
 
+/// Where state is demand-mapped, measures what a session allocates whole
+/// and keeps the compressed rows in regions charged to each session when
+/// `sessions` sessions fit at full context (`CreateDeepSeekTextRunner`);
+/// returns what each then claims. Otherwise the sessions keep them as
+/// before demand-mapped state, on the managed-memory policy, and claim
+/// nothing (`event=state_unclaimed`): configurations that do not fit even
+/// sharing their rows, as in Gufo, and until shared session state (Gufo
+/// #1258) is ported also those that would share them.
+fn fit_session_state(
+    engine: &mut Engine,
+    speculative: bool,
+    context: u32,
+    sessions: usize,
+) -> Result<Option<usize>> {
+    let demand = engine.demand_mapped_bytes(context);
+    if demand == 0 {
+        return Ok(None);
+    }
+    engine
+        .measure_session_state(speculative, context)
+        .map_err(|e| engine_error(format!("DeepSeek V4 Flash session: {e}")))?;
+    let (Some(session), Ok(demand)) = (
+        engine
+            .session_bytes(context)
+            .and_then(|bytes| usize::try_from(bytes).ok()),
+        usize::try_from(demand),
+    ) else {
+        return Ok(None);
+    };
+    let Ok((free, _)) = gufo_hip::device_memory() else {
+        return Ok(Some(session));
+    };
+    let reason = match gufo_mem::fit_sessions(sessions, session, demand, free).kind {
+        gufo_mem::FitKind::Fits => return Ok(Some(session)),
+        gufo_mem::FitKind::Refused => "the sessions do not fit even sharing their compressed rows",
+        gufo_mem::FitKind::Shared => {
+            "the sessions fit only sharing their compressed rows, which this build does not do yet"
+        }
+    };
+    engine.disable_state_regions();
+    eprintln!(
+        "ds4: event=state_unclaimed sessions={sessions} context={context} \
+         session_bytes={session} capacity_bytes={free}: {reason}; they use the managed-memory \
+         policy and claim nothing, and long requests may exhaust memory"
+    );
+    Ok(None)
+}
+
 fn engine_error(message: String) -> Error {
     Error::runtime(message)
 }
@@ -167,6 +218,11 @@ pub struct DeepSeekRunner {
     max_context: u32,
     use_dspark: bool,
     max_draft_tokens: u32,
+    /// Sessions the server creates.
+    sessions: usize,
+    /// What each session claims: its whole allocations and its
+    /// demand-mapped rows at full context; `None` without state regions.
+    session_bytes: Option<usize>,
     /// What component checkpoints depend on: the durable compatibility
     /// identity, or this process's without a disk cache.
     component_identity: Vec<u8>,
@@ -306,7 +362,7 @@ impl DeepSeekRunner {
                 "DeepSeek V4 Flash context exceeds engine limits",
             ));
         }
-        let engine = Engine::open(&options.model_path, options.dspark_model_path.as_deref())
+        let mut engine = Engine::open(&options.model_path, options.dspark_model_path.as_deref())
             .map_err(|_| {
                 engine_error(
                     "Failed to create DeepSeek model: failed to load DeepSeek V4 Flash GGUF".into(),
@@ -316,6 +372,8 @@ impl DeepSeekRunner {
             .map_err(|e| Error::invalid(format!("Unsupported DeepSeek chat template: {e}")))?;
         let use_dspark = options.dspark_model_path.is_some();
         let max_draft_tokens = options.max_draft_tokens.max(1);
+        let sessions = options.sessions.max(1);
+        let session_bytes = fit_session_state(&mut engine, use_dspark, max_context, sessions)?;
         let component_identity = if options.persistence {
             let fingerprint = |label: &str, path: &Path| {
                 gguf_identity::identity_hex(&[path.to_path_buf()])
@@ -347,6 +405,8 @@ impl DeepSeekRunner {
             max_context,
             use_dspark,
             max_draft_tokens,
+            sessions,
+            session_bytes,
             component_identity,
             exec: Arc::new(Mutex::new(engine)),
         })
@@ -658,11 +718,14 @@ impl TextModelRunner for DeepSeekRunner {
     }
 
     fn resource_claim(&self) -> TextRunnerResourceClaim {
+        // With demand-mapped compressed rows the sessions claim their worst
+        // case; otherwise (managed or whole allocations) no claim is made.
+        let session_bytes = self.session_bytes;
         TextRunnerResourceClaim {
             resident_weights_bytes: None,
             state_capacity_bytes: gufo_hip::device_memory().ok().map(|(free, _)| free),
-            per_request_state_bytes: None,
-            temporary_scratch_bytes: None,
+            per_request_state_bytes: session_bytes,
+            temporary_scratch_bytes: session_bytes.map(|_| 0),
             retained_snapshot_capacity_bytes: Some(text::host_snapshot_budget_bytes()),
             retained_snapshot_ceiling_bytes: Some(text::host_snapshot_ceiling_bytes()),
             requires_device_runtime_lock: true,
@@ -1061,6 +1124,7 @@ impl TextModelRunner for DeepSeekRunner {
             self.use_dspark,
             self.max_context,
             self.component_identity.clone(),
+            self.sessions,
         )
         .map_err(Error::invalid)?;
         let adapter: Arc<dyn gufo_cache::Adapter<Slot = DeepSeekState>> = Arc::new(adapter);

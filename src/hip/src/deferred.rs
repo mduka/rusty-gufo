@@ -15,13 +15,14 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 use crate::error::HipError;
 use crate::host::HostRelease;
 use crate::mapped::MappedFile;
 use crate::stream::StreamInner;
 use crate::sys;
+use crate::vmm::StateRegion;
 
 static GATE: RwLock<()> = RwLock::new(());
 static PENDING: Mutex<Vec<Deferred>> = Mutex::new(Vec::new());
@@ -44,6 +45,14 @@ pub(crate) enum Deferred {
     Registered { mapping: Arc<MappedFile> },
     /// Host-visible memory: page-locked or a registered memory file.
     HostMemory(HostRelease),
+    /// A state region (`vmm`): unmapping its pages waits for the device's
+    /// work, and the pages go to other regions. Released after the queue's
+    /// lock: a region without demand mapping queues its own allocation.
+    Region(Arc<StateRegion>),
+    /// Work that waits for the device (unmapping the RAM cache's state
+    /// pages, `lendable`): run after the device synchronisation, outside the
+    /// queue's lock, with no capture running.
+    Release(Box<dyn FnOnce() + Send>),
 }
 
 // SAFETY: the entries are addresses owned by the queue; freeing them from any
@@ -90,7 +99,7 @@ pub(crate) fn exclusive(
     let guard = GATE
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    free_all(&mut lock_pending());
+    free_queue(lock_pending());
     Ok(guard)
 }
 
@@ -99,7 +108,7 @@ pub(crate) fn defer(entry: Deferred) {
     collect();
 }
 
-fn lock_pending() -> std::sync::MutexGuard<'static, Vec<Deferred>> {
+fn lock_pending() -> MutexGuard<'static, Vec<Deferred>> {
     PENDING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -135,14 +144,41 @@ pub fn collect() {
         Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(TryLockError::WouldBlock) => return,
     };
-    free_all(&mut pending);
+    free_queue(pending);
 }
 
-/// Frees every entry; the caller holds the write guard of `GATE`, so no
-/// stream captures and none can start: synchronising the device is safe.
-fn free_all(pending: &mut Vec<Deferred>) {
+/// Frees the whole queue; the caller holds the write guard of `GATE`.
+/// Regions and releases run after the queue's lock, still under the guard;
+/// what they queue themselves (the allocation of a region without demand
+/// mapping, a lendable range a region's pages returned to for the last
+/// time) is freed in the next round.
+fn free_queue(mut pending: MutexGuard<'static, Vec<Deferred>>) {
+    loop {
+        let later = free_all(&mut pending);
+        if later.is_empty() {
+            return;
+        }
+        drop(pending);
+        for entry in later {
+            match entry {
+                Deferred::Region(region) => drop(region),
+                Deferred::Release(release) => release(),
+                // free_all hands out nothing else.
+                _ => {}
+            }
+        }
+        pending = lock_pending();
+    }
+}
+
+/// Frees every entry but the regions and releases, which it returns for the
+/// caller to run; the caller holds the write guard of `GATE`, so no stream
+/// captures and none can start: synchronising the device is safe.
+#[must_use]
+fn free_all(pending: &mut Vec<Deferred>) -> Vec<Deferred> {
+    let mut later = Vec::new();
     if pending.is_empty() {
-        return;
+        return later;
     }
     // SAFETY: plain device synchronisation.
     unsafe {
@@ -178,6 +214,10 @@ fn free_all(pending: &mut Vec<Deferred>) {
             }
             // As above: no device work uses the memory any more.
             Deferred::HostMemory(release) => release.release(),
+            // As above; unmapped when the caller drops the last handle, or
+            // run by the caller.
+            entry @ (Deferred::Region(_) | Deferred::Release(_)) => later.push(entry),
         }
     }
+    later
 }

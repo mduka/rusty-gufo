@@ -1317,10 +1317,11 @@ impl FlashNextAdapter {
             _ => return Err(CacheError::InvalidArgument("component has no append rows")),
         };
         let row = component.descriptor.row_bytes;
+        let backed = crate::state::backed_len(buffer) * size_of::<F16>();
         let bytes = buffer.as_slice().cast::<u8>().ok_or(CacheError::Logic(
             "Flash-Next rows are not byte addressable",
         ))?;
-        if end as usize * row > bytes.len() {
+        if end as usize * row > backed {
             return Err(CacheError::InvalidArgument(
                 "Flash-Next rows exceed the session",
             ));
@@ -1351,10 +1352,11 @@ impl FlashNextAdapter {
             _ => return Err(CacheError::InvalidArgument("component has no append rows")),
         };
         let row = component.descriptor.row_bytes;
+        let backed = crate::state::backed_len(buffer) * size_of::<F16>();
         let bytes = buffer.as_mut_slice().cast::<u8>().ok_or(CacheError::Logic(
             "Flash-Next rows are not byte addressable",
         ))?;
-        if end as usize * row > bytes.len() {
+        if end as usize * row > backed {
             return Err(CacheError::InvalidArgument(
                 "Flash-Next rows exceed the session",
             ));
@@ -1601,11 +1603,12 @@ impl Adapter for FlashNextAdapter {
             }
         };
         let target = frontier(Part::Tokens)?;
+        let draft = frontier(Part::DraftKey)?;
         let expected = self
             .layout
             .positions(
                 target,
-                frontier(Part::DraftKey)?,
+                draft,
                 frontier(Part::PooledKeys)?,
                 frontier(Part::DraftPooledKeys)?,
             )
@@ -1620,7 +1623,7 @@ impl Adapter for FlashNextAdapter {
         // Preserve borrowers while the old rows are still readable.
         guard_all(state).map_err(|e| CacheError::Runtime(e.to_string()))?;
         lock(&self.model)
-            .begin_component_restore(&mut state.session, target)
+            .begin_component_restore(&mut state.session, target, draft)
             .map_err(runtime)?;
         state.component.restore = Some(Restore {
             expected: ordered,

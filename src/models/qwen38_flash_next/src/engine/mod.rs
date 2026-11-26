@@ -324,6 +324,9 @@ impl Model {
                 c.max_context_length()
             ));
         }
+        // Sessions' K/V take pages as their rows are written, where the
+        // device supports it (Gufo's demand-mapped state).
+        gufo_hip::vmm::enable_demand_mapping();
         let sidecar = options.vision_model_path.clone().unwrap_or_default();
         let vision =
             Encoder::open(path, &sidecar, c.hidden_size).map_err(|e| e.message().to_string())?;

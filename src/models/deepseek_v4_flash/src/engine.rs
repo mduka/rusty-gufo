@@ -19,7 +19,10 @@ use rustix::fs::{FlockOperation, flock};
 use crate::config;
 use crate::dspark_model::DsparkModel;
 use crate::gguf::{Model, TensorInfo, align_up};
-use crate::graph::{BatchWorkspace, Target, WorkspaceLease};
+use crate::graph::{
+    BatchWorkspace, INDEXER_SCORE_BUDGET_BYTES, StatePolicy, Target, WorkspaceLease,
+    demand_mapped_bytes,
+};
 use crate::shape::N_HASH_LAYER;
 use crate::tokenizer::Vocab;
 use crate::weights::Weights;
@@ -135,6 +138,15 @@ pub struct Engine {
     /// (`engine->decode_workspace`), allocated at the first stop.
     decode_workspace: Option<BatchWorkspace>,
     parked: Option<ParkedWorkspace>,
+    /// New sessions keep their compressed rows as before demand-mapped
+    /// state accounting (`state_regions_off`): the managed-memory policy,
+    /// nothing claimed.
+    state_regions_off: bool,
+    /// The indexer score budget of new sessions ([`StatePolicy`]).
+    score_budget: u64,
+    /// [`Engine::measure_session_state`]: the context and the bytes a
+    /// session allocates whole.
+    measured: Option<(u32, u64)>,
     _lock: InstanceLock,
 }
 
@@ -148,6 +160,91 @@ struct ParkedWorkspace {
 }
 
 impl Engine {
+    /// How new sessions keep their compressed rows.
+    pub(crate) fn state_policy(&self) -> StatePolicy {
+        StatePolicy {
+            regions: !self.state_regions_off,
+            score_budget: self.score_budget,
+        }
+    }
+
+    /// Whether new sessions keep their compressed rows in demand-mapped
+    /// regions charged to their state account (`ds4_engine_state_regions`):
+    /// the default where state is demand-mapped.
+    pub fn state_regions(&self) -> bool {
+        !self.state_regions_off && gufo_hip::vmm::demand_mapped()
+    }
+
+    /// New sessions keep their compressed rows as before this state
+    /// accounting (`DisableStateRegions`): managed memory for very large
+    /// caches, nothing claimed. For configurations the device cannot hold.
+    pub fn disable_state_regions(&mut self) {
+        self.state_regions_off = true;
+    }
+
+    /// Builds the F16 weight copies the prompt routes read, which the first
+    /// prompt would otherwise allocate (gigabytes) inside its request
+    /// (`BuildWeightCopies`). Call once every session exists, so sessions
+    /// claim memory first.
+    pub fn build_weight_copies(&self) {
+        self.backend.build_q8_f16_weights();
+    }
+
+    /// The part of [`Engine::session_bytes`] a session maps only as it
+    /// writes it, the compressed rows and the indexer score scratch at
+    /// `context` (`DemandMappedBytes`); zero without state regions.
+    pub fn demand_mapped_bytes(&self, context: u32) -> u64 {
+        if self.state_regions() {
+            demand_mapped_bytes(context)
+        } else {
+            0
+        }
+    }
+
+    /// Creates and drops two sessions at `context` to measure what each
+    /// allocates whole (`MeasureSessionState`): the first may create the
+    /// shared batch workspace, which stays for the real sessions, so free
+    /// memory excludes it afterwards; the second allocates only what every
+    /// session does.
+    pub fn measure_session_state(&mut self, speculative: bool, context: u32) -> GpuResult<()> {
+        let first = self.create_session(context, speculative)?;
+        let second = self.create_session(context, speculative)?;
+        let fixed = second.fixed_bytes();
+        let workspace = if first.created_workspace() {
+            first.fixed_bytes().saturating_sub(fixed)
+        } else {
+            0
+        };
+        self.measured = Some((context, fixed));
+        eprintln!(
+            "ds4: event=session_state context={context} fixed_bytes={fixed} \
+             demand_mapped_bytes={} workspace_bytes={workspace}",
+            self.demand_mapped_bytes(context)
+        );
+        Ok(())
+    }
+
+    /// Worst-case device state of one session at `context` (`SessionBytes`),
+    /// measured by [`Engine::measure_session_state`]: its whole allocations
+    /// and its demand-mapped rows at full context. `None` when not measured
+    /// at this context or without state regions.
+    pub fn session_bytes(&self, context: u32) -> Option<u64> {
+        match self.measured {
+            Some((measured, fixed)) if measured == context && context != 0 => self
+                .state_regions()
+                .then(|| demand_mapped_bytes(context).saturating_add(fixed)),
+            _ => None,
+        }
+    }
+
+    /// Scores the indexer rows of new sessions' prompt chunks in slices once
+    /// the score matrix passes `bytes`, for the tests that compare sliced
+    /// and whole scoring (the default is [`INDEXER_SCORE_BUDGET_BYTES`]).
+    #[doc(hidden)]
+    pub fn set_indexer_score_budget(&mut self, bytes: u64) {
+        self.score_budget = bytes.max(1);
+    }
+
     /// What the graph encoders read.
     pub fn target(&self) -> Target<'_> {
         Target {
@@ -291,6 +388,9 @@ impl Engine {
             eprintln!("ds4: ROCm backend unavailable; aborting startup");
             error.to_string()
         })?;
+        // Sessions' compressed rows take pages as they are written, where
+        // the device supports it (Gufo's demand-mapped state).
+        gufo_hip::vmm::enable_demand_mapping();
         backend.set_model(model.map().clone()).map_err(|error| {
             eprintln!(
                 "ds4: ROCm failed to map model views; aborting startup. This is commonly caused by insufficient memory or accelerator VM budget."
@@ -368,6 +468,9 @@ impl Engine {
             workspaces: Vec::new(),
             decode_workspace: None,
             parked: None,
+            state_regions_off: false,
+            score_budget: INDEXER_SCORE_BUDGET_BYTES,
+            measured: None,
             _lock: lock,
         })
     }

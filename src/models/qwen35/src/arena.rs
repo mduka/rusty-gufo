@@ -3,10 +3,12 @@
 use std::time::Duration;
 
 use gufo_core::text::CancellationCheck;
+use gufo_hip::vmm::SessionState;
 use gufo_hip::{
     DeviceBuffer, DeviceCopy, DeviceIndexPair, DeviceIndices, DeviceSlice, DeviceSliceMut, Event,
     F16, IndexSpec, PinnedBuffer, Stream,
 };
+use gufo_mem::{RegionShape, StateBufferId, StateBytes, StateDeclaration};
 
 use crate::config::ModelConfig;
 use crate::prefill::PrefillError;
@@ -16,6 +18,46 @@ use gufo_qwen::vision::VisionInput;
 
 /// Prompt rows per prefill batch (`kMaxPromptBatch`).
 pub const MAX_PROMPT_BATCH: u32 = 4096;
+/// K/V rows backed past the frontier (`kKvTileRows`): tile-rounded
+/// attention reads and the next steps' writes.
+pub const KV_TILE_ROWS: usize = 2048;
+/// K/V rows past the frontier the page pool's thread maps ahead
+/// (`EnsureKvRows`' `kAheadRows`), so a prompt pass finds them backed.
+const KV_AHEAD_ROWS: usize = 8192;
+
+/// The state of one session the core allocates (`QwenGpuArena::DeclareState`)
+/// and its K/V buffer: the attention K/V, one context buffer whose segments
+/// are the FP16 planes `[layer][position][kv width]`, K planes then V
+/// planes. The recurrent state stays the session's own: it swaps between
+/// two buffers for replay.
+pub fn declare_state(
+    c: &ModelConfig,
+    max_context: u32,
+) -> Result<(StateDeclaration, StateBufferId), String> {
+    // Charges the region's pages to the session's account; the K/V rows
+    // backed past the frontier are its margin.
+    let mut state = StateDeclaration::new(KV_TILE_ROWS);
+    let shape = RegionShape {
+        segments: 2 * c.full_attention_layer_count() as usize,
+        ..RegionShape::new(
+            c.kv_size() as usize * size_of::<F16>(),
+            max_context.max(1) as usize,
+        )
+    };
+    let kv = state
+        .context(shape, 1)
+        .map_err(|e| format!("Qwen K/V state: {e}"))?;
+    Ok((state, kv))
+}
+
+/// Attention K/V bytes of one session at `max_context` (`KvBytes`): the
+/// demand-mapped part of its state.
+pub fn kv_bytes(c: &ModelConfig, max_context: u32) -> Result<usize, String> {
+    Ok(declare_state(c, max_context)?
+        .0
+        .context_bytes(StateBytes::Size))
+}
+
 /// Splits of the split-K decode attention (`kSplitKDecodeAttentionMaxSplits`).
 pub(crate) const SPLIT_K_MAX_SPLITS: usize = 32;
 
@@ -84,7 +126,11 @@ pub(crate) struct Scratch {
 /// later call reads back (`QwenGpuArena` per session).
 pub(crate) struct SessionBuffers {
     /// K plane then V plane, each `[attention layer][max_context][kv heads *
-    /// head_dim]`.
+    /// head_dim]`: a state region of the session ([`declare_state`]) whose
+    /// rows take pages as they are written. Launches see the whole context,
+    /// but only rows [`SessionBuffers::ensure_kv_rows`] backed may be
+    /// written or read; every write path backs its rows first, and a read
+    /// past them faults the device.
     pub(crate) kv: DeviceBuffer<F16>,
     /// The recurrent state and its rollback twin.
     pub(crate) recurrent: RecurrentState,
@@ -502,13 +548,17 @@ fn stage(host: &mut PinnedBuffer<u32>, values: &[u32]) -> Result<(), String> {
 
 impl SessionBuffers {
     pub(crate) fn new(stream: &Stream, c: &ModelConfig, max_context: u32) -> Result<Self, String> {
-        let kv = c.kv_size() as usize;
         let qkv = c.ssm_qkv_size() as usize;
         let rank = c.ssm_time_step_rank as usize;
         let ssm_layers = c.ssm_layer_count() as usize;
-        let kv_plane = c.full_attention_layer_count() as usize * kv * max_context as usize;
+        let (declaration, kv) = declare_state(c, max_context)?;
+        let error = |e: &dyn std::fmt::Display| format!("Qwen K/V allocation failed: {e}");
+        let kv = SessionState::create(stream, &declaration, true)
+            .map_err(|e| error(&e))?
+            .take::<F16>(kv)
+            .map_err(|e| error(&e))?;
         Ok(Self {
-            kv: alloc(stream, 2 * kv_plane)?,
+            kv,
             recurrent: RecurrentState::new(
                 stream,
                 ssm_layers * qkv * c.ssm_conv_kernel as usize,
@@ -522,6 +572,33 @@ impl SessionBuffers {
             cancel: None,
             prefill_events: None,
         })
+    }
+
+    /// Backs the K/V rows of positions below `end` and a tile of rows past
+    /// them before they are written or read, and asks the page pool's
+    /// thread to map further ahead (`EnsureKvRows`). Every write path calls
+    /// it first, cache restores included. Lock-free once the rows are
+    /// backed; an error when no memory is left (Gufo throws `bad_alloc`).
+    pub(crate) fn ensure_kv_rows(&self, end: u32) -> Result<(), String> {
+        let Some(region) = self.kv.state_region() else {
+            return Ok(());
+        };
+        region
+            .ensure(end as usize + KV_TILE_ROWS)
+            .map_err(|e| format!("Qwen K/V rows: {e}"))?;
+        region.map_ahead(end as usize + KV_AHEAD_ROWS);
+        Ok(())
+    }
+
+    /// Refuses K/V rows below `end` that were never backed: copies of rows
+    /// a write path did not back would fault the device.
+    pub(crate) fn check_kv_backed(&self, end: usize) -> Result<(), String> {
+        match self.kv.state_region() {
+            Some(region) if region.backed_rows() < end => {
+                Err("Qwen K/V rows past the written ones".into())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether the request's check reports cancellation.

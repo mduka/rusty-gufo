@@ -3,10 +3,11 @@
 //! `rocm_graph_prefill_layer_major`, `rocm_graph_prefill_chunked_range`).
 
 use gufo_deepseek_v4_flash_kernels::{
-    DeviceTensor, Error, HashTable, Input, Model, Output, Result, RoutedMoe, TensorViewMut,
+    Backend, DeviceTensor, Error, HashTable, Input, Model, Output, Result, RoutedMoe, TensorView,
+    TensorViewMut,
 };
 
-use super::alloc::{BatchWorkspace, ScratchRows, rows_mut};
+use super::alloc::{BatchWorkspace, ScratchRows, indexer_slice_tokens, indexer_slices, rows_mut};
 use super::decode::{
     Target, cached, cached_mut, check_strides, compressor, index_scale, matmul_plain, present,
     read_logits, routed_experts,
@@ -1068,7 +1069,20 @@ impl Graph {
                     N_HEAD_DIM,
                 )?;
                 let mut use_indexed_comp = false;
-                if r == 4 && n_comp > N_INDEXER_TOP_K {
+                if r == 4
+                    && n_comp > N_INDEXER_TOP_K
+                    && indexer_slice_tokens(n_comp, n_tokens, self.score_budget) < n_tokens
+                {
+                    self.indexer_select_sliced(
+                        b,
+                        il,
+                        (n_comp, pos0, n_tokens),
+                        s.indexer_q.as_view(),
+                        s.indexer_weights.as_view(),
+                        &mut s.heads,
+                    )?;
+                    use_indexed_comp = true;
+                } else if r == 4 && n_comp > N_INDEXER_TOP_K {
                     self.reserve_indexer_scores(b, n_comp, n_tokens)?;
                     let cache = &self.layers[il as usize];
                     b.indexer_scores_decode_batch(
@@ -1396,6 +1410,67 @@ impl Graph {
     /// The compressed cache wide prefill attention reads: the F16 mirror
     /// from 128 rows when the layer keeps one
     /// (`rocm_graph_prefill_attn_comp_cache`).
+    /// `rocm_graph_indexer_select_sliced`: scores the compressed rows of
+    /// layer `il` (`n_comp` of them) for `n_tokens` batch tokens at `pos0`
+    /// and selects each token's top rows into `comp_selected`, in token
+    /// slices of [`indexer_slice_tokens`] when the whole matrix exceeds the
+    /// score budget. Each token's scores and selection depend only on that
+    /// token, the rows and `n_comp`, and every slice is a multiple of 16
+    /// tokens wider than 8 (a short tail joins the slice before it), so the
+    /// kernels and results equal one pass.
+    fn indexer_select_sliced(
+        &mut self,
+        b: &Backend,
+        il: u32,
+        (n_comp, pos0, n_tokens): (u32, u32, u32),
+        indexer_q: TensorView<'_>,
+        indexer_weights: TensorView<'_>,
+        heads: &mut TensorViewMut<'_>,
+    ) -> Result<()> {
+        let q_row = u64::from(N_INDEXER_HEAD) * u64::from(N_INDEXER_HEAD_DIM) * F32;
+        let w_row = u64::from(N_INDEXER_HEAD) * F32;
+        let selected_row = u64::from(N_INDEXER_TOP_K) * 4;
+        let slice = Error {
+            op: "indexer score slice",
+        };
+        for (t0, n) in indexer_slices(n_comp, n_tokens, self.score_budget) {
+            let (first, rows) = (u64::from(t0), u64::from(n));
+            let q = indexer_q.view(first * q_row, rows * q_row).ok_or(slice)?;
+            let w = indexer_weights
+                .view(first * w_row, rows * w_row)
+                .ok_or(slice)?;
+            self.reserve_indexer_scores(b, n_comp, n)?;
+            let cache = &self.layers[il as usize];
+            b.indexer_scores_decode_batch(
+                &mut self.d.indexer_scores,
+                &q,
+                &w,
+                cached(&cache.index_comp)?,
+                n_comp,
+                n,
+                pos0 + t0,
+                N_INDEXER_HEAD,
+                N_INDEXER_HEAD_DIM,
+                ratio(il),
+                index_scale(),
+                Some(&mut *heads),
+            )?;
+            let mut selected = self
+                .d
+                .comp_selected
+                .view_mut(first * selected_row, rows * selected_row)
+                .ok_or(slice)?;
+            b.indexer_topk(
+                &mut selected,
+                &self.d.indexer_scores,
+                n_comp,
+                n,
+                N_INDEXER_TOP_K,
+            )?;
+        }
+        Ok(())
+    }
+
     fn prefill_attn_comp_cache(&self, il: u32, n_tokens: u32) -> Result<(&DeviceTensor, bool)> {
         let cache = &self.layers[il as usize];
         match &cache.attn_comp_f16 {

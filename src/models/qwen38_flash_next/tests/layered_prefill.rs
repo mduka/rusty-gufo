@@ -209,7 +209,7 @@ fn split_pass_logits_equal_the_unsplit_pass() {
             assert!(paused.pass().is_some_and(|pass| pass.stopped()));
             if decoders == 1 {
                 model
-                    .decode_step(&mut others[0], 8, &mut samplers[0], false)
+                    .decode_step(&mut others[0], 8, &mut samplers[0], false, 1)
                     .unwrap();
             } else if decoders > 1 {
                 let mut requests: Vec<DecodeRequest<'_>> = others[..decoders]

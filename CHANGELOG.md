@@ -213,6 +213,20 @@ Notable user-facing changes are recorded here. Versions follow
   beside them on the GPU's copy engine, as in Gufo 0.36.0, where the model's
   restores have one, and a short pass deep in a long context splits into
   layer groups, so decoders keep stepping through both.
+* Qwen3.8 27B and the dense Qwen3.5 back a session's attention K/V with GPU
+  memory page by page as its rows are written, as in Gufo 0.36.0, instead of
+  holding the whole context from the start; snapshot copies split where the
+  pages are mapped, as in Gufo's fix after 0.36.0.
+* The RAM cache of Qwen3.8 27B, the dense Qwen3.5, Flash-Next and DeepSeek
+  V4 Flash may hold checkpoints in session state that is promised but not
+  written yet, on GPU pages the CPU maps too, as in Gufo 0.36.0: a session
+  that needs such a page while free memory is at its floor borrows it back
+  from the cache, which evicts checkpoints for it. Host budgets leave the
+  promised state out, and the load line reports it (`state_*_mib`).
+* Qwen3.8 Flash-Next follows Gufo 0.36.0's host side of its decoding
+  kernels: batched decoding reuses rows already quantized, and MTP drafts
+  under a grammar are verified with the cached token masks on the GPU,
+  downloading only the row a check needs.
 
 ## 0.1.0 (2026-11-12)
 

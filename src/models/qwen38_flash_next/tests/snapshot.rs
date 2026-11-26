@@ -42,7 +42,7 @@ fn decode_with(
     let mut tokens = Vec::new();
     while tokens.len() < count {
         let step = model
-            .decode_step(session, budget.min(count - tokens.len()), sampler, false)
+            .decode_step(session, budget.min(count - tokens.len()), sampler, false, 1)
             .unwrap();
         assert!(!step.tokens.is_empty(), "empty decode step");
         tokens.extend_from_slice(&step.tokens);
@@ -225,7 +225,7 @@ fn snapshots_round_trip_exactly() {
     let mut rejected = false;
     for _ in 0..32 {
         let step = model
-            .decode_step(&mut pending, 2, &mut sampler, false)
+            .decode_step(&mut pending, 2, &mut sampler, false, 1)
             .unwrap();
         if step.tokens.len() == 1 {
             rejected = true;

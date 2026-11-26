@@ -20,6 +20,8 @@ gpu = []
 [dependencies]
 gufo-cli-kernels.workspace = true
 gufo-hip.workspace = true
+# The state ledger's totals in the load log.
+gufo-mem.workspace = true
 gufo-core.workspace = true
 gufo-eval.workspace = true
 gufo-model.workspace = true

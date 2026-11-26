@@ -1120,17 +1120,20 @@ impl Adapter for QwenAdapter {
             }
         }
         let target = ordered[0].valid_rows;
-        if target > Rows::from(self.layout.context())
-            || ordered.iter().any(|p| p.valid_rows != target)
-        {
+        let rows = u32::try_from(target)
+            .ok()
+            .filter(|&rows| rows <= self.layout.context())
+            .ok_or(CacheError::InvalidArgument("inconsistent Qwen frontiers"))?;
+        if ordered.iter().any(|p| p.valid_rows != target) {
             return Err(CacheError::InvalidArgument("inconsistent Qwen frontiers"));
         }
         // Preserve borrowers while the old rows are still readable.
         guard_all(state).map_err(|e| CacheError::Runtime(e.to_string()))?;
         {
             let exec = lock(&self.exec);
+            // Restores write K/V rows without a forward pass: backed first.
             exec.model
-                .begin_component_restore(state.session_mut())
+                .begin_component_restore(state.session_mut(), rows)
                 .map_err(runtime)?;
             // The model stream is drained; the draft's may still run this
             // state's work. A fence that cannot be recorded stays clear, so

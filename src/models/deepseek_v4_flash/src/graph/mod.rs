@@ -17,8 +17,8 @@ mod verify;
 
 pub(crate) use alloc::lent;
 pub use alloc::{
-    BatchWorkspace, Graph, WorkspaceLease, prefill_capacity, raw_cap_for_context,
-    resume_prefill_min_tokens,
+    BatchWorkspace, Graph, INDEXER_SCORE_BUDGET_BYTES, StatePolicy, WorkspaceLease,
+    demand_mapped_bytes, prefill_capacity, raw_cap_for_context, resume_prefill_min_tokens,
 };
 pub use batch::{BatchItem, eval_sessions_batch};
 pub use continuation::{ContinuationRing, ContinuationTensor, TensorRange};

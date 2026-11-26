@@ -64,7 +64,7 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | `gufo` | `src/cli` | The binary: every command and the model bindings of `serve` |
 | `gufo-serve` | `src/cli/serve` | HTTP server, APIs, scheduler, runner pool, the continuation cache's serving side |
 | `gufo-cache` | `src/cache` | Gufo's component cache: checkpoints, retention, prefix index, disk tier ([internals](KV-CACHE-INTERNALS.md)) |
-| `gufo-mem` | `src/mem` | Gufo's demand-mapped state memory, without HIP: the state ledger and host floors, state declarations, session accounts under the promise cap, the remap barrier, and the traits the device backend implements |
+| `gufo-mem` | `src/mem` | Gufo's demand-mapped state memory, without HIP: the state ledger and host floors, state declarations, session accounts under the promise cap, the remap barrier, regions and the page pool over a device backend (gufo-hip's `vmm`), the RAM cache's lendable range and the pool's lending, the page split of pitched copies over regions, and the traits that backend implements |
 | `gufo-core` | `src/core` | GGUF, tokenizers, sampling, grammars, the text runner interface |
 | `gufo-audio-decode`, `gufo-base64`, `gufo-cache-manifest`, `gufo-gguf`, `gufo-http`, `gufo-jpeg-decode`, `gufo-json`, `gufo-json-schema`, `gufo-png-decode`, `gufo-resample`, `gufo-wav-decode`, `gufo-websocket` | `src/core/<component>` | Gufo's Rust components at Gufo's paths: their inner modules verbatim, a safe Rust interface instead of the C ABI |
 | `gufo-eval` | `src/eval` | `gufo eval` against an OpenAI-compatible server |
@@ -210,6 +210,60 @@ remain a review item.
   (device memory, registered pages whose alias is their own address), the
   rest on its stream; its drains and completion wait for the fence, and the
   lease keeps the copies' memory until then.
+- State memory: `vmm.rs` holds the virtual memory primitives behind
+  gufo-mem's `StateBackend` (the region and page-pool policy is gufo-mem's,
+  safe): `PhysicalPage` (one 2 MiB `hipMemCreate` page, released on drop),
+  `VirtualRange` (a `hipMemAddressReserve` range that owns the pages mapped
+  into it, so no page is released while mapped; it maps and unmaps only
+  whole pages inside itself), the clear of recycled pages on a stream of its
+  own, and checking copies that only reach mapped, accessible pages. A
+  region without demand mapping is an exact allocation of its home stream,
+  cleared and synchronized before it is returned. Without the feature
+  `remap` (set only once the remap barrier's kernel-read probes pass on the
+  host), a range never maps an address a second time and never frees its
+  addresses, so a translation the device still caches for an unmapped
+  address reaches nothing written through it again, and regions do not
+  trim.
+  The barrier's kernel-read probes (`remap_probe.rs` over the two kernels of
+  `src/hip/shim/remap_probe.hip`, built only with `remap`) run as the GPU
+  tests `tests/remap_probes.rs`; they decide whether a host may enable it.
+  Beside the idle time the barrier has `vmm::flush_translations` flush the
+  process's GPU translations through the kernel driver (a `hipMalloc` and
+  `hipFree` of 4 MiB), since another process keeping the GPU busy stops the
+  idle time from dropping them.
+  Demand mapping itself is off until `vmm::enable_demand_mapping()`, which
+  the Qwen3.8 27B and dense Qwen3.5 model, the DeepSeek V4 Flash engine and
+  the Qwen3.8 Flash-Next model call at load.
+  `device_memory()` leaves out the state promised but not mapped yet
+  (`device_memory_raw()` is the device's own figure). A session's declared
+  state (`vmm::SessionState`) becomes device buffers of its home stream: a
+  region's buffer is the only handle to the region's addresses and spans
+  the whole declared context, but only rows the model backed through
+  `DeviceBuffer::state_region` before a launch have pages (a read past them
+  faults the device). The region goes with its last holder (captured graphs
+  included, and the page pool's thread or an account's trim through
+  `StateBackend::release_region`) through the queue of deferred frees, after
+  a device synchronisation outside any capture, because unmapping waits for
+  the device.
+- RAM cache on state pages: `lendable.rs` holds the view behind gufo-mem's
+  `LendingRange` (which pages are committed and lent is gufo-mem's):
+  a reserved range whose pages are mapped for the device and, from their
+  exported dma-buf, for the CPU at the same address (`mmap` with
+  `MAP_FIXED` over the runtime's own reservation, checked in
+  `/proc/self/maps` first to be an anonymous inaccessible mapping; faulted
+  in; `PROT_NONE` back when the range ends, through the queue of deferred
+  frees after a device synchronisation), and the cache memory over it. A
+  page whose CPU mapping fails stays mapped for the device at its address
+  for good instead of being unmapped beside running work. The view keeps host references
+  sound by itself: the host and cache transfers reach a page only under an
+  access that requires it mapped and not lent, a page is lent (its second
+  `PhysicalPage` handle mapped into a session's region, where the device
+  writes it) only while no access uses it, and it comes back only after the
+  region unmapped it. Lending is probed once (`vmm::lending_supported`: the
+  GPU heap covers host memory and pages export); pool pages are then
+  created exportable. While remapping is off the view maps an address at
+  most once and never decommits (Gufo #1275's surrender of state pages is
+  left out).
 
 ### `launch.toml`
 

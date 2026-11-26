@@ -82,7 +82,7 @@ fn decode(model: &mut Model, session: &mut Session, count: usize) -> (Vec<i32>, 
     let mut tokens = Vec::new();
     while tokens.len() < count {
         let step = model
-            .decode_step(session, 8.min(count - tokens.len()), &mut sampler, false)
+            .decode_step(session, 8.min(count - tokens.len()), &mut sampler, false, 1)
             .unwrap();
         assert!(!step.tokens.is_empty(), "empty decode step");
         tokens.extend_from_slice(&step.tokens);

@@ -60,7 +60,7 @@ fn decode(
     let (mut tokens, mut widths) = (Vec::new(), Vec::new());
     while tokens.len() < count {
         let step = model
-            .decode_step(session, count - tokens.len(), sampler, false)
+            .decode_step(session, count - tokens.len(), sampler, false, 1)
             .unwrap();
         assert!(!step.tokens.is_empty(), "the decode made no progress");
         widths.push(step.tokens.len());

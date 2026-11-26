@@ -25,6 +25,12 @@ const DECODE_ROWS: u32 = 8;
 // rows the pass parks.
 const _: () = assert!(BATCH_SESSIONS * DECODE_ROWS as usize <= crate::executor::PARKED_ROWS);
 
+/// Whether the Q8_1 rows of `cols` values carry no padding blocks
+/// (`UnpaddedQ8`): the producer kernels write them only then.
+fn unpadded_q8(cols: u32) -> bool {
+    cols.is_multiple_of(32) && k::q8_1_bytes(1, cols as usize) == cols as usize / 32 * 36
+}
+
 /// One session's chain in a trunk batch (`BatchItem`).
 pub struct BatchItem<'a> {
     pub session: &'a mut Session,
@@ -95,20 +101,21 @@ pub(crate) fn move_row(
 }
 
 impl Ctx<'_> {
-    /// Quantizes all rows of independent requests once, padded to whole
-    /// vector tiles, into the idle prefill staging (`QuantizeBatch`).
+    /// Quantizes all rows of independent requests once into the idle
+    /// prefill staging, unless it holds their Q8_1 rows already (written by
+    /// their producer or an earlier projection); the vector kernels read
+    /// only the rows of their tile, so a partial tile's padding stays
+    /// unwritten (`QuantizeBatch`).
     fn quantize_batch(&mut self, x: DeviceSlice<'_, f32>, rows: u32, cols: u32) -> Result<()> {
-        let padded = rows.div_ceil(DECODE_ROWS) * DECODE_ROWS;
-        let bytes = k::q8_1_bytes(padded as usize, cols as usize);
-        if bytes > self.stage.x_q8t.len() {
+        let key = Q8tKey::q8_1(x.address(), rows, cols as usize);
+        if self.stage.q8t_src == Some(key) {
+            return Ok(());
+        }
+        if !self.q8_1_rows_fit(rows, cols) {
             return Err("batched projection exceeds activation scratch".into());
         }
         self.stage.q8t_src = None;
         let used = k::q8_1_bytes(rows as usize, cols as usize);
-        if padded != rows {
-            self.stream
-                .fill_bytes(self.stage.x_q8t.slice_mut(used..bytes), 0)?;
-        }
         launched(
             k::mmq_quantize_q8_1(
                 self.stream,
@@ -119,8 +126,15 @@ impl Ctx<'_> {
             ),
             "batched activation quantization failed",
         )?;
-        self.stage.q8t_src = Some(Q8tKey::q8_1(x.address(), rows, cols as usize));
+        self.stage.q8t_src = Some(key);
         Ok(())
+    }
+
+    /// Whether `x_q8t` holds the Q8_1 rows of `rows` rows of `cols` values,
+    /// padded to whole vector tiles (`Q8TiledBytes(scratch_rows_, ...)`).
+    fn q8_1_rows_fit(&self, rows: u32, cols: u32) -> bool {
+        let padded = rows.div_ceil(DECODE_ROWS) * DECODE_ROWS;
+        k::q8_1_bytes(padded as usize, cols as usize) <= self.stage.x_q8t.len()
     }
 
     /// `out[t] = w . x[t]` over the rows of several requests, each keeping
@@ -209,6 +223,12 @@ impl Ctx<'_> {
 impl Pass<'_> {
     /// The mixer of `m` over all rows with the scalar epilogue of a decode
     /// request (`HcMixBatch`); without `normed` its norm of `res` first.
+    /// Every request holds at most eight rows, so each keeps its scalar
+    /// epilogue and reductions however wide the batch is. The producers
+    /// write the Q8_1 rows their Q8_0 projections read: up to eight rows in
+    /// an `x_q8` slot, wider batches in `x_q8t`, which `quantize_batch` then
+    /// reuses (the norm's rows from `combine_batch`, the activation's and
+    /// the epilogue's from here).
     pub fn hc_mix_batch(
         &mut self,
         m: &Mixer,
@@ -220,7 +240,11 @@ impl Pass<'_> {
         let w = self.w;
         let stream = self.ctx.stream;
         self.ctx.route.xn_half = false;
+        // `mixed` is rewritten below.
+        self.ctx.route.mixed_q8 = None;
+        let xn_q8 = self.ctx.route.xn_q8.take().filter(|_| normed);
         if !normed {
+            self.ctx.stage.q8t_src = None;
             k::rms_norm_rows(
                 stream,
                 at(&self.s.res, 0),
@@ -233,42 +257,128 @@ impl Pass<'_> {
             )
             .map_err(launch_error("mixer norm"))?;
         }
-        self.ctx
-            .dense_batch(&m.down, at(&self.s.xn, 0), at_mut(&mut self.s.lo, 0), rows)?;
+        match self
+            .ctx
+            .held_q8(xn_q8, at(&self.s.xn, 0), rows, m.down.cols)
+            .filter(|_| rows <= DECODE_ROWS)
+        {
+            // The combine left the Q8_1 rows of the norm.
+            Some(q) => self.ctx.dense_q(&m.down, &q, at_mut(&mut self.s.lo, 0))?,
+            None => {
+                self.ctx
+                    .dense_batch(&m.down, at(&self.s.xn, 0), at_mut(&mut self.s.lo, 0), rows)?
+            }
+        }
         let count = rows as usize * w.lo;
-        k::silu_scale(
-            stream,
-            at_mut(&mut self.s.lo, 0).range(0..count),
-            1.0 / c.hc_count as f32,
-            count,
-        )
-        .map_err(launch_error("mixer activation"))?;
-        self.ctx.dense_batch(
-            &m.up,
-            at(&self.s.lo, 0),
-            self.s.phase.slice_mut(self.s.hc_gate.at(0)),
-            rows,
-        )?;
+        let scale = 1.0 / c.hc_count as f32;
+        // The activation writes the up projection's Q8_1 rows.
+        let mut up_done = false;
+        if m.up.format() == GgmlType::Q8_0
+            && m.up.cols == c.hc_low_rank
+            && m.up.cols.is_multiple_of(32)
+        {
+            if rows <= DECODE_ROWS {
+                let (slot, rows_q8) = self.ctx.claim_q8(rows, m.up.cols);
+                let launch = k::silu_scale_q8_1(
+                    stream,
+                    at_mut(&mut self.s.lo, 0).range(0..count),
+                    scale,
+                    rows_q8,
+                    rows,
+                    m.up.cols,
+                )
+                .map_err(launch_error("mixer activation"))?;
+                if launch == gufo_hip::Launch::Launched {
+                    let q = self.ctx.record_q8(slot, at(&self.s.lo, 0), rows, m.up.cols);
+                    self.ctx
+                        .dense_q(&m.up, &q, self.s.phase.slice_mut(self.s.hc_gate.at(0)))?;
+                    up_done = true;
+                }
+            } else if self.ctx.q8_1_rows_fit(rows, m.up.cols) {
+                let bytes = k::q8_1_bytes(rows as usize, m.up.cols as usize);
+                let launch = k::silu_scale_q8_1(
+                    stream,
+                    at_mut(&mut self.s.lo, 0).range(0..count),
+                    scale,
+                    self.ctx.stage.x_q8t.slice_mut(0..bytes),
+                    rows,
+                    m.up.cols,
+                )
+                .map_err(launch_error("mixer activation"))?;
+                if launch == gufo_hip::Launch::Launched {
+                    let lo = at(&self.s.lo, 0);
+                    self.ctx.stage.q8t_src =
+                        Some(Q8tKey::q8_1(lo.address(), rows, m.up.cols as usize));
+                    self.ctx.dense_batch(
+                        &m.up,
+                        lo,
+                        self.s.phase.slice_mut(self.s.hc_gate.at(0)),
+                        rows,
+                    )?;
+                    up_done = true;
+                }
+            }
+        }
+        if !up_done {
+            k::silu_scale(
+                stream,
+                at_mut(&mut self.s.lo, 0).range(0..count),
+                scale,
+                count,
+            )
+            .map_err(launch_error("mixer activation"))?;
+            self.ctx.dense_batch(
+                &m.up,
+                at(&self.s.lo, 0),
+                self.s.phase.slice_mut(self.s.hc_gate.at(0)),
+                rows,
+            )?;
+        }
         let inject_w = if with_inject { m.inject.as_ref() } else { None };
         let fused = inject_w.and_then(|i| i.floats());
+        let separate_inject = inject_w.is_some() && fused.is_none();
         self.ctx.stage.q8t_src = None;
         self.ctx.stage.half_src = None;
-        self.ctx.route.mixed_q8 = None;
-        // Every request holds at most eight rows: keep its scalar epilogue
-        // even when the whole batch is wider. Decode-sized projections read
-        // the epilogue's exact Q8_1 rows; wider batches keep their tiled or
-        // padded quantization.
-        let q8 = rows <= DECODE_ROWS
-            && c.hidden_size.is_multiple_of(32)
-            && k::q8_1_bytes(1, c.hidden_size as usize) == c.hidden_size as usize / 32 * 36;
-        let rows_slot = if q8 {
-            self.mix_rows(fused, 0, rows, c.hidden_size, c.hc_count)?
-        } else {
-            None
-        };
-        if rows_slot.is_some() {
+        let hidden = c.hidden_size;
+        let unpadded = unpadded_q8(hidden);
+        let mut mixed_done = false;
+        if unpadded && rows <= DECODE_ROWS {
+            // Decode-sized projections read the epilogue's exact Q8_1 rows.
+            let rows_slot = self.mix_rows(fused, 0, rows, hidden, c.hc_count)?;
+            mixed_done = rows_slot.is_some();
             self.ctx.route.mixed_q8 = rows_slot;
-        } else {
+        } else if unpadded && !separate_inject && self.ctx.q8_1_rows_fit(rows, hidden) {
+            // Wider batches: the shared projections of `mixed` reuse these
+            // rows; a separate inject projection would replace them first.
+            let bytes = k::q8_1_bytes(rows as usize, hidden as usize);
+            let (xn, gate) = (at(&self.s.xn, 0), self.s.phase.slice(self.s.hc_gate.at(0)));
+            let mixed = at_mut(&mut self.s.mixed, 0);
+            let rows_q8 = self.ctx.stage.x_q8t.slice_mut(0..bytes);
+            let launch = match fused {
+                Some(iw) => k::hc_mix_epilogue_inject_q8_1(
+                    stream,
+                    xn,
+                    gate,
+                    iw,
+                    mixed,
+                    at_mut(&mut self.s.inject, 0),
+                    rows_q8,
+                    rows,
+                    hidden,
+                    c.hc_count,
+                ),
+                None => k::hc_mix_epilogue_q8_1(
+                    stream, xn, gate, mixed, rows_q8, rows, hidden, c.hc_count,
+                ),
+            }
+            .map_err(launch_error("mixer epilogue"))?;
+            if launch == gufo_hip::Launch::Launched {
+                let mixed = at(&self.s.mixed, 0).address();
+                self.ctx.stage.q8t_src = Some(Q8tKey::q8_1(mixed, rows, hidden as usize));
+                mixed_done = true;
+            }
+        }
+        if !mixed_done {
             let (xn, gate) = (at(&self.s.xn, 0), self.s.phase.slice(self.s.hc_gate.at(0)));
             let mixed = at_mut(&mut self.s.mixed, 0);
             match fused {
@@ -280,38 +390,92 @@ impl Pass<'_> {
                     mixed,
                     at_mut(&mut self.s.inject, 0),
                     rows,
-                    c.hidden_size,
+                    hidden,
                     c.hc_count,
                 ),
-                None => {
-                    k::hc_mix_epilogue(stream, xn, gate, mixed, rows, c.hidden_size, c.hc_count)
-                }
+                None => k::hc_mix_epilogue(stream, xn, gate, mixed, rows, hidden, c.hc_count),
             }
             .map_err(launch_error("mixer epilogue"))?;
         }
         self.ctx.route.inject_parts = if fused.is_some() {
-            k::inject_parts(c.hidden_size)
+            k::inject_parts(hidden)
         } else {
             1
         };
-        if let Some(iw) = inject_w
-            && fused.is_none()
-        {
+        if let Some(iw) = inject_w.filter(|_| separate_inject) {
             self.ctx
                 .dense_batch(iw, at(&self.s.xn, 0), at_mut(&mut self.s.inject, 0), rows)?;
         }
         Ok(())
     }
 
-    /// Residual update with the decode arithmetic (`CombineBatch`).
+    /// Residual update with the decode arithmetic (`CombineBatch`). With
+    /// `gamma` the norm also lands as Q8_1 rows for the next mixer's down
+    /// projection: up to eight rows in an `x_q8` slot, wider batches in
+    /// `x_q8t`.
     pub fn combine_batch(&mut self, gamma: Option<&DeviceTensor<f32>>, rows: u32) -> Result<()> {
         let c = self.ctx.config().clone();
+        let stream = self.ctx.stream;
+        let hc = c.hc_dim();
+        // `xn` is rewritten below (`DropReadyQ8`).
+        self.ctx.route.xn_q8 = None;
+        self.ctx.route.mixed_q8 = None;
+        self.ctx.route.pending_combine = None;
+        self.ctx.stage.q8t_src = None;
+        let parts = self.ctx.route.inject_parts;
+        if let Some(gamma) = gamma.filter(|_| unpadded_q8(hc)) {
+            if rows <= DECODE_ROWS {
+                let (slot, rows_q8) = self.ctx.claim_q8(rows, hc);
+                let launch = k::hc_combine_q8_1(
+                    stream,
+                    at_mut(&mut self.s.res, 0),
+                    at(&self.s.block_out, 0),
+                    at(&self.s.inject, 0),
+                    parts,
+                    gamma.view(),
+                    at_mut(&mut self.s.xn, 0),
+                    rows_q8,
+                    rows,
+                    c.hidden_size,
+                    c.hc_count,
+                    c.rms_eps,
+                )
+                .map_err(launch_error("combine"))?;
+                if launch == gufo_hip::Launch::Launched {
+                    self.ctx.record_q8(slot, at(&self.s.xn, 0), rows, hc);
+                    self.ctx.route.xn_q8 = Some(slot);
+                    return Ok(());
+                }
+            } else if self.ctx.q8_1_rows_fit(rows, hc) {
+                let bytes = k::q8_1_bytes(rows as usize, hc as usize);
+                let launch = k::hc_combine_q8_1(
+                    stream,
+                    at_mut(&mut self.s.res, 0),
+                    at(&self.s.block_out, 0),
+                    at(&self.s.inject, 0),
+                    parts,
+                    gamma.view(),
+                    at_mut(&mut self.s.xn, 0),
+                    self.ctx.stage.x_q8t.slice_mut(0..bytes),
+                    rows,
+                    c.hidden_size,
+                    c.hc_count,
+                    c.rms_eps,
+                )
+                .map_err(launch_error("combine"))?;
+                if launch == gufo_hip::Launch::Launched {
+                    let xn = at(&self.s.xn, 0).address();
+                    self.ctx.stage.q8t_src = Some(Q8tKey::q8_1(xn, rows, hc as usize));
+                    return Ok(());
+                }
+            }
+        }
         k::hc_combine(
-            self.ctx.stream,
+            stream,
             at_mut(&mut self.s.res, 0),
             at(&self.s.block_out, 0),
             at(&self.s.inject, 0),
-            self.ctx.route.inject_parts,
+            parts,
             gamma.map(DeviceTensor::view),
             at_mut(&mut self.s.xn, 0),
             rows,
@@ -416,20 +580,30 @@ impl Pass<'_> {
         )?;
         if m.gate_exps.format() == GgmlType::Q4K && m.up_exps.format() == GgmlType::Q4K {
             // Expert weights shared across requests, with the scalar Q8
-            // activations and reduction of each.
+            // activations and reduction of each; the Q8_1 rows of `mixed`
+            // its mixer or the shared expert left serve when still staged.
             let (ff, hidden) = (c.expert_ff, c.hidden_size);
             let scratch_bytes = self.ctx.stage.mmq.len();
-            launched(
-                k::mmq_moe_gated_vec(
+            let mixed = at(&self.s.mixed, 0).range(0..rows as usize * hidden as usize);
+            let staged = self.ctx.stage.q8t_src
+                == Some(Q8tKey::q8_1(mixed.address(), rows, hidden as usize));
+            let gate_e = self
+                .s
+                .phase
+                .slice_mut(self.s.gate_e.at(0))
+                .range(0..slots * ff as usize);
+            let ids = self.s.ids.slice(0..slots);
+            let result = if staged {
+                k::mmq_q8_moe_gated_vec(
                     stream,
                     m.gate_exps.view(),
                     m.up_exps.view(),
-                    at(&self.s.mixed, 0).range(0..rows as usize * hidden as usize),
-                    self.s.ids.slice(0..slots),
-                    self.s
-                        .phase
-                        .slice_mut(self.s.gate_e.at(0))
-                        .range(0..slots * ff as usize),
+                    self.ctx
+                        .stage
+                        .x_q8t
+                        .slice(0..k::q8_1_bytes(rows as usize, hidden as usize)),
+                    ids,
+                    gate_e,
                     ff,
                     hidden,
                     rows,
@@ -437,9 +611,25 @@ impl Pass<'_> {
                     used,
                     self.ctx.stage.mmq.as_mut_slice(),
                     scratch_bytes,
-                ),
-                "batched routed vector projection failed",
-            )?;
+                )
+            } else {
+                k::mmq_moe_gated_vec(
+                    stream,
+                    m.gate_exps.view(),
+                    m.up_exps.view(),
+                    mixed,
+                    ids,
+                    gate_e,
+                    ff,
+                    hidden,
+                    rows,
+                    c.num_experts,
+                    used,
+                    self.ctx.stage.mmq.as_mut_slice(),
+                    scratch_bytes,
+                )
+            };
+            launched(result, "batched routed vector projection failed")?;
             let ([gate_e], [down_e]) = self
                 .s
                 .phase
@@ -563,6 +753,11 @@ impl Executor {
             {
                 return Err("invalid session or chain in decode batch".into());
             }
+            let mtp_end = match &s.mtp {
+                Some(mtp) if s.mtp_enabled => mtp.position + n,
+                _ => 0,
+            };
+            s.ensure_kv(s.position + n, mtp_end)?;
             if item
                 .tokens
                 .iter()
@@ -756,6 +951,7 @@ impl Executor {
             {
                 return Err("invalid MTP body request".into());
             }
+            s.ensure_kv(s.position, position + n)?;
             if item
                 .tokens
                 .iter()

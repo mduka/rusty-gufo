@@ -202,7 +202,7 @@ impl Model {
             && s.draft_vocab.fits(anchor, |t| self.in_draft_subset(t));
         // Wider verification slowed short resumed replies, so cycles within
         // two blocks of the remaining budget keep the established costs, as
-        // do full target rows (an active tool constraint): the small-head
+        // do full target rows (a forced token or a wide top-k): the small-head
         // curve does not price their transfers. The confidence gate already
         // sets the chain length, so the curve only prices the controller's
         // AR backoff (`FinishDecode`).
@@ -436,19 +436,33 @@ impl Model {
                 continue;
             }
             if pending.sampled {
-                if pending.gpu_verification
-                    && !cpu_rows
-                    && sampler.needs_constraint_mask().map_err(|e| e.to_string())?
-                {
-                    download_remaining(&self.executor, s, row)?;
-                    cpu_rows = true;
-                }
                 let proposal = &pending.proposals[row];
-                let verified = if pending.gpu_verification && !cpu_rows {
-                    policy::verify_proposal_candidates(&candidates[row], vocab, proposal, sampler)?
-                } else {
-                    let logits = &s.verify_logits[row * vocab..(row + 1) * vocab];
-                    policy::verify_proposal(logits, proposal, sampler)?
+                let mut compact = None;
+                if pending.gpu_verification && !cpu_rows {
+                    compact = policy::try_verify_proposal_candidates(
+                        &candidates[row],
+                        MTP_CANDIDATES,
+                        vocab,
+                        proposal,
+                        sampler,
+                    )?;
+                    if compact.is_none() {
+                        // The candidates cannot decide this row under the
+                        // grammar: only its full row comes down.
+                        if s.verify_logits.len() < max_rows {
+                            s.verify_logits = vec![0.0; max_rows];
+                        }
+                        let logits = &mut s.verify_logits[row * vocab..(row + 1) * vocab];
+                        self.executor.read_verification_rows(row, logits)?;
+                        compact = Some(policy::verify_proposal(logits, proposal, sampler)?);
+                    }
+                }
+                let verified = match compact {
+                    Some(verified) => verified,
+                    None => {
+                        let logits = &s.verify_logits[row * vocab..(row + 1) * vocab];
+                        policy::verify_proposal(logits, proposal, sampler)?
+                    }
                 };
                 let token = verified.token as i32;
                 if is_stop(token) {
@@ -568,13 +582,17 @@ impl Model {
     /// Decodes up to `max_tokens` tokens: greedy decoding verifies
     /// deterministic drafts, sampled decoding draws compact proposals with
     /// rejection and residual correction; a one-token budget or a model
-    /// without MTP decodes one token (`DecodeStep`).
+    /// without MTP decodes one token (`DecodeStep`). A greedy step prices
+    /// its drafts as one of `occupancy` decoding requests, as
+    /// [`Model::decode_batch`] does for an unplanned cohort of that width;
+    /// a request decoding alone passes 1.
     pub fn decode_step(
         &mut self,
         s: &mut Session,
         max_tokens: usize,
         sampler: &mut SamplerState,
         stop_at_eos: bool,
+        occupancy: u32,
     ) -> Result<DecodeResult, String> {
         if !s.valid {
             return Err("session needs a successful Sync after a failed operation".into());
@@ -591,7 +609,7 @@ impl Model {
             &mut result,
             false,
             None,
-            1,
+            occupancy,
         )?;
         if pending.chain.is_empty() {
             s.valid = true;

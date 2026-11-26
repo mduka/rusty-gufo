@@ -1603,8 +1603,18 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         ram_cache: TextRunnerRamCacheOptions,
     ) -> Result<ComponentTextCache<R>> {
         let claim = runner.resource_claim();
-        let automatic = claim.retained_snapshot_capacity_bytes.unwrap_or(0);
-        let ceiling = claim.retained_snapshot_ceiling_bytes.unwrap_or(automatic);
+        // State sessions were promised but have not written can hold cache
+        // payloads until a session needs the pages back; zero unless the
+        // backend can lend them.
+        let borrowable = gufo_mem::StateLedger::process().borrowable_bytes();
+        let automatic = claim
+            .retained_snapshot_capacity_bytes
+            .unwrap_or(0)
+            .saturating_add(borrowable);
+        let ceiling = claim
+            .retained_snapshot_ceiling_bytes
+            .unwrap_or(automatic)
+            .saturating_add(borrowable);
         let requested = if ram_cache.capacity_bytes != 0 {
             ram_cache.capacity_bytes
         } else {
@@ -1664,6 +1674,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         if ram_cache.enabled {
             cache.reserve_backing(ram_cache.reserve_bytes);
         }
+        cache.start_serving();
         Ok(cache)
     }
 }

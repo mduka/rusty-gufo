@@ -454,6 +454,23 @@ The RAM budget excludes weights, execution states and Qwen's separate CPU
 image-preprocessing cache (up to 128 MiB of retained encoded/RGB vectors plus
 bounded metadata); this is not a limit on total server memory.
 
+Where sessions map their state as rows are written (Qwen3.8 27B and the
+dense Qwen3.5, Flash-Next, DeepSeek V4 Flash), the context they have not
+written yet stays promised to them: host budgets leave it out
+(`outstanding_state_bytes`). The RAM cache may still hold payloads in that
+memory, on the same GPU pages sessions use, as in Gufo 0.36.0: both budgets
+grow by the promised state (`borrowable_bytes`), and when a session needs a
+page while free memory is at its floor, the cache evicts checkpoints and
+lends it whole free pages, which map into the session without new memory
+and come back when the session ends. The cache's own share
+(`own_grant_bytes`, the grant without borrowing) may also grow on pinned
+host pages; the rest only on those GPU pages. This needs a GPU heap that
+covers host memory and pages the CPU can map (`backing=state_pages`);
+elsewhere, with the RAM cache off, and for every other model the cache
+keeps pinned host pages (`backing=host_pages`). Under host memory pressure
+only pinned segments go back to the system: the GPU pages stay with the
+cache ([implemented differently](development/PARITY.md#implemented-differently)).
+
 The 32 GiB automatic cap limits default growth on a lightly loaded machine.
 The 128-record safety limit bounds metadata and lookup work without requiring
 more execution sessions. Neither guarantees a conversation count: roughly,
@@ -676,13 +693,15 @@ Cache lines start with `schema=component-cache-v1`:
 
 | Log line | Meaning |
 | --- | --- |
-| `event=configured` | RAM, staging and disk budgets at startup, with the automatic budget and the most an explicit `--cache-ram-bytes` may claim; `owned_manifest_bytes` of recovered disk manifests; `ram_cache=on` or `ram_cache=off`, and `disk_backing_bytes` for the backing an off cache keeps for disk captures |
-| `event=ram_admission` | the startup RAM sizing: requested and granted bytes, the host ceiling, recovered `owned_manifest_bytes` (counted once inside the budget), slot pins, staging, the ledger and the `additional_bytes` still to allocate |
+| `event=configured` | RAM, staging and disk budgets at startup, with the automatic budget and the most an explicit `--cache-ram-bytes` may claim; `owned_manifest_bytes` of recovered disk manifests; `ram_cache=on` or `ram_cache=off`, and `disk_backing_bytes` for the backing an off cache keeps for disk captures; `borrowable_bytes` of promised session state the cache may hold, and `own_grant_bytes`, its own share |
+| `event=ram_admission` | the startup RAM sizing: requested and granted bytes, the host ceiling, recovered `owned_manifest_bytes` (counted once inside the budget), slot pins, staging, the ledger, `borrowable_bytes` and the `additional_bytes` still to allocate |
+| `event=state_lending` | at shutdown, with state pages: `sheds`, the checkpoints evicted so sessions could borrow their pages back |
 | `event=ram_cache_refused` | warning before a load refusal for RAM: the sessions leave the cache nothing above the host reserve. Reports `sessions`, `budget_bytes` when the slots could not allocate under the budget, and the host sample before they allocated: `host_available_bytes` (`MemAvailable`), `cma_free_bytes`, `cgroup_available_bytes` under a container limit, `outstanding_state_bytes`, `host_reserve_bytes` and `host_ceiling_bytes` |
 | `event=host_pressure_release` | warning: the idle scheduler found `MemAvailable` below the host reserve (the larger of `CmaFree` and 4 GiB; another process took memory) and the RAM cache gave memory back. Reports `shortfall_bytes`, `wanted_bytes` (shortfall + 2 GiB), `released_bytes`, `evicted` checkpoints, `ms` and the host sample. Logged on each release, and once when nothing more can go |
 | `event=ram_cache_trimmed` | an explicit `--cache-ram-bytes` exceeds what the host keeps above its 4 GiB reserve after the sessions allocated; reports `requested_bytes` and the granted `capacity_bytes` |
 | `event=option_ignored option=--cache-disk-staging-bytes` | the staging option is ignored; disk transfers use the internal buffer |
-| `event=backing_prepared`, `event=backing_grown`, `event=backing_released reason=idle` or `reason=host_pressure` | committed backing: the pool was created, grew ahead of a prefill or for a capture (`acquire_ms`), or gave free segments back when idle or under host memory pressure; each reports `committed_bytes` |
+| `event=backing_prepared`, `event=backing_grown`, `event=backing_released reason=idle` or `reason=host_pressure` | committed backing: the pool was created (with its `capacity_bytes` and `backing=state_pages` or `host_pages`), grew ahead of a prefill or for a capture (`acquire_ms`), or gave free segments of pinned host pages back when idle or under host memory pressure; each reports `committed_bytes` |
+| `event=backing_limited reason=own_share` | with state pages: a segment of pinned host pages would take the cache past its own share (`own_grant_bytes`); it grows on state pages only |
 | `event=backing_limited reason=host_reserve` or `reason=device_heap_reserve` | the backing stopped growing below its budget, because the host would keep less than 4 GiB available or the device heap less than its dispatch reserve |
 | `event=acquire` | a request's reuse (`live`, `ram`, `disk` or `none`), the restored tokens and bytes and `restore_ms` |
 | `event=cost_estimate` | Qwen 27B and dense Qwen3.5, Flash-Next and DeepSeek V4 Flash: the fixed calibration's estimated `prefill_ms` for the prompt rows after `from` and `restore_ms` for the restored bytes, beside the measured times; diagnostic only, it changes no policy (Gufo #1183) |

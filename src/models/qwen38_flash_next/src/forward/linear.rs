@@ -242,6 +242,11 @@ impl Pass<'_> {
             && l.out.cols as usize == w.value
             && l.out.cols.is_multiple_of(512);
         let mut rows_slot = None;
+        if tiled && !half_output {
+            // The tiled kernel below writes its output projection's rows over
+            // `x_q8t`, with or without that projection.
+            self.ctx.stage.q8t_src = None;
+        }
         let result = if half_stride != 0 {
             k::gated_delta_net_half_strided(
                 stream,
@@ -527,7 +532,6 @@ impl Pass<'_> {
             );
         }
         if tiled {
-            self.ctx.stage.q8t_src = None;
             return launched(
                 k::w8a8_gemm(
                     stream,

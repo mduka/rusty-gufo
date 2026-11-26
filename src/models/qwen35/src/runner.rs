@@ -832,10 +832,9 @@ impl QwenRunner {
             None => (None, None),
         };
         let tokenizer = model.weights().tokenizer.clone();
-        let (layers, kv) = (
-            config.full_attention_layer_count() as usize,
-            config.kv_size() as usize,
-        );
+        // The declared K/V (`KvBytes`), whole: what a session holds at full
+        // context, mapped as its rows are written.
+        let kv = crate::arena::kv_bytes(&config, options.max_context).map_err(Error::runtime)?;
         let ssm = config.ssm_layer_count() as usize;
         let recurrent = ssm * config.ssm_qkv_size() as usize * config.ssm_conv_kernel as usize * 4
             + ssm
@@ -843,7 +842,7 @@ impl QwenRunner {
                 * config.ssm_state_size as usize
                 * config.ssm_value_size() as usize
                 * 4;
-        let state_bytes = 2 * layers * kv * options.max_context as usize * 2
+        let state_bytes = kv
             // Both buffers of the rollback pair: the second is
             // `RecurrentStateBytes` in `ResourceClaim`.
             + 2 * recurrent

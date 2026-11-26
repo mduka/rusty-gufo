@@ -29,8 +29,14 @@ head.
 
 The existing length controller and AR backoff apply to every request. The
 target always verifies with its full vocabulary, including
-exact sampled acceptance and residual correction. Sampled text can differ
-across builds when proposals change. All-greedy C>1 batches retain their shared
+exact sampled acceptance and residual correction. With a top-k of at most
+64, sampled verification rows stay on the device and come down as their 64
+best unpenalized tokens plus every penalized one. Under a grammar (Gufo
+#1321) a row whose grammar state already has a cached bitmask takes only
+allowed tokens into its 64; the drafts before it must obey the grammar. A
+row whose candidates cannot prove the masked top-k downloads alone. Either
+way the target distribution, acceptance and random draws equal the masked
+full row's. Sampled text can differ across builds when proposals change. All-greedy C>1 batches retain their shared
 planner and may use measured cycle costs. Each request keeps private caches,
 rollback and RNG; snapshots preserve the learned acceptance history.
 Gufo's [MTP qualification](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-flash-next/QUALITY.md) measures it.

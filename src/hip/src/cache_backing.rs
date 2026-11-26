@@ -74,6 +74,7 @@ use gufo_cache::{
 use crate::copy_engine::{CopyEngine, EngineFence, copy_reachable, engine_readable};
 use crate::deferred;
 use crate::error::{HipError, check};
+use crate::lendable::StatePageMemory;
 use crate::memory::{Allocation, DeviceSlice, DeviceSliceMut, PinnedBuffer};
 use crate::stream::{Event, Stream, StreamInner, device_memory};
 use crate::sys;
@@ -1193,10 +1194,15 @@ pub struct TransferStream {
 }
 
 /// Host pages of a transfer: their address, and the device alias of the same
-/// byte while they are registered.
+/// byte while they are registered. State pages ([`StatePageMemory`]) are
+/// device memory the CPU maps at the same address: `device`, without an
+/// alias, so their copies take `hipMemcpyAsync` and let HIP tell device
+/// from host by the pointers, as Gufo's snapshot copy does for pages
+/// `hipHostGetDevicePointer` does not know.
 struct HostSide {
     host: *mut u8,
     alias: Option<usize>,
+    device: bool,
 }
 
 impl HostSide {
@@ -1205,6 +1211,7 @@ impl HostSide {
         Self {
             host: self.host.wrapping_add(offset),
             alias: self.alias.map(|alias| alias + offset),
+            device: self.device,
         }
     }
 }
@@ -1237,9 +1244,25 @@ impl UploadSource {
 fn host_side(region: &Region, write: bool) -> Result<(HostSide, Keep), HipError> {
     let resolved = resolve(region).map_err(|_| HipError::refused("invalid cache region"))?;
     let memory: Arc<dyn Any + Send + Sync> = resolved.memory().clone();
-    let pages = memory
-        .downcast::<PinnedPages>()
-        .map_err(|_| HipError::refused("cache region is not host pages"))?;
+    let pages = match memory.downcast::<PinnedPages>() {
+        Ok(pages) => pages,
+        Err(memory) => {
+            let state = memory
+                .downcast::<StatePageMemory>()
+                .map_err(|_| HipError::refused("cache region is not host pages"))?;
+            let (address, access) = state
+                .access(resolved.offset(), resolved.len(), write)
+                .map_err(|_| HipError::refused("cache memory is lent or in use"))?;
+            return Ok((
+                HostSide {
+                    host: address as *mut u8,
+                    alias: None,
+                    device: true,
+                },
+                Box::new((access, region.clone())),
+            ));
+        }
+    };
     let access = pages
         .access(resolved.offset(), resolved.len(), write)
         .map_err(|_| HipError::refused("cache memory is in use"))?;
@@ -1249,6 +1272,7 @@ fn host_side(region: &Region, write: bool) -> Result<(HostSide, Keep), HipError>
         HostSide {
             host: address,
             alias,
+            device: false,
         },
         Box::new((access, region.clone())),
     ))
@@ -1441,19 +1465,28 @@ impl TransferStream {
                 && aligned16(alias)
         });
         let Some(alias) = alias else {
+            // State pages are device memory: HIP tells by the pointers.
             return if download {
                 self.copy(
                     host.host,
                     device as *const u8,
                     bytes,
-                    sys::HIP_MEMCPY_DEVICE_TO_HOST,
+                    if host.device {
+                        sys::HIP_MEMCPY_DEFAULT
+                    } else {
+                        sys::HIP_MEMCPY_DEVICE_TO_HOST
+                    },
                 )
             } else {
                 self.copy(
                     device as *mut u8,
                     host.host.cast_const(),
                     bytes,
-                    sys::HIP_MEMCPY_HOST_TO_DEVICE,
+                    if host.device {
+                        sys::HIP_MEMCPY_DEFAULT
+                    } else {
+                        sys::HIP_MEMCPY_HOST_TO_DEVICE
+                    },
                 )
             };
         };
@@ -2059,6 +2092,8 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         staging: pinned_staging(),
         copy_observed_rows: Some(copy_observed_rows()),
         owner: Some(Arc::new((pool, classes))),
+        // State pages of the state pool where they can be lent (Gufo #1251).
+        state_pages: Some(Arc::new(crate::lendable::create_state_pages)),
     };
     gufo_cache::resources::component_cache_resources(adapter, ledger, hooks, backing)
 }

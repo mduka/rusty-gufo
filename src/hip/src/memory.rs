@@ -17,6 +17,7 @@ use crate::host::{HostRelease, Residency, residency};
 use crate::mapped::MappedFile;
 use crate::stream::{Event, Stream, StreamInner};
 use crate::sys;
+use crate::vmm::StateRegion;
 
 /// Plain-old-data element types that may live in device memory.
 ///
@@ -224,6 +225,10 @@ enum Backing {
     /// Host-visible memory (`HostMemory`); `ptr` is its device alias. Taken
     /// when the allocation is released.
     Host(Option<HostRelease>),
+    /// A state region's addresses, the only handle to them
+    /// (`vmm::SessionState`); `ptr` is its first byte. Taken when the
+    /// allocation is released.
+    Region(Option<Arc<StateRegion>>),
 }
 
 // SAFETY: the allocation is only an address and bookkeeping; device access is
@@ -360,6 +365,15 @@ impl Drop for Allocation {
                 // Freeing host memory may synchronise the device.
                 if let Some(release) = release.take() {
                     deferred::defer(Deferred::HostMemory(release));
+                }
+                return;
+            }
+            Backing::Region(region) => {
+                // Unmapping the region's pages waits for the device's work,
+                // and its pages go to other regions: released once every
+                // stream finished and no capture runs.
+                if let Some(region) = region.take() {
+                    deferred::defer(Deferred::Region(region));
                 }
                 return;
             }
@@ -503,6 +517,29 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
     ) -> DeviceBuffer<u8> {
         let bytes = release.bytes();
         DeviceBuffer::adopt(home, device, bytes, bytes, Backing::Host(Some(release)))
+    }
+
+    /// The same memory as `U` values; refused unless it holds a whole
+    /// number of aligned `U` (see [`DeviceSlice::cast`]).
+    pub(crate) fn reinterpret<U: DeviceCopy>(self) -> Result<DeviceBuffer<U>, HipError> {
+        let len = castable::<T, U>(self.owner.allocation.ptr.as_ptr() as usize, self.len).ok_or(
+            HipError::refused("buffer is no whole number of aligned values"),
+        )?;
+        Ok(DeviceBuffer {
+            owner: self.owner,
+            len,
+            _element: PhantomData,
+        })
+    }
+
+    /// The state region whose addresses this buffer is
+    /// ([`crate::vmm::SessionState`]): rows are backed through it before
+    /// they are written or read.
+    pub fn state_region(&self) -> Option<&Arc<StateRegion>> {
+        match &self.owner.allocation.backing {
+            Backing::Region(region) => region.as_ref(),
+            _ => None,
+        }
     }
 
     fn adopt(
@@ -757,6 +794,33 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
             len,
             _element: PhantomData,
         })
+    }
+}
+
+impl DeviceBuffer<u8> {
+    /// A buffer of `home` over every byte of `region`, which becomes its
+    /// memory: the only handle to it, so refused while anything else holds
+    /// the region. Rows the region has not backed fault the device; whoever
+    /// writes or reads them backs them first
+    /// ([`DeviceBuffer::state_region`]).
+    pub(crate) fn over_region(
+        home: &Arc<StreamInner>,
+        region: Arc<StateRegion>,
+    ) -> Result<Self, HipError> {
+        if Arc::strong_count(&region) != 1 {
+            return Err(HipError::refused("state region held by another handle"));
+        }
+        let bytes = region.bytes();
+        // A device address the host never dereferences.
+        let ptr = NonNull::new(std::ptr::without_provenance_mut::<c_void>(region.address()))
+            .ok_or(HipError::refused("state region without an address"))?;
+        Ok(Self::adopt(
+            home,
+            ptr,
+            bytes,
+            bytes,
+            Backing::Region(Some(region)),
+        ))
     }
 }
 

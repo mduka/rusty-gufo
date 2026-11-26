@@ -624,6 +624,10 @@ pub struct DeepSeekAdapter {
     descriptors: Vec<ComponentDescriptor>,
     rows: Arc<[RowComponent]>,
     identity: Identity,
+    /// The sessions the cache creates at load, and how many it created: once
+    /// every one exists, the engine builds its F16 weight copies.
+    sessions: usize,
+    created: AtomicUsize,
 }
 
 impl DeepSeekAdapter {
@@ -635,6 +639,7 @@ impl DeepSeekAdapter {
         speculative: bool,
         context: u32,
         identity: Identity,
+        sessions: usize,
     ) -> Result<Self, String> {
         let stages = {
             let engine = lock(&exec);
@@ -669,6 +674,8 @@ impl DeepSeekAdapter {
             descriptors,
             rows,
             identity,
+            sessions: sessions.max(1),
+            created: AtomicUsize::new(0),
         })
     }
 
@@ -898,9 +905,17 @@ impl Adapter for DeepSeekAdapter {
     }
 
     fn create_slot(&self, guard: SlotGuard<DeepSeekState>) -> CacheResult<DeepSeekState> {
-        let session = lock(&self.exec)
+        let mut engine = lock(&self.exec);
+        let session = engine
             .create_session(self.layout.context(), self.speculative)
             .map_err(runtime)?;
+        // Every session exists once the last one is created: build the
+        // weight copies now, at load, not inside the first request
+        // (`BindComponentState`).
+        if self.created.fetch_add(1, Ordering::AcqRel) + 1 == self.sessions {
+            engine.build_weight_copies();
+        }
+        drop(engine);
         let mut state = DeepSeekState::new(session);
         state.component.guard = Some(SlotGuardHandle {
             guard,
@@ -1745,10 +1760,12 @@ mod gpu {
                 dspark_model_path: speculative
                     .then(|| artifact("GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL")),
                 max_draft_tokens: 7,
+                sessions: 1,
             })
             .unwrap();
             let adapter =
-                DeepSeekAdapter::new(runner.engine(), speculative, CONTEXT, vec![1, 2, 3]).unwrap();
+                DeepSeekAdapter::new(runner.engine(), speculative, CONTEXT, vec![1, 2, 3], 1)
+                    .unwrap();
             Self {
                 runner,
                 adapter,

@@ -38,7 +38,8 @@ pub const COMPACT_PENALTY_LIMIT: usize = 4096;
 /// Whether sampled verification rows can stay on the device and reach the
 /// host as compact candidate sets (`CanCompactMtpVerification`): a bounded
 /// top-k within the 64 exact candidates, a bounded penalty history and no
-/// active constraint or forced token.
+/// forced token. Under a grammar the candidates are the allowed ones where
+/// the cached bitmask is known; a row they cannot decide downloads alone.
 pub fn can_compact_mtp_verification(sampler: &SamplerState) -> bool {
     let config = sampler.config();
     config.uses_random_sampling()
@@ -46,7 +47,7 @@ pub fn can_compact_mtp_verification(sampler: &SamplerState) -> bool {
         && config.top_k as usize <= MTP_CANDIDATES
         && config.min_keep <= MTP_CANDIDATES
         && sampler.penalties().len() + 8 <= COMPACT_PENALTY_LIMIT
-        && !sampler.needs_constraint_mask().unwrap_or(true)
+        && sampler.forced_token().is_none()
 }
 
 /// The best draft logits, descending with the lowest ID first on ties
@@ -181,6 +182,7 @@ impl Executor {
         if pos + n > session.max_context {
             return Err("MTP context is full".into());
         }
+        session.ensure_kv(session.position, pos + n)?;
         session.mutation_epoch += 1;
         if let Some(mtp) = session.mtp.as_mut() {
             mtp.residual_valid = false;
@@ -376,7 +378,9 @@ impl Executor {
     /// stay on the device (`SampledMtpCandidates`): per row the exact 64
     /// best unpenalized tokens and every token the sampler's history after
     /// `drafts[..r]` penalizes, with their original logits. One transfer
-    /// serves every row; no full row reaches the host.
+    /// serves every row; no full row reaches the host. Under a grammar, a
+    /// row whose drafts before it the grammar admits takes only the tokens
+    /// of the bitmask the grammar has cached for its state into its 64.
     pub fn sampled_mtp_candidates(
         &mut self,
         rows: usize,
@@ -393,7 +397,14 @@ impl Executor {
             return Err("invalid compact MTP verification request".into());
         }
         let vocab = self.config().vocab_size;
-        let mut tentative = sampler.without_constraint();
+        let constrained = sampler.has_constraint();
+        let mut tentative = if constrained {
+            sampler.clone()
+        } else {
+            sampler.without_constraint()
+        };
+        let mut constraint_alive = constrained;
+        let mut masks = [const { None }; COMPACT_VERIFICATION_ROWS];
         let (mut triples, mut offsets) = (Vec::new(), vec![0u32]);
         // Row r sees drafts[..r]; the last row's draft is never needed.
         for (row, &draft) in drafts.iter().enumerate() {
@@ -401,8 +412,19 @@ impl Executor {
                 triples.extend([p.token, p.generated_count, p.repeated]);
             }
             offsets.push(u32::try_from(triples.len() / 3).map_err(|e| e.to_string())?);
+            if constraint_alive && tentative.forced_token().is_none() {
+                masks[row] = tentative
+                    .cached_constraint_bitmask()
+                    .filter(|bits| bits.restricts);
+            }
             if row + 1 < rows {
                 let draft = TokenId::try_from(draft).map_err(|e| e.to_string())?;
+                // From the first draft the grammar forbids on, the rows
+                // follow the drafts without it.
+                if constraint_alive && !tentative.allows_token(draft).map_err(|e| e.to_string())? {
+                    constraint_alive = false;
+                    tentative = tentative.without_constraint();
+                }
                 tentative.accept(draft).map_err(|e| e.to_string())?;
             }
         }
@@ -413,12 +435,14 @@ impl Executor {
         let capacity = core.penalty_rows.as_ref().map_or(0, |p| p.capacity);
         let workspace = k::mtp_candidate_workspace(vocab) as usize;
         let entries = COMPACT_VERIFICATION_ROWS * MTP_CANDIDATES + capacity;
+        let mask_words = vocab.div_ceil(32) as usize;
         if core
             .verification
             .as_ref()
             .is_none_or(|v| v.candidate_capacity < entries)
         {
             let ids = COMPACT_VERIFICATION_ROWS * workspace;
+            let masks = COMPACT_VERIFICATION_ROWS * mask_words;
             // Exactly sized, as C++'s `AllocateDevice`: kernels run slower on
             // pool memory.
             let s = &self.stream;
@@ -427,6 +451,8 @@ impl Executor {
                 scratch_ids: s.alloc_persistent::<u32>(ids).map_err(error)?,
                 candidates: s.alloc_persistent::<u8>(8 * entries).map_err(error)?,
                 candidate_capacity: entries,
+                allowed_masks: s.alloc_persistent::<u32>(masks).map_err(error)?,
+                allowed_masks_host: gufo_hip::PinnedBuffer::zeroed(masks).map_err(error)?,
             });
         }
         let penalty_rows = core.penalty_rows.as_ref().ok_or("penalty rows missing")?;
@@ -441,6 +467,29 @@ impl Executor {
             vocab,
             rows * vocab as usize,
         );
+        // The masked rows up to the last one go up together; rows between
+        // them without a mask are not read.
+        let mut mask_active = 0u32;
+        let mut mask_rows = 0;
+        if masks.iter().any(Option::is_some) {
+            let host = scratch.allowed_masks_host.host_mut().map_err(error)?;
+            for (row, bits) in masks.iter().enumerate() {
+                let Some(bits) = bits else { continue };
+                let dst = &mut host[row * mask_words..(row + 1) * mask_words];
+                let copied = bits.words.len().min(mask_words);
+                dst[..copied].copy_from_slice(&bits.words[..copied]);
+                dst[copied..].fill(0);
+                mask_active |= 1 << row;
+                mask_rows = row + 1;
+            }
+            self.stream
+                .upload_async_front(
+                    &mut scratch.allowed_masks_host,
+                    mask_rows * mask_words,
+                    scratch.allowed_masks.slice_mut(0..mask_rows * mask_words),
+                )
+                .map_err(error)?;
+        }
         let count = rows * MTP_CANDIDATES + triples.len() / 3;
         let launched = k::verification_candidates(
             &self.stream,
@@ -460,9 +509,9 @@ impl Executor {
                 .slice_mut(0..8 * (rows * MTP_CANDIDATES + capacity)),
             rows as u32,
             vocab,
-            None,
-            0,
-            0,
+            (mask_active != 0).then(|| scratch.allowed_masks.slice(0..rows * mask_words)),
+            if constrained { mask_words as u32 } else { 0 },
+            mask_active,
             capacity as u32,
             workspace as u32,
         )

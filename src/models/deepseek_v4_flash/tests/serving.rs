@@ -79,6 +79,7 @@ fn backend(options: Options) -> Backend {
         persistence: options.disk.is_some(),
         dspark_model_path: options.dspark.then(common::dspark_path),
         max_draft_tokens: options.max_draft_tokens,
+        sessions: options.sessions,
     })
     .unwrap();
     let disk = options.disk.map(|directory| TextRunnerDiskCacheOptions {

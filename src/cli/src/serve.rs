@@ -82,11 +82,26 @@ impl ModelLoadLog {
             self.start.elapsed().as_millis(),
             logging::memory_status()
         );
-        if gpu_loaded && let Ok((free, total)) = gufo_hip::device_memory() {
+        // The device's own usage: hipMemGetInfo as it reports it.
+        if gpu_loaded && let Ok((free, total)) = gufo_hip::device_memory_raw() {
             message.push_str(&format!(
                 " gpu_device_used_mib={} gpu_device_total_mib={}",
                 (total - free) / (1024 * 1024),
                 total / (1024 * 1024)
+            ));
+        }
+        // State promised to sessions at full context but mapped only as
+        // written.
+        let state = gufo_mem::StateLedger::process().totals();
+        if state.reserved_bytes != 0 {
+            const MIB: usize = 1024 * 1024;
+            message.push_str(&format!(
+                " state_reserved_mib={} state_mapped_mib={} state_pooled_mib={} \
+                 state_outstanding_mib={}",
+                state.reserved_bytes / MIB,
+                state.mapped_bytes / MIB,
+                state.pooled_bytes / MIB,
+                state.outstanding_bytes / MIB
             ));
         }
         logging::info("loader", &message);
@@ -1191,6 +1206,7 @@ fn start_deepseek(
         persistence: disk_cache,
         dspark_model_path: use_dspark.then(|| options.draft_model_path.clone().into()),
         max_draft_tokens: options.max_draft_tokens,
+        sessions: session_count,
     })?;
     let disk_cache = disk_cache.then(|| TextRunnerDiskCacheOptions {
         directory: options.cache_disk_directory.clone(),

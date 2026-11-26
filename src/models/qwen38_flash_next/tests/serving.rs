@@ -214,7 +214,7 @@ fn serving_keeps_sampling_state() {
         let mut tokens: Vec<u32> = Vec::new();
         while tokens.len() < 8 {
             let step = model
-                .decode_step(&mut session, 8 - tokens.len(), &mut sampler, true)
+                .decode_step(&mut session, 8 - tokens.len(), &mut sampler, true, 1)
                 .unwrap();
             tokens.extend(step.tokens.iter().map(|&t| t as u32));
             if step.stop {

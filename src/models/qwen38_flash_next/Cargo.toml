@@ -22,6 +22,8 @@ gufo-cache.workspace = true
 gufo-core.workspace = true
 gufo-formats.workspace = true
 gufo-hip = { workspace = true, features = ["cache"] }
+# Session state declarations of the demand-mapped K/V.
+gufo-mem.workspace = true
 libc.workspace = true
 gufo-qwen38-flash-next-kernels = { path = "kernels" }
 # The batched greedy argmax of verification rows.

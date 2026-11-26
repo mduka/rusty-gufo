@@ -154,12 +154,15 @@ impl Model {
         &mut self,
         s: &mut Session,
         target: u32,
+        draft: u32,
     ) -> Result<(), String> {
         self.executor
             .stream()
             .synchronize()
             .map_err(|e| format!("restore drain: {e}"))?;
         s.native.preserve(0, 0)?;
+        // Restores write K/V rows without a forward pass: back them first.
+        s.native.ensure_kv(target, draft)?;
         s.valid = false;
         // Greedy anchors and the draft table follow the rewritten history.
         s.anchor_hint = None;

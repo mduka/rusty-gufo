@@ -1546,6 +1546,7 @@ mod flash_next {
                                 generation - generated.len(),
                                 &mut sampler,
                                 false,
+                                1,
                             )
                             .map_err(|e| format!("Error running Flash-Next decode: {e}"))?;
                         if decoded.tokens.is_empty() {

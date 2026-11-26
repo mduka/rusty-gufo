@@ -723,6 +723,7 @@ fn respond_flash_next(
                 options.max_tokens - generated.len(),
                 &mut sampler,
                 true,
+                1,
             )
             .map_err(|e| format!("Flash-Next decode failed: {e}"))?;
         for &token in &decoded.tokens {

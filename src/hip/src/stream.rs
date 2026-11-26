@@ -34,8 +34,20 @@ pub fn heap_fits_above_reserve(free: u64, bytes: u64) -> bool {
     bytes <= free && free - bytes >= DISPATCH_RESERVE
 }
 
-/// Free and total bytes of the current device (`hipMemGetInfo`).
+/// Free and total bytes of the current device, the free bytes less the state
+/// sessions were promised but have not mapped yet (`mem::MemGetInfo`): every
+/// capacity decision reads free memory through this, so it sees what it saw
+/// when sessions allocated their whole context up front. Logs of the
+/// device's own usage read [`device_memory_raw`].
 pub fn device_memory() -> Result<(usize, usize), HipError> {
+    let (free, total) = device_memory_raw()?;
+    let less = gufo_mem::less_outstanding(u64::try_from(free).unwrap_or(u64::MAX));
+    Ok((usize::try_from(less).unwrap_or(free), total))
+}
+
+/// Free and total bytes of the current device as HIP reports them
+/// (`hipMemGetInfo`).
+pub fn device_memory_raw() -> Result<(usize, usize), HipError> {
     let (mut free, mut total) = (0, 0);
     // SAFETY: valid out-pointers.
     let status = unsafe { sys::hipMemGetInfo(&mut free, &mut total) };
@@ -1137,14 +1149,15 @@ impl Stream {
     /// other work. Work the owner still has queued on `source` is not ordered
     /// before the copy (ordering between streams is the caller's contract,
     /// as everywhere); the wait keeps both allocations alive for the whole
-    /// copy, because neither can be freed while borrowed here.
+    /// copy, because neither can be freed while borrowed here. One
+    /// `hipMemcpyAsync`: HIP refuses a 2D copy, even of one row, that spans
+    /// two separately mapped pages of a state region.
     pub fn copy_across<T: DeviceCopy>(
         &self,
         source: DeviceSlice<'_, T>,
         destination: DeviceSliceMut<'_, T>,
     ) -> Result<(), HipError> {
-        let width = source.len();
-        self.copy_2d_across(source, width, destination, width, width, 1)
+        self.copy_across_all(&mut [(source, destination)])
     }
 
     /// [`Stream::copy_across`] of every `(source, destination)` pair,

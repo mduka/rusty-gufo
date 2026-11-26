@@ -56,6 +56,14 @@ fn main() {
         ],
         &root,
     );
+    // The remap barrier's probe kernels, for its GPU tests (feature `remap`).
+    if env::var_os("CARGO_FEATURE_REMAP").is_some() {
+        gufo_kernel_build::compile_host_cpp(
+            "gufo_hip_remap_probe",
+            &["shim/remap_probe.hip"],
+            &root,
+        );
+    }
     println!("cargo:rustc-link-lib=dylib=hipblas");
     println!("cargo:rustc-link-lib=dylib=hipblaslt");
     println!("cargo:rustc-link-lib=dylib=rocblas");

@@ -5,8 +5,9 @@
 //! complete row, over ragged vocabularies, widths 1 to 7, penalties, ties,
 //! signed zeros and nonfinite logits (`verification_sampling_test.cpp`).
 //! With a grammar's cached bit masks, the unpenalized top 64 hold only
-//! allowed tokens, and a distribution the candidates prove equals the
-//! masked full row's:
+//! allowed tokens, a distribution the candidates prove equals the masked
+//! full row's, and so do verification and its RNG; candidates that prove
+//! nothing draw nothing:
 //! cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu --test verification
 
 #![cfg(feature = "gpu")]
@@ -19,7 +20,7 @@ use gufo_core::sampling::{LogitCandidate, SamplerState, SamplingConfig, TokenId}
 use gufo_hip::Stream;
 use gufo_qwen38_flash_next::mtp::{MTP_CANDIDATES, MtpCandidates};
 use gufo_qwen38_flash_next::policy::{
-    sample_proposal, verify_proposal, verify_proposal_candidates,
+    sample_proposal, try_verify_proposal_candidates, verify_proposal, verify_proposal_candidates,
 };
 use gufo_qwen38_flash_next_kernels as k;
 
@@ -331,6 +332,46 @@ fn masked_candidates(
     (output, offsets)
 }
 
+/// `try_verify_proposal_candidates` over a row's candidates decides a
+/// proposal as its full row does, with the same draws, or returns none
+/// without drawing.
+fn verify_alike(full: &[f32], candidates: &[LogitCandidate], state: &SamplerState) {
+    let mut draft = MtpCandidates {
+        size: MTP_CANDIDATES.min(full.len()),
+        ..MtpCandidates::default()
+    };
+    for i in 0..draft.size {
+        draft.ids[i] = ((i * 37 + 5) % full.len()) as u32;
+        draft.logits[i] = ((i % 11) as i32 - 5) as f32 / 8.0;
+    }
+    let mut proposal_rng = 4321u64;
+    for seed in 0..8u64 {
+        let (mut left, mut right) = (state.clone(), state.clone());
+        left.set_rng_state(seed);
+        right.set_rng_state(seed);
+        let proposal =
+            sample_proposal(&draft, &state.without_constraint(), &mut proposal_rng).unwrap();
+        let compact = try_verify_proposal_candidates(
+            candidates,
+            MTP_CANDIDATES,
+            full.len(),
+            &proposal,
+            &mut right,
+        )
+        .unwrap();
+        match compact {
+            Some(y) => {
+                let x = verify_proposal(full, &proposal, &mut left).unwrap();
+                assert!(
+                    x == y && left.rng_state() == right.rng_state(),
+                    "compact verification under the grammar differs from the full row"
+                );
+            }
+            None => assert_eq!(right.rng_state(), seed, "an undecided row drew"),
+        }
+    }
+}
+
 #[test]
 fn grammar_masks_filter_the_compact_candidates() {
     let stream = Stream::new().unwrap();
@@ -452,6 +493,7 @@ fn grammar_masks_filter_the_compact_candidates() {
                     .collect();
                 let reference = state.without_constraint().distribution(&masked).unwrap();
                 let row_distribution = state.distribution(full).unwrap();
+                verify_alike(full, result, state);
                 if let Some(compact) = state
                     .try_distribution_from_candidates(result, MTP_CANDIDATES)
                     .unwrap()

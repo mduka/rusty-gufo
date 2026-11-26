@@ -51,6 +51,7 @@ fn runner(dspark: bool) -> Arc<DeepSeekRunner> {
             persistence: false,
             dspark_model_path: dspark.then(common::dspark_path),
             max_draft_tokens: 7,
+            sessions: 1,
         })
         .unwrap(),
     )

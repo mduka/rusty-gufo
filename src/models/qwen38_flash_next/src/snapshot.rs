@@ -406,9 +406,11 @@ fn view<'a>(
             .then(|| View::F32(b.slice(s.start..end)))
             .ok_or_else(missing)
     };
+    // K/V rows only as far as they are backed: a copy past them would
+    // fault the device.
     let halves = |b: &'a gufo_hip::DeviceBuffer<F16>| -> Result<View<'a>, String> {
         let end = s.start + s.bytes / 2;
-        (end <= b.len())
+        (end <= crate::state::backed_len(b))
             .then(|| View::F16(b.slice(s.start..end)))
             .ok_or_else(missing)
     };
@@ -471,7 +473,7 @@ fn view_mut<'a>(session: &'a mut Session, s: &Section) -> Result<ViewMut<'a>, St
     }
     fn halves<'a>(b: &'a mut gufo_hip::DeviceBuffer<F16>, s: &Section) -> Option<ViewMut<'a>> {
         let end = s.start + s.bytes / 2;
-        (end <= b.len()).then(|| ViewMut::F16(b.slice_mut(s.start..end)))
+        (end <= crate::state::backed_len(b)).then(|| ViewMut::F16(b.slice_mut(s.start..end)))
     }
     let view = match s.buffer {
         Buffer::Conv(il) => session
@@ -1011,6 +1013,7 @@ impl Executor {
         {
             return Err("snapshot positions do not fit this session".into());
         }
+        session.ensure_kv(h.position, h.mtp_position)?;
         if h.position - h.blocks * h.compress_ratio > session.index_capacity {
             return Err("unpooled indexer rows exceed the ring capacity".into());
         }

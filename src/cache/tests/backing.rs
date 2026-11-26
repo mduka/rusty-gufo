@@ -106,6 +106,7 @@ fn config(ram: usize, block: usize, metadata: usize, segment: usize) -> BackingP
         keep_segment: None,
         idle_release: None,
         on_event: None,
+        ..Default::default()
     }
 }
 
@@ -1087,6 +1088,7 @@ fn resources(
         staging: Arc::new(|bytes| Ok(HostMemory::region(bytes))),
         copy_observed_rows: None,
         owner: None,
+        state_pages: None,
     };
     let adapter = Arc::new(Planned {
         inner: FakeAdapter::new(4),

@@ -633,6 +633,26 @@ pub fn verify_proposal_candidates(
     })
 }
 
+/// [`verify_proposal_candidates`] under the sampler's grammar too
+/// (`TryVerifyMtpProposal`): the first `unpenalized_count` candidates are
+/// the row's largest raw logits. `None`, with nothing drawn, when they do
+/// not prove the full row's top-k; the full row then decides.
+pub fn try_verify_proposal_candidates(
+    candidates: &[LogitCandidate],
+    unpenalized_count: usize,
+    vocab: usize,
+    proposal: &Proposal,
+    sampler: &mut SamplerState,
+) -> Result<Option<Verification>, String> {
+    let Some(target) = sampler
+        .try_distribution_from_candidates(candidates, unpenalized_count)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    verify_target(vocab, proposal, sampler, |_| Ok(target)).map(Some)
+}
+
 /// The same FP64 target distribution drives acceptance and the residual
 /// correction (`VerifyMtpTarget`).
 fn verify_target(

@@ -1,0 +1,441 @@
+//! The RAM cache's lendable range and the pool's lending (Gufo's
+//! `tests/mem/cache_lending_test.cpp` and `region_test.cpp` lending cases,
+//! without the device) on a host fake: committed pages count as lendable,
+//! the pool borrows them below its floor for regions, a region's release
+//! returns them to the range and its owner, a page in use on the host is
+//! never lent, an address that lost a mapping is never mapped again, and a
+//! range that ends leaves its pages to the pool.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use gufo_mem::{
+    LendBackend, LendableRange, LendingRange, PAGE_BYTES, PagePool, Region, RegionShape,
+    ReleasedPages, StateBackend, StateLedger, ViewMapError,
+};
+
+/// One physical page; handles of one page share its id.
+#[derive(Clone, Debug)]
+struct FakePage {
+    id: Arc<usize>,
+}
+
+#[derive(Default)]
+struct FakeRange {
+    slots: Mutex<Vec<Option<FakePage>>>,
+}
+
+enum ViewSlot {
+    Never,
+    Mapped(FakePage),
+    Lent(FakePage),
+    Dirty,
+}
+
+struct FakeView {
+    base: usize,
+    slots: Mutex<Vec<ViewSlot>>,
+    /// Page indices a host access uses now.
+    busy: Mutex<HashSet<usize>>,
+}
+
+#[derive(Default)]
+struct Fake {
+    next_id: AtomicUsize,
+    next_base: AtomicUsize,
+    /// The next view map fails after mapping: the index loses its mapping.
+    fail_after_map: AtomicBool,
+    released_views: AtomicUsize,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl StateBackend for Fake {
+    type Page = FakePage;
+    type Range = FakeRange;
+    type Whole = Vec<u8>;
+    type Home = ();
+
+    fn remapping(&self) -> bool {
+        false
+    }
+
+    fn create_page(&self) -> Option<FakePage> {
+        Some(FakePage {
+            id: Arc::new(self.next_id.fetch_add(1, Ordering::SeqCst)),
+        })
+    }
+
+    fn page_key(&self, page: &FakePage) -> Option<usize> {
+        Some(*page.id)
+    }
+
+    fn reserve(&self, pages: usize) -> Option<FakeRange> {
+        Some(FakeRange {
+            slots: Mutex::new(vec![None; pages]),
+        })
+    }
+
+    fn address(&self, _range: &FakeRange) -> usize {
+        0x10_0000_0000
+    }
+
+    fn map(&self, range: &FakeRange, index: usize, page: FakePage) -> Result<(), FakePage> {
+        let mut slots = lock(&range.slots);
+        match slots.get_mut(index) {
+            Some(slot @ None) => {
+                *slot = Some(page);
+                Ok(())
+            }
+            _ => Err(page),
+        }
+    }
+
+    fn set_access(&self, _range: &FakeRange, _first: usize, _count: usize) -> bool {
+        true
+    }
+
+    fn unmap(&self, range: &FakeRange, first: usize, count: usize) -> Vec<FakePage> {
+        let mut slots = lock(&range.slots);
+        slots[first..first + count]
+            .iter_mut()
+            .filter_map(Option::take)
+            .collect()
+    }
+
+    fn clear(&self, _range: &FakeRange, _pages: &[usize]) -> bool {
+        true
+    }
+
+    fn allocate_whole(&self, _home: &(), bytes: usize) -> Option<Vec<u8>> {
+        Some(vec![0; bytes])
+    }
+
+    fn whole_address(&self, whole: &Vec<u8>) -> usize {
+        whole.as_ptr() as usize
+    }
+}
+
+impl LendBackend for Fake {
+    type View = FakeView;
+
+    fn reserve_view(&self, pages: usize) -> Option<FakeView> {
+        let base = (self.next_base.fetch_add(pages + 1, Ordering::SeqCst) + 1) * PAGE_BYTES;
+        Some(FakeView {
+            base,
+            slots: Mutex::new((0..pages).map(|_| ViewSlot::Never).collect()),
+            busy: Mutex::default(),
+        })
+    }
+
+    fn view_address(&self, view: &FakeView) -> usize {
+        view.base
+    }
+
+    fn map_view(
+        &self,
+        view: &FakeView,
+        index: usize,
+        page: FakePage,
+    ) -> Result<(), ViewMapError<FakePage>> {
+        let mut slots = lock(&view.slots);
+        if !matches!(slots[index], ViewSlot::Never) {
+            return Err(ViewMapError::Unusable(page));
+        }
+        if self.fail_after_map.swap(false, Ordering::SeqCst) {
+            // The view keeps the page at the address for good.
+            slots[index] = ViewSlot::Dirty;
+            drop(page);
+            return Err(ViewMapError::Retained);
+        }
+        slots[index] = ViewSlot::Mapped(page);
+        Ok(())
+    }
+
+    fn lend_view(&self, view: &FakeView, index: usize) -> Option<FakePage> {
+        if lock(&view.busy).contains(&index) {
+            return None;
+        }
+        let mut slots = lock(&view.slots);
+        let ViewSlot::Mapped(page) = std::mem::replace(&mut slots[index], ViewSlot::Dirty) else {
+            return None;
+        };
+        let lent = page.clone();
+        slots[index] = ViewSlot::Lent(page);
+        Some(lent)
+    }
+
+    fn take_back_view(
+        &self,
+        view: &FakeView,
+        index: usize,
+        page: FakePage,
+    ) -> Result<(), FakePage> {
+        let mut slots = lock(&view.slots);
+        match &slots[index] {
+            ViewSlot::Lent(own) if Arc::ptr_eq(&own.id, &page.id) => {}
+            _ => return Err(page),
+        }
+        let ViewSlot::Lent(own) = std::mem::replace(&mut slots[index], ViewSlot::Dirty) else {
+            unreachable!();
+        };
+        slots[index] = ViewSlot::Mapped(own);
+        Ok(())
+    }
+
+    fn release_view(&self, view: &FakeView, done: ReleasedPages<FakePage>) {
+        if !lock(&view.busy).is_empty() {
+            done(Vec::new());
+            return;
+        }
+        self.released_views.fetch_add(1, Ordering::SeqCst);
+        let pages = lock(&view.slots)
+            .iter_mut()
+            .filter_map(|slot| match std::mem::replace(slot, ViewSlot::Dirty) {
+                ViewSlot::Mapped(page) => Some(page),
+                _ => None,
+            })
+            .collect();
+        done(pages);
+    }
+}
+
+/// One test at a time: they share the process's ledger.
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    lock(&LOCK)
+}
+
+/// A pool whose thread is stopped, so pages move only through the test's
+/// calls (as the C++ test stops the process pool). `may_create` answers for
+/// free 2 MiB blocks above the floor.
+fn pool(may_create: bool) -> Arc<PagePool<Fake>> {
+    let pool = PagePool::new(
+        Arc::new(Fake::default()),
+        Box::new(move |_| may_create),
+        Box::new(|| 0),
+        0,
+    )
+    .expect("pool thread");
+    pool.stop();
+    pool
+}
+
+/// An owner that lends every committed page it is asked for, as a cache
+/// whose payloads are all free, and records the pages that come back.
+struct Owner {
+    restored: Arc<Mutex<Vec<usize>>>,
+}
+
+fn own(range: &LendingRange<Fake>) -> Owner {
+    let restored = Arc::new(Mutex::new(Vec::new()));
+    let lent = Arc::new(Mutex::new(HashSet::new()));
+    let pages = range.bytes() / PAGE_BYTES;
+    let chosen = lent.clone();
+    let back = restored.clone();
+    range.set_owner(
+        Arc::new(move |want, out: &mut Vec<usize>| {
+            let mut lent = lock(&chosen);
+            let start = out.len();
+            for p in (0..pages).rev() {
+                if out.len() - start == want {
+                    break;
+                }
+                if lent.insert(p) {
+                    out.push(p);
+                }
+            }
+            out.len() - start
+        }),
+        Arc::new(move |p| {
+            lock(&lent).remove(&p);
+            lock(&back).push(p);
+        }),
+    );
+    Owner { restored }
+}
+
+/// Committed pages are lendable; a region borrows them and its release
+/// brings them back to the range and its owner, still mapped there.
+#[test]
+fn regions_borrow_cache_pages_and_return_them() {
+    let _serial = serial();
+    let pool = pool(true);
+    let ledger = StateLedger::process();
+    let before = ledger.totals().lendable_bytes;
+    let range = LendingRange::create(&pool, 4 * PAGE_BYTES).expect("range");
+    assert!(range.commit(0, 4, false));
+    assert_eq!(range.committed_pages(), 4);
+    assert_eq!(ledger.totals().lendable_bytes, before + 4 * PAGE_BYTES);
+    // Without an owner nothing is lent.
+    assert_eq!(pool.borrow(2), 0);
+    let owner = own(&range);
+    assert_eq!(pool.borrow(2), 2);
+    assert_eq!(range.lent_pages(), 2);
+    assert_eq!(ledger.totals().lendable_bytes, before + 2 * PAGE_BYTES);
+    assert_eq!(pool.stats().lent, 2);
+    {
+        // The lent pages are recycled pages: a region maps them first.
+        let region = Region::create(
+            Some(&pool),
+            pool.backend(),
+            &(),
+            RegionShape::new(4096, 2 * PAGE_BYTES / 4096),
+            None,
+            1,
+        )
+        .expect("region");
+        region.ensure(region.shape().rows).expect("rows");
+        assert_eq!(pool.stats().free_pages, 0);
+        assert_eq!(pool.stats().created_on_demand, 0);
+        assert_eq!(range.lent_pages(), 2);
+    }
+    // The region released them: back in the range, committed again.
+    assert_eq!(range.lent_pages(), 0);
+    assert_eq!(range.committed_pages(), 4);
+    assert_eq!(pool.stats().returned, 2);
+    let mut restored = lock(&owner.restored).clone();
+    restored.sort_unstable();
+    assert_eq!(restored, [2, 3]);
+    assert_eq!(ledger.totals().lendable_bytes, before + 4 * PAGE_BYTES);
+    drop(range);
+    assert_eq!(ledger.totals().lendable_bytes, before);
+    // The range's pages went to the pool for regions.
+    assert_eq!(pool.stats().free_pages, 4);
+    pool.release_free(usize::MAX);
+}
+
+/// A page the host is using is never lent: the owner gets it back at once.
+#[test]
+fn pages_in_use_on_the_host_are_not_lent() {
+    let _serial = serial();
+    let pool = pool(true);
+    let range = LendingRange::create(&pool, 2 * PAGE_BYTES).expect("range");
+    assert!(range.commit(0, 2, false));
+    let owner = own(&range);
+    lock(&range.view().busy).insert(1);
+    // The owner picks both; page 1 is busy and comes back, page 0 goes.
+    assert_eq!(pool.borrow(2), 1);
+    assert_eq!(*lock(&owner.restored), [1]);
+    assert_eq!(range.lent_pages(), 1);
+    lock(&range.view().busy).clear();
+    pool.release_free(usize::MAX);
+    // Released from the pool's free pages, the lent page went home.
+    assert_eq!(range.lent_pages(), 0);
+}
+
+/// Commits stop at the host floor, and an address whose mapping failed
+/// after it was made is never mapped again.
+#[test]
+fn commits_respect_the_floor_and_retire_lost_addresses() {
+    let _serial = serial();
+    let refusing = pool(false);
+    let range = LendingRange::create(&refusing, 2 * PAGE_BYTES).expect("range");
+    // Below the floor (no free 2 MiB blocks, MemAvailable 0): no page.
+    assert!(!range.commit(0, 2, true));
+    assert_eq!(range.committed_pages(), 0);
+    drop(range);
+
+    let pool = pool(true);
+    let range = LendingRange::create(&pool, 2 * PAGE_BYTES).expect("range");
+    pool.backend().fail_after_map.store(true, Ordering::SeqCst);
+    assert!(!range.commit(0, 1, false));
+    // The view kept the page at its address, which is retired.
+    assert_eq!(pool.stats().free_pages, 0);
+    assert!(!range.commit(0, 2, false));
+    assert!(range.commit(1, 1, false));
+    assert_eq!(range.committed_pages(), 1);
+    // Decommitting gives nothing back while remapping is off.
+    assert_eq!(range.decommit(&[1]), Default::default());
+    assert_eq!(range.committed_pages(), 1);
+    drop(range);
+    pool.release_free(usize::MAX);
+}
+
+/// A range that ends while pages are lent leaves them with the region, then
+/// with the pool.
+#[test]
+fn lent_pages_outlive_their_range() {
+    let _serial = serial();
+    let pool = pool(true);
+    let range = LendingRange::create(&pool, 2 * PAGE_BYTES).expect("range");
+    assert!(range.commit(0, 2, false));
+    let _owner = own(&range);
+    assert_eq!(pool.borrow(2), 2);
+    let region = Region::create(
+        Some(&pool),
+        pool.backend(),
+        &(),
+        RegionShape::new(4096, 2 * PAGE_BYTES / 4096),
+        None,
+        1,
+    )
+    .expect("region");
+    region.ensure(region.shape().rows).expect("rows");
+    drop(range);
+    assert_eq!(pool.backend().released_views.load(Ordering::SeqCst), 1);
+    drop(region);
+    assert_eq!(pool.stats().free_pages, 2);
+    assert_eq!(pool.stats().returned, 0);
+    pool.release_free(usize::MAX);
+}
+
+/// Below its floor the pool's thread borrows the cache's pages for the
+/// working set regions will map, instead of making pages by compaction.
+#[test]
+fn the_pool_thread_borrows_below_the_floor() {
+    let _serial = serial();
+    let room = Arc::new(AtomicBool::new(true));
+    let may_create = room.clone();
+    let pool = PagePool::new(
+        Arc::new(Fake::default()),
+        Box::new(move |_| may_create.load(Ordering::SeqCst)),
+        Box::new(|| 0),
+        0,
+    )
+    .expect("pool thread");
+    let range = LendingRange::create(&pool, 4 * PAGE_BYTES).expect("range");
+    assert!(range.commit(0, 4, false));
+    let _owner = own(&range);
+    // The host reaches its floor; a session promises state.
+    room.store(false, Ordering::SeqCst);
+    let region = Region::create(
+        Some(&pool),
+        pool.backend(),
+        &(),
+        RegionShape::new(4096, 4 * PAGE_BYTES / 4096),
+        None,
+        1,
+    )
+    .expect("region");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pool.stats().lent < 4 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(pool.stats().lent, 4);
+    assert_eq!(pool.stats().created_ahead, 0);
+    assert_eq!(range.lent_pages(), 4);
+    drop(region);
+    pool.stop();
+    pool.release_free(usize::MAX);
+    assert_eq!(range.lent_pages(), 0);
+}
+
+/// A page the owner picks that is not committed here goes back to it at
+/// once, so nothing stays reserved for it.
+#[test]
+fn pages_not_committed_go_back_to_the_owner() {
+    let _serial = serial();
+    let pool = pool(true);
+    let range = LendingRange::create(&pool, 2 * PAGE_BYTES).expect("range");
+    assert!(range.commit(0, 1, false));
+    let owner = own(&range);
+    assert_eq!(pool.borrow(2), 1);
+    assert_eq!(*lock(&owner.restored), [1]);
+    assert_eq!(range.lent_pages(), 1);
+    pool.release_free(usize::MAX);
+    assert_eq!(range.lent_pages(), 0);
+}

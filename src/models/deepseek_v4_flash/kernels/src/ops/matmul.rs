@@ -369,6 +369,16 @@ impl Backend {
         Ok(())
     }
 
+    /// `ds4_gpu_build_q8_f16_weights`: builds the registered copies now
+    /// instead of at the first lookup. Called once the sessions exist, so
+    /// they claim memory first and no request pays for the allocation.
+    pub fn build_q8_f16_weights(&self) {
+        let mut cache = self.projections.f16_weights.borrow_mut();
+        if cache.pending {
+            self.build_f16_weights(&mut cache);
+        }
+    }
+
     /// `hip_q8_f16_ptr`: the F16 copy of a Q8_0 weight (transposed for the
     /// rocWMMA output tile) as an index into the copies, building the
     /// registered copies first if any are pending; `None` for a weight

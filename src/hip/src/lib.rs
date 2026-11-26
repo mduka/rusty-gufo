@@ -76,6 +76,7 @@ mod fault;
 mod graph;
 mod host;
 pub mod launch;
+pub mod lendable;
 mod mapped;
 mod build_info {
     include!(concat!(env!("OUT_DIR"), "/build_info.rs"));
@@ -84,9 +85,12 @@ mod memory;
 mod probe;
 mod queues;
 mod record;
+#[cfg(feature = "remap")]
+pub mod remap_probe;
 mod stream;
 pub mod sys;
 mod table;
+pub mod vmm;
 mod weights;
 
 pub use build_info::{BUILD_HIP_VERSION, BUILD_ROCM_ROOT, BUILD_ROCM_VERSION};
@@ -111,7 +115,7 @@ pub use probe::{DeviceProbe, DeviceProbeStatus, exit_immediately};
 pub use queues::cap_hardware_queues;
 pub use stream::{
     DISPATCH_RESERVE, Event, Fork, PinnedDownload, Stream, StreamFence, cap_reported_device_free,
-    device_memory, heap_fits_above_reserve, runtime_version,
+    device_memory, device_memory_raw, heap_fits_above_reserve, runtime_version,
 };
 pub use table::RowTable;
 pub use weights::{FileUpload, LoadedWeights, Pending, Placement, WeightLoader};

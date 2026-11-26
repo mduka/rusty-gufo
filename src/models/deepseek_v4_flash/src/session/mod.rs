@@ -5,7 +5,8 @@
 
 use std::sync::Arc;
 
-use gufo_deepseek_v4_flash_kernels::{Result as GpuResult, SnapshotReader};
+use gufo_deepseek_v4_flash_kernels::{Backend, Result as GpuResult, SnapshotReader};
+use gufo_mem::StateAccount;
 
 use crate::dspark_policy::RequestState;
 use crate::engine::Engine;
@@ -64,6 +65,10 @@ pub struct Session {
     spec_rows: Vec<f32>,
     /// A `sync` stopped between two layer groups of its pass.
     paused: Option<PausedSync>,
+    /// Device bytes allocated whole at creation, including the shared batch
+    /// workspace when this session created it.
+    fixed_bytes: u64,
+    created_workspace: bool,
 }
 
 /// A `sync` stopped between two layer groups (#1080): the pass, and the
@@ -113,19 +118,26 @@ impl Engine {
             });
         }
         let prefill_capacity = prefill_capacity(context_size);
-        let graph = Graph::create(
-            &self.backend,
-            &self.weights,
-            &mut self.workspaces,
-            context_size,
-            prefill_capacity,
-            self.dspark.as_ref().map(|d| d.block_size),
-        )?;
-        let mut graph = graph;
-        if let (true, Some(dspark)) = (speculative, &self.dspark) {
-            // Prefill captures target features and seeds the support KV.
-            graph.dspark_attach(&self.backend, &self.weights, dspark)?;
-        }
+        let policy = self.state_policy();
+        // Measures this session's whole allocations: its fixed state, plus
+        // the shared batch workspace when it is the first session to need it.
+        let (graph, fixed_bytes) = Backend::tally_allocations(|| -> GpuResult<(Graph, bool)> {
+            let (mut graph, created_workspace) = Graph::create(
+                &self.backend,
+                &self.weights,
+                &mut self.workspaces,
+                context_size,
+                prefill_capacity,
+                self.dspark.as_ref().map(|d| d.block_size),
+                policy,
+            )?;
+            if let (true, Some(dspark)) = (speculative, &self.dspark) {
+                // Prefill captures target features and seeds the support KV.
+                graph.dspark_attach(&self.backend, &self.weights, dspark)?;
+            }
+            Ok((graph, created_workspace))
+        });
+        let (graph, created_workspace) = graph?;
         Ok(Session {
             graph,
             checkpoint: Vec::new(),
@@ -138,6 +150,8 @@ impl Engine {
             dspark_state: RequestState::default(),
             spec_rows: Vec::new(),
             paused: None,
+            fixed_bytes,
+            created_workspace,
         })
     }
 }
@@ -312,6 +326,25 @@ impl Session {
     /// The DSpark controller state of the current request.
     pub fn dspark_state(&self) -> &RequestState {
         &self.dspark_state
+    }
+
+    /// The account charging this session's demand-mapped rows
+    /// (`ds4_session_state_account`); `None` without demand-mapped state or
+    /// when the session claims none.
+    pub fn state_account(&self) -> Option<&Arc<StateAccount>> {
+        self.graph.state_account.as_ref()
+    }
+
+    /// `ds4_session_fixed_bytes`: device bytes the session allocated whole
+    /// at creation, including the shared batch workspace when it created it
+    /// ([`Session::created_workspace`]).
+    pub fn fixed_bytes(&self) -> u64 {
+        self.fixed_bytes
+    }
+
+    /// `ds4_session_created_workspace`.
+    pub fn created_workspace(&self) -> bool {
+        self.created_workspace
     }
 
     /// `ds4_session_payload_bytes`: the snapshot size, 0 without a valid

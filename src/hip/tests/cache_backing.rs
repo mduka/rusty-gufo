@@ -435,6 +435,7 @@ fn backing_pool_on_pinned_pages() {
             keep_segment: None,
             idle_release: None,
             on_event: None,
+            ..Default::default()
         },
     )
     .unwrap();

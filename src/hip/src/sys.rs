@@ -30,11 +30,76 @@ pub const HIP_HOST_REGISTER_READ_ONLY: u32 = 0x08;
 pub const HIP_MEMCPY_HOST_TO_DEVICE: i32 = 1;
 pub const HIP_MEMCPY_DEVICE_TO_HOST: i32 = 2;
 pub const HIP_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
+/// `hipMemcpyDefault`: the runtime tells host from device by the pointers.
+pub const HIP_MEMCPY_DEFAULT: i32 = 4;
 pub const HIP_STREAM_CAPTURE_MODE_THREAD_LOCAL: i32 = 1;
 /// `hipStreamCaptureStatusActive`.
 pub const HIP_STREAM_CAPTURE_STATUS_ACTIVE: i32 = 1;
 pub const HIP_MEM_POOL_ATTR_RELEASE_THRESHOLD: i32 = 0x4;
 pub const HIP_MEM_POOL_ATTR_RESERVED_MEM_CURRENT: i32 = 0x5;
+
+/// `hipMemGenericAllocationHandle_t`: a physical allocation of the virtual
+/// memory management API.
+pub type HipMemHandle = *mut c_void;
+/// `hipDeviceAttributeVirtualMemoryManagementSupported`.
+pub const HIP_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: i32 = 89;
+/// `hipMemAllocationTypePinned`.
+pub const HIP_MEM_ALLOCATION_TYPE_PINNED: i32 = 0x1;
+/// `hipMemHandleTypeNone`.
+pub const HIP_MEM_HANDLE_TYPE_NONE: i32 = 0x0;
+/// `hipMemHandleTypePosixFileDescriptor`: pages exportable as a file
+/// descriptor (a Linux dma-buf).
+pub const HIP_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR: i32 = 0x1;
+/// `hipMemLocationTypeDevice`.
+pub const HIP_MEM_LOCATION_TYPE_DEVICE: i32 = 0x1;
+/// `hipMemAccessFlagsProtReadWrite`.
+pub const HIP_MEM_ACCESS_FLAGS_PROT_READ_WRITE: i32 = 3;
+/// `hipMemAllocationGranularityMinimum`.
+pub const HIP_MEM_ALLOCATION_GRANULARITY_MINIMUM: i32 = 0x0;
+
+/// `hipMemLocation`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HipMemLocation {
+    pub kind: i32,
+    pub id: i32,
+}
+
+/// `allocFlags` of `hipMemAllocationProp`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HipMemAllocFlags {
+    pub compression_type: u8,
+    pub gpu_direct_rdma_capable: u8,
+    pub usage: u16,
+}
+
+/// `hipMemAllocationProp` (the union of `requestedHandleType` and
+/// `requestedHandleTypes` is one `int`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HipMemAllocationProp {
+    pub kind: i32,
+    pub requested_handle_types: i32,
+    pub location: HipMemLocation,
+    pub win32_handle_meta_data: *mut c_void,
+    pub alloc_flags: HipMemAllocFlags,
+}
+
+/// `hipMemAccessDesc`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HipMemAccessDesc {
+    pub location: HipMemLocation,
+    pub flags: i32,
+}
+
+// The layouts of hip_runtime_api.h of the qualified ROCm release.
+const _: () = assert!(size_of::<HipMemAllocationProp>() == 32);
+const _: () = assert!(std::mem::offset_of!(HipMemAllocationProp, location) == 8);
+const _: () = assert!(std::mem::offset_of!(HipMemAllocationProp, win32_handle_meta_data) == 16);
+const _: () = assert!(std::mem::offset_of!(HipMemAllocationProp, alloc_flags) == 24);
+const _: () = assert!(size_of::<HipMemAccessDesc>() == 12);
 
 // SAFETY: signatures match hip_runtime_api.h of the qualified ROCm release.
 unsafe extern "C" {
@@ -128,5 +193,53 @@ unsafe extern "C" {
         size: usize,
         kind: i32,
         stream: HipStream,
+    ) -> HipError;
+}
+
+// Virtual memory management, for demand-mapped state (`vmm`).
+// SAFETY: signatures match hip_runtime_api.h of the qualified ROCm release.
+unsafe extern "C" {
+    pub fn hipDeviceGetAttribute(value: *mut i32, attribute: i32, device: i32) -> HipError;
+    pub fn hipMemGetAllocationGranularity(
+        granularity: *mut usize,
+        prop: *const HipMemAllocationProp,
+        option: i32,
+    ) -> HipError;
+    pub fn hipMemAddressReserve(
+        ptr: *mut *mut c_void,
+        size: usize,
+        alignment: usize,
+        addr: *mut c_void,
+        flags: u64,
+    ) -> HipError;
+    pub fn hipMemAddressFree(ptr: *mut c_void, size: usize) -> HipError;
+    pub fn hipMemCreate(
+        handle: *mut HipMemHandle,
+        size: usize,
+        prop: *const HipMemAllocationProp,
+        flags: u64,
+    ) -> HipError;
+    pub fn hipMemRelease(handle: HipMemHandle) -> HipError;
+    pub fn hipMemMap(
+        ptr: *mut c_void,
+        size: usize,
+        offset: usize,
+        handle: HipMemHandle,
+        flags: u64,
+    ) -> HipError;
+    pub fn hipMemUnmap(ptr: *mut c_void, size: usize) -> HipError;
+    pub fn hipMemSetAccess(
+        ptr: *mut c_void,
+        size: usize,
+        desc: *const HipMemAccessDesc,
+        count: usize,
+    ) -> HipError;
+    /// With `hipMemHandleTypePosixFileDescriptor`, writes a new file
+    /// descriptor (`int`) the caller owns to `shareable`.
+    pub fn hipMemExportToShareableHandle(
+        shareable: *mut c_void,
+        handle: HipMemHandle,
+        handle_type: i32,
+        flags: u64,
     ) -> HipError;
 }

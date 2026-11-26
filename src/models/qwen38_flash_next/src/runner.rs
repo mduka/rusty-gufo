@@ -1005,6 +1005,9 @@ impl TextModelRunner for FlashNextRunner {
                     max_tokens,
                     &mut working,
                     state.stop_at_eos,
+                    // One request stepping alone; batches go through
+                    // `decode_batch`, which prices at the cohort.
+                    1,
                 )
                 .map_err(|e| engine(format!("Qwen3.8-Flash-Next MTP decode failed: {e}")))?
         };

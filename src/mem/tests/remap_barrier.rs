@@ -13,6 +13,8 @@ use gufo_mem::{DeviceWorkScope, RemapBarrier};
 static DRAINS: AtomicI32 = AtomicI32::new(0);
 static IN_DRAIN: AtomicBool = AtomicBool::new(false);
 static ENTERED_DURING_DRAIN: AtomicI32 = AtomicI32::new(0);
+static FLUSHES: AtomicI32 = AtomicI32::new(0);
+static FLUSH_WORKS: AtomicBool = AtomicBool::new(true);
 
 /// The barrier is process-wide: its tests run one at a time, as upstream's
 /// run in one thread.
@@ -63,6 +65,35 @@ fn drains_before_and_after_the_idle_time() {
     // Once before the idle time and once after it, to find work still
     // running.
     assert!(DRAINS.load(Ordering::SeqCst) >= before + 2);
+}
+
+/// Counts its calls; reports a failed flush while `FLUSH_WORKS` is false.
+fn flush() -> bool {
+    FLUSHES.fetch_add(1, Ordering::SeqCst);
+    FLUSH_WORKS.load(Ordering::SeqCst)
+}
+
+/// Rust only: a settle also flushes the device's translations, once, and
+/// counts a flush that failed; the idle time still makes the address clean.
+#[test]
+fn flushes_translations_after_the_idle_time() {
+    let _serial = serial();
+    RemapBarrier::set_translation_flush(Some(flush));
+    let before = RemapBarrier::stats();
+    let flushes = FLUSHES.load(Ordering::SeqCst);
+    let first = RemapBarrier::stamp();
+    RemapBarrier::settle();
+    assert_eq!(FLUSHES.load(Ordering::SeqCst), flushes + 1);
+    assert!(RemapBarrier::clean(first));
+    assert_eq!(RemapBarrier::stats().unflushed, before.unflushed);
+    FLUSH_WORKS.store(false, Ordering::SeqCst);
+    let second = RemapBarrier::stamp();
+    RemapBarrier::settle();
+    FLUSH_WORKS.store(true, Ordering::SeqCst);
+    RemapBarrier::set_translation_flush(None);
+    assert_eq!(FLUSHES.load(Ordering::SeqCst), flushes + 2);
+    assert!(RemapBarrier::clean(second));
+    assert_eq!(RemapBarrier::stats().unflushed, before.unflushed + 1);
 }
 
 /// Stops the worker of a scope also when an assertion fails in it.

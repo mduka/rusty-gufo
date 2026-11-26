@@ -1,15 +1,18 @@
 //! Device memory the launchers address.
 //!
-//! [`DeviceTensor`] owns a gufo-hip allocation of the backend's stream; a
-//! [`TensorView`] borrows a checked range of one, and a [`TensorViewMut`]
-//! borrows its range exclusively, so the borrow checker proves that the
-//! exclusive views a caller holds do not overlap. Each carries the gufo-hip
-//! slice the generated launchers take (`input`, `output`) and dereferences
-//! to its [`Tensor`] size.
+//! [`DeviceTensor`] owns a gufo-hip allocation of the backend's stream, or
+//! the rows of a demand-mapped state region; a [`TensorView`] borrows a
+//! checked range of one, and a [`TensorViewMut`] borrows its range
+//! exclusively, so the borrow checker proves that the exclusive views a
+//! caller holds do not overlap. Each carries the gufo-hip slice the
+//! generated launchers take (`input`, `output`) and dereferences to its
+//! [`Tensor`] size.
 
 use std::ops::Range;
 
 use gufo_hip::{DeviceBuffer, DeviceSlice, DeviceSliceMut};
+
+use crate::backend::{Error, Result};
 
 /// Alignment of view offsets (allocations are aligned to 256 bytes).
 pub const VIEW_ALIGNMENT: u64 = 16;
@@ -41,11 +44,17 @@ fn checked_range(len: u64, offset: u64, bytes: u64, alignment: u64) -> Option<Ra
 }
 
 /// An allocation of the backend's stream (`Backend::alloc`: an exact
-/// `hipMalloc` or managed memory, as `ds4_gpu_tensor_alloc` made), freed on
-/// drop.
+/// `hipMalloc` or managed memory, as `ds4_gpu_tensor_alloc` made), or rows
+/// of a state region (`Backend::tensor_from_state`), freed on drop.
+///
+/// The rows of a region keep one address for the region's whole size, but
+/// only those backed so far ([`DeviceTensor::ensure_rows`]) have pages: the
+/// tensor's size, and every view and launch argument of it, stops there.
 pub struct DeviceTensor {
     tensor: Tensor,
     buffer: DeviceBuffer<u8>,
+    /// Bytes per row of a region's rows; zero for a whole allocation.
+    row_bytes: u64,
 }
 
 impl DeviceTensor {
@@ -54,12 +63,76 @@ impl DeviceTensor {
         Self {
             tensor: Tensor::new(buffer.len() as u64),
             buffer,
+            row_bytes: 0,
         }
+    }
+
+    /// The rows of the state region `buffer` is, `row_bytes` each, with the
+    /// first `rows` backed (`ds4_gpu_tensor_from_state`).
+    pub(crate) fn from_region(buffer: DeviceBuffer<u8>, row_bytes: u64, rows: u64) -> Result<Self> {
+        if buffer.state_region().is_none() || row_bytes == 0 {
+            return Err(Error {
+                op: "state region tensor",
+            });
+        }
+        let mut tensor = Self {
+            tensor: Tensor::new(0),
+            buffer,
+            row_bytes,
+        };
+        tensor.ensure_rows(rows)?;
+        Ok(tensor)
+    }
+
+    /// Whether this is rows of a state region (`ds4_gpu_tensor_demand_mapped`).
+    pub fn demand_mapped(&self) -> bool {
+        self.row_bytes != 0
+    }
+
+    /// `ds4_gpu_tensor_ensure_rows`: backs rows `[0, rows)` of a region's
+    /// rows in place, nothing copied or freed, and widens the tensor to
+    /// them; the page pool's thread maps a doubling ahead. Exactly the rows
+    /// asked for, whatever was mapped ahead: callers read the capacity of a
+    /// group of tensors from one of them. Refused for a whole allocation,
+    /// rows past the region, or when no memory is left.
+    pub fn ensure_rows(&mut self, rows: u64) -> Result<()> {
+        let refused = Error {
+            op: "ensure state rows",
+        };
+        let Some(region) = self.buffer.state_region() else {
+            return Err(refused);
+        };
+        let rows = usize::try_from(rows).map_err(|_| refused)?;
+        if self.row_bytes == 0 || rows > region.shape().rows {
+            return Err(refused);
+        }
+        region.ensure(rows).map_err(|error| {
+            eprintln!("ds4: state rows: {error}");
+            refused
+        })?;
+        region.map_ahead(rows.saturating_mul(2));
+        let bytes = (rows as u64)
+            .checked_mul(self.row_bytes)
+            .filter(|&bytes| bytes <= self.buffer.len() as u64)
+            .ok_or(refused)?;
+        self.tensor.bytes = self.tensor.bytes.max(bytes);
+        Ok(())
+    }
+
+    /// The bytes the tensor holds: the whole allocation, or a region's rows
+    /// backed so far.
+    fn slice(&self) -> DeviceSlice<'_, u8> {
+        self.buffer.slice(0..self.tensor.bytes as usize)
+    }
+
+    fn slice_mut(&mut self) -> DeviceSliceMut<'_, u8> {
+        let bytes = self.tensor.bytes as usize;
+        self.buffer.slice_mut(0..bytes)
     }
 
     /// The whole tensor as a view.
     pub fn whole(&self) -> TensorView<'_> {
-        TensorView::new(self.buffer.as_slice())
+        TensorView::new(self.slice())
     }
 
     /// `bytes` at `offset`, borrowing this tensor; `None` outside it or at
@@ -71,7 +144,7 @@ impl DeviceTensor {
 
     /// The whole tensor as an exclusive view.
     pub fn whole_mut(&mut self) -> TensorViewMut<'_> {
-        TensorViewMut::new(self.buffer.as_mut_slice())
+        TensorViewMut::new(self.slice_mut())
     }
 
     /// `bytes` at `offset`, borrowing this tensor exclusively; the checks of
@@ -186,7 +259,7 @@ pub trait Input: std::ops::Deref<Target = Tensor> {
 
 impl Input for DeviceTensor {
     fn input(&self) -> DeviceSlice<'_, u8> {
-        self.buffer.as_slice()
+        self.slice()
     }
 }
 
@@ -211,7 +284,7 @@ pub trait Output: std::ops::Deref<Target = Tensor> {
 
 impl Output for DeviceTensor {
     fn output(&mut self) -> DeviceSliceMut<'_, u8> {
-        self.buffer.as_mut_slice()
+        self.slice_mut()
     }
 }
 

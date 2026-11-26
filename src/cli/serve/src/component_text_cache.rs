@@ -647,6 +647,25 @@ impl State {
     }
 }
 
+/// The RAM cache's own share of the state pages it may hold
+/// (`StateLedger::AddLenderGrant`), given back when the cache goes: lendable
+/// pages up to it are the cache's, only those beyond it stand for promised
+/// session state.
+struct LenderGrant(usize);
+
+impl LenderGrant {
+    fn add(bytes: usize) -> Self {
+        gufo_mem::StateLedger::process().add_lender_grant(bytes);
+        Self(bytes)
+    }
+}
+
+impl Drop for LenderGrant {
+    fn drop(&mut self) {
+        gufo_mem::StateLedger::process().remove_lender_grant(self.0);
+    }
+}
+
 struct Shared<R: TextModelRunner> {
     // Drop order: the queue and streaming first, then retention (and the
     // index), then the slots, the disk store, the resources and the ledger.
@@ -683,10 +702,24 @@ struct Shared<R: TextModelRunner> {
     _metadata: ResourceCharge,
     /// A host-pressure episode was logged; cleared when the shortfall ends.
     host_pressure_reported: AtomicBool,
+    /// Checkpoints evicted so sessions could borrow their pages back.
+    state_sheds: AtomicUsize,
+    _lender_grant: Option<LenderGrant>,
 }
 
 impl<R: TextModelRunner> Drop for Shared<R> {
     fn drop(&mut self) {
+        // Sessions borrow no more pages through this cache.
+        if let Some(set_shed) = &self.resources.set_shed {
+            set_shed(None);
+            logging::info(
+                "cache",
+                &format!(
+                    "{SCHEMA} event=state_lending sheds={}",
+                    self.state_sheds.load(Ordering::Relaxed)
+                ),
+            );
+        }
         // Warm-ups stop first.
         drop(std::mem::take(&mut *lock(&self.warmups)));
         // Frontier captures end before disk jobs drain.
@@ -1364,6 +1397,8 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         let mut owned_manifest_bytes = 0;
         let mut pinned = 0;
         let mut limit = 0;
+        let mut borrowable = 0;
+        let mut own_grant = 0;
         if ram_enabled && resources.commit_backing.is_some() {
             let claim = runner.resource_claim();
             // The claim measures the host after the slots and disk recovery
@@ -1380,9 +1415,16 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             };
             let measured = claim.retained_snapshot_capacity_bytes.unwrap_or(0);
             let owned = pinned.saturating_add(owned_manifest_bytes);
-            let automatic = measured.saturating_add(owned / 2);
+            // Promised but unwritten session state the cache may borrow; its
+            // pages go back to the sessions on demand. Zero without lending.
+            borrowable = gufo_mem::StateLedger::process().borrowable_bytes();
+            let automatic = measured
+                .saturating_add(owned / 2)
+                .saturating_add(borrowable);
             let host_ceiling = claim.retained_snapshot_ceiling_bytes.unwrap_or(measured);
-            let ceiling = host_ceiling.saturating_add(owned);
+            let ceiling = host_ceiling
+                .saturating_add(owned)
+                .saturating_add(borrowable);
             automatic_bytes = TextRunnerRamCacheOptions::AUTOMATIC_MAX_BYTES.min(automatic);
             // Staging is pinned host memory too, so the host keeps its
             // reserve only if both fit under the ceiling.
@@ -1399,6 +1441,19 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 .min(ledger.limits().ram_bytes);
             let charged = ledger.snapshot().ram_bytes;
             let granted = ram.min(limit.saturating_sub(pinned));
+            // The same grant without borrowing: the cache's own share.
+            if borrowable != 0 {
+                let own_max = max_bytes.saturating_sub(borrowable);
+                let mut own = requested.min(own_max);
+                if automatic_ram {
+                    own = own.min(automatic - borrowable);
+                }
+                let own_limit = own
+                    .saturating_add(pinned)
+                    .min(own_max)
+                    .min(ledger.limits().ram_bytes);
+                own_grant = own.min(own_limit.saturating_sub(pinned));
+            }
             logging::info(
                 "cache",
                 &format!(
@@ -1406,6 +1461,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                      host_ceiling_bytes={host_ceiling} \
                      owned_manifest_bytes={owned_manifest_bytes} slot_pinned_bytes={pinned} \
                      staging_capacity_bytes={staging} ledger_ram_bytes={charged} \
+                     borrowable_bytes={borrowable} \
                      proposed_grant_bytes={granted} additional_bytes={}",
                     granted
                         .saturating_sub(owned_manifest_bytes)
@@ -1438,6 +1494,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             }
         }
         let mut disk_backing = 0;
+        let mut lender_grant = None;
         if !ram_enabled {
             // Only disk captures copy through backing, so without a disk
             // cache no pool exists.
@@ -1450,6 +1507,10 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             slot_pinned_bytes = resources.pinned_bytes.as_ref().map_or(0, |pinned| pinned());
             if let Some(commit) = resources.commit_backing.clone() {
                 if ram != 0 {
+                    // The staging backing is all the cache's own: no part
+                    // of it stands for promised session state, and it lends
+                    // no pages (Gufo #1260, #1272).
+                    lender_grant = Some(LenderGrant::add(ram));
                     commit(ram)?;
                 } else {
                     // No pool exists, so a payload allocation fails.
@@ -1464,6 +1525,15 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             let staging = ledger.limits().staging_bytes;
             ledger.constrain_limits(ResourceLimits::new(limit + staging, limit, staging, limit))?;
             ram = ram.min(limit.saturating_sub(pinned));
+            // Cache pages up to the grant it would have had without
+            // borrowing are its own; only those beyond it stand for
+            // promised session state. The backing reads it while
+            // committing.
+            lender_grant = Some(LenderGrant::add(if borrowable != 0 {
+                own_grant.min(ram)
+            } else {
+                ram
+            }));
             commit(ram)?;
             slot_pinned_bytes = pinned;
         } else {
@@ -1630,37 +1700,57 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                  capacity_bytes={budget} staging_capacity_bytes={} automatic_bytes={automatic_bytes} \
                  max_bytes={max_bytes} disk_capacity_bytes={disk_capacity} \
                  slot_pinned_bytes={slot_pinned_bytes} owned_manifest_bytes={owned_manifest_bytes} \
-                 ram_cache={} disk_backing_bytes={disk_backing}",
+                 ram_cache={} disk_backing_bytes={disk_backing} borrowable_bytes={borrowable} \
+                 own_grant_bytes={}",
                 ledger.limits().staging_bytes,
                 if ram_enabled { "on" } else { "off" },
+                lender_grant.as_ref().map_or(0, |grant| grant.0),
             ),
         );
-        Ok(Self {
-            shared: Arc::new(Shared {
-                queue,
-                streaming,
-                state,
-                frontier_ready: std::sync::Condvar::new(),
-                demotion,
-                slots,
-                _disk: store,
-                resources,
-                runner,
-                identity,
-                digest,
-                nonce,
-                disk_step,
-                budget,
-                ram_enabled,
-                disk_backing,
-                staging,
-                ledger,
-                _metadata: metadata,
-                host_pressure_reported: AtomicBool::new(false),
-                pending_capture_bytes: AtomicUsize::new(0),
-                warmups: Mutex::new(Vec::new()),
-            }),
-        })
+        let shared = Arc::new(Shared {
+            queue,
+            streaming,
+            state,
+            frontier_ready: std::sync::Condvar::new(),
+            demotion,
+            slots,
+            _disk: store,
+            resources,
+            runner,
+            identity,
+            digest,
+            nonce,
+            disk_step,
+            budget,
+            ram_enabled,
+            disk_backing,
+            staging,
+            ledger,
+            _metadata: metadata,
+            host_pressure_reported: AtomicBool::new(false),
+            pending_capture_bytes: AtomicUsize::new(0),
+            warmups: Mutex::new(Vec::new()),
+            state_sheds: AtomicUsize::new(0),
+            _lender_grant: lender_grant,
+        });
+        // Sessions that need pages back while the host is at its floor evict
+        // checkpoints here, as capture pressure does: the state pool's
+        // thread then maps the freed pages into the session (no new
+        // memory). The eviction holds the cache weakly: it ends with it.
+        if ram_enabled && let Some(set_shed) = &shared.resources.set_shed {
+            let cache = Arc::downgrade(&shared);
+            set_shed(Some(Arc::new(move || {
+                let Some(shared) = cache.upgrade() else {
+                    return false;
+                };
+                let reclaimed = shared.reclaim(&RetentionRequest::new(&[], Vec::new(), Vec::new()));
+                if reclaimed {
+                    shared.state_sheds.fetch_add(1, Ordering::Relaxed);
+                }
+                reclaimed
+            })));
+        }
+        Ok(Self { shared })
     }
 
     /// A lease on one slot for `prompt`, restoring the deepest usable
@@ -2370,6 +2460,15 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         self.shared.budget
     }
 
+    /// Ends loading for the backing: state pages then come only from free
+    /// 2 MiB blocks, never by compaction beside running work
+    /// (`CommittedBackingPool::StartServing`).
+    pub fn start_serving(&self) {
+        if let Some(start) = &self.shared.resources.start_serving {
+            start();
+        }
+    }
+
     /// Commits `bytes` of free RAM-cache backing before readiness, within
     /// the budget, and keeps them free through idle periods
     /// (`--cache-ram-reserve-bytes`). Nothing with the RAM cache off.
@@ -2436,6 +2535,16 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         loop {
             released += release(want - released);
             if released >= want {
+                break;
+            }
+            // Evictions help only while backing the release can give back
+            // remains: state pages stay committed while remapping is off.
+            if shared
+                .resources
+                .host_releasable
+                .as_ref()
+                .is_some_and(|releasable| releasable() == 0)
+            {
                 break;
             }
             // Free whole units by evicting the least valuable checkpoint.

@@ -1,7 +1,8 @@
 //! Batched decoding against isolated execution: two sessions at different
 //! positions decode and verify chains together, and every logit row equals
 //! the session's own forward bit for bit (shared projections, private
-//! state, the batched Gated DeltaNet):
+//! state, the batched Gated DeltaNet), also where the batch is wider than
+//! one vector tile:
 //! cargo test -p gufo-qwen38-flash-next --features gpu --test batch
 
 #![cfg(feature = "gpu")]
@@ -92,6 +93,10 @@ fn batched_forwards_match_isolated_ones() {
     for (label, na, nb, spec) in [
         ("1+1 decode", 1usize, 1usize, false),
         ("3+2 verify", 3, 2, true),
+        // Wider than one vector tile: the producers' Q8_1 rows in the
+        // staging buffer, reused by the shared projections.
+        ("6+3 verify", 6, 3, true),
+        ("8+5 verify", 8, 5, true),
     ] {
         let ta: Vec<i32> = (0..na as i32).map(|i| 1000 + i).collect();
         let tb: Vec<i32> = (0..nb as i32).map(|i| 2000 + i).collect();

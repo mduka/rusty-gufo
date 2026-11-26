@@ -96,6 +96,7 @@ fn fixture(idle: Duration) -> Fixture {
             on_event: Some(Arc::new(move |line: &str| {
                 sink.lock().expect("events").push(line.to_owned());
             })),
+            ..Default::default()
         },
     )
     .expect("pool");

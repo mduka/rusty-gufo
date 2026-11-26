@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use gufo_hip::blas::BlasLt;
 use gufo_hip::{DeviceTensor, Event, LaunchError, Stream};
+use gufo_mem::StateBytes;
 use gufo_qwen::vision::{Encoder, Prompt};
 use gufo_qwen38_flash_next_kernels as k;
 
@@ -24,7 +25,6 @@ use crate::rope_scaling::{RopeScaling, YarnRope, make_yarn_rope};
 use crate::routes::{Ctx, Error, Route, launch_error};
 use crate::state::{
     Host, Q8tKey, ROLLBACK_ROWS, Scratch, Session, Stage, VEC_BATCH, gdn_rollback_row_floats,
-    indexer_capacity,
 };
 use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
@@ -238,6 +238,11 @@ pub(crate) struct VerificationScratch {
     /// 8-byte (id, logit) candidates for `candidate_capacity` entries.
     pub candidates: gufo_hip::DeviceBuffer<u8>,
     pub candidate_capacity: usize,
+    /// Each row's allowed-token bitmask under a grammar, `ceil(vocab / 32)`
+    /// words per row, and their page-locked host rows
+    /// (`verification_allowed_masks_`, `verification_allowed_masks_host_`).
+    pub allowed_masks: gufo_hip::DeviceBuffer<u32>,
+    pub allowed_masks_host: gufo_hip::PinnedBuffer<u32>,
 }
 
 /// What one forward body runs.
@@ -806,9 +811,46 @@ impl Executor {
             .map_err(|e| format!("draft table ids: {e}"))
     }
 
+    /// The state a session of `mode` at `max_context` declares
+    /// (`DeclareSessionState`).
+    fn declare_session_state(
+        &self,
+        mode: SessionMode,
+        max_context: u32,
+    ) -> Result<crate::state::SessionStateLayout, String> {
+        let speculative = mode == SessionMode::Speculative;
+        crate::state::declare_session_state(
+            self.config(),
+            max_context,
+            self.core.options.max_batch,
+            self.core.options.max_speculative,
+            speculative,
+            self.core
+                .model
+                .draft
+                .as_ref()
+                .filter(|_| speculative)
+                .map(|d| d.row_bytes),
+        )
+    }
+
     /// Private device bytes of a session with `rollback_depth` rows
-    /// (`SessionBytes`).
+    /// (`SessionBytes`): its declared state, Gufo's control block and the
+    /// rollback rows. A context no session can have counts as unbounded.
     pub fn session_bytes(&self, mode: SessionMode, max_context: u32, rollback_depth: u32) -> usize {
+        self.declare_session_state(mode, max_context)
+            .map_or(usize::MAX, |layout| {
+                layout.declaration.bytes(StateBytes::Size)
+                    + crate::state::CONTROL_BYTES
+                    + self.rollback_bytes(rollback_depth)
+            })
+    }
+
+    /// Bytes of `depth` rollback rows of a session (`RollbackBytes`).
+    pub fn rollback_bytes(&self, depth: u32) -> usize {
+        if depth == 0 {
+            return 0;
+        }
         let c = self.config();
         let attention = (c.num_layers / c.full_attention_interval) as usize;
         let linear = c.num_layers as usize - attention;
@@ -819,31 +861,21 @@ impl Executor {
         } else {
             0
         };
-        let kv = 2 * max_context as usize * c.attention_kv_dim() as usize * 2;
-        let index = indexer_capacity(c, self.core.options.max_batch, max_context) as usize
-            * c.indexer_head_dim as usize
-            * 4
-            + (max_context / c.compress_ratio + 1) as usize * c.indexer_head_dim as usize * 2;
-        let rollback_state = if rollback_depth == 0 {
-            0
-        } else {
-            state + (rollback_depth as usize - 1) * gdn_rollback_row_floats(1, c)
-        };
-        let draft = self.core.model.draft.as_ref().map_or(0, |d| {
-            DRAFT_VOCAB_EXTRA_ROWS as usize * (d.row_bytes + 4) + crate::device::TAIL
-        });
-        let speculative = if mode == SessionMode::Speculative {
-            kv + index
-                + (self.core.options.max_speculative as usize + 1) * c.hc_dim() as usize * 4
-                + draft
-        } else {
-            0
-        };
-        ((linear * conv + ple) * (rollback_depth as usize + 1) + linear * (state + rollback_state))
-            * 4
-            + attention * (kv + index)
-            + 5 * 4
-            + speculative
+        let rollback_state = state + (depth as usize - 1) * gdn_rollback_row_floats(1, c);
+        ((linear * conv + ple) * depth as usize + linear * rollback_state) * 4
+    }
+
+    /// The part of [`Executor::session_bytes`] a session maps only as it
+    /// writes it, its K/V regions (`DemandMappedBytes`); zero without
+    /// demand mapping.
+    pub fn demand_mapped_bytes(&self, mode: SessionMode, max_context: u32) -> usize {
+        if !gufo_hip::vmm::demand_mapped() {
+            return 0;
+        }
+        self.declare_session_state(mode, max_context)
+            .map_or(0, |layout| {
+                layout.declaration.context_bytes(StateBytes::Size)
+            })
     }
 
     /// Installs a request's image prompt and encoder on the session
@@ -1294,6 +1326,11 @@ impl Executor {
         if session.owner != self.id || session.position + n > session.max_context {
             return Err("session context is full".into());
         }
+        let mtp_end = match &session.mtp {
+            Some(mtp) if session.mtp_enabled => mtp.position + n,
+            _ => 0,
+        };
+        session.ensure_kv(session.position + n, mtp_end)?;
         if tokens.iter().any(|&t| t < 0 || t as u32 >= c.vocab_size) {
             return Err("token out of range".into());
         }

@@ -10,16 +10,26 @@
 //! fixed 2 GiB); `prepare_prefill` grows free backing ahead of each prefill
 //! as C++ does, and the pool keeps fully free segments until an idle period,
 //! then those beyond the reserve go ([`crate::backing`]).
+//!
+//! Where the provider has state pages ([`BackingProvider::state_pages`],
+//! Gufo #1251), segments take them first when the host can spare them, and
+//! sessions borrow them back while the host is at its floor: the serving
+//! layer installs the eviction that frees them
+//! ([`ComponentCacheResources::set_shed`]), and lending stays off without it
+//! (Gufo #1272).
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use gufo_mem::StateLedger;
+
 use crate::adapter::Adapter;
 use crate::backing::{
-    BackingBlock, BackingPoolConfig, CommittedBackingPool, PageProvider, grow_ahead_target,
-    heap_fits_above_reserve, registration_charged, registration_keeps_reserve,
+    BackingBlock, BackingPoolConfig, CommittedBackingPool, PageProvider, Shed, StatePages,
+    grow_ahead_target, heap_fits_above_reserve, registration_charged, registration_keeps_reserve,
 };
 use crate::checkpoint::{Payload, PayloadRequest};
 use crate::completion::StreamLease;
@@ -102,6 +112,12 @@ pub type CommitBacking = Arc<dyn Fn(usize) -> Result<()> + Send + Sync>;
 pub type PinnedBytes = Arc<dyn Fn() -> usize + Send + Sync>;
 pub type ReleaseHost = Arc<dyn Fn(usize) -> usize + Send + Sync>;
 pub type BackingMetricsFn = Arc<dyn Fn() -> BackingMetrics + Send + Sync>;
+/// Installs (`Some`) or removes (`None`) the serving layer's eviction for
+/// pages sessions borrow back.
+pub type SetShed = Arc<dyn Fn(Option<Shed>) + Send + Sync>;
+/// A range of state pages of at least the given bytes, or `None` where pages
+/// cannot be lent.
+pub type StatePagesFactory = Arc<dyn Fn(usize) -> Option<Arc<dyn StatePages>> + Send + Sync>;
 
 /// The provider contract for one component cache.
 pub struct ComponentCacheResources<A: Adapter + ?Sized> {
@@ -165,6 +181,19 @@ pub struct ComponentCacheResources<A: Adapter + ?Sized> {
     /// while no work runs. Released backing comes back as captures need it,
     /// under the provider's usual growth rules.
     pub release_host: Option<ReleaseHost>,
+    /// Optional: committed bytes `release_host` could give back once their
+    /// payloads are gone. Backing it cannot give back (state pages while
+    /// remapping is off) is not worth evicting checkpoints for.
+    pub host_releasable: Option<PinnedBytes>,
+    /// Optional: installs how the provider evicts one retained checkpoint
+    /// when sessions need its pages back (`None` removes it). The function
+    /// returns false when nothing could go. Only a provider whose backing
+    /// sessions can borrow sets this; it lends only while one is installed.
+    pub set_shed: Option<SetShed>,
+    /// Optional: loading has ended (after `reserve_backing`): state pages
+    /// then come only from free 2 MiB blocks, never by compaction beside
+    /// running work.
+    pub start_serving: Option<BackingActivity>,
 }
 
 /// Policy inputs the backing provider does not own.
@@ -258,6 +287,9 @@ pub struct BackingProvider {
     pub copy_observed_rows: Option<CopyRows>,
     /// Keeps the provider's state (stream pool) alive.
     pub owner: Option<Arc<dyn Any + Send + Sync>>,
+    /// State pages segments may take (`mem::CreateLendableRange`); `None`
+    /// commits host pages only.
+    pub state_pages: Option<StatePagesFactory>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -333,6 +365,13 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
     let classes = Arc::new(classes);
     let pool: Arc<Mutex<Option<Arc<CommittedBackingPool>>>> = Arc::default();
     let pages = backing.pages.clone();
+    let limited = Arc::new(Mutex::new(Limited::default()));
+    // Set once loading ends (`start_serving`).
+    let serving = Arc::new(AtomicBool::new(false));
+    // The serving layer's eviction for borrowed pages. It is called without
+    // this lock (it holds the cache's state through a weak handle), so a
+    // cache that ends during a call is never waited for here.
+    let shed_slot: Arc<Mutex<Option<Shed>>> = Arc::default();
 
     let commit_backing = {
         let pool = pool.clone();
@@ -341,6 +380,10 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         let hooks = hooks.clone();
         let classes = classes.clone();
         let pages = pages.clone();
+        let limited = limited.clone();
+        let serving = serving.clone();
+        let shed_slot = shed_slot.clone();
+        let state_pages = backing.state_pages.clone();
         Arc::new(move |budget: usize| -> Result<()> {
             let plan = adapter.backing_plan(budget);
             let [allocation] = plan.as_slice() else {
@@ -359,7 +402,21 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
             let target = ((128usize << 20).max(2 * largest) / block).max(1);
             let parts = allocation.blocks.div_ceil(target).max(1);
             let segment = allocation.blocks.div_ceil(parts) * block;
-            let limited = Arc::new(Mutex::new(Limited::default()));
+            // Commit segments from state pages that sessions can borrow
+            // back, when the state backend can lend them. The pages are
+            // device heap pages, so the heap reserve applies from the first
+            // segment.
+            let lendable = state_pages
+                .as_ref()
+                .and_then(|create| create(allocation.blocks * block));
+            let lends = lendable.is_some();
+            if lends {
+                lock(&limited).charged = true;
+            }
+            // The cache grows only from free pages, above the free floor.
+            // Below it the cache does not grow; sessions borrow its pages
+            // back instead of making new ones.
+            let floor = gufo_mem::host_free_floor_bytes();
             let refuse = {
                 let warn = hooks.warn.clone();
                 move |limited: &mut Limited, reason: String| {
@@ -376,7 +433,13 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                 let refuse = refuse.clone();
                 let host_ceiling = hooks.host_ceiling.clone();
                 let pages = pages.clone();
+                let pool = pool.clone();
                 Arc::new(move |bytes: usize| {
+                    // Read before the refusal state: the pool's lock is
+                    // never taken under it.
+                    let committed = lock(&pool)
+                        .as_ref()
+                        .map_or(0, |pool| pool.committed_bytes());
                     let mut limited = lock(&limited);
                     // Pressure retries ask once per capture; recheck at most
                     // once a second while growth is refused.
@@ -394,6 +457,17 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                             format!(
                                 "host_reserve segment_bytes={bytes} host_headroom_bytes={ceiling}"
                             ),
+                        );
+                    }
+                    // Host pages beside state pages: within the cache's own
+                    // share, as without state pages. Only state pages borrow.
+                    if lends
+                        && committed.saturating_add(bytes)
+                            > StateLedger::process().lender_grant_bytes()
+                    {
+                        return refuse(
+                            &mut limited,
+                            format!("own_share segment_bytes={bytes} committed_bytes={committed}"),
                         );
                     }
                     if !limited.charged {
@@ -450,12 +524,70 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                     keep_segment: keep,
                     idle_release: None,
                     on_event: Some(hooks.info.clone()),
+                    lendable,
+                    // State pages: the cache's own share while loading,
+                    // within the host reserve and reclaiming page cache if
+                    // it must (a compaction stall costs nothing yet).
+                    // Otherwise its own share or state sessions were
+                    // promised but have not written, leaving the free floor.
+                    // While loading, page cache counts as free: the loader
+                    // is still dropping the model files' pages. While
+                    // serving, only free 2 MiB blocks, so no page is made by
+                    // compaction. A refusal is silent: the segment takes
+                    // host pages instead.
+                    admit_state_pages: Some({
+                        let serving = serving.clone();
+                        let host_ceiling = hooks.host_ceiling.clone();
+                        Arc::new(move |bytes: usize| {
+                            let loaded = serving.load(Ordering::Acquire);
+                            let state = StateLedger::process();
+                            let ceiling = host_ceiling();
+                            if !loaded
+                                && state.totals().lendable_bytes.saturating_add(bytes)
+                                    <= state.lender_grant_bytes()
+                                && ceiling >= bytes
+                            {
+                                return true;
+                            }
+                            let free = if loaded {
+                                gufo_mem::host_free_bytes()
+                            } else {
+                                gufo_mem::host_available_bytes()
+                            };
+                            free >= floor.saturating_add(bytes as u64)
+                                && (!loaded
+                                    || gufo_mem::can_create_pages_without_reclaim(bytes as u64))
+                                && (ceiling >= bytes || state.outstanding_bytes() >= bytes)
+                        })
+                    }),
+                    shed: Some({
+                        let shed_slot = shed_slot.clone();
+                        Arc::new(move || {
+                            let shed = lock(&shed_slot).clone();
+                            shed.is_some_and(|shed| shed())
+                        })
+                    }),
+                    // Lend only to a cache that retains checkpoints, and so
+                    // installs a shed. With the RAM cache off the backing
+                    // stages disk captures only; idle sessions keep the
+                    // pages they borrow, so lending it would stop every
+                    // later capture (Gufo #1260).
+                    may_lend: Some({
+                        let shed_slot = shed_slot.clone();
+                        Arc::new(move || lock(&shed_slot).is_some())
+                    }),
                 },
             )?;
             (hooks.info)(&format!(
-                "{SCHEMA} event=backing_prepared committed_bytes={} long_term_pinned_bytes={} segment_bytes={segment}",
+                "{SCHEMA} event=backing_prepared committed_bytes={} long_term_pinned_bytes={} segment_bytes={segment} capacity_bytes={} backing={}",
                 created.committed_bytes(),
-                created.long_term_pinned_bytes()
+                created.long_term_pinned_bytes(),
+                allocation.blocks * allocation.block_bytes,
+                if created.lends() {
+                    "state_pages"
+                } else {
+                    "host_pages"
+                }
             ));
             *lock(&pool) = Some(Arc::new(created));
             Ok(())
@@ -577,6 +709,30 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         Arc::new(move |bytes: usize| current().map_or(0, |pool| pool.surrender(bytes)))
     };
 
+    let host_releasable: PinnedBytes = {
+        let current = current.clone();
+        Arc::new(move || current().map_or(0, |pool| pool.host_page_bytes()))
+    };
+
+    let set_shed: SetShed = {
+        let shed_slot = shed_slot.clone();
+        Arc::new(move |shed: Option<Shed>| *lock(&shed_slot) = shed)
+    };
+
+    // Ends loading: a refusal while loading is not a refusal while serving.
+    let start_serving: BackingActivity = {
+        let current = current.clone();
+        let serving = serving.clone();
+        let limited = limited.clone();
+        Arc::new(move || {
+            if let Some(pool) = current() {
+                pool.start_serving();
+            }
+            serving.store(true, Ordering::Release);
+            lock(&limited).active = false;
+        })
+    };
+
     let owner: Arc<dyn Any + Send + Sync> = Arc::new((pool, backing.owner));
     Ok(ComponentCacheResources {
         owner: Some(owner),
@@ -600,5 +756,8 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         transfer_batch_size: 16,
         reassignment_batch_size: 16,
         release_host: Some(release_host),
+        host_releasable: Some(host_releasable),
+        set_shed: Some(set_shed),
+        start_serving: Some(start_serving),
     })
 }

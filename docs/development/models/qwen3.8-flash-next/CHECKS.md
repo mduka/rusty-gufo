@@ -12,7 +12,11 @@ block alignment lengthens, and without device headroom for their storage;
 with `--ignored` also several deep inside long passes at 32K context
 (`CheckDeepPrefillCheckpoints`). Capacity-limited serving steps from an
 unaligned frontier end on the selection block (`prefill_steps.rs`,
-`CheckUnalignedContinuationPasses`):
+`CheckUnalignedContinuationPasses`). Batched chains, also wider than one
+vector tile, equal their sessions' own forwards (`batch.rs`); compact sampled
+verification under a grammar decides each row as its full row does
+(`grammar_verification.rs`, on the model's rows; `verification.rs`, on
+synthetic ones):
 
 ```sh
 cargo test -p gufo-qwen38-flash-next --lib

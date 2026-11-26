@@ -1023,14 +1023,16 @@ pub fn sample_host_meminfo() -> HostMemorySample {
     })
 }
 
-/// This host's sample now (`SampleHostMemory`): `/proc/meminfo` and the
-/// cgroup v2 limits of `/proc/self/cgroup`. Unified-memory device
-/// allocations draw from the same RAM, so HIP's device capacity is not used.
+/// This host's sample now (`SampleHostMemory`): `/proc/meminfo`, the
+/// cgroup v2 limits of `/proc/self/cgroup`, and the state promised to
+/// sessions but not committed yet. Unified-memory device allocations draw
+/// from the same RAM, so HIP's device capacity is not used.
 pub fn sample_host_memory() -> HostMemorySample {
     let mut sample = sample_host_meminfo();
     let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     sample.cgroup_available =
         cgroup_available_bytes(Path::new("/sys/fs/cgroup"), &membership, u64::MAX);
+    sample.outstanding = gufo_mem::StateLedger::process().outstanding_bytes() as u64;
     sample
 }
 
