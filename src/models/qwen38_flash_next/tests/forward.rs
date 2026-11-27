@@ -110,6 +110,7 @@ fn load(max_batch: u32) -> Loaded {
         Some(Arc::new(ngram)),
         Options {
             max_batch,
+            narrow_batch: 0,
             max_logit_rows: 1,
             max_speculative: 1,
             max_context: 0,

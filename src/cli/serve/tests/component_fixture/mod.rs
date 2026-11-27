@@ -407,6 +407,7 @@ impl TextModelRunner for FakeRunner {
                 (1 << 22) + gufo_cache::streaming::DEFAULT_DISK_STAGING_BYTES - (1 << 20),
             ),
             requires_device_runtime_lock: false,
+            demand_mapped_state_bytes: None,
         };
         self.hooks.resource_claim(self, base)
     }

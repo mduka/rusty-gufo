@@ -194,6 +194,7 @@ impl TextModelRunner for FakeRunner {
             retained_snapshot_capacity_bytes: Some(1 << 25),
             retained_snapshot_ceiling_bytes: None,
             requires_device_runtime_lock: false,
+            demand_mapped_state_bytes: None,
         }
     }
 

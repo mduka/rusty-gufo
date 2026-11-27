@@ -15,6 +15,7 @@ use crate::device::{PointerAttributes, pointer_attributes};
 use crate::error::{HipError, check};
 use crate::host::{HostRelease, Residency, residency};
 use crate::mapped::MappedFile;
+use crate::scratch_arena::ScratchArena;
 use crate::stream::{Event, Stream, StreamInner};
 use crate::sys;
 use crate::vmm::StateRegion;
@@ -229,6 +230,10 @@ enum Backing {
     /// (`vmm::SessionState`); `ptr` is its first byte. Taken when the
     /// allocation is released.
     Region(Option<Arc<StateRegion>>),
+    /// A carved piece of a scratch arena (`scratch_arena::take`), which it
+    /// keeps alive; `ptr` is its first byte. Taken when the allocation is
+    /// released.
+    Scratch(Option<Arc<ScratchArena>>),
 }
 
 // SAFETY: the allocation is only an address and bookkeeping; device access is
@@ -374,6 +379,14 @@ impl Drop for Allocation {
                 // stream finished and no capture runs.
                 if let Some(region) = region.take() {
                     deferred::defer(Deferred::Region(region));
+                }
+                return;
+            }
+            Backing::Scratch(arena) => {
+                // The last handle of the arena unmaps its pages: dropped
+                // after the device's work, outside any capture.
+                if let Some(arena) = arena.take() {
+                    deferred::defer(Deferred::Release(Box::new(move || drop(arena))));
                 }
                 return;
             }
@@ -820,6 +833,28 @@ impl DeviceBuffer<u8> {
             bytes,
             bytes,
             Backing::Region(Some(region)),
+        ))
+    }
+
+    /// A buffer of `home` over `bytes` of `arena` from `address`, a piece
+    /// the arena carved and its space claimed for this buffer alone
+    /// (`scratch_arena::take`). Pages the arena has not mapped fault the
+    /// device: the owner uses the buffer only while they are mapped.
+    pub(crate) fn over_scratch(
+        home: &Arc<StreamInner>,
+        arena: Arc<ScratchArena>,
+        address: usize,
+        bytes: usize,
+    ) -> Result<Self, HipError> {
+        // A device address the host never dereferences.
+        let ptr = NonNull::new(std::ptr::without_provenance_mut::<c_void>(address))
+            .ok_or(HipError::refused("scratch buffer without an address"))?;
+        Ok(Self::adopt(
+            home,
+            ptr,
+            bytes,
+            bytes,
+            Backing::Scratch(Some(arena)),
         ))
     }
 }

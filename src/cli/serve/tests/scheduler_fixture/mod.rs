@@ -113,7 +113,16 @@ pub struct Config {
     pub restore_callback: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Restores may copy beside decode (a restore queue of their own).
     pub restore_beside_decode: bool,
+    /// Shared session state (Gufo #715): sessions keep demand-mapped state
+    /// of [`FAKE_STATE_ROW_BYTES`] per token in accounts, and the runner's
+    /// capacity holds this many sessions at full context beside
+    /// `shared_fixed_bytes` of fixed state each.
+    pub shared_full_sessions: Option<usize>,
+    pub shared_fixed_bytes: usize,
 }
+
+/// 1,024 tokens per 2 MiB page (`kFakeStateRowBytes`).
+pub const FAKE_STATE_ROW_BYTES: usize = gufo_mem::PAGE_BYTES / 1024;
 
 impl Config {
     /// The runner retains continuations (`Retains`).
@@ -146,6 +155,8 @@ impl Default for Config {
             yield_advance_delay: Duration::ZERO,
             restore_callback: None,
             restore_beside_decode: true,
+            shared_full_sessions: None,
+            shared_fixed_bytes: 0,
         }
     }
 }
@@ -173,6 +184,8 @@ pub struct FakeControl {
     /// The scheduler's prompt unit, set by [`make_scheduler`]; zero is
     /// [`PREFILL_UNIT_TOKENS`].
     pub unit_tokens: AtomicUsize,
+    /// The sessions' accounts while they share their state.
+    pub accounts: Mutex<Vec<Arc<gufo_mem::StateAccount>>>,
 }
 
 impl FakeControl {
@@ -275,6 +288,36 @@ impl FakeControl {
     pub fn advance_batches(&self) -> Vec<Vec<Token>> {
         self.gate().advance_batches.clone()
     }
+
+    /// A new session's account while sessions share their state
+    /// (`AccountFor`): its one region holds [`FAKE_STATE_ROW_BYTES`] per
+    /// token of the context, and trimming unmaps what the rows no longer
+    /// need, as a region does.
+    pub fn new_account(&self) -> Option<Arc<gufo_mem::StateAccount>> {
+        self.config.shared_full_sessions?;
+        let account = Arc::new(gufo_mem::StateAccount::new(0));
+        let shape =
+            gufo_mem::RegionShape::new(FAKE_STATE_ROW_BYTES, self.config.max_context as usize);
+        let weak = Arc::downgrade(&account);
+        account.add_region(
+            shape,
+            1,
+            Some(Arc::new(move |rows| {
+                if let Some(account) = weak.upgrade() {
+                    let keep = shape.page_bytes(rows);
+                    let mapped = account.mapped_bytes();
+                    if mapped > keep {
+                        account.on_unmap(mapped - keep);
+                    }
+                }
+            })),
+        );
+        self.accounts
+            .lock()
+            .expect("accounts")
+            .push(account.clone());
+        Some(account)
+    }
 }
 
 /// What a checkpoint restores besides the adapter's rows.
@@ -292,6 +335,8 @@ pub struct FakeFields {
     pub stop_at_eos: bool,
     /// A layered pass between its groups.
     pub pass: Option<FakePass>,
+    /// The session's shared-state account; kept across resets.
+    pub account: Option<Arc<gufo_mem::StateAccount>>,
 }
 
 impl Default for FakeFields {
@@ -300,8 +345,23 @@ impl Default for FakeFields {
             frontier: FakeFrontier::default(),
             stop_at_eos: true,
             pass: None,
+            account: None,
         }
     }
+}
+
+/// Maps the rows the state's position reached, as a model's write choke
+/// point does: past what the shared budget allows it fails (`MapRows`).
+fn map_rows(state: &FakeState) -> Result<()> {
+    let Some(account) = &state.fields.account else {
+        return Ok(());
+    };
+    let target = account.bytes_for(state.fields.frontier.position);
+    let mapped = account.mapped_bytes();
+    if target > mapped && !account.on_map(target - mapped) {
+        return Err(Error::runtime("state memory exhausted"));
+    }
+    Ok(())
 }
 
 impl SlotFields for FakeFields {
@@ -332,6 +392,10 @@ impl TextRunnerState for FakeState {
     fn set_stop_at_eos(&mut self, stop_at_eos: bool) -> Result<()> {
         self.fields.stop_at_eos = stop_at_eos;
         Ok(())
+    }
+
+    fn state_account(&self) -> Option<Arc<gufo_mem::StateAccount>> {
+        self.fields.account.clone()
     }
 }
 
@@ -459,6 +523,7 @@ impl FakeRunner {
         if ready {
             frontier.frontier = Some(frontier.label * 100);
         }
+        map_rows(state)?;
         self.remember(state);
         Ok(TextPrefillStep {
             consumed_tokens: rows.len(),
@@ -522,6 +587,21 @@ impl TextModelRunner for FakeRunner {
     }
 
     fn resource_claim(&self) -> TextRunnerResourceClaim {
+        let c = &self.control.config;
+        if let Some(full) = c.shared_full_sessions {
+            let demand = c.max_context as usize * FAKE_STATE_ROW_BYTES;
+            let session = demand + c.shared_fixed_bytes;
+            return TextRunnerResourceClaim {
+                resident_weights_bytes: Some(0),
+                state_capacity_bytes: Some(full * session),
+                per_request_state_bytes: Some(session),
+                temporary_scratch_bytes: Some(0),
+                retained_snapshot_capacity_bytes: Some(1 << 25),
+                retained_snapshot_ceiling_bytes: None,
+                requires_device_runtime_lock: true,
+                demand_mapped_state_bytes: Some(demand),
+            };
+        }
         TextRunnerResourceClaim {
             resident_weights_bytes: Some(0),
             state_capacity_bytes: Some(8 * 64),
@@ -530,6 +610,7 @@ impl TextModelRunner for FakeRunner {
             retained_snapshot_capacity_bytes: Some(1 << 25),
             retained_snapshot_ceiling_bytes: None,
             requires_device_runtime_lock: true,
+            demand_mapped_state_bytes: None,
         }
     }
 
@@ -565,9 +646,14 @@ impl TextModelRunner for FakeRunner {
         ledger: &ResourceLedger,
         _ram_bytes: usize,
     ) -> Result<ComponentCacheResources<FakeState>> {
-        let adapter = ObservedAdapter::<FakeFields>::new(
+        let control = self.control.clone();
+        let adapter = ObservedAdapter::<FakeFields>::with_fields(
             FakeAdapter::new(64),
             Arc::new(ControlObserver(self.control.clone())),
+            move || FakeFields {
+                account: control.new_account(),
+                ..FakeFields::default()
+            },
         );
         Ok(make_fake_cache_resources(
             ledger,
@@ -803,6 +889,7 @@ impl TextModelRunner for FakeRunner {
         frontier.position += 1;
         frontier.decode_count += 1;
         frontier.frontier = Some(token + 1);
+        map_rows(state)?;
         self.remember(state);
         if label == 1 {
             self.control

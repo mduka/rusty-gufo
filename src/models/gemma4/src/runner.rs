@@ -782,6 +782,7 @@ impl TextModelRunner for Gemma4Runner {
             retained_snapshot_capacity_bytes: Some(cap(text::host_snapshot_budget_bytes())),
             retained_snapshot_ceiling_bytes: Some(cap(text::host_snapshot_ceiling_bytes())),
             requires_device_runtime_lock: true,
+            demand_mapped_state_bytes: None,
         }
     }
 

@@ -1434,7 +1434,9 @@ Use appropriate HTTP status codes:
 - `499` internally recorded client cancellation
 - `500` internal failure
 - `503` model or backend unavailable, GPU context lost (`device_lost`),
-  scheduler failed (`scheduler_failed`), or a host that other processes left
+  scheduler failed (`scheduler_failed`), a running request stopped so others
+  sharing session state could continue (`memory_pressure`, retryable; see
+  [shared session state](#shared-session-state)), or a host that other processes left
   more than 2 GiB short of its 4 GiB memory reserve (`insufficient_memory`,
   retryable, with the shortfall as `error.required_bytes`,
   `error.remaining_bytes` 0 and the same values under `usage.gufo`). While
@@ -1442,6 +1444,8 @@ Use appropriate HTTP status codes:
   gives memory back until `MemAvailable` is 2 GiB above it, evicting
   checkpoints as needed (`event=host_pressure_release`); retry, or close the
   other program.
+- `507` a prompt the shared session state can never hold
+  (`insufficient_memory_permanent`, not retryable)
 
 Generation stops at the request budget or context capacity and reports a
 length finish reason when either limit is reached.
@@ -1652,8 +1656,42 @@ even if the client disconnects before reading it; requests that fail in the
 scheduler, such as on a deadline or a runner error, add none of these.
 `llamacpp:kv_cache_usage_ratio` is the in-flight prompt and generated tokens
 over sessions times context; retained cache entries are not counted.
+While sessions share their state ([shared session state](#shared-session-state)),
+`gufo_shared_state_bytes`, `gufo_shared_state_charged_bytes`,
+`gufo_shared_state_reclaimable_bytes` and `gufo_shared_state_max_prompt_tokens`
+report the shared state, what sessions are charged, what idle sessions and
+mapped tails hold that reclaim could free, and the longest prompt it holds;
+`gufo_shared_state_waits_total`, `gufo_shared_state_pauses_total` and
+`gufo_shared_state_preemptions_total` count the requests that waited, paused
+and were stopped with `memory_pressure`.
 `Server-Timing`, generation `timings`, and Chat Completions `usage.gufo`
 provide request-level measurements.
+
+### Shared session state
+
+With Qwen3.8 Flash-Next, Qwen3.8 27B and DeepSeek V4 Flash, sessions map their
+K/V (or compressed rows) as rows are written. When the configured `--sessions`
+do not all fit at full context, but the fixed state of every session does,
+with room for one session at full context, the sessions share the memory of
+those that fit (`event=sessions_share_state` at load, with
+`full_context_sessions` and `shared_state_bytes`); otherwise the load is
+refused as before. Every other budget (the RAM cache, snapshots, scratch) then
+sees what it would see with only the sessions that fit.
+
+A request reserves its prompt plus up to 8,192 generated tokens before it
+takes a session. When the shared state is short, the scheduler first unmaps
+pages mapped past each session's need, then drops idle sessions' live
+frontiers, cheapest to lose first and never the one the request continues; a
+frontier that a disk write still reads goes last and stays for up to 30 s
+from its capture (`event=state_reclaimed`). A request that still does not
+fit waits in arrival order (`event=state_wait`, `event=state_wait_end`). A
+decoding request claims 8,192 more tokens when fewer than 1,024 of its claim
+remain, and pauses when it cannot (`event=state_paused`,
+`event=state_resumed`); when every running request is paused, the most
+recently admitted stops with 503 `memory_pressure`. A request's token limit
+ends where the shared state ends, as at the context, and `/props` reports the
+longest prompt as `max_prompt_tokens`; a longer prompt is refused with 507
+`insufficient_memory_permanent`.
 
 `GET /slots` (alias `/v1/slots`) lists one llama-server slot per `--sessions`
 entry. A session is processing from admission, including cache preparation,
@@ -1677,7 +1715,9 @@ the version and revision `gufo --version` prints, `total_slots` the
 and `default_generation_settings.params` the sampling a request without
 sampling fields gets, with `n_predict` and `max_tokens` -1 when no default
 limit is set. `modalities.vision` is true only when a vision encoder
-loaded. Fields the server cannot report are omitted rather than sent as zero.
+loaded. While sessions share their state, `max_prompt_tokens` is the longest
+prompt it holds ([shared session state](#shared-session-state)). Fields the
+server cannot report are omitted rather than sent as zero.
 
 `POST /apply-template` takes a Chat Completions body and returns
 `{"prompt": "..."}`, the text the model's compiled chat template renders it

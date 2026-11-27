@@ -56,8 +56,8 @@ fn main() {
         ],
         &root,
     );
-    // The remap barrier's probe kernels, for its GPU tests (feature `remap`).
-    if env::var_os("CARGO_FEATURE_REMAP").is_some() {
+    // The remap barrier's probe kernels, for its GPU tests (feature `gpu`).
+    if env::var_os("CARGO_FEATURE_GPU").is_some() {
         gufo_kernel_build::compile_host_cpp(
             "gufo_hip_remap_probe",
             &["shim/remap_probe.hip"],

@@ -285,6 +285,61 @@ pub fn prometheus_text(kv_cache_usage_ratio: f64) -> String {
     out
 }
 
+/// The `gufo_shared_state_*` lines of `GET /metrics` while sessions share
+/// their demand-mapped state (Gufo #715).
+pub fn shared_state_metrics(shared: &crate::backend::SharedState) -> String {
+    let mut out = String::new();
+    for (name, kind, help, value) in [
+        (
+            "gufo_shared_state_bytes",
+            "gauge",
+            "Session state the configured sessions share when they do not all fit at full context",
+            shared.shared_bytes as u64,
+        ),
+        (
+            "gufo_shared_state_charged_bytes",
+            "gauge",
+            "Shared session state charged to sessions",
+            shared.charged_bytes as u64,
+        ),
+        (
+            "gufo_shared_state_reclaimable_bytes",
+            "gauge",
+            "Charged session state held by idle sessions or mapped past a session's need",
+            shared.reclaimable_bytes as u64,
+        ),
+        (
+            "gufo_shared_state_max_prompt_tokens",
+            "gauge",
+            "Longest prompt the shared session state holds",
+            shared.max_prompt_tokens as u64,
+        ),
+        (
+            "gufo_shared_state_waits_total",
+            "counter",
+            "Requests that waited for shared session state",
+            shared.waits,
+        ),
+        (
+            "gufo_shared_state_pauses_total",
+            "counter",
+            "Decoding requests paused until shared session state freed",
+            shared.pauses,
+        ),
+        (
+            "gufo_shared_state_preemptions_total",
+            "counter",
+            "Requests stopped with memory_pressure so others could continue",
+            shared.preemptions,
+        ),
+    ] {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+        ));
+    }
+    out
+}
+
 /// `std::ostream << double` with the default precision 6 (`%g`): six
 /// significant digits, fixed or scientific by exponent, trailing zeros
 /// removed.

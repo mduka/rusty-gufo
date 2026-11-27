@@ -34,15 +34,17 @@ use gufo_core::text::{
 };
 
 use crate::backend::{
-    FinishReason, GenerationResult, PromptProgress, SessionState, StreamCallbacks, TokenCallback,
-    TokenPiece,
+    FinishReason, GenerationResult, PromptProgress, SessionState, SharedState, StreamCallbacks,
+    TokenCallback, TokenPiece,
 };
 use crate::continuation_types::InputIdentity;
 use crate::gpu_share::GpuShare;
 use crate::logging::{self, LogLevel};
 use crate::logprobs::{DecodedLogprobs, LogprobDecoder};
 use crate::metrics;
-use crate::pool::{AcquireOptions, PoolRequest, SHARED_PREFIX_MIN_TOKENS, TextRunnerPool};
+use crate::pool::{
+    AcquireOptions, PoolRequest, SHARED_PREFIX_MIN_TOKENS, StateTicket, TextRunnerPool,
+};
 use crate::publication_wait::{PendingPublication, PublicationWaitEstimate};
 use crate::sched::{
     self, DecodeWork, DecodingRequest, Policy, PolicyOptions, PrefillWork, PrefillingRequest,
@@ -54,6 +56,7 @@ mod admission;
 mod decode;
 mod prefill;
 mod request;
+mod state;
 mod submit;
 mod worker;
 
@@ -375,6 +378,12 @@ struct Work<R: TextModelRunner> {
     /// cache.
     disk_warm: Option<Arc<AtomicBool>>,
     disk_warm_start: Option<Instant>,
+    /// Shared session state (Gufo #715): the reservation admission holds
+    /// for this request's tokens until its session claims them, and its
+    /// wait for them. Only the scheduler thread touches these.
+    state_ticket: Option<StateTicket>,
+    memory_waiting: bool,
+    memory_wait_start: Option<Instant>,
     /// Admitted, holding `session` in the table until terminal; only the
     /// scheduler thread changes these.
     counted_processing: bool,
@@ -515,6 +524,10 @@ struct SchedulerShared<R: TextModelRunner> {
     /// which never completes makes no progress.
     progress: AtomicU64,
     loop_working: AtomicBool,
+    /// Shared session state events (Gufo #715), for `/metrics`.
+    state_waits: AtomicU64,
+    state_pauses: AtomicU64,
+    state_preemptions: AtomicU64,
 }
 
 /// How long a failure's device probe may stay queued behind other kernels

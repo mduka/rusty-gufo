@@ -340,12 +340,15 @@ impl<R: TextModelRunner> Worker<R> {
         }
     }
 
+    /// Admits queued and released requests while sessions are free;
+    /// `paused` requests (shared session state) hold sessions too.
     pub(super) fn admit(
         &mut self,
         prefilling: &mut VecDeque<Box<Work<R>>>,
         decoding: &mut VecDeque<Box<Work<R>>>,
         capturing: &mut VecDeque<Box<Work<R>>>,
         waiting: &mut VecDeque<Box<Work<R>>>,
+        paused: usize,
     ) {
         let busy = |prefilling: &VecDeque<Box<Work<R>>>,
                     decoding: &VecDeque<Box<Work<R>>>,
@@ -358,19 +361,27 @@ impl<R: TextModelRunner> Worker<R> {
             capturing,
             busy(prefilling, decoding, capturing),
         );
-        // Captures keep their runner lease until decoding resumes.
+        let shared_state = self.pool.shared_state();
+        if shared_state {
+            self.update_memory_waiters(waiting);
+        }
+        // Captures keep their runner lease until decoding resumes, and
+        // paused requests theirs until they resume.
         while !self.stop_requested()
-            && prefilling.len() + decoding.len() + capturing.len() < self.pool.capacity()
+            && prefilling.len() + decoding.len() + capturing.len() + paused < self.pool.capacity()
         {
             let released = waiting.iter().position(|w| {
-                w.prefix_leader.is_none() && w.publication.is_none() && w.disk_warm.is_none()
+                w.prefix_leader.is_none()
+                    && w.publication.is_none()
+                    && w.disk_warm.is_none()
+                    && !w.memory_waiting
             });
             let mut work = match released.and_then(|index| waiting.remove(index)) {
                 Some(work) => work,
                 None => {
                     // Parked requests already reserve a visible session; they
                     // resume in place, but new arrivals respect it.
-                    if prefilling.len() + decoding.len() + capturing.len() + waiting.len()
+                    if prefilling.len() + decoding.len() + capturing.len() + waiting.len() + paused
                         >= self.pool.capacity()
                     {
                         return;
@@ -404,6 +415,21 @@ impl<R: TextModelRunner> Worker<R> {
             {
                 waiting.push_back(work);
                 continue;
+            }
+            // Shared session state: reserve the tokens this request may
+            // write, or wait behind earlier waiters until they fit.
+            if shared_state {
+                match self.wait_for_state(&mut work, waiting) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        waiting.push_back(work);
+                        continue;
+                    }
+                    Err(failure) => {
+                        self.complete_failure(&mut work, failure);
+                        continue;
+                    }
+                }
             }
             let resident = prefilling.len() + decoding.len() + capturing.len();
             if let Err(failure) =
@@ -476,6 +502,8 @@ impl<R: TextModelRunner> Worker<R> {
                 persist: work.cache_persist,
                 cache_prefix_tokens: work.cache_prefix_tokens,
                 stop_at_eos: work.stop_at_eos,
+                // What the session does not claim returns to the budget.
+                state: work.state_ticket.take(),
             },
             beside_decoders
                 .as_mut()

@@ -19,19 +19,21 @@
 //! an unmap (ROCm/TheRock#8744). The idle time is not enough beside another
 //! process: while it keeps the GPU busy the translations stay (upstream's
 //! own `idle2.hip` on this host: 20 of 100 batches new after 400 us idle,
-//! the other 80 still old after 500 ms). So a settle also has the device
-//! backend flush the process's translations
-//! ([`RemapBarrier::set_translation_flush`]; the HIP backend frees a block
-//! through the kernel driver, which flushes them: 100 of 100 new, quiet or
-//! beside that process). Gufo's barrier waits for the idle time only.
+//! the other 80 still old after 500 ms). So a settle has the device backend
+//! flush the process's translations ([`RemapBarrier::set_translation_flush`];
+//! the HIP backend frees a block through the kernel driver, which flushes
+//! them: 100 of 100 new, quiet or beside that process, for kernels and the
+//! copy engine alike), and fails when it cannot (gufo-org/gufo#1429). Where
+//! it flushes, the idle time goes (Rust only; [`RemapBarrier::settle`]).
 //!
-//! So an address that lost a mapping is *dirty* until the device has been
-//! idle and its translations are flushed, and mapping memory at a dirty
+//! So an address that lost a mapping is *dirty* until its translations are
+//! flushed (or, without a flush, the device has been idle), and mapping memory at a dirty
 //! address needs [`RemapBarrier::settle`] before the device uses the address
-//! again. An
-//! address keeps the stamp of the moment it lost its mapping; a settle that
-//! began after that moment makes it clean, and a clean address can be
-//! mapped and used at once, as one that was never mapped can.
+//! again. An address keeps the stamp of the moment it lost its mapping; a
+//! settle that began after that moment makes it clean, and a clean address
+//! can be mapped and used at once, as one that was never mapped can
+//! (upstream on gfx1151, quiet or beside that process: 60 of 60 batches of
+//! fresh addresses correct at once, with existing or new handles).
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -57,13 +59,16 @@ struct State {
     gate_until: AtomicU64,
     /// The thread holding the gate ([`thread_token`]); 0 for none.
     settler: AtomicU64,
-    drain: Mutex<Option<fn()>>,
+    /// Waits for all device work; false when it may not here (this thread
+    /// captures a graph) and nothing was waited for.
+    drain: Mutex<Option<fn() -> bool>>,
     /// Drops the translations the device cached for this process; false
     /// when it could not.
     flush: Mutex<Option<fn() -> bool>>,
     settles: AtomicU64,
     unquiet: AtomicU64,
     unflushed: AtomicU64,
+    undrained: AtomicU64,
     micros: AtomicU64,
     /// One settle at a time; `gate` wakes the threads `enter` held back.
     settle_mutex: Mutex<()>,
@@ -86,6 +91,7 @@ static STATE: State = State {
     settles: AtomicU64::new(0),
     unquiet: AtomicU64::new(0),
     unflushed: AtomicU64::new(0),
+    undrained: AtomicU64::new(0),
     micros: AtomicU64::new(0),
     settle_mutex: Mutex::new(()),
     gate_mutex: Mutex::new(()),
@@ -159,14 +165,16 @@ fn close_gate(s: &State) {
     fence(Ordering::SeqCst);
 }
 
-/// Settle calls, those that gave up waiting for a quiet device, those whose
-/// translation flush failed, and the time all of them took
-/// (`RemapBarrier::Counts`, without `unflushed`).
+/// Settle calls, those that gave up waiting for a quiet device, those that
+/// failed because their translation flush did, those that could not drain
+/// the device and settled nothing, and the time all of them took
+/// (`RemapBarrier::Counts`, without `undrained`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RemapCounts {
     pub settles: u64,
     pub unquiet: u64,
     pub unflushed: u64,
+    pub undrained: u64,
     pub micros: u64,
 }
 
@@ -178,11 +186,16 @@ pub struct RemapBarrier;
 impl RemapBarrier {
     /// Idle time that drops the cached translations (`kIdleMicros`): the
     /// largest time any remap needed was under 200 us (copy engine: 2 of 30
-    /// old at 100 us, 0 of 400 at 200 us).
+    /// old at 100 us, 0 of 400 at 200 us). Kept only where no translation
+    /// flush is installed ([`RemapBarrier::settle`]).
     pub const IDLE_MICROS: u64 = 400;
     /// The longest a hold or a settle keeps other threads waiting
     /// (`kHoldLimit`).
     pub const HOLD_LIMIT: Duration = Duration::from_millis(25);
+    /// Flush attempts per settle, 1 ms apart (`kFlushAttempts`): an
+    /// allocation that failed may succeed once memory another thread frees
+    /// has returned.
+    pub const FLUSH_ATTEMPTS: u32 = 3;
 
     /// The stamp for an address that loses its mapping now; never 0.
     pub fn stamp() -> u64 {
@@ -207,18 +220,34 @@ impl RemapBarrier {
         STATE.notes.load(Ordering::Acquire) > STATE.answered.load(Ordering::Acquire)
     }
 
-    /// Waits for the device's work, keeps the device idle for
-    /// [`RemapBarrier::IDLE_MICROS`] and flushes the process's translations
-    /// where the backend installed a flush: every address stamped before the
-    /// call is clean afterwards, and every note before it is answered. Call it on
+    /// Waits for the device's work and flushes the process's translations
+    /// where the backend installed a flush, else keeps the device idle for
+    /// [`RemapBarrier::IDLE_MICROS`]: every address stamped before the call
+    /// is clean afterwards, and every note before it is answered. Call it on
     /// the thread that runs the model, between its launches: nothing it
     /// launched may be relied on to be still running. Threads that submit
     /// device work on their own bracket it with [`RemapBarrier::enter`] and
     /// [`RemapBarrier::leave`]; settle waits for them and holds new ones
     /// back, for a bounded time. Device work this cannot see (another
     /// model's thread in the same process) is detected only when it is still
-    /// running at the end of the idle time.
-    pub fn settle() {
+    /// running at the second drain.
+    ///
+    /// Rust only: with a flush the idle time goes. The flush drops the
+    /// translations whatever else runs on the device, which the idle time
+    /// does only on a quiet one; a settle then takes about 0.07 ms instead
+    /// of 0.48 ms on gfx1151 (kernels and copy engine: every remapped address
+    /// new after the flush alone, quiet and beside another process; Gufo's
+    /// barrier, #1429 included, keeps the idle time).
+    ///
+    /// Returns false, settling nothing, when the device drain may not wait
+    /// on this thread ([`RemapBarrier::set_device_drain`]: it captures a
+    /// graph), or when the flush failed [`RemapBarrier::FLUSH_ATTEMPTS`]
+    /// times: the device may still reach the old pages there. No address is
+    /// clean and no note answered then, so the caller lets the device use
+    /// none of the remapped addresses and reports the failure; a later
+    /// settle tries again.
+    #[must_use = "false: the remapped addresses may not be used yet"]
+    pub fn settle() -> bool {
         let s = &STATE;
         let _settle = s
             .settle_mutex
@@ -226,7 +255,7 @@ impl RemapBarrier {
             .unwrap_or_else(PoisonError::into_inner);
         close_gate(s);
         // What this call covers: addresses stamped and remaps noted before
-        // it. A thread that unmaps or maps during the idle time gets the next
+        // it. A thread that unmaps or maps during the settle gets the next
         // stamp and waits for the next call.
         let covered = s.epoch.fetch_add(1, Ordering::AcqRel);
         let noted = s.notes.load(Ordering::Acquire);
@@ -236,18 +265,29 @@ impl RemapBarrier {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(20);
         let drain = *s.drain.lock().unwrap_or_else(PoisonError::into_inner);
+        let flush = *s.flush.lock().unwrap_or_else(PoisonError::into_inner);
         let quiet = loop {
             wait_for_others(s, Duration::from_millis(2));
             let mark = s.entered.load(Ordering::Acquire);
-            if let Some(drain) = drain {
-                drain();
+            if let Some(drain) = drain
+                && !drain()
+            {
+                // Nothing was waited for: settle nothing.
+                s.undrained.fetch_add(1, Ordering::Relaxed);
+                open_gate(s);
+                return false;
             }
-            spin_for(Duration::from_micros(Self::IDLE_MICROS));
+            // The idle time drops the translations only where nothing else
+            // uses the device; the flush below drops them in any case.
+            if flush.is_none() {
+                spin_for(Duration::from_micros(Self::IDLE_MICROS));
+            }
             // Work nobody bracketed shows only while it runs: a wait that
-            // does not return at once found some.
+            // does not return at once found some. The same thread may drain
+            // as it did above.
             let before = Instant::now();
             if let Some(drain) = drain {
-                drain();
+                let _ = drain();
             }
             let quiet = before.elapsed() < Duration::from_micros(100)
                 && s.entered.load(Ordering::Acquire) == mark
@@ -258,23 +298,35 @@ impl RemapBarrier {
         };
         // After the snapshot above: every remap it covers is in the page
         // tables, so translations the device caches after the flush are the
-        // new ones. The idle time alone does not reach them while another
-        // process keeps the device busy.
-        let flush = *s.flush.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(flush) = flush
-            && !flush()
-        {
-            s.unflushed.fetch_add(1, Ordering::Relaxed);
+        // new ones. The idle time alone does not drop them while another
+        // process keeps the device busy, so without the flush nothing it
+        // covers is clean.
+        let mut flushed = true;
+        if let Some(flush) = flush {
+            flushed = flush();
+            for _ in 1..Self::FLUSH_ATTEMPTS {
+                if flushed {
+                    break;
+                }
+                spin_for(Duration::from_millis(1));
+                flushed = flush();
+            }
         }
         s.settles.fetch_add(1, Ordering::Relaxed);
         if !quiet {
             s.unquiet.fetch_add(1, Ordering::Relaxed);
         }
+        if !flushed {
+            s.unflushed.fetch_add(1, Ordering::Relaxed);
+        }
         let micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
         s.micros.fetch_add(micros, Ordering::Relaxed);
-        s.clean.store(covered, Ordering::Release);
-        s.answered.store(noted, Ordering::Release);
+        if flushed {
+            s.clean.store(covered, Ordering::Release);
+            s.answered.store(noted, Ordering::Release);
+        }
         open_gate(s);
+        flushed
     }
 
     /// Before a batch of unmaps on the thread that will settle: holds other
@@ -350,21 +402,26 @@ impl RemapBarrier {
             settles: STATE.settles.load(Ordering::Relaxed),
             unquiet: STATE.unquiet.load(Ordering::Relaxed),
             unflushed: STATE.unflushed.load(Ordering::Relaxed),
+            undrained: STATE.undrained.load(Ordering::Relaxed),
             micros: STATE.micros.load(Ordering::Relaxed),
         }
     }
 
     /// The device backend installs how to wait for all device work
-    /// (hipDeviceSynchronize); `None` removes it. Without one a settle only
-    /// keeps the idle time.
-    pub fn set_device_drain(drain: Option<fn()>) {
+    /// (hipDeviceSynchronize), true when it did; `None` removes it. Without
+    /// one a settle waits for no device work. A drain that may not wait here
+    /// (gufo-hip: on a thread that captures a graph, where a device
+    /// synchronisation would invalidate the capture) returns false, and the
+    /// settle then settles nothing ([`RemapBarrier::settle`]).
+    pub fn set_device_drain(drain: Option<fn() -> bool>) {
         *STATE.drain.lock().unwrap_or_else(PoisonError::into_inner) = drain;
     }
 
     /// The device backend installs how to drop the translations the device
-    /// cached for this process (true when it did); a settle runs it after
-    /// the idle time. `None` removes it: a settle then relies on the idle
-    /// time alone, as Gufo's does.
+    /// cached for this process (false when it could not); a settle runs it
+    /// after its drains, on its own thread, up to
+    /// [`RemapBarrier::FLUSH_ATTEMPTS`] times, and keeps no idle time. `None`
+    /// removes it: a settle then relies on the idle time alone.
     pub fn set_translation_flush(flush: Option<fn() -> bool>) {
         *STATE.flush.lock().unwrap_or_else(PoisonError::into_inner) = flush;
     }

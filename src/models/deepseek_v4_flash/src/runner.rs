@@ -139,20 +139,27 @@ fn process_identity(
     .into_bytes()
 }
 
+/// What a session claims: its whole allocations and its demand-mapped rows
+/// at full context, and the demand-mapped part of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SessionClaim {
+    session_bytes: usize,
+    demand_mapped_bytes: usize,
+}
+
 /// Where state is demand-mapped, measures what a session allocates whole
-/// and keeps the compressed rows in regions charged to each session when
-/// `sessions` sessions fit at full context (`CreateDeepSeekTextRunner`);
-/// returns what each then claims. Otherwise the sessions keep them as
-/// before demand-mapped state, on the managed-memory policy, and claim
-/// nothing (`event=state_unclaimed`): configurations that do not fit even
-/// sharing their rows, as in Gufo, and until shared session state (Gufo
-/// #1258) is ported also those that would share them.
+/// and keeps the compressed rows in regions charged to each session, so the
+/// host can share those rows when not all `sessions` sessions fit at full
+/// context (Gufo #715, `CreateDeepSeekTextRunner`); returns what each then
+/// claims. Configurations that do not fit even sharing their rows keep them
+/// as before demand-mapped state, on the managed-memory policy, and claim
+/// nothing (`event=state_unclaimed`).
 fn fit_session_state(
     engine: &mut Engine,
     speculative: bool,
     context: u32,
     sessions: usize,
-) -> Result<Option<usize>> {
+) -> Result<Option<SessionClaim>> {
     let demand = engine.demand_mapped_bytes(context);
     if demand == 0 {
         return Ok(None);
@@ -168,21 +175,22 @@ fn fit_session_state(
     ) else {
         return Ok(None);
     };
+    let claim = SessionClaim {
+        session_bytes: session,
+        demand_mapped_bytes: demand,
+    };
     let Ok((free, _)) = gufo_hip::device_memory() else {
-        return Ok(Some(session));
+        return Ok(Some(claim));
     };
-    let reason = match gufo_mem::fit_sessions(sessions, session, demand, free).kind {
-        gufo_mem::FitKind::Fits => return Ok(Some(session)),
-        gufo_mem::FitKind::Refused => "the sessions do not fit even sharing their compressed rows",
-        gufo_mem::FitKind::Shared => {
-            "the sessions fit only sharing their compressed rows, which this build does not do yet"
-        }
-    };
+    if gufo_mem::fit_sessions(sessions, session, demand, free).kind != gufo_mem::FitKind::Refused {
+        return Ok(Some(claim));
+    }
     engine.disable_state_regions();
     eprintln!(
         "ds4: event=state_unclaimed sessions={sessions} context={context} \
-         session_bytes={session} capacity_bytes={free}: {reason}; they use the managed-memory \
-         policy and claim nothing, and long requests may exhaust memory"
+         session_bytes={session} capacity_bytes={free}: the sessions do not fit even sharing \
+         their compressed rows; they use the managed-memory policy and claim nothing, and long \
+         requests may exhaust memory"
     );
     Ok(None)
 }
@@ -222,7 +230,7 @@ pub struct DeepSeekRunner {
     sessions: usize,
     /// What each session claims: its whole allocations and its
     /// demand-mapped rows at full context; `None` without state regions.
-    session_bytes: Option<usize>,
+    claim: Option<SessionClaim>,
     /// What component checkpoints depend on: the durable compatibility
     /// identity, or this process's without a disk cache.
     component_identity: Vec<u8>,
@@ -341,6 +349,10 @@ impl text::TextRunnerState for DeepSeekState {
             _ => TextRunnerMeasuredResources::default(),
         }
     }
+
+    fn state_account(&self) -> Option<Arc<gufo_mem::StateAccount>> {
+        self.session.state_account().cloned()
+    }
 }
 
 impl DeepSeekRunner {
@@ -373,7 +385,7 @@ impl DeepSeekRunner {
         let use_dspark = options.dspark_model_path.is_some();
         let max_draft_tokens = options.max_draft_tokens.max(1);
         let sessions = options.sessions.max(1);
-        let session_bytes = fit_session_state(&mut engine, use_dspark, max_context, sessions)?;
+        let claim = fit_session_state(&mut engine, use_dspark, max_context, sessions)?;
         let component_identity = if options.persistence {
             let fingerprint = |label: &str, path: &Path| {
                 gguf_identity::identity_hex(&[path.to_path_buf()])
@@ -406,7 +418,7 @@ impl DeepSeekRunner {
             use_dspark,
             max_draft_tokens,
             sessions,
-            session_bytes,
+            claim,
             component_identity,
             exec: Arc::new(Mutex::new(engine)),
         })
@@ -719,16 +731,18 @@ impl TextModelRunner for DeepSeekRunner {
 
     fn resource_claim(&self) -> TextRunnerResourceClaim {
         // With demand-mapped compressed rows the sessions claim their worst
-        // case; otherwise (managed or whole allocations) no claim is made.
-        let session_bytes = self.session_bytes;
+        // case, and share those rows when not all fit at full context (Gufo
+        // #715). Otherwise (managed or whole allocations) no claim is made.
+        let claim = self.claim;
         TextRunnerResourceClaim {
             resident_weights_bytes: None,
             state_capacity_bytes: gufo_hip::device_memory().ok().map(|(free, _)| free),
-            per_request_state_bytes: session_bytes,
-            temporary_scratch_bytes: session_bytes.map(|_| 0),
+            per_request_state_bytes: claim.map(|claim| claim.session_bytes),
+            temporary_scratch_bytes: claim.map(|_| 0),
             retained_snapshot_capacity_bytes: Some(text::host_snapshot_budget_bytes()),
             retained_snapshot_ceiling_bytes: Some(text::host_snapshot_ceiling_bytes()),
             requires_device_runtime_lock: true,
+            demand_mapped_state_bytes: claim.map(|claim| claim.demand_mapped_bytes),
         }
     }
 

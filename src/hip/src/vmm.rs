@@ -9,15 +9,18 @@
 //! ([`SessionState`]).
 //!
 //! An address that lost its mapping keeps reaching the old page from the
-//! device until the device has been idle or its translations are flushed
+//! device until the device has been idle and its translations are flushed
 //! ([`gufo_mem::RemapBarrier`], [`flush_translations`]); a write through it
-//! would land in memory the driver may have given to another owner. Until
-//! the barrier's kernel-read probes pass on this host,
-//! remapping is off ([`REMAPPING`], feature `remap`): a range never maps an
-//! address a second time and never gives its addresses back, so no address
-//! reaches a second page, and regions do not trim. Demand mapping itself is
-//! off until a caller asks for it ([`enable_demand_mapping`]); regions then
-//! allocate their whole size, as before.
+//! would land in memory the driver may have given to another owner. A range
+//! maps such an address again (a trimmed region grows back) and frees its
+//! addresses when it ends, as Gufo's: gufo-mem's policy runs the barrier
+//! before the device uses a remapped address, and a region created where
+//! another gave its addresses back settles first (the RAM cache's view
+//! alike, [`crate::lendable`]). The barrier's kernel-read probes
+//! (`remap_probe`, built for the GPU tests) check that it holds on a host.
+//! Demand mapping itself is off until a caller asks for it
+//! ([`enable_demand_mapping`]); regions then allocate their whole size, as
+//! before.
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -27,8 +30,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use gufo_mem::{
     LendBackend, PAGE_BYTES, PagePool, Region, RegionError, RegionShape, ReleasedPages,
     RemapBarrier, StateAccount, StateBackend, StateBufferId, StateDeclaration, StateKind,
-    StateLedger, ViewMapError, background_floor_bytes, can_create_pages_without_reclaim,
-    heap_covers_host, host_available_bytes, host_total_bytes,
+    StateLedger, ViewDecommit, ViewMapError, background_floor_bytes,
+    can_create_pages_without_reclaim, heap_covers_host, host_available_bytes, host_total_bytes,
 };
 
 use crate::error::{HipError, check};
@@ -39,11 +42,6 @@ use crate::sys;
 
 /// Gufo uses device 0 only.
 const DEVICE: i32 = 0;
-
-/// Whether an address that lost its page may be mapped again after the
-/// remap barrier, and ranges give their addresses back: feature `remap`,
-/// for after the barrier's kernel-read probes passed on this host.
-pub const REMAPPING: bool = cfg!(feature = "remap");
 
 /// Whether pages are created exportable as dma-bufs, which lending them to
 /// the RAM cache needs ([`lending_supported`]). Set once, before the pool
@@ -204,7 +202,7 @@ enum Slot {
         page: PhysicalPage,
         accessible: bool,
     },
-    /// The address lost its page: dirty until the device has been idle.
+    /// The address lost its page: dirty until the remap barrier ran.
     Unmapped,
 }
 
@@ -273,12 +271,13 @@ impl VirtualRange {
     fn map(&self, index: usize, page: PhysicalPage) -> Result<(), PhysicalPage> {
         let mut slots = self.slots();
         match slots.get(index) {
-            Some(Slot::Never) => {}
-            Some(Slot::Unmapped) if REMAPPING => {}
+            Some(Slot::Never | Slot::Unmapped) => {}
             _ => return Err(page),
         }
         // SAFETY: page `index` lies inside this reservation and has no
-        // mapping; the page is a live handle of one page.
+        // mapping; the page is a live handle of one page. An address that had
+        // one reaches the old page from the device until the remap barrier,
+        // which the caller runs before the device uses it.
         let status =
             unsafe { sys::hipMemMap(self.page_address(index), PAGE_BYTES, 0, page.raw(), 0) };
         if check(status, "hipMemMap").is_err() {
@@ -402,14 +401,13 @@ impl Drop for VirtualRange {
             drop(Self::unmap_locked(base, slots, p, end - p));
             p = end;
         }
-        // While remapping is off the addresses stay reserved for the
-        // process: the driver never hands them to another allocation, so a
-        // translation the device still caches for them reaches nothing that
-        // is written through them again.
-        if REMAPPING
-            && slots
-                .iter()
-                .all(|slot| !matches!(slot, Slot::Mapped { .. }))
+        // The addresses go back once no page is mapped; a run the driver
+        // refused to unmap keeps them reserved for the process. A region
+        // created at these addresses later runs the remap barrier first
+        // (gufo-mem's Region).
+        if slots
+            .iter()
+            .all(|slot| !matches!(slot, Slot::Mapped { .. }))
         {
             // SAFETY: the whole reservation, with no page mapped any more.
             unsafe {
@@ -540,10 +538,6 @@ impl StateBackend for HipStateBackend {
     type Whole = WholeAllocation;
     type Home = Stream;
 
-    fn remapping(&self) -> bool {
-        REMAPPING
-    }
-
     fn create_page(&self) -> Option<PhysicalPage> {
         PhysicalPage::create().ok()
     }
@@ -655,6 +649,14 @@ impl LendBackend for HipStateBackend {
         view.take_back(index, page)
     }
 
+    fn decommit_view(
+        &self,
+        view: &Arc<LendableView>,
+        indices: &[usize],
+    ) -> Vec<ViewDecommit<PhysicalPage>> {
+        view.decommit(indices)
+    }
+
     /// Through the queue of deferred frees: unmapping waits for the device,
     /// and the range may end on a thread that holds the queue's gate (a
     /// region freed there returned its last page) or captures.
@@ -764,11 +766,24 @@ pub fn install_remap_drain() {
     RemapBarrier::set_translation_flush(Some(flush_translations));
 }
 
-fn drain_device() {
-    // SAFETY: no arguments; waits for the device's work.
+/// Waits for all of the device's work, with no graph capture running in the
+/// process: a device synchronisation during another thread's capture
+/// invalidates that capture (the deferred queue's gate keeps new captures
+/// from starting meanwhile and waits for running ones). False, waiting for
+/// nothing, on a thread that captures itself: the settle that asked then
+/// settles nothing, and the next settle outside a capture does the work
+/// ([`RemapBarrier::settle`]).
+pub(crate) fn drain_device() -> bool {
+    let Ok(_exclusive) = crate::deferred::exclusive("remap device drain") else {
+        return false;
+    };
+    // SAFETY: no arguments; waits for the device's work. No stream of the
+    // process captures (the gate), so the synchronisation invalidates no
+    // capture.
     unsafe {
         let _ = sys::hipDeviceSynchronize();
     }
+    true
 }
 
 /// A block the HIP runtime takes from the kernel driver itself rather than
@@ -776,10 +791,17 @@ fn drain_device() {
 /// nothing (measured on gfx1151, ROCm 10.1).
 const FLUSH_BLOCK_BYTES: usize = 4 << 20;
 
+/// The block the previous [`flush_translations`] allocated, which the next
+/// one frees; 0 for none.
+static FLUSH_BLOCK: Mutex<usize> = Mutex::new(0);
+
 /// Makes the device drop the address translations it cached for this
-/// process: the KFD ioctls behind `hipMalloc` and `hipFree` of a
-/// [`FLUSH_BLOCK_BYTES`] block flush the process's GPU TLB (the unmap one
-/// heavy-weight), whatever other processes run.
+/// process: the KFD ioctls behind `hipFree` and behind `hipMalloc` of a
+/// [`FLUSH_BLOCK_BYTES`] block each flush the process's GPU TLB, whatever
+/// other processes run (`FlushTranslations`, gufo-org/gufo#1429). It frees
+/// the block the previous call allocated, then allocates the next one, so a
+/// flush does not depend on memory being free at that moment; the process
+/// keeps one block.
 ///
 /// `hipMemUnmap` alone does not: the in-tree amdgpu driver updates compute
 /// page tables with the CPU where the GPU sees all of its memory (this APU),
@@ -794,24 +816,41 @@ const FLUSH_BLOCK_BYTES: usize = 4 << 20;
 /// 100 beside that process, the other 80 still old after 200 ms.
 ///
 /// Runs with no capture in the process (`hipFree` synchronises the device).
-/// False when nothing was flushed: this thread is capturing, or the block
-/// could not be allocated.
+/// False when nothing was flushed: this thread is capturing, or the held
+/// block could not be freed (it stays held and nothing is allocated), or
+/// none was held and none could be allocated. True does not prove the
+/// flush, which depends on how the runtime serves the block; the remap
+/// probes check it.
 pub fn flush_translations() -> bool {
     let Ok(_exclusive) = crate::deferred::exclusive("remap translation flush") else {
         return false;
     };
-    let mut block = std::ptr::null_mut::<c_void>();
-    // SAFETY: valid out-pointer; the block is freed below and never used.
-    if unsafe { sys::hipMalloc(&mut block, FLUSH_BLOCK_BYTES) } != sys::HIP_SUCCESS {
-        // SAFETY: no arguments; clears the failed allocation's error.
-        unsafe {
-            let _ = sys::hipGetLastError();
+    let mut held = FLUSH_BLOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut flushed = false;
+    if *held != 0 {
+        // SAFETY: allocated by an earlier call through hipMalloc, used by
+        // nothing, freed once (cleared below on success); no capture runs
+        // (exclusive).
+        flushed = unsafe { sys::hipFree(*held as *mut c_void) } == sys::HIP_SUCCESS;
+        // A block that could not be freed stays held: no second one.
+        if flushed {
+            *held = 0;
         }
-        return false;
     }
-    // SAFETY: allocated above by hipMalloc, used by nothing, freed once; no
-    // capture runs (exclusive).
-    unsafe { sys::hipFree(block) == sys::HIP_SUCCESS }
+    if *held == 0 {
+        // Allocating flushes as well, and gives the next flush its block.
+        let mut block = std::ptr::null_mut::<c_void>();
+        // SAFETY: valid out-pointer; the block is only ever freed above.
+        if unsafe { sys::hipMalloc(&mut block, FLUSH_BLOCK_BYTES) } == sys::HIP_SUCCESS {
+            *held = block as usize;
+            flushed = true;
+        }
+    }
+    // SAFETY: no arguments; clears a failed call's error.
+    unsafe {
+        let _ = sys::hipGetLastError();
+    }
+    flushed
 }
 
 extern "C" fn stop_pool_at_exit() {

@@ -22,8 +22,9 @@
 //! in pool pages that the device and the CPU map at one address (the
 //! backend's [`LendBackend`] view) and lends them to regions when the host
 //! is at its floor ([`PageLender`]). Pitched copies over a region
-//! stay inside its pages ([`page_pieces`]). This crate holds no `unsafe`
-//! code and no device calls.
+//! stay inside its pages ([`page_pieces`]). A [`ScratchArena`] holds pass
+//! scratch whose wide rows take pages only while a wide pass runs. This crate
+//! holds no `unsafe` code and no device calls.
 
 #![forbid(unsafe_code)]
 
@@ -36,13 +37,14 @@ pub mod page_pool;
 pub mod page_split;
 pub mod region;
 pub mod remap_barrier;
+pub mod scratch_arena;
 pub mod shared_rows;
 pub mod state_declaration;
 
 pub use account::{
     FitKind, RegionShape, SessionFit, StateAccount, StateReservation, TrimRows, fit_sessions,
 };
-pub use backend::{LendBackend, ReleasedPages, StateBackend, ViewMapError};
+pub use backend::{LendBackend, ReleasedPages, StateBackend, ViewDecommit, ViewMapError};
 pub use ledger::{
     PAGE_BYTES, StateLedger, StateMemoryTotals, background_floor_bytes,
     can_create_pages_without_reclaim, heap_covers_host, host_available_bytes, host_floor_bytes,
@@ -58,6 +60,7 @@ pub use page_pool::{HostAvailable, MayCreate, PageLender, PagePool, PagePoolStat
 pub use page_split::{PagePiece, page_pieces};
 pub use region::{Region, RegionError};
 pub use remap_barrier::{DeviceWorkScope, RemapBarrier, RemapCounts};
+pub use scratch_arena::{ScratchArena, ScratchBackend, ScratchError, TransientHold};
 pub use shared_rows::{
     SharedRows, SharedRowsFactory, SharedRowsView, create_shared_rows, set_shared_rows_factory,
 };

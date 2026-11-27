@@ -12,6 +12,10 @@ impl Model {
         &mut self,
         requests: &mut [DecodeRequest<'_>],
     ) -> Vec<Result<DecodeResult, String>> {
+        // Decoding means the wide passes are over (`ReleaseWidePasses`).
+        if !requests.is_empty() {
+            self.release_wide_passes();
+        }
         if requests.is_empty() || requests.len() > BATCH_SESSIONS {
             return requests
                 .iter()
@@ -90,6 +94,9 @@ impl Model {
         &mut self,
         requests: &mut [AdvanceRequest<'_>],
     ) -> Vec<Result<(), String>> {
+        if !requests.is_empty() {
+            self.release_wide_passes();
+        }
         if requests.is_empty() || requests.len() > BATCH_SESSIONS {
             return requests
                 .iter()

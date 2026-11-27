@@ -64,7 +64,7 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | `gufo` | `src/cli` | The binary: every command and the model bindings of `serve` |
 | `gufo-serve` | `src/cli/serve` | HTTP server, APIs, scheduler, runner pool, the continuation cache's serving side |
 | `gufo-cache` | `src/cache` | Gufo's component cache: checkpoints, retention, prefix index, disk tier ([internals](KV-CACHE-INTERNALS.md)) |
-| `gufo-mem` | `src/mem` | Gufo's demand-mapped state memory, without HIP: the state ledger and host floors, state declarations, session accounts under the promise cap, the remap barrier, regions and the page pool over a device backend (gufo-hip's `vmm`), the RAM cache's lendable range and the pool's lending, the page split of pitched copies over regions, and the traits that backend implements |
+| `gufo-mem` | `src/mem` | Gufo's demand-mapped state memory, without HIP: the state ledger and host floors, state declarations, session accounts under the promise cap, the remap barrier, regions and the page pool over a device backend (gufo-hip's `vmm`), the RAM cache's lendable range and the pool's lending, the page split of pitched copies over regions, the scratch arena of wide passes, and the traits that backend implements |
 | `gufo-core` | `src/core` | GGUF, tokenizers, sampling, grammars, the text runner interface |
 | `gufo-audio-decode`, `gufo-base64`, `gufo-cache-manifest`, `gufo-gguf`, `gufo-http`, `gufo-jpeg-decode`, `gufo-json`, `gufo-json-schema`, `gufo-png-decode`, `gufo-resample`, `gufo-wav-decode`, `gufo-websocket` | `src/core/<component>` | Gufo's Rust components at Gufo's paths: their inner modules verbatim, a safe Rust interface instead of the C ABI |
 | `gufo-eval` | `src/eval` | `gufo eval` against an OpenAI-compatible server |
@@ -218,19 +218,29 @@ remain a review item.
   whole pages inside itself), the clear of recycled pages on a stream of its
   own, and checking copies that only reach mapped, accessible pages. A
   region without demand mapping is an exact allocation of its home stream,
-  cleared and synchronized before it is returned. Without the feature
-  `remap` (set only once the remap barrier's kernel-read probes pass on the
-  host), a range never maps an address a second time and never frees its
-  addresses, so a translation the device still caches for an unmapped
-  address reaches nothing written through it again, and regions do not
-  trim.
+  cleared and synchronized before it is returned. As Gufo's, a range maps
+  an address that lost its page again (a trimmed region growing back) and
+  frees its addresses when it ends; the device may reach the old page
+  through such an address until the remap barrier ran, which gufo-mem's
+  region runs before the rows are used, and a region created after another
+  freed its addresses settles first.
   The barrier's kernel-read probes (`remap_probe.rs` over the two kernels of
-  `src/hip/shim/remap_probe.hip`, built only with `remap`) run as the GPU
-  tests `tests/remap_probes.rs`; they decide whether a host may enable it.
-  Beside the idle time the barrier has `vmm::flush_translations` flush the
-  process's GPU translations through the kernel driver (a `hipMalloc` and
-  `hipFree` of 4 MiB), since another process keeping the GPU busy stops the
-  idle time from dropping them.
+  `src/hip/shim/remap_probe.hip`, built with `gpu`) run as the GPU tests
+  `tests/remap_probes.rs` and show whether the barrier holds on a host.
+  The barrier's device drain (`hipDeviceSynchronize`) and its flush run
+  under the deferred queue's gate, since a device synchronisation during
+  another thread's graph capture invalidates it; on a thread that captures
+  itself the drain is refused and the settle settles nothing, so no
+  remapped row is used until a later settle outside a capture.
+  Instead of Gufo's idle time the barrier has `vmm::flush_translations`
+  flush the process's GPU translations through the kernel driver (it frees
+  the 4 MiB block the previous flush allocated and allocates the next),
+  since another process keeping the GPU busy stops the idle time from
+  dropping them; the flush alone reaches kernels and the copy engine, and a
+  settle takes 0.07 ms instead of 0.48 ms. When
+  three attempts 1 ms apart fail, the settle fails as a refused drain does:
+  nothing is clean, the callers publish no remapped row, and a component
+  cache capture fails without evicting anything (Gufo #1429).
   Demand mapping itself is off until `vmm::enable_demand_mapping()`, which
   the Qwen3.8 27B and dense Qwen3.5 model, the DeepSeek V4 Flash engine and
   the Qwen3.8 Flash-Next model call at load.
@@ -254,16 +264,35 @@ remain a review item.
   in; `PROT_NONE` back when the range ends, through the queue of deferred
   frees after a device synchronisation), and the cache memory over it. A
   page whose CPU mapping fails stays mapped for the device at its address
-  for good instead of being unmapped beside running work. The view keeps host references
+  for good instead of being unmapped beside running work. Under host
+  pressure the cache gives whole free pages back (`LendableView::decommit`,
+  Gufo #1275: the CPU view first, then the device mapping, with no graph
+  capture running; a page whose unmap fails gets its CPU view back or stays
+  retired), and growth maps new pages at those addresses later; gufo-mem's
+  range notes the remap and the cache's allocation settles the barrier
+  before the device writes there. The view keeps host references
   sound by itself: the host and cache transfers reach a page only under an
   access that requires it mapped and not lent, a page is lent (its second
   `PhysicalPage` handle mapped into a session's region, where the device
   writes it) only while no access uses it, and it comes back only after the
   region unmapped it. Lending is probed once (`vmm::lending_supported`: the
   GPU heap covers host memory and pages export); pool pages are then
-  created exportable. While remapping is off the view maps an address at
-  most once and never decommits (Gufo #1275's surrender of state pages is
-  left out).
+  created exportable. The view never frees its addresses (it lives as long
+  as the cache).
+- Pass scratch: `scratch_arena.rs` holds the primitives behind gufo-mem's
+  `ScratchArena` (Gufo #1265; which pages are resident, when transient pages
+  map, the remap barrier and the holds of running passes are gufo-mem's):
+  a reserved range whose runs of pages are each one `hipMemCreate`
+  allocation with the state pool's page properties, mapped with device
+  access only over pages not mapped already, and device buffers over the
+  carved pieces (`scratch_arena::take`), which never share a byte. The
+  transient runs are unmapped with no graph capture running, after a
+  device synchronisation; an arena exists only where state is
+  demand-mapped. A buffer spans its widest size, but only mapped pages have
+  memory: its owner uses it only while it holds the transient pages (or
+  made them resident). The arena goes with its last buffer through the
+  queue of deferred frees and keeps its addresses reserved, since the
+  device may still hold translations of them to the freed pages.
 
 ### `launch.toml`
 

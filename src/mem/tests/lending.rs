@@ -3,8 +3,10 @@
 //! without the device) on a host fake: committed pages count as lendable,
 //! the pool borrows them below its floor for regions, a region's release
 //! returns them to the range and its owner, a page in use on the host is
-//! never lent, an address that lost a mapping is never mapped again, and a
-//! range that ends leaves its pages to the pool.
+//! never lent, an address whose mapping failed is never mapped again, free
+//! pages go back to the driver under host pressure and come back at their
+//! addresses behind the remap barrier, and a range that ends leaves its
+//! pages to the pool.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gufo_mem::{
     LendBackend, LendableRange, LendingRange, PAGE_BYTES, PagePool, Region, RegionShape,
-    ReleasedPages, StateBackend, StateLedger, ViewMapError,
+    ReleasedPages, RemapBarrier, StateBackend, StateLedger, ViewDecommit, ViewMapError,
 };
 
 /// One physical page; handles of one page share its id.
@@ -30,7 +32,10 @@ enum ViewSlot {
     Never,
     Mapped(FakePage),
     Lent(FakePage),
-    Dirty,
+    /// Kept for good: a failed map or decommit.
+    Retained,
+    /// Lost its page (a decommit, or the range's end).
+    Unmapped,
 }
 
 struct FakeView {
@@ -46,6 +51,9 @@ struct Fake {
     next_base: AtomicUsize,
     /// The next view map fails after mapping: the index loses its mapping.
     fail_after_map: AtomicBool,
+    /// The next decommit cannot unmap its page nor give the CPU its view
+    /// back.
+    fail_unmap: AtomicBool,
     released_views: AtomicUsize,
 }
 
@@ -58,10 +66,6 @@ impl StateBackend for Fake {
     type Range = FakeRange;
     type Whole = Vec<u8>;
     type Home = ();
-
-    fn remapping(&self) -> bool {
-        false
-    }
 
     fn create_page(&self) -> Option<FakePage> {
         Some(FakePage {
@@ -142,12 +146,12 @@ impl LendBackend for Fake {
         page: FakePage,
     ) -> Result<(), ViewMapError<FakePage>> {
         let mut slots = lock(&view.slots);
-        if !matches!(slots[index], ViewSlot::Never) {
+        if !matches!(slots[index], ViewSlot::Never | ViewSlot::Unmapped) {
             return Err(ViewMapError::Unusable(page));
         }
         if self.fail_after_map.swap(false, Ordering::SeqCst) {
             // The view keeps the page at the address for good.
-            slots[index] = ViewSlot::Dirty;
+            slots[index] = ViewSlot::Retained;
             drop(page);
             return Err(ViewMapError::Retained);
         }
@@ -160,7 +164,8 @@ impl LendBackend for Fake {
             return None;
         }
         let mut slots = lock(&view.slots);
-        let ViewSlot::Mapped(page) = std::mem::replace(&mut slots[index], ViewSlot::Dirty) else {
+        let ViewSlot::Mapped(page) = std::mem::replace(&mut slots[index], ViewSlot::Unmapped)
+        else {
             return None;
         };
         let lent = page.clone();
@@ -179,11 +184,32 @@ impl LendBackend for Fake {
             ViewSlot::Lent(own) if Arc::ptr_eq(&own.id, &page.id) => {}
             _ => return Err(page),
         }
-        let ViewSlot::Lent(own) = std::mem::replace(&mut slots[index], ViewSlot::Dirty) else {
+        let ViewSlot::Lent(own) = std::mem::replace(&mut slots[index], ViewSlot::Unmapped) else {
             unreachable!();
         };
         slots[index] = ViewSlot::Mapped(own);
         Ok(())
+    }
+
+    fn decommit_view(&self, view: &FakeView, indices: &[usize]) -> Vec<ViewDecommit<FakePage>> {
+        let busy = lock(&view.busy).clone();
+        let mut slots = lock(&view.slots);
+        indices
+            .iter()
+            .map(|&index| {
+                if busy.contains(&index) || !matches!(slots[index], ViewSlot::Mapped(_)) {
+                    return ViewDecommit::Kept;
+                }
+                if self.fail_unmap.swap(false, Ordering::SeqCst) {
+                    slots[index] = ViewSlot::Retained;
+                    return ViewDecommit::Retired;
+                }
+                match std::mem::replace(&mut slots[index], ViewSlot::Unmapped) {
+                    ViewSlot::Mapped(page) => ViewDecommit::Released(page),
+                    _ => unreachable!(),
+                }
+            })
+            .collect()
     }
 
     fn release_view(&self, view: &FakeView, done: ReleasedPages<FakePage>) {
@@ -194,7 +220,7 @@ impl LendBackend for Fake {
         self.released_views.fetch_add(1, Ordering::SeqCst);
         let pages = lock(&view.slots)
             .iter_mut()
-            .filter_map(|slot| match std::mem::replace(slot, ViewSlot::Dirty) {
+            .filter_map(|slot| match std::mem::replace(slot, ViewSlot::Unmapped) {
                 ViewSlot::Mapped(page) => Some(page),
                 _ => None,
             })
@@ -348,10 +374,67 @@ fn commits_respect_the_floor_and_retire_lost_addresses() {
     assert!(!range.commit(0, 2, false));
     assert!(range.commit(1, 1, false));
     assert_eq!(range.committed_pages(), 1);
-    // Decommitting gives nothing back while remapping is off.
-    assert_eq!(range.decommit(&[1]), Default::default());
-    assert_eq!(range.committed_pages(), 1);
+    // The retired address is not given back either.
+    assert_eq!(range.decommit(&[0]), Default::default());
     drop(range);
+    pool.release_free(usize::MAX);
+}
+
+/// Under host pressure free committed pages go back to the driver, not to
+/// the pool; lent pages, pages in use on the host and pages not committed
+/// stay. A commit maps new pages at those addresses and notes the remap, so
+/// the cache settles before the device writes there; a page whose unmap
+/// failed is retired.
+#[test]
+fn decommitted_pages_come_back_behind_the_barrier() {
+    let _serial = serial();
+    let pool = pool(true);
+    let ledger = StateLedger::process();
+    let before = ledger.totals().lendable_bytes;
+    let range = LendingRange::create(&pool, 4 * PAGE_BYTES).expect("range");
+    assert!(range.commit(0, 3, false));
+    // The owner lends page 2.
+    range.set_owner(
+        Arc::new(|_, out: &mut Vec<usize>| {
+            out.push(2);
+            1
+        }),
+        Arc::new(|_| {}),
+    );
+    assert_eq!(pool.borrow(1), 1);
+    lock(&range.view().busy).insert(1);
+    // The pool holds the lent page for regions.
+    let pooled = pool.stats().free_pages;
+    let result = range.decommit(&[0, 1, 2, 3, 9, 0]);
+    assert_eq!(result.released, [0]);
+    assert!(result.retired.is_empty());
+    assert_eq!(range.committed_pages(), 1);
+    assert_eq!(range.lent_pages(), 1);
+    assert_eq!(ledger.totals().lendable_bytes, before + PAGE_BYTES);
+    // The page went to the driver, not to the pool.
+    assert_eq!(pool.stats().free_pages, pooled);
+    lock(&range.view().busy).clear();
+    // Committed again at its address: a remap the barrier settles.
+    if RemapBarrier::pending() {
+        assert!(RemapBarrier::settle());
+    }
+    assert!(range.commit(0, 1, false));
+    assert!(RemapBarrier::pending());
+    assert!(RemapBarrier::settle());
+    assert!(!RemapBarrier::pending());
+    assert_eq!(range.committed_pages(), 2);
+    assert_eq!(ledger.totals().lendable_bytes, before + 2 * PAGE_BYTES);
+    // A page that never had one needs no barrier.
+    assert!(range.commit(3, 1, false));
+    assert!(!RemapBarrier::pending());
+    // An unmap that fails retires the page for good.
+    pool.backend().fail_unmap.store(true, Ordering::SeqCst);
+    let result = range.decommit(&[3]);
+    assert_eq!(result.retired, [3]);
+    assert!(!range.commit(3, 1, false));
+    assert_eq!(ledger.totals().lendable_bytes, before + 2 * PAGE_BYTES);
+    drop(range);
+    assert_eq!(ledger.totals().lendable_bytes, before);
     pool.release_free(usize::MAX);
 }
 

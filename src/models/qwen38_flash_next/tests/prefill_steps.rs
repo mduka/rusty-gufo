@@ -84,9 +84,13 @@ fn unaligned_continuation_steps_end_on_the_selection_block() {
         let tokens: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
         let mut position = frontier;
         let mut ends = Vec::new();
+        // Steps of at most one narrow chunk, as beside a decoder: under an
+        // unbounded budget the runner takes a wide pass (Gufo #1265), which
+        // holds the whole continuation where the host can spare its scratch.
+        let budget = runner.scheduling_profile().pass_tokens;
         while position < tokens.len() {
             position += runner
-                .prefill(&mut state, &tokens, position, tokens.len())
+                .prefill(&mut state, &tokens, position, budget)
                 .unwrap()
                 .consumed_tokens;
             assert!(

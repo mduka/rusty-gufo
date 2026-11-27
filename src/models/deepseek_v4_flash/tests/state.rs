@@ -1,11 +1,11 @@
 //! Compressed rows in demand-mapped state (Gufo #1264,
-//! `tests/models/deepseek_v4_flash/state_trim_test.cpp` without its trim,
-//! which remaps): a session's compressed rows and indexer score scratch are
-//! regions charged to its account, which covers the demand-mapped bytes a
-//! runner claims; they compute exactly what managed allocations compute,
-//! uncharged too, again after the session is invalidated and reused, and
-//! with the indexer scores of a prompt chunk taken in slices. While
-//! remapping is off an account trim releases nothing.
+//! `tests/models/deepseek_v4_flash/state_trim_test.cpp`): a session's
+//! compressed rows and indexer score scratch are regions charged to its
+//! account, which covers the demand-mapped bytes a runner claims; a reclaim
+//! releases them through the account's trim and the session, reused from
+//! scratch, backs them again and computes exactly what it computed before;
+//! they compute exactly what managed allocations compute, uncharged too, and
+//! with the indexer scores of a prompt chunk taken in slices.
 //! cargo test --profile gpu-test -p gufo-deepseek-v4-flash --features gpu --test state
 //!
 //! Needs the model (`GUFO_DEEPSEEK_V4_FLASH_MODEL`) and a gfx1151 with
@@ -99,16 +99,19 @@ fn compressed_rows_in_state_regions_compute_as_whole_allocations() {
     assert!(mapped > created && mapped <= account.full_bytes());
     eprintln!("mapped_bytes={mapped} full_bytes={}", account.full_bytes());
 
-    // Remapping is off: a trim releases nothing, and the rows stay (the
-    // page pool's thread may still be mapping ahead).
-    assert_eq!(account.trim_to(0), 0);
-    assert!(account.mapped_bytes() >= mapped);
-
-    // The same session reused from scratch writes over its backed rows.
+    // What a reclaim does to an idle frontier: release every row, then the
+    // slot is reused from scratch, backing its rows again behind the remap
+    // barrier.
     session.invalidate();
+    let released = account.trim_to(0);
+    assert!(
+        released > 0 && account.mapped_bytes() < mapped,
+        "rows released"
+    );
+    eprintln!("released_bytes={released}");
     let again = generate(&mut engine, &mut session, &prompt);
     assert!(again == regions, "a reused session computes the same");
-    assert!(account.mapped_bytes() >= mapped);
+    assert!(account.mapped_bytes() >= mapped / 2, "rows backed again");
     drop(session);
 
     // Scores of later prompt chunks in slices of a 2 MiB budget (a few

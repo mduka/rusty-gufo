@@ -259,7 +259,7 @@ impl Pass<'_> {
         let wmma = self.wmma_experts(m, n);
         let ids_at = r * w.used;
         if wmma {
-            let max_slots = w.max_batch * w.used;
+            let max_slots = w.scratch_rows * w.used;
             let compact = k::routed_compact_rows(max_slots, c.num_experts as usize);
             k::routed_compact(
                 stream,
@@ -282,7 +282,7 @@ impl Pass<'_> {
             let h = self.ctx.route.hints;
             let hidden = w.hidden;
             let ff = w.expert_ff;
-            let x_rows = w.max_batch;
+            let x_rows = w.scratch_rows;
             let (gated_ok, down_rows) = {
                 let x_half = self.ctx.stage.x_half.slice(0..x_rows * hidden);
                 let ([], [mut gate_e, up_half]) = self.s.phase.views(

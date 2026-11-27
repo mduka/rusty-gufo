@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use gufo_mem::StateLedger;
+use gufo_mem::{RemapBarrier, StateLedger};
 
 use crate::adapter::Adapter;
 use crate::backing::{
@@ -182,8 +182,8 @@ pub struct ComponentCacheResources<A: Adapter + ?Sized> {
     /// under the provider's usual growth rules.
     pub release_host: Option<ReleaseHost>,
     /// Optional: committed bytes `release_host` could give back once their
-    /// payloads are gone. Backing it cannot give back (state pages while
-    /// remapping is off) is not worth evicting checkpoints for.
+    /// payloads are gone (lent and given-back state pages excluded): once
+    /// none is left, evicting checkpoints releases nothing more.
     pub host_releasable: Option<PinnedBytes>,
     /// Optional: installs how the provider evicts one retained checkpoint
     /// when sessions need its pages back (`None` removes it). The function
@@ -617,6 +617,13 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                 let commits = pool.segment_commits();
                 let started = Instant::now();
                 let block = pool.try_acquire(request.category, request.bytes)?;
+                // Backing committed where a page was given back to the host
+                // reaches the device only after the remap barrier; two
+                // atomic reads otherwise. Without it (its flush failed, or
+                // this thread captures a graph) the block cannot be used.
+                // That is no lack of room, so the capture fails without
+                // evicting anything (gufo-org/gufo#1429).
+                let settled = !RemapBarrier::pending() || RemapBarrier::settle();
                 if pool.segment_commits() != commits {
                     info(&format!(
                         "{SCHEMA} event=backing_grown committed_bytes={} segments={} long_term_pinned_bytes={} acquire_ms={:.6}",
@@ -627,6 +634,11 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                     ));
                 }
                 let block = block.ok_or(Error::Exhausted)?;
+                if !settled {
+                    return Err(Error::Runtime(
+                        "component backing not settled: the remap barrier failed".into(),
+                    ));
+                }
                 Ok(CaptureBuffer::new(
                     block.bytes().clone(),
                     Box::new(BlockStorage {
@@ -711,7 +723,7 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
 
     let host_releasable: PinnedBytes = {
         let current = current.clone();
-        Arc::new(move || current().map_or(0, |pool| pool.host_page_bytes()))
+        Arc::new(move || current().map_or(0, |pool| pool.releasable_bytes()))
     };
 
     let set_shed: SetShed = {

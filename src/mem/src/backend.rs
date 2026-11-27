@@ -9,27 +9,20 @@
 /// A range owns the pages mapped into it: [`StateBackend::map`] takes a page
 /// and [`StateBackend::unmap`] gives it back, so a page is never released
 /// while mapped. An address that lost its mapping is dirty until the device
-/// has been idle ([`crate::RemapBarrier`]); a backend whose
-/// [`StateBackend::remapping`] is false refuses to map a dirty address again
-/// and never frees an address range, so no address ever reaches a second
-/// page.
+/// has been idle and its translations are flushed ([`crate::RemapBarrier`]):
+/// the backend maps it again, and the policy runs the barrier before the
+/// device uses it.
 pub trait StateBackend: Send + Sync + 'static {
     /// One physical page of [`crate::PAGE_BYTES`]; dropping it releases it to
     /// the driver.
     type Page: Send;
     /// A reserved range of device addresses in whole pages. Dropping it
-    /// unmaps what is still mapped and gives the addresses back, or keeps
-    /// them reserved when remapping is off.
+    /// unmaps what is still mapped and gives the addresses back.
     type Range: Send + Sync;
     /// A region's whole allocation where state is not demand-mapped.
     type Whole: Send + Sync;
     /// What a whole allocation belongs to (gufo-hip: the model's stream).
     type Home: ?Sized;
-
-    /// Whether an address that lost its mapping may be mapped again after
-    /// the remap barrier: trimming, page replacement and address reuse.
-    /// False until the kernel-read probes of the barrier pass on the host.
-    fn remapping(&self) -> bool;
 
     /// A new page, or `None` when the driver has no memory left.
     fn create_page(&self) -> Option<Self::Page>;
@@ -50,8 +43,8 @@ pub trait StateBackend: Send + Sync + 'static {
     fn address(&self, range: &Self::Range) -> usize;
 
     /// Maps `page` at page `index` of `range`; on failure the page comes
-    /// back. Refused for a mapped index, and for a dirty one unless
-    /// remapping is on.
+    /// back. Refused for a mapped index; a dirty one is mapped again, and
+    /// the caller runs the remap barrier before the device uses it.
     fn map(&self, range: &Self::Range, index: usize, page: Self::Page) -> Result<(), Self::Page>;
 
     /// Lets the device read and write pages `[first, first + count)`, all
@@ -98,7 +91,6 @@ pub trait StateBackend: Send + Sync + 'static {
 /// host access in use is not lent.
 pub trait LendBackend: StateBackend {
     /// A reserved range of addresses, the CPU's view of its pages included.
-    /// Dropping it keeps the addresses reserved while remapping is off.
     type View: Send + Sync;
 
     /// Reserves `pages` pages of device addresses that the CPU may map too:
@@ -110,8 +102,11 @@ pub trait LendBackend: StateBackend {
     fn view_address(&self, view: &Self::View) -> usize;
 
     /// Maps `page` at page `index` for the device and for the CPU, and
-    /// faults the CPU side in. On failure the index is unusable for good
-    /// unless the error says otherwise ([`ViewMapError`]).
+    /// faults the CPU side in: an index that never had a page, or one whose
+    /// page [`LendBackend::decommit_view`] gave back (the caller then runs
+    /// the remap barrier before the device uses the address). On failure
+    /// the index is unusable for good unless the error says otherwise
+    /// ([`ViewMapError`]).
     fn map_view(
         &self,
         view: &Self::View,
@@ -132,6 +127,15 @@ pub trait LendBackend: StateBackend {
         index: usize,
         page: Self::Page,
     ) -> Result<(), Self::Page>;
+
+    /// Gives the pages mapped at `indices` back: the CPU view first, then
+    /// the device mapping, one [`ViewDecommit`] per index in order. Only a
+    /// page that is mapped here, not lent, and free of host accesses goes.
+    /// Unmapping waits until no device work is in flight: call it only
+    /// while the device is idle (beside running work it waited 0.05-15 s
+    /// per page). A backend whose unmaps must not run beside a graph
+    /// capture waits for captures to end first.
+    fn decommit_view(&self, view: &Self::View, indices: &[usize]) -> Vec<ViewDecommit<Self::Page>>;
 
     /// Unmaps every page of the view, the CPU side first, and hands the
     /// pages not lent to `done`; lent pages stay with the regions that map
@@ -158,4 +162,18 @@ pub enum ViewMapError<P> {
     /// keeps it at the index for good (unmapping beside running work is not
     /// worth a retry), and the index stays unused.
     Retained,
+}
+
+/// What [`LendBackend::decommit_view`] did with one index.
+#[derive(Debug)]
+pub enum ViewDecommit<P> {
+    /// Unmapped for the CPU and the device: the page comes back, and the
+    /// address is dirty until the remap barrier.
+    Released(P),
+    /// Still mapped and usable as before: not mapped here, lent, in use, or
+    /// the device unmap failed and the CPU view came back.
+    Kept,
+    /// The device unmap failed and the CPU view could not come back: the
+    /// view keeps the page at the index for good, and nothing may use it.
+    Retired,
 }

@@ -204,6 +204,14 @@ pub struct TextRunnerResourceClaim {
     /// automatic `retained_snapshot_capacity_bytes` the ceiling too.
     pub retained_snapshot_ceiling_bytes: Option<usize>,
     pub requires_device_runtime_lock: bool,
+    /// The part of `per_request_state_bytes` in demand-mapped state regions
+    /// charged to the session's state account
+    /// ([`TextRunnerState::state_account`]): pages a session takes only as
+    /// it writes rows. When the configured sessions do not all fit at full
+    /// context, the host lets them share this memory instead of refusing the
+    /// configuration ([`gufo_mem::fit_sessions`]), and admits each request
+    /// against its own tokens. `None` or zero keeps the full-context check.
+    pub demand_mapped_state_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -415,6 +423,17 @@ pub trait TextRunnerState: Send + 'static {
     fn measured_resources(&self) -> TextRunnerMeasuredResources {
         TextRunnerMeasuredResources::default()
     }
+
+    /// The session's state account, whose regions hold the demand-mapped
+    /// state [`TextRunnerResourceClaim::demand_mapped_state_bytes`] counts;
+    /// `None` when the runner has none. The host claims a request's tokens
+    /// on it before the request writes them, sets it to the live frontier
+    /// afterwards, and trims an idle session's pages when another request
+    /// needs them; every write past the claim maps only what the shared
+    /// budget allows.
+    fn state_account(&self) -> Option<Arc<gufo_mem::StateAccount>> {
+        None
+    }
 }
 
 /// gufo-cache's fake slot serves as the state of fake runners in serving
@@ -427,6 +446,10 @@ impl TextRunnerState for gufo_cache::testing::FakeSlot {
 
     fn set_stop_at_eos(&mut self, _stop_at_eos: bool) -> Result<()> {
         Ok(())
+    }
+
+    fn state_account(&self) -> Option<Arc<gufo_mem::StateAccount>> {
+        self.account()
     }
 }
 

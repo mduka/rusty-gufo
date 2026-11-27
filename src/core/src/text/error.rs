@@ -25,6 +25,11 @@ pub enum GenerationErrorCode {
     /// The host lacks the memory to admit the request now, for example while
     /// other processes leave it short of its reserve; retryable.
     InsufficientMemory,
+    /// The request can never fit in the shared session state (Gufo #715).
+    InsufficientMemoryPermanent,
+    /// A running request was stopped to let others continue when the shared
+    /// session state ran out (Gufo #715); retryable.
+    MemoryPressure,
 }
 
 /// The client-facing message of [`GenerationErrorCode::DeviceLost`].
@@ -43,7 +48,9 @@ impl GenerationErrorCode {
             | Self::SchedulerStopping
             | Self::DeviceLost
             | Self::SchedulerFailed
-            | Self::InsufficientMemory => 503,
+            | Self::InsufficientMemory
+            | Self::MemoryPressure => 503,
+            Self::InsufficientMemoryPermanent => 507,
             Self::ToolChoiceUnsatisfied => 502,
         }
     }
@@ -60,6 +67,8 @@ impl GenerationErrorCode {
             Self::DeviceLost => "device_lost",
             Self::SchedulerFailed => "scheduler_failed",
             Self::InsufficientMemory => "insufficient_memory",
+            Self::InsufficientMemoryPermanent => "insufficient_memory_permanent",
+            Self::MemoryPressure => "memory_pressure",
         }
     }
 
@@ -70,6 +79,7 @@ impl GenerationErrorCode {
                 | Self::ToolChoiceUnsatisfied
                 | Self::DeviceLost
                 | Self::SchedulerFailed
+                | Self::InsufficientMemoryPermanent
         )
     }
 

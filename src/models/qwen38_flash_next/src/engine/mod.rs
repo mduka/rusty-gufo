@@ -46,6 +46,17 @@ mod snapshots;
 /// not depend on the chunk size: queries before the indexer budget always
 /// take the dense attention tiles.
 const PREFILL_CHUNK_TOKENS: u32 = 4096;
+/// A prompt pass the scheduler leaves unbounded (no session decoding beside
+/// it, none free to admit an arrival) takes up to this many rows when the
+/// host has the memory: Gufo measured served prompts of 28K to 85K tokens
+/// prefilling 2 to 7% faster than in 4096-row passes (#952). Those passes
+/// run on a second set of the row buffers (about 5 GiB), mapped only while
+/// they run and freed at the next decode step or at idle, so loading costs
+/// no more memory than before. Passes beside decoders stay narrow: a
+/// decoder would wait for every layer group of a wider pass. With the tail
+/// rows, the widest pass plus the indexer's top-k rows fills a 16,384-row
+/// ring.
+const WIDE_PREFILL_CHUNK_TOKENS: u32 = 14208;
 /// A prompt ending this close past a chunk finishes in that chunk: a
 /// separate tail pass costs about as much as this many more chunk rows
 ///.
@@ -89,6 +100,96 @@ impl Default for ModelOptions {
             decode_concurrency: 1,
             vision_model_path: None,
             rope_scaling: None,
+        }
+    }
+}
+
+/// The widest narrow pass of a model with `max_context` positions
+/// (`PrefillThroughCapacity`).
+fn prefill_through_capacity(max_context: u32) -> u32 {
+    (PREFILL_CHUNK_TOKENS + PREFILL_TAIL_TOKENS).min(max_context)
+}
+
+/// How a model cuts prompt steps into passes (Gufo's `Model::StepCapacity`,
+/// `StepThrough`, `PlannedThrough`, `PlannedChunk`, `PassThrough`,
+/// `PassChunk`): narrow passes, or wide ones while the executor holds the
+/// wide scratch. A clone plans without the model.
+#[derive(Clone, Debug)]
+pub struct PrefillSteps {
+    /// The narrow chunk and through capacities.
+    chunk: usize,
+    through: usize,
+    /// The widest pass.
+    max_batch: usize,
+    wide: Option<Arc<crate::executor::WidePasses>>,
+}
+
+impl PrefillSteps {
+    /// The chunk that goes with a through capacity: the widest pass less
+    /// its tail rows, or the narrow chunk.
+    fn chunk_of(&self, through: usize) -> usize {
+        if through > self.through {
+            through - PREFILL_TAIL_TOKENS as usize
+        } else {
+            self.chunk
+        }
+    }
+
+    /// The widest single pass the next prompt step over `remaining` tokens
+    /// may take under a scheduler budget of `budget` (`StepThrough`): a wide
+    /// pass when the budget allows more than a narrow one (no session
+    /// decodes beside it) and the executor can map the wide scratch now,
+    /// which this asks it to; otherwise the narrow through capacity.
+    pub fn step_through(&self, remaining: usize, budget: usize) -> usize {
+        let narrow = self.through;
+        match &self.wide {
+            Some(wide) if budget > narrow && remaining > narrow && wide.acquire() => {
+                wide.pass_rows() as usize
+            }
+            _ => narrow,
+        }
+    }
+
+    /// Rows that step may take (`StepCapacity`): everything when the rest
+    /// fits its through capacity, else its chunk.
+    pub fn step_capacity(&self, remaining: usize, budget: usize) -> usize {
+        let through = self.step_through(remaining, budget);
+        if remaining <= through {
+            through
+        } else {
+            self.chunk_of(through)
+        }
+    }
+
+    /// The pass widths the cache plans prompt captures around: the widest
+    /// passes, which a prompt alone takes when the host has the memory
+    /// (`PlannedThrough`, `PlannedChunk`).
+    pub fn planned_through(&self) -> usize {
+        self.max_batch
+    }
+
+    pub fn planned_chunk(&self) -> usize {
+        self.chunk_of(self.planned_through())
+    }
+
+    /// The widest single pass at the current pass width (`PassThrough`).
+    pub fn pass_through(&self) -> usize {
+        self.wide
+            .as_ref()
+            .map_or(self.through, |wide| wide.pass_rows() as usize)
+    }
+
+    /// The chunk a pass that does not finish its prompt takes at the current
+    /// pass width (`PassChunk`).
+    pub fn pass_chunk(&self) -> usize {
+        self.chunk_of(self.pass_through())
+    }
+
+    /// Frees the wide pass scratch unless a pass holds it
+    /// ([`crate::executor::WidePasses::release`]), without the model.
+    pub fn release_wide_passes(&self) {
+        if let Some(wide) = &self.wide {
+            wide.release();
         }
     }
 }
@@ -389,7 +490,7 @@ impl Model {
             }
         }
         drop(stream);
-        let max_batch = (PREFILL_CHUNK_TOKENS + PREFILL_TAIL_TOKENS).min(options.max_context);
+        let max_batch = (WIDE_PREFILL_CHUNK_TOKENS + PREFILL_TAIL_TOKENS).min(options.max_context);
         let max_logit_rows = if mtp.is_some() {
             max_batch.min(options.max_draft_tokens + 1)
         } else {
@@ -400,6 +501,7 @@ impl Model {
             ngram,
             Options {
                 max_batch,
+                narrow_batch: prefill_through_capacity(options.max_context),
                 max_logit_rows,
                 max_speculative: max_logit_rows,
                 max_context: options.max_context,
@@ -490,14 +592,65 @@ impl Model {
         self.executor.config().vocab_size
     }
 
+    /// The chunk of a narrow prefill pass that does not finish its prompt
+    /// (`PrefillCapacity`).
     pub fn prefill_capacity(&self) -> u32 {
         PREFILL_CHUNK_TOKENS.min(self.options.max_context)
     }
 
-    /// The widest prefill pass: a remainder up to this long finishes in one
-    /// pass (`PrefillThroughCapacity`).
+    /// The widest narrow prefill pass: a remainder up to this long finishes
+    /// in one narrow pass (`PrefillThroughCapacity`).
     pub fn prefill_through_capacity(&self) -> u32 {
-        (PREFILL_CHUNK_TOKENS + PREFILL_TAIL_TOKENS).min(self.options.max_context)
+        prefill_through_capacity(self.options.max_context)
+    }
+
+    /// How prompt steps are cut into passes: shareable, so the runner plans
+    /// its steps without the model lock.
+    pub fn prefill_steps(&self) -> PrefillSteps {
+        PrefillSteps {
+            chunk: self.prefill_capacity() as usize,
+            through: self.prefill_through_capacity() as usize,
+            max_batch: self.executor.max_batch() as usize,
+            wide: self.executor.wide_passes(),
+        }
+    }
+
+    /// Rows the next prompt step over `remaining` tokens may take under a
+    /// scheduler budget of `budget` ([`PrefillSteps::step_capacity`]).
+    pub fn step_capacity(&self, remaining: usize, budget: usize) -> usize {
+        self.prefill_steps().step_capacity(remaining, budget)
+    }
+
+    /// The through capacity of that step ([`PrefillSteps::step_through`]).
+    pub fn step_through(&self, remaining: usize, budget: usize) -> usize {
+        self.prefill_steps().step_through(remaining, budget)
+    }
+
+    /// The pass widths the cache plans prompt captures around
+    /// ([`PrefillSteps::planned_through`]).
+    pub fn planned_through(&self) -> usize {
+        self.prefill_steps().planned_through()
+    }
+
+    pub fn planned_chunk(&self) -> usize {
+        self.prefill_steps().planned_chunk()
+    }
+
+    /// The widest single pass at the current pass width (`PassThrough`).
+    pub fn pass_through(&self) -> usize {
+        self.prefill_steps().pass_through()
+    }
+
+    /// The chunk a pass that does not finish its prompt takes at the current
+    /// pass width (`PassChunk`).
+    pub fn pass_chunk(&self) -> usize {
+        self.prefill_steps().pass_chunk()
+    }
+
+    /// Frees the wide pass scratch (`ReleaseWidePasses`); decode steps and
+    /// the idle scheduler call it.
+    pub fn release_wide_passes(&mut self) {
+        self.executor.release_wide_passes();
     }
 
     pub fn max_context(&self) -> u32 {
@@ -537,5 +690,42 @@ impl Model {
             0
         };
         self.executor.session_bytes(mode, context, depth)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Steps without wide passes (no demand mapping, or a context at most
+    /// one narrow pass wide), and the plans a wide executor makes for them.
+    #[test]
+    fn steps_cut_prompts_as_gufo_does() {
+        let narrow = PrefillSteps {
+            chunk: 4096,
+            through: 4224,
+            max_batch: 4224,
+            wide: None,
+        };
+        // A remainder within the through capacity finishes in one pass.
+        assert_eq!(narrow.step_capacity(4224, 100_000), 4224);
+        assert_eq!(narrow.step_capacity(4225, 100_000), 4096);
+        assert_eq!(narrow.step_through(100_000, 100_000), 4224);
+        assert_eq!(narrow.pass_through(), 4224);
+        assert_eq!(narrow.pass_chunk(), 4096);
+        assert_eq!(narrow.planned_through(), 4224);
+        assert_eq!(narrow.planned_chunk(), 4096);
+        // An executor with wide passes plans around the widest ones; until it
+        // holds their scratch, passes stay narrow.
+        let wide = PrefillSteps {
+            max_batch: (WIDE_PREFILL_CHUNK_TOKENS + PREFILL_TAIL_TOKENS) as usize,
+            ..narrow.clone()
+        };
+        assert_eq!(wide.planned_through(), 14_336);
+        assert_eq!(wide.planned_chunk(), 14_208);
+        assert_eq!(wide.pass_through(), 4224);
+        assert_eq!(wide.pass_chunk(), 4096);
+        assert_eq!(prefill_through_capacity(6145), 4224);
+        assert_eq!(prefill_through_capacity(2048), 2048);
     }
 }

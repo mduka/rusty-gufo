@@ -3,12 +3,14 @@
 //! page an address reaches after `hipMemUnmap` and `hipMemMap` of another
 //! page, at once, after idle time and behind `gufo_mem::RemapBarrier`, with
 //! the copy engine, beside other threads' kernels and beside another
-//! process's. Remapping (feature `remap`) is enabled on a host only once
-//! these pass there. Run with the user at the machine:
+//! process's. Regions trim and grow back, and the RAM cache gives state
+//! pages back and commits new ones, at the same addresses behind the
+//! barrier: these show whether it holds on a host. Run with the user at the
+//! machine:
 //!
-//! cargo test --profile gpu-test -p gufo-hip --features gpu,remap,cache --test remap_probes -- --test-threads=1 --nocapture
+//! cargo test --profile gpu-test -p gufo-hip --features gpu,cache --test remap_probes -- --test-threads=1 --nocapture
 
-#![cfg(all(feature = "gpu", feature = "remap"))]
+#![cfg(all(feature = "gpu", feature = "cache"))]
 #![allow(clippy::unwrap_used)]
 
 use std::process::{Command, Stdio};
@@ -102,6 +104,13 @@ fn engine_copies_after_the_barrier() {
         .unwrap();
     eprintln!("engine, barrier, bracketed kernels beside: {bracketed:?}");
     assert_eq!(bracketed.new, bracketed.copies, "{bracketed:?}");
+    // Whether the translation flush alone, without the idle time, also
+    // reaches the engine's translations.
+    let flush = engine_copies(400, Wait::Flush, Beside::Nothing)
+        .unwrap()
+        .unwrap();
+    eprintln!("engine, translation flush alone: {flush:?}");
+    assert_eq!(flush.new, flush.copies, "{flush:?}");
 }
 
 /// Another process's kernels, which no barrier of this process sees (the
@@ -126,6 +135,8 @@ fn barrier_beside_another_process() {
     // this host); the barrier's translation flush has to do it.
     let counts = remap_batches(100, Wait::Barrier, Beside::Nothing, 0);
     let flush = remap_batches(100, Wait::Flush, Beside::Nothing, 0);
+    let engine = gufo_hip::remap_probe::engine_copies(100, Wait::Barrier, Beside::Nothing);
+    let engine_flush = gufo_hip::remap_probe::engine_copies(100, Wait::Flush, Beside::Nothing);
     let _ = child.kill();
     let _ = child.wait();
     let counts = counts.unwrap();
@@ -134,6 +145,43 @@ fn barrier_beside_another_process() {
     eprintln!("translation flush alone, another process's kernels beside: {flush:?}");
     assert_eq!(counts.all_new, counts.batches, "{counts:?}");
     assert_eq!(flush.all_new, flush.batches, "{flush:?}");
+    // The copy engine alike, where it reaches mapped state pages.
+    if let (Some(engine), Some(engine_flush)) = (engine.unwrap(), engine_flush.unwrap()) {
+        eprintln!("engine, barrier, another process's kernels beside: {engine:?}");
+        eprintln!(
+            "engine, translation flush alone, another process's kernels beside: {engine_flush:?}"
+        );
+        assert_eq!(engine.new, engine.copies, "{engine:?}");
+        assert_eq!(engine_flush.new, engine_flush.copies, "{engine_flush:?}");
+    }
+}
+
+/// What a settle costs, and with Gufo's idle time (a measurement, not
+/// a check: run it alone on an idle machine, under `machine-lock perf`):
+/// cargo test --profile gpu-test -p gufo-hip --features gpu,cache --test
+/// remap_probes settle_cost -- --ignored --nocapture
+#[test]
+#[ignore = "a measurement"]
+fn settle_cost() {
+    let _serial = serial();
+    let cost = gufo_hip::remap_probe::settle_cost(2000);
+    for (name, mut times) in [
+        ("barrier (drains + flush)", cost.barrier),
+        ("with Gufo's idle time", cost.with_idle),
+    ] {
+        times.sort();
+        let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize].as_secs_f64() * 1e6;
+        let mean = times.iter().map(Duration::as_secs_f64).sum::<f64>() / times.len() as f64 * 1e6;
+        eprintln!(
+            "settle cost, {name}: n={} mean={mean:.1}us p10={:.1}us p50={:.1}us p90={:.1}us p99={:.1}us max={:.1}us",
+            times.len(),
+            at(0.1),
+            at(0.5),
+            at(0.9),
+            at(0.99),
+            at(1.0)
+        );
+    }
 }
 
 /// The load of [`barrier_beside_another_process`]; nothing without its

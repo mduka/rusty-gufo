@@ -227,6 +227,11 @@ Notable user-facing changes are recorded here. Versions follow
   kernels: batched decoding reuses rows already quantized, and MTP drafts
   under a grammar are verified with the cached token masks on the GPU,
   downloading only the row a check needs.
+* Qwen3.8 Flash-Next prefills a prompt with nothing decoding beside it in
+  passes of up to 14,336 tokens instead of 4,224 when the host has the
+  memory, as in Gufo 0.36.0 (served prompts of 28K to 85K tokens 2 to 7%
+  faster there). Their scratch is mapped only while such passes run and
+  goes back at the next decode step or once the server is idle.
 
 ## 0.1.0 (2026-11-12)
 

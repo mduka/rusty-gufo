@@ -120,6 +120,7 @@ fn status_reason(status: u16) -> &'static str {
         429 => "Too Many Requests",
         503 => "Service Unavailable",
         502 => "Bad Gateway",
+        507 => "Insufficient Storage",
         _ => "Internal Server Error",
     }
 }

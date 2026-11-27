@@ -36,7 +36,7 @@ impl Pass<'_> {
         let stream = self.ctx.stream;
         let channels = c.ssm_conv_channels();
         let mut qkv_at = r * w.channels;
-        let mut z_at = w.max_batch * w.channels + r * w.value;
+        let mut z_at = w.scratch_rows * w.channels + r * w.value;
         let mut qkv_stride = channels;
         let mut z_stride = c.ssm_value_dim();
         let mut convolved = false;
@@ -132,11 +132,11 @@ impl Pass<'_> {
                 .s
                 .phase
                 .slice_mut(self.s.qkvz.at(0))
-                .split_at(w.max_batch * w.channels);
+                .split_at(w.scratch_rows * w.channels);
             self.ctx.dense_q(
                 qkv,
                 &q,
-                qkv_part.range(r * w.channels..w.max_batch * w.channels),
+                qkv_part.range(r * w.channels..w.scratch_rows * w.channels),
             )?;
             let z_len = z_part.len();
             self.ctx

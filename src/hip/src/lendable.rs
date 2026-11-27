@@ -17,18 +17,21 @@
 //! a page only under an access ([`LendableView::access`]) that requires the
 //! page to be mapped here and not lent, and a page is lent to a session (the
 //! device then writes it through the session's region) only while no access
-//! uses it. While remapping is off an address is mapped at most once: one
-//! whose mapping failed after it was made keeps its page for good, the
-//! pages are unmapped only when the range ends, through the queue of
-//! deferred frees (after a device synchronisation, never beside a graph
-//! capture), and the view never gives its addresses back.
+//! uses it. Pages are unmapped only with no graph capture running: when the
+//! cache gives a free page back under host pressure
+//! ([`LendableView::decommit`], Gufo #1275) and when the range ends, through
+//! the queue of deferred frees. A decommitted address takes a new page when
+//! the cache grows again, and gufo-mem's range notes the remap, so the cache
+//! runs the remap barrier before the device writes there. An address whose
+//! mapping failed after it was made keeps its page for good, and the view
+//! never gives its addresses back.
 
 use std::ffi::c_void;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use gufo_mem::{PAGE_BYTES, ReleasedPages, ViewMapError};
+use gufo_mem::{PAGE_BYTES, ReleasedPages, ViewDecommit, ViewMapError};
 
 use crate::error::{HipError, check};
 use crate::sys;
@@ -44,10 +47,12 @@ enum Slot {
     /// Mapped here and lent to a region: no host access until taken back.
     Lent(PhysicalPage),
     /// Mapped for the device without a CPU view (a mapping failed after
-    /// `hipMemMap`): kept for good, never used, never released.
+    /// `hipMemMap`, or a decommit could not unmap it): kept for good, never
+    /// used, never released.
     Retained(PhysicalPage),
-    /// Unmapped when the range ended: never mapped again.
-    Dirty,
+    /// The address lost its page (a decommit, or the range's end): the
+    /// device may reach the old page through it until the remap barrier.
+    Unmapped,
 }
 
 /// Host and transfer accesses to byte ranges of a view: reads share, writes
@@ -178,9 +183,10 @@ impl LendableView {
 
     /// Maps `page` at `index` for the device, then for the CPU, and faults
     /// the CPU side in. Only a page no range or view maps (its only handle)
-    /// at an address that never had one. A failure after `hipMemMap` keeps
-    /// the page there for good: unmapping would wait for the device beside
-    /// running work and captures.
+    /// at an address that never had one or whose page a decommit gave back
+    /// (the caller runs the remap barrier before the device uses it). A
+    /// failure after `hipMemMap` keeps the page there for good: unmapping
+    /// would wait for the device beside running work and captures.
     pub(crate) fn map(
         &self,
         index: usize,
@@ -189,20 +195,25 @@ impl LendableView {
         if !page.unique() {
             return Err(ViewMapError::Unusable(page));
         }
-        {
+        // What the slot was: it returns there when nothing gets mapped.
+        let had = {
             let mut inner = self.lock();
             match inner.slots.get_mut(index) {
-                Some(slot @ Slot::Never) => *slot = Slot::Mapping,
+                Some(slot @ (Slot::Never | Slot::Unmapped)) => {
+                    std::mem::replace(slot, Slot::Mapping)
+                }
                 _ => return Err(ViewMapError::Unusable(page)),
             }
-        }
+        };
         let address = self.page_address(index);
-        // SAFETY: page `index` lies inside this reservation and never had a
-        // mapping (claimed above, so no other thread maps it); the page is a
-        // live handle.
+        // SAFETY: page `index` lies inside this reservation and has no
+        // mapping (claimed by this thread, so no other thread maps it); the
+        // page is a live handle. Where the address had a page, the device
+        // may reach the old one until the remap barrier, which the caller
+        // runs before the device uses the address.
         let status = unsafe { sys::hipMemMap(address, PAGE_BYTES, 0, page.raw(), 0) };
         if check(status, "hipMemMap").is_err() {
-            self.lock().slots[index] = Slot::Never;
+            self.lock().slots[index] = had;
             return Err(ViewMapError::Refused(page));
         }
         let desc = crate::vmm::access();
@@ -237,7 +248,7 @@ impl LendableView {
         if !matches!(slot, Slot::Mapped(_)) {
             return None;
         }
-        let Slot::Mapped(page) = std::mem::replace(slot, Slot::Dirty) else {
+        let Slot::Mapped(page) = std::mem::replace(slot, Slot::Unmapped) else {
             return None;
         };
         let lent = page.share();
@@ -254,7 +265,7 @@ impl LendableView {
         if !matches!(slot, Slot::Lent(own) if own.same(&page)) {
             return Err(page);
         }
-        if let Slot::Lent(own) = std::mem::replace(slot, Slot::Dirty) {
+        if let Slot::Lent(own) = std::mem::replace(slot, Slot::Unmapped) {
             *slot = Slot::Mapped(own);
         }
         // The region's handle goes; this view's handle keeps the page.
@@ -273,6 +284,71 @@ impl LendableView {
         })));
     }
 
+    /// Gives back the pages at `indices` (`Decommit`), one result per index
+    /// in order: a page mapped here, not lent, and free of accesses loses
+    /// its CPU view, then its device mapping, and comes back for the caller
+    /// to release; anything else is kept. Waits until no graph capture runs
+    /// and keeps captures from starting meanwhile (the queue of deferred
+    /// frees' gate): an unmap waits for the device's work in flight. A
+    /// failed device unmap gets its CPU view back; without one the page
+    /// stays mapped for the device for good (retired). Refused, keeping
+    /// everything, on a thread that captures.
+    pub(crate) fn decommit(&self, indices: &[usize]) -> Vec<ViewDecommit<PhysicalPage>> {
+        let Ok(_exclusive) = crate::deferred::exclusive("state page decommit") else {
+            return indices.iter().map(|_| ViewDecommit::Kept).collect();
+        };
+        let mut inner = self.lock();
+        indices
+            .iter()
+            .map(|&index| self.decommit_one(&mut inner, index))
+            .collect()
+    }
+
+    fn decommit_one(&self, inner: &mut Inner, index: usize) -> ViewDecommit<PhysicalPage> {
+        if index >= self.pages {
+            return ViewDecommit::Kept;
+        }
+        let start = index * PAGE_BYTES;
+        if inner.accesses.overlaps(start, start + PAGE_BYTES) {
+            return ViewDecommit::Kept;
+        }
+        let page = match std::mem::replace(&mut inner.slots[index], Slot::Unmapped) {
+            Slot::Mapped(page) => page,
+            other => {
+                inner.slots[index] = other;
+                return ViewDecommit::Kept;
+            }
+        };
+        let address = self.page_address(index);
+        // The CPU view first, then the device mapping: the page's memory goes
+        // back to the driver only once both are gone.
+        unmap_cpu_view(address);
+        // SAFETY: the page mapped at `address`, not lent (no region maps
+        // it); no access uses it and none, and no lend, can start (the
+        // view's lock); no graph capture runs (the gate); HIP waits for the
+        // device's work in flight first. The device may reach the old page
+        // through this address until the remap barrier: nothing uses the
+        // address until a new page is mapped here, and the cache settles
+        // before its first device write there (gufo-mem's range notes the
+        // remap).
+        let status = unsafe { sys::hipMemUnmap(address, PAGE_BYTES) };
+        if check(status, "hipMemUnmap").is_ok() {
+            return ViewDecommit::Released(page);
+        }
+        // Still mapped for the device: the CPU view back, or the page stays
+        // for good, unused.
+        match export(&page).and_then(|fd| map_cpu_view(address, fd)) {
+            Ok(()) => {
+                inner.slots[index] = Slot::Mapped(page);
+                ViewDecommit::Kept
+            }
+            Err(_) => {
+                inner.slots[index] = Slot::Retained(page);
+                ViewDecommit::Retired
+            }
+        }
+    }
+
     /// Unmaps every page, the CPU view first, and returns the pages not
     /// lent; lent pages stay with their regions. Only from the queue of
     /// deferred frees (under its gate: the device was synchronised and no
@@ -284,7 +360,7 @@ impl LendableView {
         }
         let mut returned = Vec::new();
         for index in 0..self.pages {
-            let (page, lent) = match std::mem::replace(&mut inner.slots[index], Slot::Dirty) {
+            let (page, lent) = match std::mem::replace(&mut inner.slots[index], Slot::Unmapped) {
                 Slot::Mapped(page) => (page, false),
                 Slot::Lent(page) => (page, true),
                 other => {
@@ -387,9 +463,10 @@ impl Drop for LendableView {
 fn map_cpu_view(address: *mut c_void, fd: OwnedFd) -> Result<(), HipError> {
     // SAFETY: `address` is a page of a view's reservation that the runtime
     // also reserved for the CPU (an anonymous inaccessible mapping, checked
-    // when the view was reserved); the view owns the range exclusively and
-    // has claimed this page, so the fixed mapping replaces only that
-    // reservation and no reference to memory there exists.
+    // when the view was reserved, or the one a decommit put back); the view
+    // owns the range exclusively and has claimed this page, so the fixed
+    // mapping replaces only that reservation and no reference to memory
+    // there exists.
     let mapped = unsafe {
         libc::mmap(
             address,
@@ -459,8 +536,9 @@ fn restore_cpu_reservation(address: *mut c_void) {
 /// `MAP_FIXED`: it replaces the view's own dma-buf mapping.
 fn unmap_cpu_view(address: *mut c_void) {
     // SAFETY: `address` is a page of a view's reservation mapped by this
-    // view, under its lock with no access in use, so no reference to it
-    // exists; the anonymous inaccessible mapping replaces only that page.
+    // view, under its lock with no access to the page in use, so no
+    // reference to it exists; the anonymous inaccessible mapping replaces
+    // only that page.
     unsafe {
         libc::mmap(
             address,

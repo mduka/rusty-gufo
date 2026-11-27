@@ -1,5 +1,6 @@
-//! Device buffers of the executor and of each session: the scratch sized for
-//! `max_batch` tokens (`Executor::Create`), the per-session recurrent state,
+//! Device buffers of the executor and of each session: the scratch, with
+//! the row buffers of the narrow passes and of the wide ones
+//! (`Executor::Create`, `CarveRowScratch`), the per-session recurrent state,
 //! caches, rollback rows and the device control values
 //! (`Executor::CreateSession`, `EnsureRollback`).
 
@@ -7,6 +8,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
+use gufo_hip::scratch_arena::{self, ScratchArena};
 use gufo_hip::vmm::SessionState;
 use gufo_hip::{
     DeviceBuffer, DeviceCopy, DeviceIndices, F16, GraphCache, HipError, IndexSpec, PinnedBuffer,
@@ -349,11 +351,11 @@ impl Layout {
     }
 }
 
-/// Scratch of one forward, sized for `max_batch` tokens (names follow
-/// reference.cpp). Aliases of the C++ executor are the same buffer here:
-/// PLE key/norm = `hc_gate`, value = `block_out`, query/conv = `xn`,
-/// gated = `qkvz`; MTP h = `xn`, embedding = `mixed`, projected embedding =
-/// `qkvz`, residual = `res`.
+/// Scratch of one forward (names follow reference.cpp); its row buffers
+/// are those of the row set in use ([`RowScratch`]). Aliases of the C++
+/// executor are the same buffer here: PLE key/norm = `hc_gate`, value =
+/// `block_out`, query/conv = `xn`, gated = `qkvz`; MTP h = `xn`, embedding
+/// = `mixed`, projected embedding = `qkvz`, residual = `res`.
 ///
 /// Linear attention, full attention and the routed experts run one after
 /// another, and their intermediates die before the next stage, including
@@ -452,23 +454,113 @@ pub(crate) struct Host {
     pub draft_candidates: Vec<PinnedBuffer<u32>>,
 }
 
-impl Scratch {
-    /// `context_capacity` sizes the sparse-mask rows: the native context or
-    /// a longer YaRN one.
-    pub fn new(
-        stream: &Stream,
+/// How the buffers of a row set are allocated (`CarveRowScratch`'s
+/// `allocate`).
+pub(crate) enum RowMemory<'a> {
+    /// Device memory of the stream, zeroed, for the executor's life: the
+    /// narrow set.
+    Whole(&'a Stream),
+    /// Carved pieces of the scratch arena, which have memory only while its
+    /// transient pages are mapped: the wide set.
+    Arena(&'a Stream, &'a Arc<ScratchArena>),
+}
+
+impl RowMemory<'_> {
+    fn stream(&self) -> &Stream {
+        match self {
+            Self::Whole(stream) | Self::Arena(stream, _) => stream,
+        }
+    }
+
+    fn alloc<T: DeviceCopy>(&self, len: usize) -> Result<DeviceBuffer<T>, HipError> {
+        match self {
+            Self::Whole(stream) => alloc(stream, len),
+            Self::Arena(stream, arena) => scratch_arena::take(arena, stream, len.max(1)),
+        }
+    }
+}
+
+/// The buffers with a row per pass token, for `rows` rows
+/// (`CarveRowScratch`), and the phase regions laid out for them. Where
+/// state is demand-mapped the executor has two sets: the narrow one, whole,
+/// that every pass of at most the narrow width runs on, and the wide one in
+/// the scratch arena, which a wider pass swaps into the scratch while it
+/// runs ([`RowScratch::swap`]). Every other buffer is shared.
+///
+/// Gufo also carves the index buffers into the arena. Here they are whole
+/// and zeroed in both sets (about 2 MiB for the wide one): their values
+/// satisfy their specs at all times, also over pages the arena mapped anew.
+/// The expert counts and bucket bounds belong to a set as well, since
+/// their bounds name its capacity.
+pub(crate) struct RowScratch {
+    pub rows: u32,
+    pub tokens: DeviceIndices,
+    pub phase: DeviceBuffer<f32>,
+    pub res: DeviceBuffer<f32>,
+    pub xn: DeviceBuffer<f32>,
+    pub xn_half: DeviceBuffer<F16>,
+    pub xn_q8t: DeviceBuffer<u8>,
+    pub lo: DeviceBuffer<f32>,
+    pub hc_gate: Region,
+    pub mixed: DeviceBuffer<f32>,
+    pub inject: DeviceBuffer<f32>,
+    pub block_out: DeviceBuffer<f32>,
+    pub hc_defer_w: DeviceBuffer<f32>,
+    pub qkvz: Region,
+    pub alpha_beta: Region,
+    pub conv_scratch: Region,
+    pub qn: Region,
+    pub kn: Region,
+    pub gdn_raw: Region,
+    pub gdn_out: Region,
+    pub qg: Region,
+    pub q: Region,
+    pub attn_gate: Region,
+    pub k: Region,
+    pub v: Region,
+    pub iq: Region,
+    pub ik: Region,
+    pub mask: Region,
+    pub ctx: Region,
+    pub ple_emb: DeviceBuffer<f32>,
+    pub router: DeviceBuffer<f32>,
+    pub ids: DeviceIndices,
+    pub expert_counts: DeviceIndices,
+    pub routed_bounds: DeviceIndices,
+    pub rows_token: DeviceIndices,
+    pub rows_slot: DeviceIndices,
+    pub routed_tiles: DeviceIndices,
+    pub weights: DeviceBuffer<f32>,
+    pub gate_e: Region,
+    pub up_e: Region,
+    pub down_e: Region,
+    pub shexp_gate: DeviceBuffer<f32>,
+    pub shexp_up: DeviceBuffer<f32>,
+    pub shexp_out: DeviceBuffer<f32>,
+    pub shexp_half: DeviceBuffer<F16>,
+    /// The activation staging of the projections ([`Stage::x_half`],
+    /// [`Stage::x_q8t`]) and the quantized tier's scratch
+    /// ([`Stage::mmq`]), which Gufo's tier grows itself.
+    pub x_half: DeviceBuffer<F16>,
+    pub x_q8t: DeviceBuffer<u8>,
+    pub mmq: DeviceBuffer<u8>,
+}
+
+impl RowScratch {
+    /// The row buffers of `rows` rows from `memory`; `mask_words` sizes the
+    /// sparse-mask rows.
+    pub fn carve(
+        memory: RowMemory<'_>,
         model: &DeviceModel,
-        max_batch: u32,
-        max_logit_rows: u32,
-        context_capacity: u32,
-    ) -> Result<(Self, Stage, Host, u32), HipError> {
+        rows: u32,
+        mask_words: u32,
+    ) -> Result<Self, HipError> {
         let c = &model.config;
-        let t = max_batch as usize;
+        let t = rows as usize;
         let hc_dim = c.hc_dim() as usize;
         let hidden = c.hidden_size as usize;
         let slots = t * c.num_experts_used as usize;
         let experts = c.num_experts as usize;
-        let mask_words = c.sparse_mask_words(context_capacity);
         let channels = c.ssm_conv_channels() as usize;
         let value_dim = c.ssm_value_dim() as usize;
         let key_dim = c.ssm_key_dim() as usize;
@@ -477,13 +569,9 @@ impl Scratch {
         let compact = k::routed_compact_rows(slots, experts);
         let tile_capacity = routed_tile_capacity(slots, c);
         let ple = c.ple_layer.is_some();
-        let f32s = |n: usize| alloc::<f32>(stream, n);
+        let stream = memory.stream();
         let signed = |bound: u32| IndexSpec::below(bound);
         let indices = |len: usize, spec: IndexSpec| zeroed_indices(stream, len, spec);
-        // The candidate IDs, or the penalized argmax's partial candidates
-        // (16 bytes, 64 per verification row).
-        let workspace =
-            (k::mtp_candidate_workspace(c.vocab_size) as usize).max(PENALTY_ROWS * 64 * 16 / 4);
         // MTP's projected embedding and the PLE gate reuse the stacked
         // projection's space.
         let projection = (channels + value_dim).max(hc_dim);
@@ -512,19 +600,273 @@ impl Scratch {
         let gate_e = layout.take(slots * c.expert_ff as usize);
         let up_e = layout.take(slots * c.expert_ff as usize);
         let down_e = layout.take(slots * hidden);
-        let scratch = Self {
+        let used = c.num_experts_used as usize;
+        let mmq = k::moe_tiled_scratch(t, hidden, experts, used)
+            .max(k::moe_tiled_scratch(
+                slots,
+                c.expert_ff as usize,
+                experts,
+                1,
+            ))
+            .max(k::moe_vec_scratch(slots, hidden.max(c.expert_ff as usize)))
+            .max(k::moe_vec_scratch(DRAFT_HEAD_ROWS as usize, hidden))
+            .max(k::moe_gated_vec_scratch(t.min(64), hidden, used));
+        Ok(Self {
+            rows,
             tokens: indices(t, signed(c.vocab_size))?,
-            phase: f32s(layout.end)?,
-            res: f32s(t * hc_dim)?,
-            xn: f32s(t * hc_dim)?,
-            xn_half: alloc::<F16>(stream, t * hc_dim)?,
-            xn_q8t: alloc::<u8>(stream, k::q8_tiled_bytes(t, hc_dim))?,
-            lo: f32s(t * c.hc_low_rank as usize)?,
+            phase: memory.alloc(layout.end)?,
+            res: memory.alloc(t * hc_dim)?,
+            xn: memory.alloc(t * hc_dim)?,
+            xn_half: memory.alloc(t * hc_dim)?,
+            xn_q8t: memory.alloc(k::q8_tiled_bytes(t, hc_dim))?,
+            lo: memory.alloc(t * c.hc_low_rank as usize)?,
             hc_gate,
-            mixed: f32s(t * hidden)?,
-            inject: f32s(t * c.hc_count as usize * k::inject_parts(c.hidden_size) as usize)?,
-            block_out: f32s(t * hidden)?,
-            hc_defer_w: f32s(t * c.hc_count as usize)?,
+            mixed: memory.alloc(t * hidden)?,
+            inject: memory
+                .alloc(t * c.hc_count as usize * k::inject_parts(c.hidden_size) as usize)?,
+            block_out: memory.alloc(t * hidden)?,
+            hc_defer_w: memory.alloc(t * c.hc_count as usize)?,
+            qkvz,
+            alpha_beta,
+            conv_scratch,
+            qn,
+            kn,
+            gdn_raw,
+            gdn_out,
+            qg,
+            q,
+            attn_gate,
+            k: keys,
+            v: values,
+            iq,
+            ik,
+            mask,
+            ctx,
+            ple_emb: memory.alloc(if ple {
+                t * c.ple_embedding_dim() as usize
+            } else {
+                1
+            })?,
+            router: memory.alloc(t * (experts + 1))?,
+            ids: indices(slots, signed(c.num_experts).padded())?,
+            expert_counts: indices(experts, IndexSpec::below(slots as u32 + 1))?,
+            routed_bounds: indices(experts + 1, signed(compact as u32 + 1))?,
+            rows_token: indices(compact, IndexSpec::below(rows).padded())?,
+            rows_slot: indices(compact, IndexSpec::below(slots as u32).padded())?,
+            routed_tiles: indices(
+                3 * tile_capacity,
+                IndexSpec::below(c.num_experts).masked(0xFFFF).signed(),
+            )?,
+            weights: memory.alloc(slots)?,
+            gate_e,
+            up_e,
+            down_e,
+            shexp_gate: memory.alloc(t * c.shared_expert_ff as usize)?,
+            shexp_up: memory.alloc(t * c.shared_expert_ff as usize)?,
+            shexp_out: memory.alloc(t * hidden)?,
+            shexp_half: memory.alloc(t * c.shared_expert_ff as usize)?,
+            x_half: memory.alloc(t * model.max_half_cols)?,
+            x_q8t: memory.alloc(k::q8_tiled_bytes(t, model.max_q8_cols))?,
+            mmq: memory.alloc(mmq)?,
+        })
+    }
+
+    /// Exchanges this set with the one the scratch and staging use, and the
+    /// row widths with it (`UseScratch` of the other set). Every field is
+    /// named, so a field added to the set and not exchanged fails the build.
+    pub fn swap(&mut self, s: &mut Scratch, stage: &mut Stage, rows: &mut usize) {
+        let Self {
+            rows: set_rows,
+            tokens,
+            phase,
+            res,
+            xn,
+            xn_half,
+            xn_q8t,
+            lo,
+            hc_gate,
+            mixed,
+            inject,
+            block_out,
+            hc_defer_w,
+            qkvz,
+            alpha_beta,
+            conv_scratch,
+            qn,
+            kn,
+            gdn_raw,
+            gdn_out,
+            qg,
+            q,
+            attn_gate,
+            k,
+            v,
+            iq,
+            ik,
+            mask,
+            ctx,
+            ple_emb,
+            router,
+            ids,
+            expert_counts,
+            routed_bounds,
+            rows_token,
+            rows_slot,
+            routed_tiles,
+            weights,
+            gate_e,
+            up_e,
+            down_e,
+            shexp_gate,
+            shexp_up,
+            shexp_out,
+            shexp_half,
+            x_half,
+            x_q8t,
+            mmq,
+        } = self;
+        let mut current = *rows as u32;
+        std::mem::swap(set_rows, &mut current);
+        *rows = current as usize;
+        std::mem::swap(tokens, &mut s.tokens);
+        std::mem::swap(phase, &mut s.phase);
+        std::mem::swap(res, &mut s.res);
+        std::mem::swap(xn, &mut s.xn);
+        std::mem::swap(xn_half, &mut s.xn_half);
+        std::mem::swap(xn_q8t, &mut s.xn_q8t);
+        std::mem::swap(lo, &mut s.lo);
+        std::mem::swap(hc_gate, &mut s.hc_gate);
+        std::mem::swap(mixed, &mut s.mixed);
+        std::mem::swap(inject, &mut s.inject);
+        std::mem::swap(block_out, &mut s.block_out);
+        std::mem::swap(hc_defer_w, &mut s.hc_defer_w);
+        std::mem::swap(qkvz, &mut s.qkvz);
+        std::mem::swap(alpha_beta, &mut s.alpha_beta);
+        std::mem::swap(conv_scratch, &mut s.conv_scratch);
+        std::mem::swap(qn, &mut s.qn);
+        std::mem::swap(kn, &mut s.kn);
+        std::mem::swap(gdn_raw, &mut s.gdn_raw);
+        std::mem::swap(gdn_out, &mut s.gdn_out);
+        std::mem::swap(qg, &mut s.qg);
+        std::mem::swap(q, &mut s.q);
+        std::mem::swap(attn_gate, &mut s.attn_gate);
+        std::mem::swap(k, &mut s.k);
+        std::mem::swap(v, &mut s.v);
+        std::mem::swap(iq, &mut s.iq);
+        std::mem::swap(ik, &mut s.ik);
+        std::mem::swap(mask, &mut s.mask);
+        std::mem::swap(ctx, &mut s.ctx);
+        std::mem::swap(ple_emb, &mut s.ple_emb);
+        std::mem::swap(router, &mut s.router);
+        std::mem::swap(ids, &mut s.ids);
+        std::mem::swap(expert_counts, &mut s.expert_counts);
+        std::mem::swap(routed_bounds, &mut s.routed_bounds);
+        std::mem::swap(rows_token, &mut s.rows_token);
+        std::mem::swap(rows_slot, &mut s.rows_slot);
+        std::mem::swap(routed_tiles, &mut s.routed_tiles);
+        std::mem::swap(weights, &mut s.weights);
+        std::mem::swap(gate_e, &mut s.gate_e);
+        std::mem::swap(up_e, &mut s.up_e);
+        std::mem::swap(down_e, &mut s.down_e);
+        std::mem::swap(shexp_gate, &mut s.shexp_gate);
+        std::mem::swap(shexp_up, &mut s.shexp_up);
+        std::mem::swap(shexp_out, &mut s.shexp_out);
+        std::mem::swap(shexp_half, &mut s.shexp_half);
+        std::mem::swap(x_half, &mut stage.x_half);
+        std::mem::swap(x_q8t, &mut stage.x_q8t);
+        std::mem::swap(mmq, &mut stage.mmq);
+    }
+}
+
+impl Scratch {
+    /// The shared buffers and the narrow row set of `narrow` rows; the host
+    /// staging, which both row sets share, holds `max_batch` rows, the
+    /// widest pass. `context_capacity` sizes the sparse-mask rows: the
+    /// native context or a longer YaRN one.
+    pub fn new(
+        stream: &Stream,
+        model: &DeviceModel,
+        max_batch: u32,
+        narrow: u32,
+        max_logit_rows: u32,
+        context_capacity: u32,
+    ) -> Result<(Self, Stage, Host, u32), HipError> {
+        let c = &model.config;
+        let t = max_batch as usize;
+        let hc_dim = c.hc_dim() as usize;
+        let slots = t * c.num_experts_used as usize;
+        let experts = c.num_experts as usize;
+        let tile_capacity = routed_tile_capacity(slots, c);
+        let mask_words = c.sparse_mask_words(context_capacity);
+        let ple = c.ple_layer.is_some();
+        let f32s = |n: usize| alloc::<f32>(stream, n);
+        // The candidate IDs, or the penalized argmax's partial candidates
+        // (16 bytes, 64 per verification row).
+        let workspace =
+            (k::mtp_candidate_workspace(c.vocab_size) as usize).max(PENALTY_ROWS * 64 * 16 / 4);
+        let RowScratch {
+            rows: _,
+            tokens,
+            phase,
+            res,
+            xn,
+            xn_half,
+            xn_q8t,
+            lo,
+            hc_gate,
+            mixed,
+            inject,
+            block_out,
+            hc_defer_w,
+            qkvz,
+            alpha_beta,
+            conv_scratch,
+            qn,
+            kn,
+            gdn_raw,
+            gdn_out,
+            qg,
+            q,
+            attn_gate,
+            k: keys,
+            v: values,
+            iq,
+            ik,
+            mask,
+            ctx,
+            ple_emb,
+            router,
+            ids,
+            expert_counts,
+            routed_bounds,
+            rows_token,
+            rows_slot,
+            routed_tiles,
+            weights,
+            gate_e,
+            up_e,
+            down_e,
+            shexp_gate,
+            shexp_up,
+            shexp_out,
+            shexp_half,
+            x_half,
+            x_q8t,
+            mmq,
+        } = RowScratch::carve(RowMemory::Whole(stream), model, narrow, mask_words)?;
+        let scratch = Self {
+            tokens,
+            phase,
+            res,
+            xn,
+            xn_half,
+            xn_q8t,
+            lo,
+            hc_gate,
+            mixed,
+            inject,
+            block_out,
+            hc_defer_w,
             hc_fused_state: alloc::<u32>(stream, k::HC_MIX_Q8_FUSED_STATE_WORDS)?,
             lo_q8: alloc::<u8>(
                 stream,
@@ -564,62 +906,44 @@ impl Scratch {
                 VEC_BATCH as usize * attention_list_capacity(c) as usize,
             )?,
             attn_counts: alloc::<u32>(stream, VEC_BATCH as usize)?,
-            ple_emb: f32s(if ple {
-                t * c.ple_embedding_dim() as usize
-            } else {
-                1
-            })?,
+            ple_emb,
             ple_history_scratch: f32s(if ple {
                 c.ple_conv_history() as usize * hc_dim
             } else {
                 1
             })?,
-            router: f32s(t * (experts + 1))?,
-            ids: indices(slots, signed(c.num_experts).padded())?,
-            expert_counts: indices(experts, IndexSpec::below(slots as u32 + 1))?,
-            routed_bounds: indices(experts + 1, signed(compact as u32 + 1))?,
+            router,
+            ids,
+            expert_counts,
+            routed_bounds,
             routed_cursors: alloc::<i32>(stream, experts)?,
-            rows_token: indices(compact, IndexSpec::below(max_batch).padded())?,
-            rows_slot: indices(compact, IndexSpec::below(slots as u32).padded())?,
-            routed_tiles: indices(
-                3 * tile_capacity,
-                IndexSpec::below(c.num_experts).masked(0xFFFF).signed(),
-            )?,
-            weights: f32s(slots)?,
+            rows_token,
+            rows_slot,
+            routed_tiles,
+            weights,
             gate_e,
             up_e,
             down_e,
-            shexp_gate: f32s(t * c.shared_expert_ff as usize)?,
-            shexp_up: f32s(t * c.shared_expert_ff as usize)?,
-            shexp_out: f32s(t * hidden)?,
-            shexp_half: alloc::<F16>(stream, t * c.shared_expert_ff as usize)?,
+            shexp_gate,
+            shexp_up,
+            shexp_out,
+            shexp_half,
             logits: f32s(max_logit_rows as usize * c.vocab_size as usize)?,
             mtp_argmax: alloc::<u8>(stream, 64 * 8)?,
             mtp_token: alloc::<i32>(stream, 2)?,
             mtp_ids: alloc::<u32>(stream, workspace)?,
             mtp_scratch_ids: alloc::<u32>(stream, workspace)?,
         };
-        let used = c.num_experts_used as usize;
-        let mmq = k::moe_tiled_scratch(t, hidden, experts, used)
-            .max(k::moe_tiled_scratch(
-                slots,
-                c.expert_ff as usize,
-                experts,
-                1,
-            ))
-            .max(k::moe_vec_scratch(slots, hidden.max(c.expert_ff as usize)))
-            .max(k::moe_vec_scratch(DRAFT_HEAD_ROWS as usize, hidden))
-            .max(k::moe_gated_vec_scratch(t.min(64), hidden, used));
         let stage = Stage {
-            x_half: alloc::<F16>(stream, t * model.max_half_cols)?,
+            x_half,
             x_q8: [
                 alloc::<u8>(stream, k::q8_1_bytes(VEC_BATCH as usize, model.max_q8_cols))?,
                 alloc::<u8>(stream, k::q8_1_bytes(VEC_BATCH as usize, model.max_q8_cols))?,
             ],
             q8_slot: 0,
             q8_src: [None; 2],
-            x_q8t: alloc::<u8>(stream, k::q8_tiled_bytes(t, model.max_q8_cols))?,
-            mmq: alloc::<u8>(stream, mmq)?,
+            x_q8t,
+            mmq,
             q8t_src: None,
             half_src: None,
             draft_head_ids: zeroed_indices(
@@ -628,6 +952,7 @@ impl Scratch {
                 IndexSpec::below(1).padded(),
             )?,
         };
+        // Pinned host staging serves both row sets: `t` is the widest pass.
         let host = Host {
             tokens: PinnedBuffer::zeroed(t)?,
             ple: if ple {

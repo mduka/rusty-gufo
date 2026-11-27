@@ -359,15 +359,33 @@ fn copy_rows_for(
     sessions: usize,
     state_bytes: usize,
     scratch_bytes: usize,
+    demand_bytes: usize,
     free: Option<usize>,
 ) -> u32 {
-    let mut rows = MAX_WIDE_VERIFY_ROWS as u32;
-    while let Some(free) = free
-        && rows as usize > SSM_REPLAY_CAPACITY
-        && sessions.saturating_mul(state_bytes + scratch_bytes + wide_copy_bytes(config, rows))
-            > free
-    {
+    let widest = MAX_WIDE_VERIFY_ROWS as u32;
+    let Some(free) = free else {
+        return widest;
+    };
+    let fit = |rows: u32| {
+        gufo_mem::fit_sessions(
+            sessions,
+            state_bytes + scratch_bytes + wide_copy_bytes(config, rows),
+            demand_bytes,
+            free,
+        )
+        .kind
+    };
+    let mut rows = widest;
+    while rows as usize > SSM_REPLAY_CAPACITY && fit(rows) != gufo_mem::FitKind::Fits {
         rows /= 2;
+    }
+    // When no width fits every session at full context, the sessions share
+    // their K/V (`fit_sessions`): keep the widest width that allows it.
+    if fit(rows) != gufo_mem::FitKind::Fits {
+        rows = widest;
+        while rows as usize > SSM_REPLAY_CAPACITY && fit(rows) == gufo_mem::FitKind::Refused {
+            rows /= 2;
+        }
     }
     rows
 }
@@ -408,6 +426,9 @@ pub struct QwenRunner {
     max_context: u32,
     max_prompt_batch: usize,
     state_bytes: usize,
+    /// The part of `state_bytes` in demand-mapped K/V regions; zero without
+    /// demand mapping.
+    demand_mapped_bytes: usize,
     /// The 27B's vision encoder; hashes the sidecar for image prompts on
     /// HTTP threads.
     vision: Option<Arc<Encoder>>,
@@ -658,6 +679,10 @@ impl text::TextRunnerState for QwenState {
             temporary_scratch_bytes: Some(self.table_bytes + self.session.wide_replay_bytes()),
         }
     }
+
+    fn state_account(&self) -> Option<Arc<gufo_mem::StateAccount>> {
+        self.session.state_account()
+    }
 }
 
 /// A fresh state on the model: a session with the rollback pair, and the
@@ -855,6 +880,13 @@ impl QwenRunner {
                     * d.model.config.kv_size()
                     * 4
             });
+        // Sessions take K/V pages only as they write rows: the part of a
+        // session the host may share when not all fit at full context.
+        let demand_mapped_bytes = if gufo_hip::vmm::demand_mapped() {
+            kv
+        } else {
+            0
+        };
         // Each session's wide copies need a larger SSM replay ring. Narrow
         // the width until the configured sessions fit, rather than refusing
         // a session count the ordinary verification width fits.
@@ -866,6 +898,7 @@ impl QwenRunner {
                 options.sessions.max(1),
                 state_bytes,
                 DraftSession::table_bytes(&d.model),
+                demand_mapped_bytes,
                 free,
             );
             d.config = d.config.with_max_copy_rows(d.copy_rows);
@@ -880,6 +913,7 @@ impl QwenRunner {
             tokenizer,
             max_context: options.max_context,
             state_bytes,
+            demand_mapped_bytes,
             vision,
             image_cache: ImageCache::default(),
         })
@@ -1656,6 +1690,7 @@ impl TextModelRunner for QwenRunner {
                 }),
             ),
             requires_device_runtime_lock: true,
+            demand_mapped_state_bytes: Some(self.demand_mapped_bytes),
         }
     }
 
@@ -2383,17 +2418,34 @@ mod tests {
         let wide = wide_copy_bytes(&config, 64);
         assert_eq!(wide, 48 * 48 * (10240 + 96) * 4);
         assert!(wide > wide_copy_bytes(&config, 32));
-        assert_eq!(copy_rows_for(&config, 4, 1000, 24, None), 64);
+        assert_eq!(copy_rows_for(&config, 4, 1000, 24, 0, None), 64);
         assert_eq!(
-            copy_rows_for(&config, 4, 1000, 24, Some(4 * (1024 + wide))),
+            copy_rows_for(&config, 4, 1000, 24, 0, Some(4 * (1024 + wide))),
             64
         );
         assert_eq!(
-            copy_rows_for(&config, 4, 1000, 24, Some(4 * (1024 + wide) - 1)),
+            copy_rows_for(&config, 4, 1000, 24, 0, Some(4 * (1024 + wide) - 1)),
             32
         );
         assert_eq!(
-            copy_rows_for(&config, 4, 1000, 24, Some(0)),
+            copy_rows_for(&config, 4, 1000, 24, 0, Some(0)),
+            SSM_REPLAY_CAPACITY as u32
+        );
+    }
+
+    /// When no width fits every session at full context but the sessions
+    /// may share their K/V, the widest width that allows sharing stays
+    /// (`CreateQwenTextRunner`).
+    #[test]
+    fn copy_rows_keep_the_widest_width_that_shares() {
+        let config = config();
+        let wide = wide_copy_bytes(&config, 64);
+        // Two sessions fit at full context at the widest width; four share.
+        let free = Some(2 * (11 * wide + 24));
+        assert_eq!(copy_rows_for(&config, 4, 10 * wide, 24, 9 * wide, free), 64);
+        // Without demand-mapped K/V nothing is shared: the narrowest width.
+        assert_eq!(
+            copy_rows_for(&config, 4, 10 * wide, 24, 0, free),
             SSM_REPLAY_CAPACITY as u32
         );
     }

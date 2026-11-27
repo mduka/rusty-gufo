@@ -1,20 +1,21 @@
 //! GPU checks of the RAM cache on state pages (Gufo's
-//! `tests/mem/cache_lending_test.cpp`, and the state-page half of
-//! `cache_surrender_test.cpp` as it stands while remapping is off): segments
-//! take state pages or pinned host pages, the state pages are one pointer for
-//! the CPU and the GPU (host writes, transfers both ways, unaligned copies),
-//! only state pages are lent to sessions, a lent page's blocks stay reserved
-//! until it comes back, the cache's checkpoints are evicted (shed) to free
-//! whole pages, a backing that may not lend gives sessions none, and a
-//! host-pressure surrender gives back pinned segments only.
+//! `tests/mem/cache_lending_test.cpp` and `cache_surrender_test.cpp`):
+//! segments take state pages or pinned host pages, the state pages are one
+//! pointer for the CPU and the GPU (host writes, transfers both ways,
+//! unaligned copies), only state pages are lent to sessions, a lent page's
+//! blocks stay reserved until it comes back, the cache's checkpoints are
+//! evicted (shed) to free whole pages, a backing that may not lend gives
+//! sessions none, and a host-pressure surrender gives back free state pages
+//! and pinned segments, the state pages committed again later at their
+//! addresses behind the remap barrier.
 //!
 //! cargo test --profile gpu-test -p gufo-hip --features gpu,cache --test
-//! cache_lending -- --test-threads=1
+//! cache_lending
 
 #![allow(clippy::unwrap_used)]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gufo_cache::TransferResult;
 use gufo_cache::backing::{BackingBlock, BackingPoolConfig, CommittedBackingPool};
@@ -24,7 +25,7 @@ use gufo_hip::cache_backing::{PinnedPageProvider, TransferPool};
 use gufo_hip::lendable::create_state_pages_in;
 use gufo_hip::vmm::{StatePool, StateRegion, lending_supported, state_backend};
 use gufo_mem::{
-    LendableRange, PAGE_BYTES, PagePool, RegionShape, background_floor_bytes,
+    LendableRange, PAGE_BYTES, PagePool, RegionShape, RemapBarrier, background_floor_bytes,
     can_create_pages_without_reclaim, host_available_bytes, host_total_bytes,
 };
 
@@ -163,8 +164,16 @@ fn filled() -> Option<Fixture> {
     })
 }
 
+/// One test at a time, as upstream's run in one thread: the page pool, the
+/// ledger and the device's free memory the surrender checks are shared.
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[test]
 fn sessions_borrow_state_pages_of_the_cache() {
+    let _serial = serial();
     let Some(fixture) = filled() else {
         return;
     };
@@ -236,43 +245,167 @@ fn sessions_borrow_state_pages_of_the_cache() {
     fixture.pool.release_free(usize::MAX);
 }
 
-/// Under host pressure only pinned segments go back while remapping is off:
-/// state pages stay committed and keep their payloads for the CPU and the
-/// GPU. Tearing the pool down leaves no HIP error.
+/// Under host pressure (Gufo's `cache_surrender_test.cpp`) only units whose
+/// blocks are all free go back, whole state pages first, then whole pinned
+/// segments; the payloads that stay keep their bytes for the CPU and the
+/// GPU, and the released state pages' blocks stay reserved. Growth commits
+/// them again at their addresses before any new segment, under the same
+/// admission rule, and the device reaches them after the remap barrier.
+/// Tearing the pool down after a surrender leaves no HIP error.
 #[test]
-fn surrender_gives_back_pinned_segments_only() {
-    let Some(fixture) = filled() else {
+fn surrender_gives_back_free_state_pages_then_pinned_segments() {
+    let _serial = serial();
+    if !lending_supported() {
+        eprintln!("no exportable state pages here; skipped");
         return;
-    };
+    }
+    // The cache's allocations settle through this drain and flush.
+    gufo_hip::vmm::install_remap_drain();
+    let pool = stopped_pool();
+    let ledger = ledger();
+    let range = create_state_pages_in(&pool, CAPACITY).expect("state pages");
+    // The first segment takes state pages, the second pinned host pages;
+    // later state pages only while the host has room and free 2 MiB blocks.
+    let state_segments = Arc::new(AtomicUsize::new(1));
+    let filled = Arc::new(AtomicBool::new(false));
+    let host_has_room = Arc::new(AtomicBool::new(true));
+    let state_pages_free = Arc::new(AtomicBool::new(true));
+    let backing = CommittedBackingPool::new(
+        &ledger,
+        Arc::new(PinnedPageProvider { pin: true }),
+        BackingPoolConfig {
+            ram_bytes: CAPACITY + METADATA,
+            block_bytes: BLOCK,
+            metadata_headroom_bytes: METADATA,
+            segment_bytes: SEGMENT,
+            admit_segment: Some({
+                let room = host_has_room.clone();
+                Arc::new(move |_| room.load(Ordering::SeqCst))
+            }),
+            lendable: Some(range),
+            admit_state_pages: Some({
+                let (room, free, filled) = (
+                    host_has_room.clone(),
+                    state_pages_free.clone(),
+                    filled.clone(),
+                );
+                Arc::new(move |_| {
+                    if !room.load(Ordering::SeqCst) || !free.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    filled.load(Ordering::SeqCst)
+                        || state_segments
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                            .is_ok()
+                })
+            }),
+            may_lend: Some(Arc::new(|| false)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let home = Stream::new().unwrap();
     let transfers = TransferPool::new(2).unwrap();
-    assert_eq!(fixture.backing.surrender(CAPACITY), 0);
-    // Free every other state page and the whole host segment.
-    let state_pages = SEGMENT / PAGE_BYTES;
-    let kept: Vec<CacheRegion> = {
-        let mut held = fixture.held.lock().unwrap();
-        let blocks: Vec<BackingBlock> = held.drain(..).collect();
-        let mut kept = Vec::new();
-        for (i, block) in blocks.into_iter().enumerate() {
-            if i < state_pages && i % 2 == 1 {
-                kept.push(block.bytes().clone());
-                held.push(block);
-            }
-        }
-        kept
+    let acquire = || {
+        backing
+            .try_acquire(ResourceCategory::BackingAssigned, PAGE_BYTES)
+            .unwrap()
     };
-    assert_eq!(fixture.backing.surrender(CAPACITY), SEGMENT);
-    assert_eq!(fixture.backing.committed_bytes(), SEGMENT);
-    assert_eq!(fixture.backing.host_page_bytes(), 0);
-    for region in &kept {
-        assert!(holds(&home, &transfers, region, 0x5a));
+    // One 2 MiB payload per page: the state segment's pages, then the host
+    // segment's.
+    let pages = CAPACITY / PAGE_BYTES;
+    let mut held: Vec<Option<BackingBlock>> = (0..pages)
+        .map(|_| {
+            let block = acquire().expect("block");
+            block.bytes().write(&mut |bytes| bytes.fill(0x5a)).unwrap();
+            Some(block)
+        })
+        .collect();
+    assert_eq!(backing.committed_bytes(), CAPACITY);
+    assert_eq!(backing.pinned_bytes(), SEGMENT);
+    filled.store(true, Ordering::SeqCst);
+
+    // Nothing is free: nothing goes, and nothing is evicted here.
+    assert_eq!(backing.surrender(CAPACITY), 0);
+    assert_eq!(backing.surrendered_bytes(), 0);
+
+    // Free every other state page and the whole host segment, then give
+    // everything free back.
+    let state_pages = SEGMENT / PAGE_BYTES;
+    for (i, block) in held.iter_mut().enumerate() {
+        if i >= state_pages || i % 2 == 0 {
+            *block = None;
+        }
     }
-    // Nothing more goes, also with every payload gone.
-    drop(kept);
-    fixture.held.lock().unwrap().clear();
-    assert_eq!(fixture.backing.surrender(CAPACITY), 0);
-    assert_eq!(fixture.backing.committed_bytes(), SEGMENT);
-    drop(fixture.backing);
-    fixture.pool.release_free(usize::MAX);
+    let surrendered = state_pages / 2 * PAGE_BYTES;
+    // Releasable counts what can go once its payloads are gone (the reclaim
+    // ladder evicts while some is left): every state page and the host
+    // segment.
+    assert_eq!(backing.releasable_bytes(), CAPACITY);
+    let (heap_before, _) = gufo_hip::device_memory_raw().unwrap();
+    let released = backing.surrender(CAPACITY);
+    let (heap_after, _) = gufo_hip::device_memory_raw().unwrap();
+    assert_eq!(released, surrendered + SEGMENT);
+    assert_eq!(backing.surrendered_bytes(), surrendered);
+    // Left: the state pages whose payloads stayed.
+    assert_eq!(backing.releasable_bytes(), SEGMENT - surrendered);
+    // The state pages went back to the driver (the host segment's pinned
+    // host pages are not device heap).
+    assert!(heap_after >= heap_before + surrendered);
+    // Released blocks are reserved or gone, not free; the payloads that
+    // stayed are intact for the CPU and the GPU.
+    assert_eq!(free(&ledger), 0);
+    for block in held.iter().flatten() {
+        assert!(holds(&home, &transfers, block.bytes(), 0x5a));
+    }
+    // A second call finds nothing more.
+    assert_eq!(backing.surrender(CAPACITY), 0);
+
+    // While the host refuses new pages, nothing comes back.
+    host_has_room.store(false, Ordering::SeqCst);
+    assert!(acquire().is_none());
+    assert_eq!(backing.surrendered_bytes(), surrendered);
+
+    // While state pages are refused but pinned host pages are not (free
+    // pages below the floor, as page cache leaves them while serving), the
+    // host segment comes back; the released state pages wait.
+    host_has_room.store(true, Ordering::SeqCst);
+    state_pages_free.store(false, Ordering::SeqCst);
+    let mut again: Vec<BackingBlock> = (0..SEGMENT / PAGE_BYTES)
+        .map(|_| acquire().expect("block"))
+        .collect();
+    assert_eq!(backing.surrendered_bytes(), surrendered);
+    assert!(acquire().is_none());
+    again.clear();
+
+    // With room again, growth commits the released pages first, at their
+    // addresses: the remap waits for the barrier, as the cache's allocation
+    // runs it, and the pages then work for the CPU and the GPU.
+    state_pages_free.store(true, Ordering::SeqCst);
+    for _ in 0..state_pages / 2 + SEGMENT / PAGE_BYTES {
+        let block = acquire().expect("block");
+        block.bytes().write(&mut |bytes| bytes.fill(0x3c)).unwrap();
+        again.push(block);
+    }
+    assert!(RemapBarrier::pending());
+    assert!(RemapBarrier::settle());
+    assert!(!RemapBarrier::pending());
+    for block in &again {
+        assert!(holds(&home, &transfers, block.bytes(), 0x3c));
+    }
+    assert_eq!(backing.surrendered_bytes(), 0);
+    assert_eq!(backing.committed_bytes(), CAPACITY);
+    assert!(acquire().is_none());
+    for block in held.iter().flatten() {
+        assert!(holds(&home, &transfers, block.bytes(), 0x5a));
+    }
+
+    // Teardown after a surrender: released pages hold nothing and leave no
+    // HIP error behind.
+    again.clear();
+    held.clear();
+    assert_eq!(backing.surrender(CAPACITY), CAPACITY);
+    drop(backing);
+    pool.release_free(usize::MAX);
     assert!(home.synchronize().is_ok());
 }

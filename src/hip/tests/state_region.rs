@@ -1,14 +1,14 @@
 //! Device checks of demand-mapped state regions (Gufo's
-//! `tests/mem/region_test.cpp` cases without remapping, and
+//! `tests/mem/region_test.cpp` cases without shared pages, and
 //! `tests/mem/session_state_test.cpp`): the whole-buffer fallback cleared
 //! before its first write, segment growth, the ledger and the device's free
-//! memory, capped accounts, map-ahead, recycled pages, a session's declared
+//! memory, capped accounts trimmed and grown back behind the remap barrier,
+//! map-ahead, recycled pages, a failed barrier, a session's declared
 //! buffers, and graphs replayed over rows mapped after their capture.
 //! cargo test --profile gpu-test -p gufo-hip --features gpu --test state_region
 //!
 //! Map pages only with the user at the machine: a missed mapping faults the
-//! GPU. Remapping (trimming, address reuse) stays off here; its kernel-read
-//! probes come separately.
+//! GPU. The barrier's kernel-read probes are `tests/remap_probes.rs`.
 
 #![cfg(feature = "gpu")]
 #![allow(clippy::unwrap_used)]
@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use gufo_hip::vmm::{self, SessionState, StateRegion};
 use gufo_hip::{DeviceBuffer, Event, Graph, Stream};
 use gufo_mem::{
-    PAGE_BYTES, RegionError, RegionShape, StateAccount, StateBytes, StateDeclaration, StateLedger,
-    round_up_to_page,
+    PAGE_BYTES, RegionError, RegionShape, RemapBarrier, StateAccount, StateBytes, StateDeclaration,
+    StateLedger, round_up_to_page,
 };
 
 /// One test at a time: the pool, the ledger and the device are shared.
@@ -192,7 +192,8 @@ fn ledger_and_free_memory_follow_the_region() {
 
 /// A session's account charges its regions' pages under a promise cap:
 /// writes past it fail and map nothing more, map-ahead stops at the need,
-/// and trimming keeps every page while remapping is off.
+/// trimming unmaps the pages rows no longer use and keeps the rows that
+/// remain, and growing again maps zeroed pages there behind the barrier.
 #[test]
 fn capped_accounts_map_only_their_need() {
     let _serial = serial();
@@ -218,11 +219,35 @@ fn capped_accounts_map_only_their_need() {
         assert_eq!(region.ensure(3000), Err(RegionError::Exhausted));
         assert_eq!(region.mapped_bytes(), 4 * PAGE_BYTES);
         fill_rows(&region, 2048, 11);
-        if !vmm::REMAPPING {
-            assert_eq!(account.trim_to(1024), 0);
-            assert_eq!(region.mapped_bytes(), 4 * PAGE_BYTES);
+        // Trim to 1,024 rows: one page per segment returns, the rows stay.
+        assert_eq!(account.trim_to(1024), 2 * PAGE_BYTES);
+        assert_eq!(region.mapped_bytes(), 2 * PAGE_BYTES);
+        assert_eq!(region.backed_rows(), 1024);
+        assert_eq!(account.charged_bytes(), 2 * PAGE_BYTES);
+        assert!(rows_match(&region, 1024, 11));
+        // Growing again maps zeroed pages: the addresses lost their pages a
+        // moment ago, so they reach the new ones only after the barrier
+        // `ensure` ran.
+        let settles = RemapBarrier::stats().settles;
+        assert!(account.claim(2048, None));
+        region.ensure(2048).unwrap();
+        assert!(RemapBarrier::stats().settles > settles);
+        assert!(!RemapBarrier::pending());
+        let backend = vmm::state_backend().unwrap();
+        let stride = region.shape().stride();
+        for segment in 0..2 {
+            let mut back = vec![0xa5; 1024 * 2048];
+            backend
+                .download(
+                    region.range().unwrap(),
+                    segment * stride + 1024 * 2048,
+                    &mut back,
+                )
+                .unwrap();
+            assert!(back.iter().all(|&byte| byte == 0));
         }
-        assert!(rows_match(&region, 2048.min(region.backed_rows()), 11));
+        // The rows before them are still the region's own.
+        assert!(rows_match(&region, 1024, 11));
         ledger.set_promise_cap(0);
     }
     assert_eq!(ledger.charged_bytes(), charged_before);
@@ -270,6 +295,62 @@ fn recycled_pages_come_back_zeroed() {
         .download(clean.range().unwrap(), 0, &mut back)
         .unwrap();
     assert!(back.iter().all(|&byte| byte == 0));
+}
+
+/// A barrier whose translation flush fails fails the growth over dirty
+/// addresses and the creation of a region where another gave its addresses
+/// back, which leaves the ledger as it was; with the flush back both work,
+/// the new rows read zero and the kept rows are the region's own (Gufo
+/// #1429 `FailedBarrier`). Rust keeps the pages the failed growth mapped,
+/// owing their barrier and clear to the next call, where Gufo gives them
+/// back.
+#[test]
+fn a_failed_barrier_publishes_no_remapped_rows() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    if pool().is_none() {
+        return;
+    }
+    let ledger = StateLedger::process();
+    let reserved_before = ledger.totals().reserved_bytes;
+    let row_bytes = 4096;
+    let rows = 4 * PAGE_BYTES / row_bytes;
+    let small = || vmm::create_state_region(&home, RegionShape::new(row_bytes, 16), None, 1);
+    let region =
+        vmm::create_state_region(&home, RegionShape::new(row_bytes, rows), None, 1).unwrap();
+    region.ensure(rows).unwrap();
+    fill_rows(&region, rows, 21);
+    // A region gives its addresses back, and the upper half of this one its
+    // pages: both are dirty, with no barrier since.
+    drop(small().unwrap());
+    region.trim_to(rows / 2);
+    assert_eq!(region.mapped_bytes(), 2 * PAGE_BYTES);
+    RemapBarrier::set_translation_flush(Some(|| false));
+    let before = RemapBarrier::stats();
+    let grown = region.ensure(rows);
+    let reserved = ledger.totals().reserved_bytes;
+    let created = small().map(drop);
+    let (reserved_after, after) = (ledger.totals().reserved_bytes, RemapBarrier::stats());
+    vmm::install_remap_drain();
+    assert_eq!(grown, Err(RegionError::SettleFailed));
+    assert_eq!(region.backed_rows(), rows / 2);
+    assert_eq!(region.mapped_bytes(), 4 * PAGE_BYTES);
+    assert_eq!(created, Err(RegionError::SettleFailed));
+    assert_eq!(reserved_after, reserved);
+    assert!(after.unflushed >= before.unflushed + 2);
+    // With the flush back, both work; the new rows are zero, the kept ones
+    // the region's own.
+    region.ensure(rows).unwrap();
+    let backend = vmm::state_backend().unwrap();
+    let mut upper = vec![0xa5; rows / 2 * row_bytes];
+    backend
+        .download(region.range().unwrap(), rows / 2 * row_bytes, &mut upper)
+        .unwrap();
+    assert!(upper.iter().all(|&byte| byte == 0));
+    assert!(rows_match(&region, rows / 2, 21));
+    drop(small().unwrap());
+    drop(region);
+    assert_eq!(ledger.totals().reserved_bytes, reserved_before);
 }
 
 /// Copies outside the mapped pages are refused, not sent to the device.

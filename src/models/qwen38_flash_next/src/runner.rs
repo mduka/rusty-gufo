@@ -30,8 +30,8 @@ use gufo_qwen::vision::{Encoder, ImageCache, ImageContext, count_request_tokens,
 use crate::checkpoint::MAX_PASS_CHECKPOINTS;
 use crate::continuation::{self, ComponentSlot, FlashNextAdapter, WriteFloor};
 use crate::engine::{
-    AdvanceRequest, DecodeRequest, DecodeResult, Model, ModelOptions, PausedSync, ReachedBoundary,
-    Session, Snapshotter, SyncProgress,
+    AdvanceRequest, DecodeRequest, DecodeResult, Model, ModelOptions, PausedSync, PrefillSteps,
+    ReachedBoundary, Session, Snapshotter, SyncProgress,
 };
 use crate::executor::SessionMode;
 use crate::rope_scaling::{resolve_rope_scaling, rope_position_policy};
@@ -114,12 +114,16 @@ pub struct FlashNextRunner {
     max_context: u32,
     use_mtp: bool,
     prefill_capacity: usize,
-    /// A remainder up to this long finishes in one pass.
-    prefill_through_capacity: usize,
+    /// How steps are cut into passes, narrow or wide, planned without the
+    /// model lock; also releases the wide pass scratch at idle.
+    steps: PrefillSteps,
     /// Positions a prompt continues exactly from: one selection block.
     prefill_alignment: usize,
     resident_bytes: usize,
     state_bytes: usize,
+    /// The part of `state_bytes` in demand-mapped K/V regions
+    /// (`DemandMappedBytes`); zero without demand mapping.
+    demand_mapped_bytes: usize,
     deferred_bytes: usize,
     expanded_q8_0: usize,
     /// The component cache's model identity (`component_identity_`).
@@ -268,6 +272,17 @@ impl text::TextRunnerState for FlashNextState {
             temporary_scratch_bytes: Some(0),
         }
     }
+
+    /// The account every K/V region of the session charges (Gufo #715);
+    /// `None` without demand mapping.
+    fn state_account(&self) -> Option<Arc<gufo_mem::StateAccount>> {
+        self.session
+            .native()
+            .attention
+            .iter()
+            .flatten()
+            .find_map(|layer| layer.k_cache.state_region()?.account().cloned())
+    }
 }
 
 impl FlashNextRunner {
@@ -344,7 +359,7 @@ impl FlashNextRunner {
         let native = native_context(&options.model_path);
         let rope_scaling = resolve_rope_scaling(options.max_context, native, options.enable_yarn)
             .map_err(Error::invalid)?;
-        let model = Model::load(
+        let mut model = Model::load(
             &options.model_path,
             ModelOptions {
                 rope_scaling,
@@ -409,10 +424,13 @@ impl FlashNextRunner {
             max_context: options.max_context,
             use_mtp,
             prefill_capacity: model.prefill_capacity() as usize,
-            prefill_through_capacity: model.prefill_through_capacity() as usize,
+            steps: model.prefill_steps(),
             prefill_alignment: model.config().compress_ratio.max(1) as usize,
             resident_bytes: model.resident_bytes(),
             state_bytes: model.session_bytes(mode, options.max_context),
+            demand_mapped_bytes: model
+                .executor()
+                .demand_mapped_bytes(mode, options.max_context),
             deferred_bytes: model.deferred_scratch_bytes(),
             expanded_q8_0: model.expanded_q8_0_tensors(),
             component_identity,
@@ -529,14 +547,16 @@ impl FlashNextRunner {
                 "Qwen3.8-Flash-Next prefill has no remaining input",
             ));
         }
+        // A wide pass when the budget allows one and the host can spare its
+        // scratch (`StepCapacity`, `StepThrough` for an in-pass step).
         let consumed = self.step_tokens(
             offset,
             max_input_tokens,
             remaining,
-            if in_pass || remaining <= self.prefill_through_capacity {
-                self.prefill_through_capacity
+            if in_pass {
+                self.steps.step_through(remaining, max_input_tokens)
             } else {
-                self.prefill_capacity
+                self.steps.step_capacity(remaining, max_input_tokens)
             },
         );
         // The next step most likely takes the same budget: its n-gram rows
@@ -591,15 +611,11 @@ impl FlashNextRunner {
 
     /// Prompt tokens the step after this one most likely takes of
     /// `remaining`, whose n-gram rows this one reads: a remainder that fits
-    /// the through capacity finishes in one pass.
+    /// the step's through capacity finishes in one pass.
     fn prefill_budget(&self, max_input_tokens: usize, remaining: usize) -> usize {
         max_input_tokens
             .min(remaining)
-            .min(if remaining <= self.prefill_through_capacity {
-                self.prefill_through_capacity
-            } else {
-                self.prefill_capacity
-            })
+            .min(self.steps.step_capacity(remaining, max_input_tokens))
     }
 
     /// Ends the exposure of the reached boundary the cache captured
@@ -711,6 +727,7 @@ impl TextModelRunner for FlashNextRunner {
             retained_snapshot_capacity_bytes: Some(text::host_snapshot_budget_bytes()),
             retained_snapshot_ceiling_bytes: Some(text::host_snapshot_ceiling_bytes()),
             requires_device_runtime_lock: true,
+            demand_mapped_state_bytes: Some(self.demand_mapped_bytes),
         }
     }
 
@@ -793,6 +810,15 @@ impl TextModelRunner for FlashNextRunner {
         self.vision.is_some()
     }
 
+    /// A prefill that ends without advancing a token (cancelled, failed, or
+    /// a stop token sampled from its logits) keeps the wide pass scratch,
+    /// since decode steps and advances release it. Idle, nothing will use it
+    /// soon: give it back to the host. Without the model lock: a pass that
+    /// runs holds the scratch, and the release leaves it.
+    fn idle(&self) {
+        self.steps.release_wide_passes();
+    }
+
     fn poll_device(&self) -> text::DeviceStatus {
         device_status(self.device_probe.poll())
     }
@@ -869,11 +895,12 @@ impl TextModelRunner for FlashNextRunner {
         max_input_tokens: usize,
         boundary: usize,
     ) -> Result<Option<usize>> {
+        let remaining = prompt.len().saturating_sub(offset);
         let consumed = self.step_tokens(
             offset,
             max_input_tokens,
-            prompt.len().saturating_sub(offset),
-            self.prefill_through_capacity,
+            remaining,
+            self.steps.step_through(remaining, max_input_tokens),
         );
         // The pass must reach past the boundary, behind at least two of its
         // rows.

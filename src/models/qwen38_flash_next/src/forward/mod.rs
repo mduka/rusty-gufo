@@ -83,11 +83,15 @@ pub(crate) struct Widths {
     pub expert_ff: usize,
     pub shared_ff: usize,
     pub ple: usize,
-    pub max_batch: usize,
+    /// Rows of the row set the scratch uses now (`scratch_rows_`): the
+    /// narrow width, or the widest pass's while one runs. Its buffers hold
+    /// this many rows, and the separate SSM projections keep z behind as
+    /// many qkv rows.
+    pub scratch_rows: usize,
 }
 
 impl Widths {
-    pub fn new(c: &Config, mask_words: u32, max_batch: u32) -> Self {
+    pub fn new(c: &Config, mask_words: u32, scratch_rows: u32) -> Self {
         Self {
             hc: c.hc_dim() as usize,
             lo: c.hc_low_rank as usize,
@@ -109,7 +113,7 @@ impl Widths {
             expert_ff: c.expert_ff as usize,
             shared_ff: c.shared_expert_ff as usize,
             ple: c.ple_embedding_dim() as usize,
-            max_batch: max_batch as usize,
+            scratch_rows: scratch_rows as usize,
         }
     }
 }

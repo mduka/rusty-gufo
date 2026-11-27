@@ -27,10 +27,6 @@ cache = ["dep:gufo-cache"]
 # The cache backing's GPU tests, with gufo-cache's fake adapter:
 # cargo test -p gufo-hip --features gpu,cache-testing --test cache_backing
 cache-testing = ["cache", "gufo-cache/testing"]
-# Remapping of state addresses (`vmm::REMAPPING`): trimming regions and
-# mapping an address that lost its page again, behind the remap barrier.
-# Only once the barrier's kernel-read probes passed on the host.
-remap = []
 
 [[test]]
 name = "cache_backing"
@@ -38,6 +34,10 @@ required-features = ["gpu", "cache-testing"]
 
 [[test]]
 name = "cache_lending"
+required-features = ["gpu", "cache"]
+
+[[test]]
+name = "remap_probes"
 required-features = ["gpu", "cache"]
 
 [lints]

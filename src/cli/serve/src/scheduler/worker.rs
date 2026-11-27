@@ -701,8 +701,12 @@ impl<R: TextModelRunner> Worker<R> {
         let mut prefilling: VecDeque<Box<Work<R>>> = VecDeque::new();
         let mut decoding: VecDeque<Box<Work<R>>> = VecDeque::new();
         let mut capturing: VecDeque<Box<Work<R>>> = VecDeque::new();
-        // Cold requests parked behind a peer's prefill; they hold no session.
+        // Cold requests parked behind a peer's prefill, and requests waiting
+        // for shared session state (Gufo #715); they hold no session.
         let mut waiting: VecDeque<Box<Work<R>>> = VecDeque::new();
+        // Decoding requests whose shared state cannot grow yet.
+        let mut paused: VecDeque<Box<Work<R>>> = VecDeque::new();
+        let shared_state = self.pool.shared_state();
         // A lost device ends the loop: the remaining requests fail without
         // touching it, and new submissions are refused.
         while !self.stop_requested() && !self.device_lost() {
@@ -710,9 +714,28 @@ impl<R: TextModelRunner> Worker<R> {
             self.process_queued_cancellations();
 
             self.resume_captured(&mut capturing, &mut decoding, Some(&mut prefilling));
-            self.admit(&mut prefilling, &mut decoding, &mut capturing, &mut waiting);
+            // Running requests keep their state before new ones take any.
+            if shared_state {
+                self.extend_decode_state(&mut decoding, &mut paused);
+            }
+            self.admit(
+                &mut prefilling,
+                &mut decoding,
+                &mut capturing,
+                &mut waiting,
+                paused.len(),
+            );
             if self.device_lost() {
                 break;
+            }
+            if !paused.is_empty()
+                && prefilling.is_empty()
+                && decoding.is_empty()
+                && capturing.is_empty()
+            {
+                self.preempt_for_state(&mut paused);
+                self.advance_progress();
+                continue;
             }
             if prefilling.is_empty() && decoding.is_empty() {
                 let capacity = self.pool.capacity();
@@ -843,6 +866,7 @@ impl<R: TextModelRunner> Worker<R> {
             }
         }
         decoding.extend(capturing.drain(..));
+        decoding.extend(paused.drain(..));
         self.cancel_remaining(&mut prefilling, &mut decoding, &mut waiting);
     }
 }

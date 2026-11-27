@@ -594,6 +594,10 @@ impl Model {
         stop_at_eos: bool,
         occupancy: u32,
     ) -> Result<DecodeResult, String> {
+        // Decoding means the wide passes are over: their scratch goes back
+        // to the host before this step, as later passes run beside a decoder
+        // (`ReleaseWidePasses`).
+        self.release_wide_passes();
         if !s.valid {
             return Err("session needs a successful Sync after a failed operation".into());
         }

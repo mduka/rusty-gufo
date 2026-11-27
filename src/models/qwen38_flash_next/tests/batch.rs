@@ -63,6 +63,7 @@ fn batched_forwards_match_isolated_ones() {
         Some(Arc::new(ngram)),
         Options {
             max_batch: 2048,
+            narrow_batch: 0,
             max_logit_rows: 8,
             max_speculative: 8,
             max_context: 0,

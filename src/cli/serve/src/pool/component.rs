@@ -473,6 +473,16 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         &self.prompt
     }
 
+    pub(super) fn prompt_context(&self) -> Option<&R::PromptContext> {
+        self.context.as_deref()
+    }
+
+    /// The leased session's shared-state account; `None` without one or
+    /// while a capture worker holds the lease.
+    pub(super) fn state_account(&self) -> Option<Arc<gufo_mem::StateAccount>> {
+        self.lease.as_ref()?.state().ok()?.state_account()
+    }
+
     pub(super) fn prefill_position(&self) -> usize {
         self.prefill_offset
     }

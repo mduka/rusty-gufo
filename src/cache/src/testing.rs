@@ -326,6 +326,9 @@ impl FakeSlotData {
 pub struct FakeSlot {
     guard: SlotGuard<FakeSlot>,
     data: Arc<Mutex<FakeSlotData>>,
+    /// The session's shared-state account (Gufo #715), when the adapter
+    /// gives its slots one ([`FakeAdapter::set_slot_accounts`]).
+    account: Option<Arc<gufo_mem::StateAccount>>,
 }
 
 /// A handle to a slot's state that another thread can read through.
@@ -337,6 +340,11 @@ pub struct FakeSlotReader {
 impl FakeSlot {
     fn data(&self) -> MutexGuard<'_, FakeSlotData> {
         lock(&self.data)
+    }
+
+    /// The slot's shared-state account, if the adapter gave it one.
+    pub fn account(&self) -> Option<Arc<gufo_mem::StateAccount>> {
+        self.account.clone()
     }
 
     pub fn reader(&self) -> FakeSlotReader {
@@ -476,7 +484,12 @@ pub struct FakeAdapter {
     fail_transfer: AtomicBool,
     invalidations: AtomicUsize,
     prefill_pass_rows: AtomicU64,
+    slot_accounts: Mutex<Option<SlotAccounts>>,
 }
+
+/// Gives each new slot its shared-state account
+/// ([`FakeAdapter::set_slot_accounts`]).
+pub type SlotAccounts = Arc<dyn Fn() -> Option<Arc<gufo_mem::StateAccount>> + Send + Sync>;
 
 impl FakeAdapter {
     /// Wider chunks need less capture metadata for the same row bytes.
@@ -493,7 +506,14 @@ impl FakeAdapter {
             fail_transfer: AtomicBool::new(false),
             invalidations: AtomicUsize::new(0),
             prefill_pass_rows: AtomicU64::new(2048),
+            slot_accounts: Mutex::new(None),
         }
+    }
+
+    /// Slots created from now on take an account from `accounts`, as a
+    /// runner whose sessions share their demand-mapped state (Gufo #715).
+    pub fn set_slot_accounts(&self, accounts: SlotAccounts) {
+        *lock(&self.slot_accounts) = Some(accounts);
     }
 
     /// Adds a window component ([`WINDOW`]) that mirrors the target tokens in
@@ -831,8 +851,12 @@ impl Adapter for FakeAdapter {
             return Err(Error::Alloc);
         }
         let ring = self.ring_rows as usize;
+        let account = lock(&self.slot_accounts)
+            .clone()
+            .and_then(|accounts| accounts());
         Ok(FakeSlot {
             guard,
+            account,
             data: Arc::new(Mutex::new(FakeSlotData {
                 target: Vec::new(),
                 draft: Vec::new(),

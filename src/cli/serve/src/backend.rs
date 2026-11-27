@@ -220,6 +220,22 @@ pub struct SessionState {
     pub remaining_tokens: usize,
 }
 
+/// Sessions sharing their demand-mapped state (Gufo #715), when they do
+/// (`TextGenerationBackend::SharedState`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SharedState {
+    /// The longest prompt the shared state holds with one generated token.
+    pub max_prompt_tokens: usize,
+    pub shared_bytes: usize,
+    /// Charged to sessions: their needs and mapped pages.
+    pub charged_bytes: usize,
+    /// Charged bytes reclaimable from idle sessions and mapped tails.
+    pub reclaimable_bytes: usize,
+    pub waits: u64,
+    pub pauses: u64,
+    pub preemptions: u64,
+}
+
 /// llama-server `prompt_progress`; `processed` includes cached tokens.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PromptProgress {
@@ -351,6 +367,12 @@ pub trait TextGenerationBackend: Send + Sync + 'static {
     /// Live execution sessions; empty when the backend has no session pool.
     fn session_states(&self) -> Vec<SessionState> {
         Vec::new()
+    }
+
+    /// Sessions sharing their demand-mapped state (Gufo #715), when they
+    /// do.
+    fn shared_state(&self) -> Option<SharedState> {
+        None
     }
 
     /// A raw prompt; `stop_sequences` end generation where they match the

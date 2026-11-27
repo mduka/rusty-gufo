@@ -64,6 +64,16 @@ impl<R: TextModelRunner> PoolRequest<R> {
         self.inner.as_ref().map_or(&[], |i| i.prompt())
     }
 
+    /// The prompt's context (images, input identity), if any.
+    pub fn prompt_context(&self) -> Option<&R::PromptContext> {
+        self.inner.as_ref()?.prompt_context()
+    }
+
+    /// The session's shared-state account (Gufo #715), or `None`.
+    pub fn state_account(&self) -> Option<Arc<gufo_mem::StateAccount>> {
+        self.inner.as_ref()?.state_account()
+    }
+
     /// Prompt tokens already in the model state, restored or prefilled.
     pub fn prefill_position(&self) -> usize {
         self.inner.as_ref().map_or(0, |i| i.prefill_position())

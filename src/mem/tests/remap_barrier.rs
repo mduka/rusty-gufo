@@ -1,7 +1,9 @@
 //! Port of `tests/mem/remap_barrier_test.cpp`: the remap barrier's
 //! bookkeeping on the CPU (which addresses are clean, which remaps wait for a
-//! barrier, and how other threads' device work is held back while one runs).
-//! Whether the device then reaches the new memory is the region test's part.
+//! barrier, when it drains the device and flushes its translations, and how
+//! other threads' device work is held back while one runs). Whether the
+//! device then reaches the new memory is the part of the region test and the
+//! remap probes.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -14,7 +16,8 @@ static DRAINS: AtomicI32 = AtomicI32::new(0);
 static IN_DRAIN: AtomicBool = AtomicBool::new(false);
 static ENTERED_DURING_DRAIN: AtomicI32 = AtomicI32::new(0);
 static FLUSHES: AtomicI32 = AtomicI32::new(0);
-static FLUSH_WORKS: AtomicBool = AtomicBool::new(true);
+static FLUSH_FAILURES: AtomicI32 = AtomicI32::new(0);
+static DRAINS_AT_FLUSH: AtomicI32 = AtomicI32::new(0);
 
 /// The barrier is process-wide: its tests run one at a time, as upstream's
 /// run in one thread.
@@ -25,10 +28,39 @@ fn serial() -> MutexGuard<'static, ()> {
 
 /// Returns at once, as a wait on an idle device does: a slow one would read
 /// as work still running.
-fn drain() {
+fn drain() -> bool {
     IN_DRAIN.store(true, Ordering::SeqCst);
     DRAINS.fetch_add(1, Ordering::SeqCst);
     IN_DRAIN.store(false, Ordering::SeqCst);
+    true
+}
+
+/// A drain that may not wait here, as on a thread that captures a graph.
+fn refused_drain() -> bool {
+    false
+}
+
+/// Rust only: a settle whose drain is refused settles nothing (no address
+/// clean, no note answered) and says so; the next settle with a drain that
+/// runs does the work.
+#[test]
+fn a_refused_drain_settles_nothing() {
+    let _serial = serial();
+    RemapBarrier::set_device_drain(Some(refused_drain));
+    let before = RemapBarrier::stats();
+    let stamp = RemapBarrier::stamp();
+    RemapBarrier::note_remap();
+    assert!(!RemapBarrier::settle());
+    assert!(!RemapBarrier::clean(stamp) && RemapBarrier::pending());
+    let refused = RemapBarrier::stats();
+    assert_eq!(refused.undrained, before.undrained + 1);
+    assert_eq!(refused.settles, before.settles);
+    // The gate is open again: another thread's work is not held back.
+    let _work = DeviceWorkScope::new();
+    drop(_work);
+    RemapBarrier::set_device_drain(Some(drain));
+    assert!(RemapBarrier::settle());
+    assert!(RemapBarrier::clean(stamp) && !RemapBarrier::pending());
 }
 
 #[test]
@@ -42,7 +74,7 @@ fn stamps() {
     assert!(RemapBarrier::pending());
     let before = RemapBarrier::stats();
     let start = Instant::now();
-    RemapBarrier::settle();
+    assert!(RemapBarrier::settle());
     // The barrier kept the device idle for its whole idle time.
     assert!(start.elapsed() >= Duration::from_micros(RemapBarrier::IDLE_MICROS));
     assert!(RemapBarrier::clean(first) && !RemapBarrier::pending());
@@ -52,7 +84,7 @@ fn stamps() {
     let after = RemapBarrier::stats();
     assert_eq!(after.settles, before.settles + 1);
     assert!(after.micros >= before.micros + RemapBarrier::IDLE_MICROS);
-    RemapBarrier::settle();
+    assert!(RemapBarrier::settle());
     assert!(RemapBarrier::clean(second));
 }
 
@@ -61,38 +93,69 @@ fn drains_before_and_after_the_idle_time() {
     let _serial = serial();
     RemapBarrier::set_device_drain(Some(drain));
     let before = DRAINS.load(Ordering::SeqCst);
-    RemapBarrier::settle();
+    assert!(RemapBarrier::settle());
     // Once before the idle time and once after it, to find work still
     // running.
     assert!(DRAINS.load(Ordering::SeqCst) >= before + 2);
 }
 
-/// Counts its calls; reports a failed flush while `FLUSH_WORKS` is false.
+/// Notes the drains it follows and counts its calls; fails while
+/// `FLUSH_FAILURES` is not 0 (counting a positive one down: attempts that
+/// fail before one works; negative: all fail).
 fn flush() -> bool {
+    DRAINS_AT_FLUSH.store(DRAINS.load(Ordering::SeqCst), Ordering::SeqCst);
     FLUSHES.fetch_add(1, Ordering::SeqCst);
-    FLUSH_WORKS.load(Ordering::SeqCst)
+    let failures = FLUSH_FAILURES.load(Ordering::SeqCst);
+    if failures > 0 {
+        FLUSH_FAILURES.store(failures - 1, Ordering::SeqCst);
+    }
+    failures == 0
 }
 
-/// Rust only: a settle also flushes the device's translations, once, and
-/// counts a flush that failed; the idle time still makes the address clean.
+/// The barrier flushes the device's translations once per call, after the
+/// idle time and its drains. A flush that keeps failing fails the call:
+/// nothing it covers is clean or answered until a later call flushes
+/// (`Flush`, gufo-org/gufo#1429).
 #[test]
 fn flushes_translations_after_the_idle_time() {
     let _serial = serial();
+    RemapBarrier::set_device_drain(Some(drain));
     RemapBarrier::set_translation_flush(Some(flush));
+    let flushes = || FLUSHES.load(Ordering::SeqCst);
+    let start = flushes();
+    let drained = DRAINS.load(Ordering::SeqCst);
     let before = RemapBarrier::stats();
-    let flushes = FLUSHES.load(Ordering::SeqCst);
-    let first = RemapBarrier::stamp();
-    RemapBarrier::settle();
-    assert_eq!(FLUSHES.load(Ordering::SeqCst), flushes + 1);
-    assert!(RemapBarrier::clean(first));
+    assert!(RemapBarrier::settle());
+    assert_eq!(flushes(), start + 1);
+    assert!(DRAINS_AT_FLUSH.load(Ordering::SeqCst) >= drained + 2);
     assert_eq!(RemapBarrier::stats().unflushed, before.unflushed);
-    FLUSH_WORKS.store(false, Ordering::SeqCst);
-    let second = RemapBarrier::stamp();
-    RemapBarrier::settle();
-    FLUSH_WORKS.store(true, Ordering::SeqCst);
+    // One failed attempt: the next one flushes.
+    FLUSH_FAILURES.store(1, Ordering::SeqCst);
+    let retried = RemapBarrier::stamp();
+    assert!(RemapBarrier::settle());
+    assert_eq!(flushes(), start + 3);
+    assert!(RemapBarrier::clean(retried));
+    assert_eq!(RemapBarrier::stats().unflushed, before.unflushed);
+    // Every attempt fails: the address stays dirty, the remap waits.
+    FLUSH_FAILURES.store(-1, Ordering::SeqCst);
+    let stamp = RemapBarrier::stamp();
+    RemapBarrier::note_remap();
+    let settled = RemapBarrier::settle();
+    FLUSH_FAILURES.store(0, Ordering::SeqCst);
+    assert!(!settled);
+    assert_eq!(flushes(), start + 3 + RemapBarrier::FLUSH_ATTEMPTS as i32);
+    assert!(!RemapBarrier::clean(stamp) && RemapBarrier::pending());
+    assert_eq!(RemapBarrier::stats().unflushed, before.unflushed + 1);
+    // The gate is open again: another thread's work is not held back.
+    drop(DeviceWorkScope::new());
+    // The next call that flushes settles both.
+    assert!(RemapBarrier::settle());
+    assert!(RemapBarrier::clean(stamp) && !RemapBarrier::pending());
+    // Without a flush the barrier relies on the idle time alone.
     RemapBarrier::set_translation_flush(None);
-    assert_eq!(FLUSHES.load(Ordering::SeqCst), flushes + 2);
-    assert!(RemapBarrier::clean(second));
+    let flushed = flushes();
+    assert!(RemapBarrier::settle());
+    assert_eq!(flushes(), flushed);
     assert_eq!(RemapBarrier::stats().unflushed, before.unflushed + 1);
 }
 
@@ -134,7 +197,7 @@ fn holds_others_back() {
         for _ in 0..20 {
             let stamp = RemapBarrier::stamp();
             RemapBarrier::note_remap();
-            RemapBarrier::settle();
+            assert!(RemapBarrier::settle());
             assert!(RemapBarrier::clean(stamp) && !RemapBarrier::pending());
             // The held worker resumes once the barrier ends. Barriers back to
             // back close the gate again before a waiter wakes, so give it the
@@ -181,7 +244,7 @@ fn hold_and_release() {
             let _work = DeviceWorkScope::new();
             entered.store(true, Ordering::SeqCst);
         });
-        RemapBarrier::settle();
+        assert!(RemapBarrier::settle());
         second.join().unwrap();
     });
     assert!(entered.load(Ordering::SeqCst));

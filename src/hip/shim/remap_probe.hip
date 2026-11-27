@@ -1,4 +1,4 @@
-// Probe kernels of the remap barrier's GPU tests (feature `remap`), after
+// Probe kernels of the remap barrier's GPU tests (feature `gpu`), after
 // Gufo v0.36.0's docs/internal/state-memory-shared-pages/{rules,idle2}.hip.
 // A test fills pages through one address and reads them through another, so
 // it sees which page an address reaches by the device's own translation (a

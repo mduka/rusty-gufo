@@ -228,10 +228,15 @@ These apply to every modality, before or after the subcommand:
   port will not answer. Use `--host ::` to listen on IPv6 and IPv4 together.
 - `--sessions` (`-j`) — preallocated GPU request sessions. In practice: more
   sessions means more requests can compute at once, at the cost of memory
-  per session. This option applies to LLM serving; image and speech servers use
-  their own bounded queues. The embedding server packs waiting text requests
-  into shared device batches and runs each request with images in its own
-  batch. `--max-connections` bounds the waiting requests.
+  per session. Each session reserves memory for a full context; with Qwen3.8
+  Flash-Next, Qwen3.8 27B and DeepSeek V4 Flash on Linux, more sessions than
+  fit at full context share the memory of those that do: a request runs when
+  its prompt and the first 8,192 generated tokens fit, and waits otherwise
+  ([server guide](SERVER.md#shared-session-state)). This option applies to
+  LLM serving; image and speech servers use their own bounded queues. The
+  embedding server packs waiting text requests into shared device batches and
+  runs each request with images in its own batch. `--max-connections` bounds
+  the waiting requests.
 - `--max-connections` — maximum HTTP connections serving a request. In
   practice: clients beyond the limit are refused (503) instead of piling up.
   A connection stops counting once its response is fully written, so a client

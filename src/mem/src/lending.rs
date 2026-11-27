@@ -3,34 +3,39 @@
 //! come from the state pool, are mapped for the device and the CPU at one
 //! address, and are lent to regions when the host is at its floor.
 //!
-//! Lent pages land at addresses of regions that never had a page (regions
-//! only grow while remapping is off), and the range itself never maps an
-//! address a second time: a page index whose mapping failed after it was
-//! made, or that lost its page, is retired. Decommitting pages (Gufo #1275)
-//! is left out until remapping is decided: it would give an address's page
-//! back and commit a new one there later.
+//! Under host pressure the cache gives whole free pages back to the driver
+//! ([`LendableRange::decommit`], Gufo #1275) and commits new ones at the
+//! same addresses later. Such an address is dirty until the remap barrier
+//! ran: a commit there notes the remap ([`RemapBarrier::note_remap`]), and
+//! the cache settles before the device writes a capture into it. A page
+//! index whose mapping failed after it was made, or whose decommit could not
+//! unmap it, is retired.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use crate::backend::{LendBackend, ViewMapError};
+use crate::backend::{LendBackend, ViewDecommit, ViewMapError};
 use crate::ledger::{PAGE_BYTES, StateLedger, round_up_to_page};
 use crate::lendable::{Decommitted, LendableRange, RestorePage, SelectPages};
 use crate::page_pool::{PageLender, PagePool};
+use crate::remap_barrier::RemapBarrier;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageState {
-    /// No page yet; the address never had one.
+    /// No page: the address never had one, or a decommit gave it back.
     Absent,
     Committed,
     /// Mapped into a region too, until it comes back.
     Lent,
-    /// The address lost a mapping: never used again while remapping is off.
+    /// A mapping failed after it was made, or a decommit could not unmap
+    /// the page: never used again.
     Retired,
 }
 
 struct Pages {
     state: Vec<PageState>,
+    /// [`RemapBarrier::stamp`] of each page's last decommit; 0 without one.
+    unmapped_at: Vec<u64>,
     /// Page index by page key, for pages that come back.
     index: HashMap<usize, usize>,
 }
@@ -89,6 +94,7 @@ impl<B: LendBackend> LendingRange<B> {
             address,
             state: Mutex::new(Pages {
                 state: vec![PageState::Absent; pages],
+                unmapped_at: vec![0; pages],
                 index: HashMap::new(),
             }),
             owner: Mutex::new(None),
@@ -172,7 +178,8 @@ impl<B: LendBackend> LendableRange for LendingRange<B> {
             match pages.state[p] {
                 PageState::Absent => {}
                 PageState::Committed | PageState::Lent => continue,
-                // An address that lost its page backs nothing again.
+                // An index whose page could not be mapped or unmapped backs
+                // nothing again.
                 PageState::Retired => {
                     complete = false;
                     break;
@@ -227,6 +234,11 @@ impl<B: LendBackend> LendableRange for LendingRange<B> {
                 Ok(()) => {
                     pages.state[p] = PageState::Committed;
                     ledger.add_lendable(PAGE_BYTES);
+                    // A page committed where another was decommitted: the
+                    // cache settles before the device writes a capture there.
+                    if !RemapBarrier::clean(pages.unmapped_at[p]) {
+                        RemapBarrier::note_remap();
+                    }
                     // Lent pages find their way back by key.
                     if let (Some(key), Some(lender)) = (key, lender.as_ref()) {
                         pages.index.insert(key, p);
@@ -259,11 +271,63 @@ impl<B: LendBackend> LendableRange for LendingRange<B> {
         *self.owner.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// Gives nothing back: every page passed in stays committed. Unmapping a
-    /// page and committing a new one at its address later is a remap, which
-    /// stays off until the remap barrier is qualified on this host.
-    fn decommit(&self, _pages: &[usize]) -> Decommitted {
-        Decommitted::default()
+    /// The backend unmaps the committed pages among `pages` (the CPU view
+    /// first) and they go back to the driver; a later commit backs their
+    /// addresses again behind the remap barrier. No lock of this range is
+    /// held meanwhile: the backend may wait for the device and for graph
+    /// captures, and pages that regions release return here. A page lent
+    /// meanwhile, or in use by a host access, stays as it is.
+    fn decommit(&self, pages: &[usize]) -> Decommitted {
+        let candidates: Vec<usize> = {
+            let state = self.lock();
+            let mut candidates: Vec<usize> = pages
+                .iter()
+                .copied()
+                .filter(|&p| state.state.get(p) == Some(&PageState::Committed))
+                .collect();
+            candidates.sort_unstable();
+            candidates.dedup();
+            candidates
+        };
+        if candidates.is_empty() {
+            return Decommitted::default();
+        }
+        let backend = self.pool.backend();
+        let results = backend.decommit_view(&self.view, &candidates);
+        // The device may still reach the old pages through these addresses
+        // until the barrier; a stamp taken after the unmaps covers them.
+        let stamp = RemapBarrier::stamp();
+        let ledger = StateLedger::process();
+        let mut result = Decommitted::default();
+        let mut released = Vec::new();
+        {
+            let mut state = self.lock();
+            for (&p, outcome) in candidates.iter().zip(results) {
+                match outcome {
+                    ViewDecommit::Released(page) => {
+                        if let Some(key) = backend.page_key(&page) {
+                            state.index.remove(&key);
+                            // A later page with the same key never goes here.
+                            self.pool.clear_home(key);
+                        }
+                        state.state[p] = PageState::Absent;
+                        state.unmapped_at[p] = stamp;
+                        ledger.remove_lendable(PAGE_BYTES);
+                        result.released.push(p);
+                        released.push(page);
+                    }
+                    ViewDecommit::Retired => {
+                        state.state[p] = PageState::Retired;
+                        ledger.remove_lendable(PAGE_BYTES);
+                        result.retired.push(p);
+                    }
+                    ViewDecommit::Kept => {}
+                }
+            }
+        }
+        // To the driver, and so to the host (`hipMemRelease`).
+        drop(released);
+        result
     }
 }
 

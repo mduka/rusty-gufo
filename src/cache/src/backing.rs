@@ -26,10 +26,11 @@
 //! admission rule allows; only those pages are lent back to sessions, whole
 //! pages whose blocks are all free, evicting retained checkpoints
 //! ([`BackingPoolConfig::shed`]) while too few are. A lent page's blocks
-//! stay reserved until it comes back. Segments of state pages are never
-//! released (idle, trim, host pressure): giving a page back and committing
-//! another at its address later is a remap, which stays off (Gufo #1275's
-//! state-page surrender is left out until remapping is decided).
+//! stay reserved until it comes back. Under host memory pressure
+//! ([`CommittedBackingPool::surrender`], Gufo #1275) whole free state pages
+//! go back to the driver, their blocks reserved, and growth commits them
+//! again at their addresses before any new segment; segments of state pages
+//! are never released whole (idle, trim).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -146,7 +147,8 @@ pub struct SegmentMemory {
     pages: Arc<dyn Memory>,
     blocks: Vec<ResourceCharge>,
     bytes: usize,
-    /// State pages of the pool's range, never released.
+    /// State pages of the pool's range: never released whole; their free
+    /// pages go back to the host only under pressure.
     state_pages: bool,
 }
 
@@ -383,10 +385,38 @@ struct Lending {
     admit: Option<AdmitStatePages>,
     shed: Option<Shed>,
     may_lend: Option<MayLend>,
-    /// Per state page: the reservation of its blocks while it is lent.
-    lent: Mutex<Vec<Option<ResourceReservation>>>,
+    /// Per state page: why its blocks are reserved, if they are.
+    held: Mutex<Vec<Option<Held>>>,
     lent_pages: AtomicUsize,
     lent_total: AtomicUsize,
+    /// Bytes of state pages given back to the host and not committed again.
+    surrendered_bytes: AtomicUsize,
+}
+
+/// The reservation of a state page's blocks, and why they are reserved.
+struct Held {
+    why: HeldFor,
+    /// Dropping it frees the blocks.
+    _reservation: ResourceReservation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldFor {
+    /// Lent to a session until it comes back.
+    Lent,
+    /// Given back to the host until growth commits it again.
+    Surrendered,
+    /// A decommit could not unmap it: reserved for good.
+    Retired,
+}
+
+impl Held {
+    fn new(why: HeldFor, reservation: ResourceReservation) -> Self {
+        Self {
+            why,
+            _reservation: reservation,
+        }
+    }
 }
 
 struct Idle {
@@ -464,9 +494,10 @@ impl CommittedBackingPool {
                 admit: config.admit_state_pages,
                 shed: config.shed,
                 may_lend: config.may_lend,
-                lent: Mutex::new((0..capacity.div_ceil(page_blocks)).map(|_| None).collect()),
+                held: Mutex::new((0..capacity.div_ceil(page_blocks)).map(|_| None).collect()),
                 lent_pages: AtomicUsize::new(0),
                 lent_total: AtomicUsize::new(0),
+                surrendered_bytes: AtomicUsize::new(0),
             }
         });
         let segment_count = capacity.div_ceil(segment_blocks);
@@ -706,29 +737,33 @@ impl CommittedBackingPool {
     }
 
     /// Gives up to about `bytes` of committed backing whose blocks are all
-    /// free back to the host, whole segments of host pages from the top,
-    /// the reserve included, and returns the bytes released (`Surrender`,
-    /// host memory pressure). Nothing is evicted here. Released backing
-    /// comes back as captures need it, under the usual growth rules. State
-    /// pages stay committed while remapping is off.
+    /// free back to the host and returns the bytes released (`Surrender`,
+    /// host memory pressure): whole state pages from the top first, their
+    /// blocks reserved until growth commits them again, before any new
+    /// segment and under the same admission rule; then whole segments of
+    /// host pages from the top, the reserve included, which come back as
+    /// captures need them, under the usual growth rules. Nothing is evicted
+    /// here. Call it only while no device work runs: unmapping a state page
+    /// waits for the device.
     pub fn surrender(&self, bytes: usize) -> usize {
         if bytes == 0 {
             return 0;
         }
         let shared = &self.shared;
         let before = shared.segment_count();
-        let released = {
+        let (state_pages, released) = {
             let _growth = lock(&shared.growth);
+            let state_pages = shared.surrender_state_pages(bytes);
+            let mut released = state_pages * shared.page_bytes();
             let mut taken = Vec::new();
             {
                 let mut segments = lock(&shared.segments);
-                let mut released = 0;
                 for slot in segments.iter_mut().rev() {
                     if released >= bytes {
                         break;
                     }
-                    // State pages stay: a page given back would later be
-                    // committed again at its address (a remap).
+                    // Segments of state pages stay; their free pages went
+                    // above.
                     if slot.as_ref().is_some_and(|segment| {
                         Arc::strong_count(segment) == 1 && !segment.state_pages
                     }) && let Some(segment) = slot.take()
@@ -739,18 +774,25 @@ impl CommittedBackingPool {
                 }
             }
             // Pages drop before their block charges.
-            let released: usize = taken.iter().map(|segment| segment.bytes).sum();
             drop(taken);
-            released
+            (state_pages, released)
         };
         if released != 0 {
             shared.event(&format!(
-                "schema=component-cache-v1 event=backing_released reason=host_pressure segments={} released_bytes={released} committed_bytes={}",
+                "schema=component-cache-v1 event=backing_released reason=host_pressure segments={} state_pages={state_pages} released_bytes={released} committed_bytes={}",
                 before - shared.segment_count(),
                 shared.block_count() * shared.block_bytes
             ));
         }
         released
+    }
+
+    /// Bytes of state pages given back to the host and not committed again
+    /// (`SurrenderedBytes` without the host segments, which leave the pool).
+    pub fn surrendered_bytes(&self) -> usize {
+        self.shared.lending.as_ref().map_or(0, |lending| {
+            lending.surrendered_bytes.load(Ordering::Relaxed)
+        })
     }
 
     /// Ends loading: with state pages, later segments take free host pages
@@ -780,9 +822,8 @@ impl CommittedBackingPool {
             .map_or(0, |lending| lending.lent_total.load(Ordering::Relaxed))
     }
 
-    /// Committed bytes of segments of host pages: what releases and
-    /// [`surrender`](Self::surrender) can give back once their payloads are
-    /// gone. Segments of state pages stay committed.
+    /// Committed bytes of segments of host pages: what releases can give
+    /// back once their payloads are gone. Segments of state pages stay.
     pub fn host_page_bytes(&self) -> usize {
         lock(&self.shared.segments)
             .iter()
@@ -790,6 +831,25 @@ impl CommittedBackingPool {
             .filter(|segment| !segment.state_pages)
             .map(|segment| segment.bytes)
             .sum()
+    }
+
+    /// Committed bytes [`surrender`](Self::surrender) can give back once
+    /// their payloads are gone: segments of host pages, and the state pages
+    /// that are neither lent, given back already, nor retired.
+    pub fn releasable_bytes(&self) -> usize {
+        let shared = &self.shared;
+        let host = self.host_page_bytes();
+        let Some(lending) = &shared.lending else {
+            return host;
+        };
+        let state: usize = lock(&shared.segments)
+            .iter()
+            .flatten()
+            .filter(|segment| segment.state_pages)
+            .map(|segment| segment.bytes)
+            .sum();
+        let held = lock(&lending.held).iter().flatten().count() * shared.page_bytes();
+        host + state.saturating_sub(held)
     }
 
     /// Rejects a whole capture only when its rounded payloads exceed free
@@ -1156,11 +1216,16 @@ impl Shared {
     }
 
     /// Commits the lowest uncommitted segment unless another thread
-    /// committed one after `seen`.
+    /// committed one after `seen`. State pages given back under host
+    /// pressure come back first, under the same rule as new ones.
     fn grow(&self, seen: u64) -> Result<Growth> {
         let _growth = lock(&self.growth);
         if self.generation.load(Ordering::Acquire) != seen {
             return Ok(Growth::Retry);
+        }
+        if self.recommit() {
+            self.generation.fetch_add(1, Ordering::Release);
+            return Ok(Growth::Committed);
         }
         let Some(index) = lock(&self.segments).iter().position(Option::is_none) else {
             return Ok(Growth::Refused);
@@ -1273,6 +1338,130 @@ impl Shared {
         Ok(Growth::Committed)
     }
 
+    /// The bytes of one state page; 0 without state pages.
+    fn page_bytes(&self) -> usize {
+        self.lending
+            .as_ref()
+            .map_or(0, |lending| lending.range.page_bytes())
+    }
+
+    /// The blocks of state page `p` while its segment holds state pages.
+    fn state_page_blocks<'a>(
+        &self,
+        lending: &Lending,
+        segments: &'a [Option<Arc<SegmentMemory>>],
+        p: usize,
+    ) -> Option<&'a [ResourceCharge]> {
+        let first = p * lending.page_blocks;
+        let index = first / self.segment_blocks;
+        let segment = segments
+            .get(index)?
+            .as_ref()
+            .filter(|segment| segment.state_pages)?;
+        let local = first - index * self.segment_blocks;
+        // None for a partial last page.
+        segment.blocks.get(local..local + lending.page_blocks)
+    }
+
+    /// Gives back whole committed state pages whose blocks are all free,
+    /// from the top, until about `want` bytes went; the growth lock is held.
+    /// Their blocks stay reserved ([`Held::Surrendered`]) until
+    /// [`Shared::recommit`]. Returns the pages released.
+    fn surrender_state_pages(&self, want: usize) -> usize {
+        let Some(lending) = &self.lending else {
+            return 0;
+        };
+        let page = lending.range.page_bytes();
+        let mut chosen = Vec::new();
+        {
+            let segments = lock(&self.segments);
+            let mut held = lock(&lending.held);
+            for p in (0..held.len()).rev() {
+                if chosen.len() * page >= want {
+                    break;
+                }
+                if held[p].is_some() {
+                    continue; // Lent, given back, or retired.
+                }
+                let Some(blocks) = self.state_page_blocks(lending, &segments, p) else {
+                    continue; // Not committed, host pages, or a partial page.
+                };
+                if ResourceCharge::find_free_backing(blocks, blocks.len(), false)
+                    .map_or(true, |offset| offset != 0)
+                {
+                    continue;
+                }
+                // A capture may take one of them meanwhile.
+                let Ok(reservation) = ResourceCharge::reserve_backing_group(
+                    blocks,
+                    ResourceCategory::BackingAssigned,
+                ) else {
+                    continue;
+                };
+                held[p] = Some(Held::new(HeldFor::Surrendered, reservation));
+                chosen.push(p);
+            }
+        }
+        if chosen.is_empty() {
+            return 0;
+        }
+        // Without this pool's locks: the range may wait for the device and
+        // for graph captures, and regions return lent pages meanwhile.
+        let result = lending.range.decommit(&chosen);
+        let mut held = lock(&lending.held);
+        for &p in &result.retired {
+            if let Some(page) = held[p]
+                .as_mut()
+                .filter(|page| page.why == HeldFor::Surrendered)
+            {
+                page.why = HeldFor::Retired;
+            }
+        }
+        // Pages the range kept committed are the cache's again.
+        for &p in &chosen {
+            if !result.released.contains(&p) && !result.retired.contains(&p) {
+                held[p] = None;
+            }
+        }
+        lending
+            .surrendered_bytes
+            .fetch_add(result.released.len() * page, Ordering::Relaxed);
+        result.released.len()
+    }
+
+    /// Commits the lowest state page given back under host pressure again,
+    /// at its address, when the state-page rule admits a page; the growth
+    /// lock is held. False when none is given back or the rule or the host
+    /// refuses: pinned segments and new growth then follow their own rules,
+    /// as without state pages.
+    fn recommit(&self) -> bool {
+        let Some(lending) = &self.lending else {
+            return false;
+        };
+        if lending.surrendered_bytes.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let Some(p) = lock(&lending.held).iter().position(|held| {
+            held.as_ref()
+                .is_some_and(|held| held.why == HeldFor::Surrendered)
+        }) else {
+            return false;
+        };
+        let page = lending.range.page_bytes();
+        if !lending.admit.as_ref().is_some_and(|admit| admit(page))
+            || !lending
+                .range
+                .commit(p, 1, !self.serving.load(Ordering::Acquire))
+        {
+            return false;
+        }
+        lending.surrendered_bytes.fetch_sub(page, Ordering::Relaxed);
+        // The reservation goes: the page's blocks are free again.
+        let reservation = lock(&lending.held)[p].take();
+        drop(reservation);
+        true
+    }
+
     /// Up to `want` committed state pages whose blocks are all free,
     /// reserved for sessions until [`Shared::restore_page`] (`SelectPages`):
     /// evicts one retained checkpoint at a time while too few are free. Runs
@@ -1295,27 +1484,17 @@ impl Shared {
         for sheds in 0.. {
             {
                 let segments = lock(&self.segments);
-                let mut lent = lock(&lending.lent);
+                let mut held = lock(&lending.held);
                 // From the top: the forward cursor refills low blocks first.
-                for p in (0..lent.len()).rev() {
+                for p in (0..held.len()).rev() {
                     if out.len() - start >= want {
                         break;
                     }
-                    if lent[p].is_some() {
-                        continue;
+                    if held[p].is_some() {
+                        continue; // Lent, given back, or retired.
                     }
-                    let first = p * lending.page_blocks;
-                    let index = first / self.segment_blocks;
-                    let Some(segment) = segments[index]
-                        .as_ref()
-                        .filter(|segment| segment.state_pages)
-                    else {
-                        continue; // Not committed, or host pages.
-                    };
-                    let local = first - index * self.segment_blocks;
-                    let Some(blocks) = segment.blocks.get(local..local + lending.page_blocks)
-                    else {
-                        continue; // A partial last page.
+                    let Some(blocks) = self.state_page_blocks(lending, &segments, p) else {
+                        continue; // Not committed, host pages, or a partial page.
                     };
                     if ResourceCharge::find_free_backing(blocks, blocks.len(), false)
                         .map_or(true, |offset| offset != 0)
@@ -1329,7 +1508,7 @@ impl Shared {
                     ) else {
                         continue;
                     };
-                    lent[p] = Some(reservation);
+                    held[p] = Some(Held::new(HeldFor::Lent, reservation));
                     out.push(p);
                     lending.lent_pages.fetch_add(1, Ordering::Relaxed);
                     lending.lent_total.fetch_add(1, Ordering::Relaxed);
@@ -1350,7 +1529,12 @@ impl Shared {
         let Some(lending) = &self.lending else {
             return;
         };
-        let reservation = lock(&lending.lent).get_mut(page).and_then(Option::take);
+        let reservation = {
+            let mut held = lock(&lending.held);
+            held.get_mut(page)
+                .filter(|slot| slot.as_ref().is_some_and(|held| held.why == HeldFor::Lent))
+                .and_then(Option::take)
+        };
         if reservation.is_some() {
             lending.lent_pages.fetch_sub(1, Ordering::Relaxed);
         }
@@ -1361,8 +1545,8 @@ impl Drop for Shared {
     fn drop(&mut self) {
         if let Some(lending) = &self.lending {
             lending.range.clear_owner();
-            // Lent reservations go before the blocks they hold.
-            lock(&lending.lent).clear();
+            // Reservations go before the blocks they hold.
+            lock(&lending.held).clear();
         }
     }
 }

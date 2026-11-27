@@ -97,7 +97,7 @@ pub(crate) enum HiddenSource {
     /// The session's kept trunk rows (`max_speculative` of them).
     Kept,
     /// The residual of the trunk batch that just ran, still in scratch
-    /// (`max_batch` rows): prefill catches up at once.
+    /// (the row set's rows): prefill catches up at once.
     Trunk,
 }
 
@@ -117,7 +117,7 @@ pub(crate) struct MtpBody {
 }
 
 impl Executor {
-    /// Runs the draft block over `tokens` (at most `max_batch`) at the
+    /// Runs the draft block over `tokens` (at most the row set's rows) at the
     /// session's MTP position. The hidden input of token i is kept trunk row
     /// `hidden_row + i`, or with `hidden_row < 0` (one token) the block's own
     /// residual from the previous call (`MtpForward`).
@@ -151,12 +151,15 @@ impl Executor {
         if !session.mtp_enabled || self.core.model.mtp.is_none() {
             return Err("no MTP block loaded".into());
         }
+        // The rows of the row set in use (`scratch_rows_`): a wide pass's
+        // catch-up runs on the wide set.
+        let scratch_rows = self.core.widths.scratch_rows as u32;
         let source_rows = match source {
             HiddenSource::Kept => options.max_speculative,
-            HiddenSource::Trunk => options.max_batch,
+            HiddenSource::Trunk => scratch_rows,
         };
         if n == 0
-            || n > options.max_batch
+            || n > scratch_rows
             || (hidden_row < 0 && n != 1)
             || (hidden_row >= 0 && hidden_row as u32 + n > source_rows)
         {
@@ -723,7 +726,7 @@ impl Core {
         let mtp = mtp.as_mut().ok_or("no MTP block loaded")?;
         let source_rows = match b.source {
             HiddenSource::Kept => self.options.max_speculative,
-            HiddenSource::Trunk => self.options.max_batch,
+            HiddenSource::Trunk => self.widths.scratch_rows as u32,
         };
         let row = control
             .hidden_row(n, source_rows)

@@ -85,8 +85,9 @@ mod memory;
 mod probe;
 mod queues;
 mod record;
-#[cfg(feature = "remap")]
+#[cfg(feature = "gpu")]
 pub mod remap_probe;
+pub mod scratch_arena;
 mod stream;
 pub mod sys;
 mod table;

@@ -52,7 +52,7 @@ use crate::logging::{self, LogLevel};
 use crate::logprobs::{
     completion_logprobs, parse_logprobs, parse_responses_logprobs, unicode_length,
 };
-use crate::metrics::{prometheus_text, record_server_metrics};
+use crate::metrics::{prometheus_text, record_server_metrics, shared_state_metrics};
 use crate::openai_chat::{
     ApiCompat, ResponsesReasoningTarget, count_openai_input_tokens, handle_apply_template,
     handle_openai_chat, handle_openai_chat_input_tokens, parse_anthropic_image,

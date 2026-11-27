@@ -478,12 +478,11 @@ impl<B: StateBackend> PagePool<B> {
     /// reaches memory mapped where other memory was unmapped
     /// (`SettleRemaps` without the queued copies and clears of shared
     /// pages). Call it on the thread that runs the model, between its
-    /// launches. Two atomic reads when nothing waits.
+    /// launches. Two atomic reads when nothing waits. False when a remap
+    /// waits and the barrier could not settle it on this thread (it
+    /// captures a graph): the remapped addresses may not be used yet.
     pub fn settle_remaps(&self) -> bool {
-        if RemapBarrier::pending() {
-            RemapBarrier::settle();
-        }
-        true
+        !RemapBarrier::pending() || RemapBarrier::settle()
     }
 
     fn run(self: Arc<Self>) {

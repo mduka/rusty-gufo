@@ -1494,7 +1494,7 @@ mod flash_next {
                 }
                 // A full aligned prefix already warms the chunk shapes and
                 // GEMM plans; other shapes need an untimed pass first.
-                let chunk = model.prefill_capacity() as usize;
+                let chunk = model.planned_chunk();
                 let warm_prefix = chunk > 0
                     && depth >= chunk
                     && depth.is_multiple_of(chunk)

@@ -18,8 +18,8 @@ use gufo_core::text::{
 };
 
 use crate::backend::{
-    GenerationRequest, GenerationResult, SamplingDefaults, SessionState, StreamCallbacks,
-    TextGenerationBackend, TokenCallback,
+    GenerationRequest, GenerationResult, SamplingDefaults, SessionState, SharedState,
+    StreamCallbacks, TextGenerationBackend, TokenCallback,
 };
 use crate::logging;
 use crate::pool::TextRunnerPool;
@@ -715,6 +715,10 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
 
     fn session_states(&self) -> Vec<SessionState> {
         self.scheduler.session_states()
+    }
+
+    fn shared_state(&self) -> Option<SharedState> {
+        self.scheduler.shared_state_snapshot()
     }
 
     fn sampling_defaults(&self) -> SamplingDefaults {

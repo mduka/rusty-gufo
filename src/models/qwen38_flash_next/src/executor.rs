@@ -1,14 +1,17 @@
 //! The trunk on the GPU for one session at a time, a port of `Executor`
-//! (`kernels/rocm/executor.cpp`): scratch sized once for `max_batch`
-//! tokens, prefill, decode and verification forwards with every route of
-//! the C++ executor, decode graphs per batch shape that read positions from
-//! device memory, and rollback of a speculative batch.
+//! (`kernels/rocm/executor.cpp`): scratch sized once for the narrow passes,
+//! and where state is demand-mapped a second set of the row buffers for
+//! passes up to `max_batch` rows, whose pages are mapped only while such
+//! passes run (#952); prefill, decode and verification forwards with every
+//! route of the C++ executor, decode graphs per batch shape that read
+//! positions from device memory, and rollback of a speculative batch.
 
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gufo_hip::blas::BlasLt;
+use gufo_hip::scratch_arena::{ScratchArena, TransientHold};
 use gufo_hip::{DeviceTensor, Event, LaunchError, Stream};
 use gufo_mem::StateBytes;
 use gufo_qwen::vision::{Encoder, Prompt};
@@ -24,15 +27,113 @@ use crate::ngram::{NgramCounters, NgramGatherOwner, NgramHistory, NgramTable, ha
 use crate::rope_scaling::{RopeScaling, YarnRope, make_yarn_rope};
 use crate::routes::{Ctx, Error, Route, launch_error};
 use crate::state::{
-    Host, Q8tKey, ROLLBACK_ROWS, Scratch, Session, Stage, VEC_BATCH, gdn_rollback_row_floats,
+    Host, Q8tKey, ROLLBACK_ROWS, RowMemory, RowScratch, Scratch, Session, Stage, VEC_BATCH,
+    gdn_rollback_row_floats,
 };
 use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
 static NEXT_EXECUTOR: AtomicU64 = AtomicU64::new(1);
 
+/// Address space reserved per row of the widest pass for its row set
+/// (`kArenaRowBytesBound`): about 0.4 MiB per row, plus 2 MiB alignment per
+/// buffer.
+const ARENA_ROW_BYTES_BOUND: usize = 1 << 20;
+/// Memory a wide pass needs beyond its row set (`kWidePassSpare`): its own
+/// K/V, indexer and checkpoint pages.
+const WIDE_PASS_SPARE: usize = 1 << 30;
+
+/// The wide passes' row set in the scratch arena and when its pages may be
+/// mapped (`AcquireWidePasses`, `ReleaseWidePasses`, `pass_rows`). The
+/// executor and the runner share it: the runner plans its steps and
+/// releases the pages at idle without the model lock. A pass that runs on
+/// the wide set holds its pages ([`ScratchArena::hold`]), so a release
+/// never takes them from under it.
+#[derive(Debug)]
+pub struct WidePasses {
+    arena: Arc<ScratchArena>,
+    max_batch: u32,
+    narrow: u32,
+}
+
+impl WidePasses {
+    /// Whether the wide set's pages are mapped, so passes up to `max_batch`
+    /// rows may run.
+    pub fn mapped(&self) -> bool {
+        self.arena.transient_mapped()
+    }
+
+    /// Rows one pass may take now: `max_batch` while the wide set is mapped,
+    /// otherwise the narrow width (`pass_rows`).
+    pub fn pass_rows(&self) -> u32 {
+        if self.mapped() {
+            self.max_batch
+        } else {
+            self.narrow
+        }
+    }
+
+    /// Bytes the wide set maps beyond the narrow rows (`WidePassBytes`).
+    pub fn bytes(&self) -> usize {
+        self.arena.transient_bytes()
+    }
+
+    /// Maps the wide set when the host can spare it (`AcquireWidePasses`):
+    /// it and room for what the pass maps itself (its K/V and checkpoint
+    /// pages) must fit the device heap after the state promised to
+    /// sessions, and leave the host its free floor. Mapping may reclaim
+    /// clean page cache (Gufo measured 55-91 ms for the 4.6 GiB set with no
+    /// compaction stalls, while only prefills run); the RAM cache's pages
+    /// stay. It never evicts the RAM cache or waits. True when wide passes
+    /// may run.
+    pub fn acquire(&self) -> bool {
+        if self.mapped() {
+            return true;
+        }
+        let bytes = self.bytes() + WIDE_PASS_SPARE;
+        let Ok((free, _)) = gufo_hip::device_memory() else {
+            return false;
+        };
+        if free < bytes
+            || gufo_mem::host_available_bytes()
+                < gufo_mem::host_free_floor_bytes().saturating_add(bytes as u64)
+        {
+            return false;
+        }
+        self.arena.map_transient().is_ok()
+    }
+
+    /// Returns the wide set's pages to the driver (`ReleaseWidePasses`):
+    /// waits for the device's work in flight; nothing while a pass holds
+    /// them or none are mapped. Nothing reads the wide set once the pass
+    /// that used it returned (Gufo measured 10-15 ms for the unmap).
+    pub fn release(&self) {
+        let _ = self.arena.release_transient();
+    }
+
+    fn hold(&self) -> Option<TransientHold> {
+        self.arena.hold()
+    }
+}
+
+/// The row set the scratch does not use now: the wide one, or the narrow
+/// one while a wide pass runs (`narrow_s_`, `wide_s_`).
+pub(crate) struct WideRows {
+    pub passes: Arc<WidePasses>,
+    pub idle: RowScratch,
+    /// The wide set is in the scratch.
+    pub active: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
+    /// Widest pass. Rows past `narrow_batch` take memory only while
+    /// [`Executor::acquire_wide_passes`] holds them (#952); without demand
+    /// mapping the executor allocates `narrow_batch` rows and never runs
+    /// wider passes.
     pub max_batch: u32,
+    /// Rows every pass may take, backed for the executor's life. Zero (or a
+    /// value of at least `max_batch`) means `max_batch`.
+    pub narrow_batch: u32,
     /// Rows of logits a forward may return.
     pub max_logit_rows: u32,
     /// Longest speculative batch; bounds the rollback storage.
@@ -154,6 +255,9 @@ pub(crate) struct Core {
     /// reserved on first use and kept, the others exist only while a pass
     /// with several checkpoints runs (`checkpoint_storage_`).
     pub checkpoints: [Option<CheckpointStorage>; MAX_PASS_CHECKPOINTS],
+    /// The other row set where wide passes run, `None` without demand
+    /// mapping (`max_batch` is then the narrow width).
+    pub wide: Option<WideRows>,
 }
 
 /// The n-gram rows of the next prefill chunk, read while this chunk's layers
@@ -349,6 +453,11 @@ pub struct LayeredPass {
     next_layer: u32,
     normed: bool,
     parked: Option<Parked>,
+    /// A wide pass's hold of the wide row set's pages. The set is in the
+    /// scratch while the pass runs layers; while it waits between groups the
+    /// narrow set is, so other sessions' decode steps (and their graphs) run
+    /// on it and leave the pass's rows alone.
+    wide: Option<TransientHold>,
 }
 
 impl LayeredPass {
@@ -494,16 +603,36 @@ fn layer_stops(c: &Config, groups: usize) -> Vec<u32> {
 }
 
 impl Executor {
-    /// Sizes the scratch for `options.max_batch` tokens (`Executor::Create`).
+    /// Sizes the scratch for `options.narrow_batch` rows and, where state is
+    /// demand-mapped, the wide row set for `options.max_batch` rows in a
+    /// scratch arena (`Executor::Create`); without one every pass is narrow
+    /// and `max_batch` becomes the narrow width.
     pub fn new(
         model: Arc<DeviceModel>,
         ngram: Option<Arc<NgramTable>>,
         options: Options,
     ) -> Result<Self, String> {
-        let max_batch = options.max_batch.max(1);
+        let mut max_batch = options.max_batch.max(1);
+        let narrow = match options.narrow_batch {
+            0 => max_batch,
+            narrow => narrow.min(max_batch),
+        };
+        // Wide passes run on their own scratch, mapped only while they run
+        // (#952). Without demand mapping, every pass is narrow.
+        let arena = if narrow < max_batch {
+            let arena =
+                gufo_hip::scratch_arena::reserve(max_batch as usize * ARENA_ROW_BYTES_BOUND);
+            if arena.is_none() {
+                max_batch = narrow;
+            }
+            arena
+        } else {
+            None
+        };
         let max_logit_rows = options.max_logit_rows.clamp(1, max_batch);
         let options = Options {
             max_batch,
+            narrow_batch: narrow,
             max_logit_rows,
             max_speculative: options.max_speculative.clamp(1, max_logit_rows),
             max_context: options.max_context,
@@ -538,9 +667,36 @@ impl Executor {
             return Err("MTP argmax preparation failed".into());
         }
         let blaslt = BlasLt::new(&stream, 0).map_err(|e| format!("hipblasLtCreate failed: {e}"))?;
-        let (s, stage, host, mask_words) =
-            Scratch::new(&stream, &model, max_batch, max_logit_rows, context_capacity)
-                .map_err(|e| format!("executor scratch: {e}"))?;
+        let (s, stage, host, mask_words) = Scratch::new(
+            &stream,
+            &model,
+            max_batch,
+            narrow,
+            max_logit_rows,
+            context_capacity,
+        )
+        .map_err(|e| format!("executor scratch: {e}"))?;
+        // Wide passes run on a second set of the row buffers, whose pages
+        // are mapped only while such passes run; every other buffer is
+        // shared.
+        let wide = match arena {
+            Some(arena) => Some(WideRows {
+                idle: RowScratch::carve(
+                    RowMemory::Arena(&stream, &arena),
+                    &model,
+                    max_batch,
+                    mask_words,
+                )
+                .map_err(|e| format!("wide pass scratch: {e}"))?,
+                passes: Arc::new(WidePasses {
+                    arena,
+                    max_batch,
+                    narrow,
+                }),
+                active: false,
+            }),
+            None => None,
+        };
         stream
             .synchronize()
             .map_err(|e| format!("executor scratch: {e}"))?;
@@ -551,7 +707,7 @@ impl Executor {
                 .layers
                 .first()
                 .is_some_and(|l| l.hc_ffn.down.format() == gufo_formats::GgmlType::Q8_0);
-        let widths = Widths::new(c, mask_words, max_batch);
+        let widths = Widths::new(c, mask_words, narrow);
         let id = NEXT_EXECUTOR.fetch_add(1, Ordering::Relaxed);
         // Admission reserved the lazy scratch: snapshots must not take it.
         let pool = Pool::new(lazy_scratch_bytes(
@@ -603,6 +759,7 @@ impl Executor {
                 penalty_rows: None,
                 verification: None,
                 checkpoints: Default::default(),
+                wide,
             },
         };
         executor.calibrate_decode_overlap()?;
@@ -677,6 +834,82 @@ impl Executor {
 
     pub fn options(&self) -> Options {
         self.core.options
+    }
+
+    /// The widest pass: `max_batch` rows where wide passes may run, else
+    /// the narrow width.
+    pub fn max_batch(&self) -> u32 {
+        self.core.options.max_batch
+    }
+
+    /// Rows every pass may take, backed for the executor's life.
+    pub fn narrow_batch(&self) -> u32 {
+        self.core.options.narrow_batch
+    }
+
+    /// Rows one pass may take now: `max_batch` while the wide set is
+    /// mapped, otherwise the narrow width (`pass_rows`).
+    pub fn pass_rows(&self) -> u32 {
+        self.core
+            .wide
+            .as_ref()
+            .map_or(self.core.options.narrow_batch, |wide| {
+                wide.passes.pass_rows()
+            })
+    }
+
+    /// Bytes the wide set maps beyond the narrow rows; zero when wide
+    /// passes are unavailable (`WidePassBytes`).
+    pub fn wide_pass_bytes(&self) -> usize {
+        self.core
+            .wide
+            .as_ref()
+            .map_or(0, |wide| wide.passes.bytes())
+    }
+
+    /// The wide passes' state, shared with whoever plans steps or releases
+    /// at idle without this executor; `None` where every pass is narrow.
+    pub fn wide_passes(&self) -> Option<Arc<WidePasses>> {
+        self.core.wide.as_ref().map(|wide| Arc::clone(&wide.passes))
+    }
+
+    /// Maps the wide set when the host can spare it
+    /// ([`WidePasses::acquire`]); true when wide passes may run.
+    pub fn acquire_wide_passes(&self) -> bool {
+        self.core
+            .wide
+            .as_ref()
+            .is_some_and(|wide| wide.passes.acquire())
+    }
+
+    /// Returns the wide set's pages to the driver (`ReleaseWidePasses`).
+    /// Waits for in-flight GPU work; called between passes, and a no-op
+    /// while a pass holds them. The scratch is on the narrow set afterwards
+    /// whatever a pass left.
+    pub fn release_wide_passes(&mut self) {
+        self.core.use_narrow();
+        if let Some(wide) = &self.core.wide {
+            wide.passes.release();
+        }
+    }
+
+    /// For a pass of `n` rows wider than the narrow set: holds the wide
+    /// set's pages and puts the set into the scratch (`WidePassScope`);
+    /// refused when they are not mapped. A narrow pass runs on the narrow
+    /// set.
+    fn begin_wide(&mut self, n: usize) -> Result<Option<TransientHold>, String> {
+        if n <= self.core.options.narrow_batch as usize {
+            self.core.use_narrow();
+            return Ok(None);
+        }
+        let hold = self
+            .core
+            .wide
+            .as_ref()
+            .and_then(|wide| wide.passes.hold())
+            .ok_or("token batch is empty or exceeds the batch limit")?;
+        self.core.use_wide();
+        Ok(Some(hold))
     }
 
     pub fn stream(&self) -> &Stream {
@@ -898,7 +1131,7 @@ impl Executor {
             .map_err(|e| e.message().to_string())
     }
 
-    /// Appends `tokens` (at most `max_batch`) to the session and returns the
+    /// Appends `tokens` (at most `pass_rows`) to the session and returns the
     /// logits of the last `n_logits` tokens in `logits` (`n_logits * vocab`
     /// floats) when given; the rows stay on the device for verification
     /// otherwise (`Forward`).
@@ -1230,6 +1463,28 @@ impl Executor {
         checkpoints: &mut [PrefillCheckpoint],
         next: &[i32],
     ) -> Result<(), String> {
+        // A wide pass runs on the wide row set, whose pages stay mapped
+        // until the pass (and the draft block's catch-up) is done.
+        let wide = self.begin_wide(tokens.len())?;
+        let result =
+            self.forward_on_set(session, tokens, n_logits, logits, mode, checkpoints, next);
+        if wide.is_some() {
+            self.core.use_narrow();
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_on_set(
+        &mut self,
+        session: &mut Session,
+        tokens: &[i32],
+        n_logits: u32,
+        logits: Option<&mut [f32]>,
+        mode: ForwardMode,
+        checkpoints: &mut [PrefillCheckpoint],
+        next: &[i32],
+    ) -> Result<(), String> {
         let plan = self.plan_forward(
             session,
             tokens,
@@ -1314,9 +1569,7 @@ impl Executor {
         self.core.selected = None;
         let c = self.config().clone();
         let n = tokens.len() as u32;
-        if n == 0
-            || n > self.core.options.max_batch
-            || (speculative && n > self.core.options.max_speculative)
+        if n == 0 || n > self.pass_rows() || (speculative && n > self.core.options.max_speculative)
         {
             return Err("token batch is empty or exceeds the batch limit".into());
         }
@@ -1513,7 +1766,9 @@ impl Executor {
         next: &[i32],
         groups: usize,
     ) -> Result<LayeredPass, String> {
-        let plan = self.plan_forward(
+        // A wide pass keeps the wide set until its first stop.
+        let wide = self.begin_wide(tokens.len())?;
+        let plan = match self.plan_forward(
             session,
             tokens,
             n_logits,
@@ -1521,7 +1776,15 @@ impl Executor {
             ForwardMode::Prefill,
             checkpoints,
             next,
-        )?;
+        ) {
+            Ok(plan) => plan,
+            Err(e) => {
+                if wide.is_some() {
+                    self.core.use_narrow();
+                }
+                return Err(e);
+            }
+        };
         let stops = layer_stops(self.config(), groups);
         // A pass whose n-gram rows were not prefetched (a prompt's first)
         // waits for the table read at the PLE layer: it stops right after it
@@ -1537,6 +1800,7 @@ impl Executor {
             next_layer: 0,
             normed: false,
             parked: None,
+            wide,
         };
         self.core.route.prefill = true;
         let started = self
@@ -1546,6 +1810,9 @@ impl Executor {
         self.core.route.prefill = false;
         if let Err(e) = started {
             self.core.prefetch.next = None;
+            if pass.wide.is_some() {
+                self.core.use_narrow();
+            }
             return Err(e.to_string());
         }
         Ok(pass)
@@ -1560,12 +1827,22 @@ impl Executor {
         session: &mut Session,
         pass: &mut LayeredPass,
     ) -> Result<bool, String> {
+        // A wide pass runs its layers on the wide set; its rows there are as
+        // the last group left them.
+        if pass.wide.is_some() {
+            self.core.use_wide();
+        }
         let result = self.run_layers(session, pass);
         if !matches!(result, Ok(false)) {
             self.core.route.prefill = false;
             self.core.prefetch.next = None;
             self.core.prefetch.defer_start = false;
             self.core.prefetch.start_deferred = false;
+        }
+        // Stopped or failed, the pass leaves the scratch on the narrow set;
+        // at its end the set stays for finish_layered.
+        if pass.wide.is_some() && !matches!(result, Ok(true)) {
+            self.core.use_narrow();
         }
         result.map_err(|e| e.to_string())
     }
@@ -1632,10 +1909,15 @@ impl Executor {
         logits: Option<&mut [f32]>,
         checkpoints: &mut [PrefillCheckpoint],
     ) -> Result<(), String> {
-        if pass.next_layer < self.config().num_layers {
-            return Err("the layered pass has not run its last layer".into());
+        let result = if pass.next_layer < self.config().num_layers {
+            Err("the layered pass has not run its last layer".into())
+        } else {
+            self.finish_forward(session, &pass.plan, &pass.tokens, logits, checkpoints)
+        };
+        if pass.wide.is_some() {
+            self.core.use_narrow();
         }
-        self.finish_forward(session, &pass.plan, &pass.tokens, logits, checkpoints)
+        result
     }
 
     /// Stops a pass between two layer groups (`RunLayerHook`): finishes its
@@ -2039,6 +2321,31 @@ impl Core {
         self.route.moe_pending = false;
     }
 
+    /// Puts the wide row set into the scratch (`UseScratch(wide_s_)`); its
+    /// pages must be held mapped while it is there.
+    pub(crate) fn use_wide(&mut self) {
+        if let Some(wide) = self.wide.as_mut()
+            && !wide.active
+        {
+            wide.idle
+                .swap(&mut self.s, &mut self.stage, &mut self.widths.scratch_rows);
+            wide.active = true;
+            self.use_scratch();
+        }
+    }
+
+    /// Puts the narrow row set back (`UseScratch(narrow_s_)`).
+    pub(crate) fn use_narrow(&mut self) {
+        if let Some(wide) = self.wide.as_mut()
+            && wide.active
+        {
+            wide.idle
+                .swap(&mut self.s, &mut self.stage, &mut self.widths.scratch_rows);
+            wide.active = false;
+            self.use_scratch();
+        }
+    }
+
     pub(crate) fn pass<'a>(&'a mut self, stream: &'a Stream, row: usize) -> Pass<'a> {
         Pass {
             ctx: Ctx {
@@ -2049,6 +2356,7 @@ impl Core {
                 stage: &mut self.stage,
                 route: &mut self.route,
                 max_batch: self.options.max_batch,
+                scratch_rows: self.widths.scratch_rows as u32,
                 yarn: self.yarn,
                 decode_overlap: self.decode_overlap,
             },

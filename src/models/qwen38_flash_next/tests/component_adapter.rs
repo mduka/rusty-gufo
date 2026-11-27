@@ -424,7 +424,15 @@ fn check(mtp: bool) {
     let prompt = prompt(&f.runner);
     let (mut a, guard_a) = f.slot();
     let (mut b, _guard_b) = f.slot();
-    let (capacity, through) = (4096, 4096 + 128);
+    // Plans assume the widest passes, which stay below this 16,384 context.
+    let (capacity, through) = {
+        let model = f.runner.model().lock().unwrap();
+        (
+            model.planned_chunk() as Rows,
+            model.planned_through() as Rows,
+        )
+    };
+    assert!(through < 16384, "widest pass reaches the test context");
     assert_eq!(adapter.plan_prefill(&a, 0, through), vec![through]);
     assert_eq!(
         adapter.plan_prefill(&a, 0, through + 1),
@@ -632,21 +640,25 @@ fn check(mtp: bool) {
 }
 
 /// Prefill steps of a plain prompt from `offset` up to the step that ends
-/// at `end` within the through capacity; returns where that step starts.
+/// at `end` within the narrow through capacity; returns where that step
+/// starts. The steps take one narrow chunk each, as beside a decoder: an
+/// unbounded budget would take a wide pass (Gufo #1265) and reach `end`.
 fn prefill_before(f: &Fixture, state: &mut FlashNextState, prompt: &[Token], end: usize) -> usize {
     let mut offset = state.session().position() as usize;
     while end - offset > THROUGH {
         offset += f
             .runner
-            .prefill(state, &prompt[..end], offset, end - offset)
+            .prefill(state, &prompt[..end], offset, (end - offset).min(CHUNK))
             .unwrap()
             .consumed_tokens;
     }
     offset
 }
 
+/// `kPrefillChunkTokens`.
+const CHUNK: usize = 4096;
 /// `kPrefillChunkTokens + kPrefillTailTokens`.
-const THROUGH: usize = 4096 + 128;
+const THROUGH: usize = CHUNK + 128;
 
 /// One prefill step of a cache slot with in-pass `boundaries`, driven as the
 /// pool drives it (`PrefillThrough` with an `InPassConsumer`): `consume`

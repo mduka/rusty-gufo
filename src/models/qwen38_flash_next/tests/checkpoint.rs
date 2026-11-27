@@ -258,10 +258,10 @@ fn in_pass_checkpoint_covers_every_shape() {
 /// compared with ends a pass, and every other pass is the one the checked
 /// session runs (`SplitPlan`): the ascending union of `boundaries` and the
 /// pass ends the feed plans from `start` to `end`. A prefill pass takes up
-/// to the prefill capacity (all rows when at most the through capacity
-/// remain), less what puts the next pass off a selection block, and ends
-/// early at the [`MAX_PASS_CHECKPOINTS`]-th boundary it covers, or with
-/// `in_pass` false (no device room for the checkpoint storage) at the first.
+/// to the pass chunk (all rows when at most the pass width remain), less
+/// what puts the next pass off a selection block, and ends early at the
+/// [`MAX_PASS_CHECKPOINTS`]-th boundary it covers, or with `in_pass` false
+/// (no device room for the checkpoint storage) at the first.
 fn split_plan(
     model: &Model,
     start: usize,
@@ -269,8 +269,10 @@ fn split_plan(
     boundaries: &[usize],
     in_pass: bool,
 ) -> Vec<usize> {
-    let capacity = model.prefill_capacity() as usize;
-    let whole = model.prefill_through_capacity() as usize;
+    // The current pass width: wide while the executor holds the wide
+    // scratch.
+    let capacity = model.pass_chunk();
+    let whole = model.pass_through();
     let ratio = model.config().compress_ratio.max(1) as usize;
     let per_pass = if in_pass { MAX_PASS_CHECKPOINTS } else { 1 };
     let mut splits = Vec::new();
@@ -335,6 +337,8 @@ fn check_deep(
         "{what}: deep checkpoints were not all returned"
     );
     let splits = split_plan(model, warm, prompt.len(), boundaries, true);
+    // 14,336 where the host could map the wide pass scratch, else 4,224.
+    println!("{what}: pass width {}", model.pass_through());
     let mut at = 0;
     for (checkpoint, &boundary) in checkpoints.iter().zip(boundaries) {
         while at < splits.len() && splits[at] <= boundary {

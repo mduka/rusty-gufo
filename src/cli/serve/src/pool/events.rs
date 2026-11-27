@@ -25,35 +25,49 @@ pub(super) fn validate_runner<R: TextModelRunner>(
     }
 
     let resources = runner.resource_claim();
+    // More sessions than fit at full context may share their demand-mapped
+    // state (Gufo #715, `FitSessions`); otherwise they are refused.
+    let mut shared_state = None;
     if let (Some(capacity), Some(per_request)) = (
         resources.state_capacity_bytes,
         per_state_reservation_bytes(&resources)?,
-    ) && per_request != 0
-        && state_count > capacity / per_request
-    {
-        let describe = |bytes: usize| {
-            format!(
-                "{bytes} bytes ({:.1} GiB)",
-                bytes as f64 / (1u64 << 30) as f64
-            )
-        };
-        let fitting = capacity / per_request;
-        let advice = match fitting {
-            0 => "no session fits at this context, reduce --context".to_owned(),
-            1 => {
-                "at most 1 session fits at this context, reduce --sessions or --context".to_owned()
+    ) {
+        let fit = gufo_mem::fit_sessions(
+            state_count,
+            per_request,
+            resources.demand_mapped_state_bytes.unwrap_or(0),
+            capacity,
+        );
+        match fit.kind {
+            gufo_mem::FitKind::Fits => {}
+            gufo_mem::FitKind::Shared => shared_state = Some(fit),
+            gufo_mem::FitKind::Refused => {
+                let describe = |bytes: usize| {
+                    format!(
+                        "{bytes} bytes ({:.1} GiB)",
+                        bytes as f64 / (1u64 << 30) as f64
+                    )
+                };
+                let fitting = fit.full_sessions;
+                let advice = match fitting {
+                    0 => "no session fits at this context, reduce --context".to_owned(),
+                    1 => "at most 1 session fits at this context, reduce --sessions or --context"
+                        .to_owned(),
+                    _ => format!(
+                        "at most {fitting} sessions fit at this context, reduce --sessions or \
+                         --context"
+                    ),
+                };
+                return Err(Error::invalid(format!(
+                    "text runner request-state claim exceeds state capacity: {state_count} \
+                     sessions at {}-token context need {} each, but only {} of device memory is \
+                     available; {advice}",
+                    descriptor.max_context,
+                    describe(per_request),
+                    describe(capacity),
+                )));
             }
-            _ => format!(
-                "at most {fitting} sessions fit at this context, reduce --sessions or --context"
-            ),
-        };
-        return Err(Error::invalid(format!(
-            "text runner request-state claim exceeds state capacity: {state_count} sessions at \
-             {}-token context need {} each, but only {} of device memory is available; {advice}",
-            descriptor.max_context,
-            describe(per_request),
-            describe(capacity),
-        )));
+        }
     }
 
     let plans = runner.supported_plans();
@@ -90,5 +104,6 @@ pub(super) fn validate_runner<R: TextModelRunner>(
         runner,
         descriptor,
         plans,
+        shared_state,
     })
 }

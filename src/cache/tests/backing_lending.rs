@@ -3,8 +3,9 @@
 //! take state pages while their rule admits them and host pages after,
 //! only state pages are lent, a lent page's blocks stay reserved until it
 //! comes back, retained checkpoints are evicted (shed) to free whole pages,
-//! a backing that may not lend gives nothing, and state pages are never
-//! released.
+//! a backing that may not lend gives nothing, and state pages go back to
+//! the host only under host pressure (Gufo #1275), to be committed again at
+//! their addresses before any new segment.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -38,6 +39,9 @@ struct Range {
     committed: Mutex<Vec<bool>>,
     owner: Mutex<Option<(SelectPages, RestorePage)>>,
     lent: Mutex<Vec<usize>>,
+    /// Pages a decommit gave back, and recommits of them.
+    decommits: AtomicUsize,
+    recommits: AtomicUsize,
 }
 
 impl std::fmt::Debug for Range {
@@ -90,7 +94,13 @@ impl LendableRange for Range {
     }
 
     fn commit(&self, first: usize, count: usize, _may_reclaim: bool) -> bool {
-        lock(&self.committed)[first..first + count].fill(true);
+        let mut committed = lock(&self.committed);
+        for page in &mut committed[first..first + count] {
+            if !*page && self.decommits.load(Ordering::SeqCst) != 0 {
+                self.recommits.fetch_add(1, Ordering::SeqCst);
+            }
+            *page = true;
+        }
         true
     }
 
@@ -102,8 +112,17 @@ impl LendableRange for Range {
         *lock(&self.owner) = None;
     }
 
-    fn decommit(&self, _pages: &[usize]) -> Decommitted {
-        Decommitted::default()
+    fn decommit(&self, pages: &[usize]) -> Decommitted {
+        let mut committed = lock(&self.committed);
+        let mut result = Decommitted::default();
+        for &p in pages {
+            if committed.get(p) == Some(&true) && !lock(&self.lent).contains(&p) {
+                committed[p] = false;
+                self.decommits.fetch_add(1, Ordering::SeqCst);
+                result.released.push(p);
+            }
+        }
+        result
     }
 }
 
@@ -238,19 +257,146 @@ fn lends_whole_free_state_pages_and_sheds_for_them() {
     assert_eq!(free(&fixture.ledger), CAPACITY);
 }
 
-/// Segments of state pages stay committed through trims and host-pressure
-/// surrender; host pages go.
+/// Segments of state pages stay committed through trims and idle releases;
+/// under host pressure their free pages go back, host segments whole, and
+/// lent pages stay lent.
 #[test]
-fn state_pages_are_never_released() {
+fn state_pages_go_back_only_under_host_pressure() {
     let fixture = fixture(None);
     fill(&fixture);
     lock(&fixture.held).clear();
-    assert_eq!(fixture.pool.surrender(CAPACITY), SEGMENT);
-    assert_eq!(fixture.pool.committed_bytes(), SEGMENT);
-    assert_eq!(fixture.pool.host_page_bytes(), 0);
-    assert_eq!(fixture.pool.trim(0), 0);
+    assert_eq!(fixture.pool.trim(0), SEGMENT);
     assert_eq!(fixture.pool.release_free(), 0);
     assert_eq!(fixture.pool.committed_bytes(), SEGMENT);
+    assert_eq!(fixture.pool.host_page_bytes(), 0);
+    // Two pages are lent; the other six go back.
+    let state_pages = SEGMENT / PAGE_BYTES;
+    assert_eq!(fixture.range.lend(2), 2);
+    assert_eq!(
+        fixture.pool.releasable_bytes(),
+        (state_pages - 2) * PAGE_BYTES
+    );
+    assert_eq!(
+        fixture.pool.surrender(CAPACITY),
+        (state_pages - 2) * PAGE_BYTES
+    );
+    assert_eq!(
+        fixture.pool.surrendered_bytes(),
+        (state_pages - 2) * PAGE_BYTES
+    );
+    assert_eq!(fixture.pool.releasable_bytes(), 0);
+    assert_eq!(fixture.pool.lent_pages(), 2);
+    // The segment stays; only its pages left.
+    assert_eq!(fixture.pool.committed_bytes(), SEGMENT);
+    assert_eq!(free(&fixture.ledger), 0);
+    // A lent page that comes back is the cache's again, not given back.
+    fixture.range.take_back();
+    assert_eq!(free(&fixture.ledger), 2 * PAGE_BYTES);
+    assert_eq!(fixture.pool.releasable_bytes(), 2 * PAGE_BYTES);
+}
+
+/// Host side of Gufo's `cache_surrender_test.cpp`: only units whose blocks
+/// are all free go, state pages first; the released pages' blocks stay
+/// reserved; growth commits them again before any new segment, under the
+/// state pages' own rule, and refused state pages leave host segments to
+/// theirs.
+#[test]
+fn surrendered_state_pages_come_back_before_new_segments() {
+    let ledger = ResourceLedger::new(ResourceLimits::new(
+        CAPACITY + METADATA + (1 << 20),
+        CAPACITY + METADATA,
+        1 << 20,
+        CAPACITY + METADATA,
+    ));
+    let range = Range::new();
+    let state_segments = Arc::new(AtomicUsize::new(1));
+    let filled = Arc::new(AtomicBool::new(false));
+    let host_has_room = Arc::new(AtomicBool::new(true));
+    let state_pages_free = Arc::new(AtomicBool::new(true));
+    let pool = CommittedBackingPool::new(
+        &ledger,
+        Arc::new(Pages),
+        BackingPoolConfig {
+            ram_bytes: CAPACITY + METADATA,
+            block_bytes: BLOCK,
+            metadata_headroom_bytes: METADATA,
+            segment_bytes: SEGMENT,
+            admit_segment: Some({
+                let room = host_has_room.clone();
+                Arc::new(move |_| room.load(Ordering::SeqCst))
+            }),
+            lendable: Some(range.clone()),
+            admit_state_pages: Some({
+                let (room, free, filled) = (
+                    host_has_room.clone(),
+                    state_pages_free.clone(),
+                    filled.clone(),
+                );
+                Arc::new(move |_| {
+                    if !room.load(Ordering::SeqCst) || !free.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    filled.load(Ordering::SeqCst)
+                        || state_segments
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                            .is_ok()
+                })
+            }),
+            may_lend: Some(Arc::new(|| false)),
+            ..Default::default()
+        },
+    )
+    .expect("pool");
+    let acquire = || {
+        pool.try_acquire(ResourceCategory::BackingAssigned, PAGE_BYTES)
+            .expect("acquire")
+    };
+    let pages = CAPACITY / PAGE_BYTES;
+    let mut held: Vec<_> = (0..pages).map(|_| acquire()).collect();
+    assert!(held.iter().all(Option::is_some));
+    assert_eq!(pool.committed_bytes(), CAPACITY);
+    filled.store(true, Ordering::SeqCst);
+    // Nothing is free: nothing goes.
+    assert_eq!(pool.surrender(CAPACITY), 0);
+    // Every other state page and the whole host segment go.
+    let state_pages = SEGMENT / PAGE_BYTES;
+    for (i, block) in held.iter_mut().enumerate() {
+        if i >= state_pages || i % 2 == 0 {
+            *block = None;
+        }
+    }
+    let surrendered = state_pages / 2 * PAGE_BYTES;
+    assert_eq!(pool.surrender(CAPACITY), surrendered + SEGMENT);
+    assert_eq!(pool.surrendered_bytes(), surrendered);
+    assert_eq!(range.decommits.load(Ordering::SeqCst), state_pages / 2);
+    assert_eq!(free(&ledger), 0);
+    assert_eq!(pool.surrender(CAPACITY), 0);
+    // While the host refuses new pages, nothing comes back.
+    host_has_room.store(false, Ordering::SeqCst);
+    assert!(acquire().is_none());
+    // State pages refused, host pages not: the host segment comes back.
+    host_has_room.store(true, Ordering::SeqCst);
+    state_pages_free.store(false, Ordering::SeqCst);
+    let mut again: Vec<_> = (0..SEGMENT / PAGE_BYTES).map(|_| acquire()).collect();
+    assert!(again.iter().all(Option::is_some));
+    assert_eq!(pool.surrendered_bytes(), surrendered);
+    assert_eq!(range.recommits.load(Ordering::SeqCst), 0);
+    assert!(acquire().is_none());
+    again.clear();
+    // With room again the released pages come back first, at their
+    // addresses, before the free host segment fills.
+    state_pages_free.store(true, Ordering::SeqCst);
+    let mut recommitted = Vec::new();
+    for _ in 0..state_pages / 2 + SEGMENT / PAGE_BYTES {
+        recommitted.push(acquire().expect("block"));
+    }
+    assert_eq!(pool.surrendered_bytes(), 0);
+    assert_eq!(range.recommits.load(Ordering::SeqCst), state_pages / 2);
+    assert_eq!(pool.committed_bytes(), CAPACITY);
+    assert!(acquire().is_none());
+    recommitted.clear();
+    held.clear();
+    assert_eq!(pool.surrender(CAPACITY), CAPACITY);
 }
 
 /// The idle release gives back free host segments only.

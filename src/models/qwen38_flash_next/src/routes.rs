@@ -209,7 +209,12 @@ pub(crate) struct Ctx<'e> {
     pub blaslt: &'e mut BlasLt,
     pub stage: &'e mut Stage,
     pub route: &'e mut Route,
+    /// The widest pass (`options_.max_batch`), which route choices compare
+    /// a batch with.
     pub max_batch: u32,
+    /// Rows of the row set in use (`scratch_rows_`): what its staging
+    /// buffers hold.
+    pub scratch_rows: u32,
     /// The YaRN constants of every rope launch.
     pub yarn: crate::rope_scaling::YarnRope,
     /// Decode passes overlap the shared expert with the routed experts
@@ -432,10 +437,10 @@ impl Ctx<'_> {
             }
             // Wide batches: the F16 route for the shapes it wins, else the
             // int8 WMMA GEMM over tiled Q8 rows. Both staging buffers hold
-            // max_batch rows; a wider call (the draft block folds its
+            // the row set's rows; a wider call (the draft block folds its
             // streams into rows) runs in pieces.
             let f16 = self.dense_f16_route(w, n);
-            let piece = self.max_batch;
+            let piece = self.scratch_rows;
             let mut r0 = 0;
             while r0 < n {
                 let rows_now = piece.min(n - r0);

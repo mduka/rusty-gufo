@@ -203,6 +203,11 @@ pub(super) fn llama_props(
     if sessions > 0 {
         response = response.with("total_slots", sessions);
     }
+    // Sessions sharing their state (Gufo #715) hold prompts up to this
+    // length; a longer one is refused with 507 insufficient_memory_permanent.
+    if let Some(shared) = backend.shared_state() {
+        response = response.with("max_prompt_tokens", shared.max_prompt_tokens);
+    }
     // What a request without sampling fields gets.
     let defaults = backend.sampling_defaults();
     let sampling = defaults.resolve(backend.reasoning_defaults().enabled);
@@ -313,12 +318,11 @@ pub(super) fn llama_metrics(
     _: &HttpRequest,
     backend: &Arc<dyn TextGenerationBackend>,
 ) -> Result<HttpResponse> {
-    Ok(HttpResponse::new(
-        200,
-        "OK",
-        prometheus_text(kv_cache_usage_ratio(backend.as_ref())),
-    )
-    .with_header("Content-Type", "text/plain; version=0.0.4"))
+    let mut text = prometheus_text(kv_cache_usage_ratio(backend.as_ref()));
+    if let Some(shared) = backend.shared_state() {
+        text.push_str(&shared_state_metrics(&shared));
+    }
+    Ok(HttpResponse::new(200, "OK", text).with_header("Content-Type", "text/plain; version=0.0.4"))
 }
 
 pub(super) fn model_entry(id: &str, owned_by: &str) -> Value {

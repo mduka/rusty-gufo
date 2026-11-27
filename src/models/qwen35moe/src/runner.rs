@@ -1791,6 +1791,7 @@ impl<D: ServeDraft> TextModelRunner for QwenRunner<D> {
                 }),
             ),
             requires_device_runtime_lock: true,
+            demand_mapped_state_bytes: None,
         }
     }
 

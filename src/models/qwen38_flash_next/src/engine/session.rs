@@ -238,19 +238,25 @@ impl Model {
     /// Runs `feed` to its end (`Ok(true)`) or to a stop of a prefill pass
     /// between layer groups (`Ok(false)`), which `feed` then holds.
     ///
-    /// The tokens go in passes of at most the prefill capacity, or one pass
-    /// when the rest fits the through capacity; a prefill pass that another
-    /// one follows ends on a selection block (sparse attention groups the
-    /// queries from each pass start). The feed's ascending boundaries (token
-    /// counts) are captured inside the passes that cover them, at most
-    /// [`MAX_PASS_CHECKPOINTS`] per pass, which then ends at the last of
-    /// them. Without device room for the checkpoint storage a pass ends at
+    /// The tokens go in passes of at most the pass chunk, or one pass when
+    /// the rest fits the current pass width (wide while the executor holds
+    /// the wide scratch, which a prompt longer than one narrow pass asks
+    /// for); a prefill pass that another one follows ends on a selection
+    /// block (sparse attention groups the queries from each pass start).
+    /// The feed's ascending boundaries (token counts) are captured inside
+    /// the passes that cover them, at most [`MAX_PASS_CHECKPOINTS`] per
+    /// pass, which then ends at the last of them. Without device room for the checkpoint storage a pass ends at
     /// its first boundary and the live session is captured there; the
     /// split-pass rows equal the in-pass rows. Each prefill pass names the
     /// one after it, the last one the start of `after`, so its n-gram rows
     /// are read on the way.
     fn run_feed(&mut self, s: &mut Session, feed: &mut Feed) -> Result<bool, String> {
-        let max_batch = self.executor.options().max_batch as usize;
+        // A prompt longer than one narrow pass takes wide passes when the
+        // host can spare their scratch (the runner already asked when its
+        // step allows it).
+        if feed.prefill && feed.tokens.len() > self.executor.narrow_batch() as usize {
+            let _ = self.executor.acquire_wide_passes();
+        }
         let max_speculative = self.executor.options().max_speculative;
         let ratio = self.config().compress_ratio.max(1) as usize;
         // The caller has consumed the boundaries the feed paused at.
@@ -291,10 +297,11 @@ impl Model {
                 return Ok(true);
             }
             let remaining = feed.tokens.len() - feed.off;
-            let capacity = if remaining <= max_batch {
-                max_batch
+            let pass_rows = self.pass_through();
+            let capacity = if remaining <= pass_rows {
+                pass_rows
             } else {
-                self.prefill_capacity() as usize
+                self.pass_chunk()
             };
             let mut n = capacity.min(remaining);
             let frontier = s.tokens.len();
@@ -382,10 +389,10 @@ impl Model {
             } else {
                 &feed.after
             };
-            let next_len = if rest.len() <= max_batch {
-                max_batch
+            let next_len = if rest.len() <= pass_rows {
+                pass_rows
             } else {
-                self.prefill_capacity() as usize
+                self.pass_chunk()
             };
             let next = if feed.prefill {
                 &rest[..next_len.min(rest.len())]
@@ -732,6 +739,7 @@ impl Model {
 
     /// Appends one token (`Evaluate`).
     pub fn evaluate(&mut self, s: &mut Session, token: i32) -> Result<(), String> {
+        self.release_wide_passes();
         if !s.valid {
             return Err("session needs a successful Sync after a failed operation".into());
         }

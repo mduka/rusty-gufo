@@ -3697,3 +3697,139 @@ fn retry_during_cancelled_stream_aligns_to_its_frontier() {
         );
     }
 }
+
+/// One test at a time shares session state: the promise cap is the
+/// process's.
+fn shared_state_serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn labeled_prompt(label: Token, tokens: usize) -> Vec<Token> {
+    let mut prompt = vec![7; tokens];
+    prompt[0] = label;
+    prompt
+}
+
+/// Shared session state (Gufo #715): four sessions share what two hold at
+/// full context. Requests past it wait in arrival order, and run as earlier
+/// ones end and their state is reclaimed (`TestSharedStateWaitsInOrder`).
+#[test]
+fn shared_state_waits_in_order() {
+    let _serial = shared_state_serial();
+    const PAGE: usize = gufo_mem::PAGE_BYTES;
+    let control = FakeControl::with_gate(
+        Config {
+            // 16 pages at full context.
+            max_context: 16384,
+            shared_full_sessions: Some(2),
+            ..Config::default()
+        },
+        |g| g.block_prefill_label = Some(1),
+    );
+    let scheduler = scheduler(&control, 4);
+    let shared = scheduler.shared_state_snapshot().expect("shared state");
+    assert!(
+        shared.shared_bytes == 32 * PAGE && shared.max_prompt_tokens == 16383,
+        "four sessions share two full contexts of state"
+    );
+
+    // Hold the scheduler in a small prefill while the others queue.
+    let mut hold = submit(&scheduler, &[1, 2], 1);
+    control.wait_for_prefill(1);
+    // 13 pages each: two fit beside the held request, the third waits, and
+    // a small request behind it waits too: none passes the oldest waiter.
+    let mut a = submit(&scheduler, &labeled_prompt(10, 13000), 1);
+    let mut b = submit(&scheduler, &labeled_prompt(11, 13000), 1);
+    let mut c = submit(&scheduler, &labeled_prompt(12, 13000), 1);
+    let mut d = submit(&scheduler, &labeled_prompt(13, 100), 1);
+    control.release_prefill();
+    for request in [&mut hold, &mut a, &mut b, &mut c, &mut d] {
+        let result = wait(request);
+        assert!(
+            !result.cancelled && result.tokens.len() == 1,
+            "every request runs once state frees"
+        );
+    }
+    let events = control.events();
+    let prefill = |label| event_index(&events, EventKind::Prefill, label, 0);
+    let advance = |label| event_index(&events, EventKind::Advance, label, 0);
+    assert!(
+        prefill(12) > advance(10).min(advance(11)),
+        "the third long prompt waits until an earlier one ends"
+    );
+    assert!(
+        prefill(13) > prefill(12),
+        "a short prompt does not pass the waiting long one"
+    );
+    let after = scheduler.shared_state_snapshot().expect("shared state");
+    assert!(
+        after.waits >= 2 && after.preemptions == 0,
+        "waits are counted"
+    );
+    drop(scheduler);
+    control.accounts.lock().expect("accounts").clear();
+    let ledger = gufo_mem::StateLedger::process();
+    assert!(
+        ledger.charged_bytes() == 0 && ledger.promise_cap() == 0,
+        "sessions return their charges and the cap ends with the pool"
+    );
+}
+
+/// Two requests that each decode to the end of the context need more than
+/// the shared state: one pauses until the other cannot grow either, then
+/// the most recently admitted is stopped with memory_pressure and the older
+/// one finishes (`TestSharedStatePausesThenPreempts`).
+#[test]
+fn shared_state_pauses_then_preempts() {
+    let _serial = shared_state_serial();
+    const PAGE: usize = gufo_mem::PAGE_BYTES;
+    let control = FakeControl::with_gate(
+        Config {
+            // 32 pages at full context.
+            max_context: 32768,
+            shared_fixed_bytes: 8 * PAGE,
+            shared_full_sessions: Some(2),
+            ..Config::default()
+        },
+        |g| g.block_prefill_label = Some(1),
+    );
+    let scheduler = scheduler(&control, 4);
+    let shared = scheduler.shared_state_snapshot().expect("shared state");
+    // Two sessions of 40 pages, less four sessions' fixed 8.
+    assert_eq!(
+        shared.shared_bytes,
+        48 * PAGE,
+        "fixed state of every session comes out of the shared state"
+    );
+    let mut hold = submit(&scheduler, &[1, 2], 1);
+    control.wait_for_prefill(1);
+    let mut older = submit(&scheduler, &labeled_prompt(20, 1000), 0);
+    let mut younger = submit(&scheduler, &labeled_prompt(21, 1000), 0);
+    control.release_prefill();
+    let _ = wait(&mut hold);
+    let first = wait(&mut older);
+    assert!(
+        !first.cancelled && first.tokens.len() == 32768 - 1000,
+        "the older request decodes to the end of the context"
+    );
+    let preempted = younger
+        .wait(None)
+        .err()
+        .and_then(|error| error.generation_code());
+    assert!(
+        preempted.is_some_and(|code| code == GenerationErrorCode::MemoryPressure
+            && code.http_status() == 503
+            && code.retryable()),
+        "the younger request stops retryably with memory_pressure"
+    );
+    let after = scheduler.shared_state_snapshot().expect("shared state");
+    assert!(
+        after.pauses >= 2 && after.preemptions == 1,
+        "both requests paused before one was stopped"
+    );
+    drop(scheduler);
+    control.accounts.lock().expect("accounts").clear();
+    assert_eq!(gufo_mem::StateLedger::process().charged_bytes(), 0);
+}

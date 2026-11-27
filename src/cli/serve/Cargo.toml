@@ -16,7 +16,7 @@ gufo-audio-decode.workspace = true
 gufo-base64.workspace = true
 gufo-core.workspace = true
 gufo-http.workspace = true
-# Host free-page floors for disk warm-ups.
+# Host free-page floors for disk warm-ups; shared session state.
 gufo-mem.workspace = true
 gufo-websocket.workspace = true
 rustix.workspace = true

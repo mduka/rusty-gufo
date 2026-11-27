@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gufo_cache::checkpoint::{CheckpointRequest, PayloadRequest};
 use gufo_cache::disk::{
@@ -31,17 +31,18 @@ use gufo_cache::streaming::{
     PersistenceSource, StreamedStore, TransferTiming, minimum_staging_bytes,
 };
 use gufo_cache::{
-    Adapter, BorrowedLocation, Checkpoint, CheckpointId, CheckpointPurpose, Completion,
-    ComponentKind, ComponentPosition, ExecutionHistory, IdleSpillConfig, InputPrefix, LeasedSlot,
-    Region, ResourceCategory, ResourceCharge, ResourceLedger, ResourceLimits, ResourceSnapshot,
-    Rows, SlotId, SlotLease, SpillMetrics, StopSource, StopToken, Stream, TransferResult,
-    first_chunk_row,
+    Adapter, BorrowedLocation, BorrowedRows, Checkpoint, CheckpointId, CheckpointPurpose,
+    Completion, ComponentKind, ComponentPosition, ExecutionHistory, IdleSpillConfig, InputPrefix,
+    LeasedSlot, Region, ResourceCategory, ResourceCharge, ResourceLedger, ResourceLimits,
+    ResourceSnapshot, Rows, SlotId, SlotLease, SpillMetrics, StopSource, StopToken, Stream,
+    TransferResult, first_chunk_row,
 };
 use gufo_core::json::Value;
 use gufo_core::text::{
     CancellationCheck, ComponentCacheResources, Error, HOST_SNAPSHOT_HEADROOM_BYTES,
     HostMemorySample, PromptContext, Result, TextModelRunner, TextRunnerState, Token,
 };
+use gufo_mem::{StateAccount, StateLedger, StateReservation};
 use sha2::{Digest, Sha256};
 
 use crate::continuation_types::{ContinuationLookup, SnapshotEventReason, SnapshotPurpose};
@@ -54,6 +55,17 @@ type CacheResult<T> = gufo_cache::Result<T>;
 type CacheInput = gufo_cache::InputIdentity;
 
 const SCHEMA: &str = "schema=component-cache-v1";
+
+/// What a lease refuses when the shared state budget cannot cover a
+/// request's tokens (`StateMemoryShort`).
+const STATE_MEMORY_SHORT: &str = "shared session state exhausted";
+
+/// The tokens a request claims on the session it lands on, drawn on its
+/// reservation first (Gufo #715, [`ComponentTextCache::acquire_claiming`]).
+pub struct StateClaim<'a> {
+    pub tokens: usize,
+    pub reservation: &'a mut StateReservation,
+}
 const PERSISTENCE_DEPTH: usize = 8;
 /// Backing that disk captures copy through when the RAM cache is off. It
 /// equals the small explicit budget used before off existed, and it retains
@@ -586,7 +598,54 @@ struct Entry {
     /// admission waits for it (`frontier_ready`).
     frontier_active: bool,
     frontier_worker: Option<std::thread::JoinHandle<()>>,
+    /// Disk writes that read this session's rows in place (`observe`): the
+    /// tokens each covers and when it was captured. Until a write finishes,
+    /// state reclaim keeps those rows mapped and drops the frontier last.
+    observed: Vec<ObservedWrite>,
 }
+
+/// A disk write reading a session's rows in place.
+struct ObservedWrite {
+    rows: std::sync::Weak<BorrowedRows>,
+    tokens: usize,
+    captured: Instant,
+}
+
+/// Disk writes still reading an entry's rows in place
+/// ([`Entry::observed_writes`]): the deepest one's tokens and when the
+/// oldest was captured.
+#[derive(Clone, Copy, Debug, Default)]
+struct PendingWrites {
+    tokens: usize,
+    since: Option<Instant>,
+}
+
+impl Entry {
+    /// Disk writes still reading this entry's rows in place; forgets
+    /// finished and retired ones (`ObservedWrites`). Under the cache's lock.
+    fn observed_writes(&mut self) -> PendingWrites {
+        let mut writes = PendingWrites::default();
+        self.observed.retain(|write| {
+            if !write.rows.upgrade().is_some_and(|rows| rows.is_valid()) {
+                return false;
+            }
+            writes.tokens = writes.tokens.max(write.tokens);
+            writes.since = Some(
+                writes
+                    .since
+                    .map_or(write.captured, |since| since.min(write.captured)),
+            );
+            true
+        });
+        writes
+    }
+}
+
+/// Where cold assignment takes a slot from, lowest first (`ColdRank`): a
+/// frontier far beyond every checkpoint of its prompt last (it is the only
+/// copy of that work), then incomplete preservation, a live frontier, a deep
+/// one, and the most recently used.
+type ColdRank = (bool, bool, bool, bool, u64);
 
 /// Everything the cache's mutex protects.
 struct State {
@@ -705,6 +764,9 @@ struct Shared<R: TextModelRunner> {
     /// Checkpoints evicted so sessions could borrow their pages back.
     state_sheds: AtomicUsize,
     _lender_grant: Option<LenderGrant>,
+    /// Each session's shared-state account (Gufo #715), learned at load
+    /// while sessions share their demand-mapped state; `None` otherwise.
+    accounts: Vec<Option<Arc<StateAccount>>>,
 }
 
 impl<R: TextModelRunner> Drop for Shared<R> {
@@ -738,6 +800,28 @@ impl<R: TextModelRunner> Drop for Shared<R> {
 }
 
 impl<R: TextModelRunner> Shared<R> {
+    /// Where cold assignment takes slot `i` from ([`ColdRank`]). Under the
+    /// cache's lock.
+    fn cold_rank(&self, st: &State, i: usize) -> ColdRank {
+        let entry = &st.entries[i];
+        let uncovered = entry.live.is_some()
+            && entry.live_tokens.len() > UNCOVERED_TOKENS
+            && !st
+                .index()
+                .has_checkpoint(
+                    &self.query(&entry.live_tokens, entry.live_input.clone()),
+                    (entry.live_tokens.len() - UNCOVERED_TOKENS) as Rows,
+                )
+                .unwrap_or(false);
+        (
+            uncovered,
+            !self.slots[i].preservation_complete(),
+            entry.live.is_some(),
+            entry.live_tokens.len() >= UNCOVERED_TOKENS,
+            entry.used,
+        )
+    }
+
     /// Joins every slot's frontier capture thread. The last of them may drop
     /// this state on its own thread, which must not join itself.
     fn join_frontier_workers(&self) {
@@ -1391,6 +1475,17 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 }),
             )?);
         }
+        // Sessions that share their demand-mapped state (Gufo #715): learn
+        // each session's account now, so admission can size and reclaim
+        // state before a slot is chosen. Leasing an unused slot only creates
+        // it.
+        let mut accounts = vec![None; count];
+        if gufo_mem::StateLedger::process().promise_cap() != 0 {
+            for (slot, account) in slots.iter().zip(&mut accounts) {
+                let lease = slot.acquire(None, &StopToken::none())?;
+                *account = lease.slot()?.state_account();
+            }
+        }
         let mut automatic_bytes = 0;
         let mut max_bytes = 0;
         let mut slot_pinned_bytes = 0;
@@ -1732,6 +1827,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             warmups: Mutex::new(Vec::new()),
             state_sheds: AtomicUsize::new(0),
             _lender_grant: lender_grant,
+            accounts,
         });
         // Sessions that need pages back while the host is at its floor evict
         // checkpoints here, as capture pressure does: the state pool's
@@ -1791,6 +1887,37 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         stop_at_eos: bool,
         persist: bool,
         run_copies: Option<RestoreRunner<'_>>,
+    ) -> Result<Option<ComponentLease<R>>> {
+        self.acquire_claiming(
+            prompt,
+            cancelled,
+            context,
+            reuse,
+            stable,
+            stop_at_eos,
+            persist,
+            run_copies,
+            None,
+        )
+    }
+
+    /// [`acquire_restoring`](Self::acquire_restoring) whose session claims
+    /// `state`'s tokens from the shared state budget
+    /// ([`StateAccount::claim`]), drawing on its reservation first, before a
+    /// restore or prefill writes them (Gufo #715). Refused when the budget
+    /// cannot cover them; the scheduler reserves first, so it does not.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_claiming(
+        &self,
+        prompt: &[Token],
+        cancelled: Option<&CancellationCheck>,
+        context: Option<Arc<R::PromptContext>>,
+        reuse: bool,
+        stable: usize,
+        stop_at_eos: bool,
+        persist: bool,
+        run_copies: Option<RestoreRunner<'_>>,
+        state: Option<StateClaim<'_>>,
     ) -> Result<Option<ComponentLease<R>>> {
         let is_cancelled = || cancelled.is_some_and(|check| check());
         if is_cancelled() {
@@ -1854,8 +1981,21 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             reply_ends: Vec::new(),
             lookup_result: ContinuationLookup::default(),
             metrics: ComponentCacheMetrics::default(),
+            account: None,
         };
         lease._edit_metadata = edit_metadata?;
+        // Claim the request's tokens before a restore or prefill writes
+        // them. An older frontier's need falls to them; its pages past them
+        // stay charged until reclaimed.
+        if let Some(claim) = state.filter(|claim| claim.tokens != 0)
+            && let Some(account) = shared.accounts[index].clone()
+        {
+            if !account.claim(claim.tokens, Some(claim.reservation)) {
+                return Err(Error::runtime(STATE_MEMORY_SHORT));
+            }
+            let _ = account.set_need(claim.tokens);
+            lease.account = Some(account);
+        }
         // Any error from here invalidates the lease (its drop).
         lease.prepare(
             &found,
@@ -1953,22 +2093,8 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                     )
                     .unwrap_or(false)
             };
-            let uncovered = |entry: &Entry| {
-                entry.live.is_some()
-                    && entry.live_tokens.len() > UNCOVERED_TOKENS
-                    && !has_checkpoint(entry, entry.live_tokens.len() - UNCOVERED_TOKENS)
-            };
-            type Rank = (bool, bool, bool, bool, u64);
-            let rank = |i: usize| -> Rank {
-                let entry = &st.entries[i];
-                (
-                    uncovered(entry),
-                    !shared.slots[i].preservation_complete(),
-                    entry.live.is_some(),
-                    entry.live_tokens.len() >= UNCOVERED_TOKENS,
-                    entry.used,
-                )
-            };
+            type Rank = ColdRank;
+            let rank = |i: usize| -> Rank { shared.cold_rank(st, i) };
             let mut selected_rank: Option<Rank> = None;
             for i in 0..st.entries.len() {
                 if st.entries[i].busy {
@@ -2538,7 +2664,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 break;
             }
             // Evictions help only while backing the release can give back
-            // remains: state pages stay committed while remapping is off.
+            // remains (lent and given-back state pages do not count).
             if shared
                 .resources
                 .host_releasable
@@ -2571,6 +2697,264 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         }
         released
     }
+
+    /// How long admission keeps an idle frontier for a disk write that
+    /// reads it, from the write's capture (`kStateWriteWait`). Writes queue
+    /// one after another and share the disk with restores: three queued 1.9
+    /// GB Flash-Next frontiers beside five disk restores took 15 s. Losing
+    /// one costs its whole prefill when the conversation returns (40 s at
+    /// 66K tokens).
+    pub const STATE_WRITE_WAIT: Duration = Duration::from_secs(30);
+
+    /// Whether sessions share their demand-mapped state (Gufo #715).
+    pub fn shared_state(&self) -> bool {
+        StateLedger::process().promise_cap() != 0
+            && self.shared.accounts.iter().any(Option::is_some)
+    }
+
+    /// Bytes a session that holds nothing would charge for `tokens`; zero
+    /// without shared state.
+    pub fn state_bytes_for(&self, tokens: usize) -> usize {
+        if !self.shared_state() {
+            return 0;
+        }
+        self.shared
+            .accounts
+            .iter()
+            .flatten()
+            .next()
+            .map_or(0, |account| account.bytes_for(tokens))
+    }
+
+    /// Charged bytes that [`reclaim_state`](Self::reclaim_state) could free:
+    /// tails of all sessions and idle sessions' frontiers.
+    pub fn reclaimable_state_bytes(&self) -> usize {
+        if !self.shared_state() {
+            return 0;
+        }
+        let state = lock(&self.shared.state);
+        self.shared
+            .accounts
+            .iter()
+            .zip(&state.entries)
+            .filter_map(|(account, entry)| {
+                account.as_ref().map(|account| {
+                    if entry.busy {
+                        account.tail_bytes()
+                    } else {
+                        account.charged_bytes()
+                    }
+                })
+            })
+            .sum()
+    }
+
+    /// Frees state pages of sessions until `bytes` can be charged to the
+    /// shared budget (`ReclaimState`): first pages mapped past each
+    /// session's need (no state lost), then the live frontiers of idle
+    /// sessions, the cheapest to lose first, never the one `prompt` would
+    /// continue. Unmapping waits for the device: call it where no model work
+    /// is in flight (the scheduler, between work units). Returns whether
+    /// `bytes` can be charged now.
+    ///
+    /// A frontier that a disk write still reads in place goes last, and
+    /// stays while the write is younger than `write_wait`: dropping it would
+    /// fail the write. Admission waits for such writes
+    /// ([`Self::STATE_WRITE_WAIT`]); a running request's decode does not
+    /// wait.
+    pub fn reclaim_state(
+        &self,
+        bytes: usize,
+        prompt: &[Token],
+        context: Option<&R::PromptContext>,
+        write_wait: Duration,
+    ) -> bool {
+        let ledger = StateLedger::process();
+        if !self.shared_state() || ledger.chargeable_bytes() >= bytes {
+            return true;
+        }
+        let shared = &self.shared;
+        let start = Instant::now();
+        let mut done = Reclaimed::default();
+        let log = |done: &Reclaimed, enough: bool| {
+            let line = format!(
+                "event=state_reclaimed needed_bytes={bytes} tail_bytes={} frontier_bytes={} \
+                 frontiers={} deferred_writes={} dropped_writes={} reassign_ms={:.6} \
+                 unmap_ms={:.6} chargeable_bytes={} enough={enough} ms={:.6}",
+                done.tail_bytes,
+                done.frontier_bytes,
+                done.frontiers,
+                done.deferred,
+                done.dropped_writes,
+                done.reassign_ms,
+                done.unmap_ms,
+                ledger.chargeable_bytes(),
+                elapsed_ms(start)
+            );
+            // Dropping a frontier with its disk write loses that checkpoint.
+            if done.dropped_writes != 0 {
+                logging::warn("memory", &line);
+            } else {
+                logging::info("memory", &line);
+            }
+        };
+        // 1. Pages mapped past each session's need: ahead mappings and an
+        // older, longer conversation's rows. No state is lost. Busy sessions
+        // have no work in flight here either, and their need covers what
+        // they write. A session without a live frontier may still lend rows
+        // past its need to checkpoints that have not copied them: those go
+        // through reassignment below, which preserves them first. A disk
+        // write that reads rows in place keeps them mapped until it
+        // finishes: unmapped, its later pieces would read pages mapped
+        // again, zeroed.
+        let tails: Vec<(usize, usize)> = {
+            let mut state = lock(&shared.state);
+            state
+                .entries
+                .iter_mut()
+                .enumerate()
+                .filter(|(i, entry)| {
+                    shared.accounts[*i].is_some() && (entry.busy || entry.live.is_some())
+                })
+                .map(|(i, entry)| (i, entry.observed_writes().tokens))
+                .collect()
+        };
+        for (i, written) in tails {
+            let Some(account) = &shared.accounts[i] else {
+                continue;
+            };
+            if account.tail_bytes() == 0 {
+                continue;
+            }
+            let trimming = Instant::now();
+            done.tail_bytes += account.trim_to(account.need_tokens().max(written));
+            done.unmap_ms += elapsed_ms(trimming);
+            if ledger.chargeable_bytes() >= bytes {
+                log(&done, true);
+                return true;
+            }
+        }
+        // 2. Idle sessions' live frontiers, cheapest to lose first (the
+        // order cold admission takes slots in), never the frontier this
+        // prompt would continue. Reassigning the slot preserves checkpoints
+        // that borrow its rows before they go. A frontier a disk write still
+        // reads goes last: reassignment would fail that write, and with it
+        // the checkpoint that lets the conversation come back. Within
+        // `write_wait` of its capture it stays: the caller retries once the
+        // write has finished.
+        let mut order: Vec<(usize, Option<Instant>, ColdRank)> = {
+            let mut guard = lock(&shared.state);
+            let st = &mut *guard;
+            let keep = inputs(prompt.len(), context)
+                .ok()
+                .and_then(|input| {
+                    st.index()
+                        .lookup(&PrefixQuery {
+                            compatibility: shared.identity.clone(),
+                            tokens: prompt,
+                            input,
+                            stable_prefix_tokens: prompt.len() as Rows,
+                            reuse: true,
+                        })
+                        .ok()
+                })
+                .and_then(|found| found.selected.and_then(|selected| selected.live))
+                .map(|live| live.slot.0 as usize - 1);
+            let mut order = Vec::new();
+            for i in 0..st.entries.len() {
+                let Some(account) = &shared.accounts[i] else {
+                    continue;
+                };
+                if st.entries[i].busy || keep == Some(i) || account.charged_bytes() == 0 {
+                    continue;
+                }
+                let writing = st.entries[i].observed_writes().since;
+                order.push((i, writing, shared.cold_rank(st, i)));
+            }
+            order
+        };
+        order.sort_by_key(|&(_, writing, rank)| (writing.is_some(), rank));
+        let now = Instant::now();
+        for (i, writing, _) in order {
+            if writing.is_some_and(|since| now.duration_since(since) < write_wait) {
+                done.deferred += 1;
+                continue;
+            }
+            let Some(account) = shared.accounts[i].clone() else {
+                continue;
+            };
+            let worker = {
+                let mut guard = lock(&shared.state);
+                let st = &mut *guard;
+                if st.entries[i].busy {
+                    continue;
+                }
+                if writing.is_some() && st.entries[i].observed_writes().since.is_some() {
+                    done.dropped_writes += 1;
+                }
+                let entry = &mut st.entries[i];
+                entry.busy = true;
+                let live = entry.live.take();
+                entry.live_tokens.clear();
+                entry.reply_starts.clear();
+                entry.reply_ends.clear();
+                entry.branch = Some(Arc::new(0));
+                entry.durable = None;
+                let worker = entry.frontier_worker.take();
+                if let Some(id) = live {
+                    st.retention.index_mut().erase(id);
+                }
+                worker
+            };
+            if let Some(worker) = worker {
+                let _ = worker.join();
+            }
+            let charged = account.charged_bytes();
+            let reassigning = Instant::now();
+            match shared.slots[i].acquire(None, &StopToken::none()) {
+                Ok(lease) => {
+                    done.reassign_ms += elapsed_ms(reassigning);
+                    let trimming = Instant::now();
+                    account.trim_to(0);
+                    done.unmap_ms += elapsed_ms(trimming);
+                    drop(lease);
+                    done.frontier_bytes += charged.saturating_sub(account.charged_bytes());
+                    done.frontiers += 1;
+                }
+                Err(error) => logging::warn(
+                    "memory",
+                    &format!("event=state_reclaim_failed reason={error}"),
+                ),
+            }
+            lock(&shared.state).entries[i].busy = false;
+            shared.frontier_ready.notify_all();
+            if ledger.chargeable_bytes() >= bytes {
+                log(&done, true);
+                return true;
+            }
+        }
+        // Nothing to free is the common case while requests wait: stay
+        // quiet.
+        if done.tail_bytes != 0 || done.frontiers != 0 {
+            log(&done, false);
+        }
+        false
+    }
+}
+
+/// What a [`ComponentTextCache::reclaim_state`] freed: tails trimmed past
+/// sessions' needs, frontiers dropped, frontiers kept for a disk write and
+/// those dropped with theirs, and where the time went (unmapping waits for
+/// the device; reassigning a slot copies rows checkpoints still borrow).
+#[derive(Default)]
+struct Reclaimed {
+    tail_bytes: usize,
+    frontier_bytes: usize,
+    frontiers: usize,
+    deferred: usize,
+    dropped_writes: usize,
+    reassign_ms: f64,
+    unmap_ms: f64,
 }
 
 /// Unicode White_Space and the separators Python's `str.strip` also
@@ -2842,6 +3226,7 @@ impl<R: TextModelRunner> FrontierTask<R> {
             reply_ends: Vec::new(),
             lookup_result: ContinuationLookup::default(),
             metrics: ComponentCacheMetrics::default(),
+            account: None,
         };
         let captured = task
             .capture()
@@ -2862,6 +3247,9 @@ impl<R: TextModelRunner> FrontierTask<R> {
 pub struct ComponentLease<R: TextModelRunner> {
     shared: Arc<Shared<R>>,
     index: usize,
+    /// The session's shared-state account; its need returns to the live
+    /// frontier (or nothing) when the lease ends.
+    account: Option<Arc<StateAccount>>,
     slot: Option<SlotLease<DynAdapter<R>>>,
     /// The entry's execution history while this lease holds the slot.
     history: Option<ExecutionHistory>,
@@ -4046,6 +4434,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         };
         let mut sources = Vec::with_capacity(pieces);
         let mut copies: Vec<DurableCopy<DynAdapter<R>>> = Vec::with_capacity(pieces);
+        let mut observed = Vec::new();
         for d in &descriptors {
             let Some(p) = positions.iter().find(|p| p.id == d.id).copied() else {
                 return Err(gufo_cache::Error::Logic(
@@ -4094,7 +4483,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 if let Some(view) =
                     adapter.borrow_rows_view(lease.slot()?, d.id, inherited, completed)
                 {
-                    rows = Some(lease.observe(d.id, inherited, completed, view)?);
+                    let observed_rows = lease.observe(d.id, inherited, completed, view)?;
+                    observed.push(Arc::downgrade(&observed_rows));
+                    rows = Some(observed_rows);
                 }
             }
             let mut capture =
@@ -4299,6 +4690,19 @@ impl<R: TextModelRunner> ComponentLease<R> {
         self.metrics
             .captured_checkpoint_ids
             .push(manifest.checkpoint.0);
+        if !observed.is_empty() {
+            let mut state = lock(&shared.state);
+            let entry = &mut state.entries[self.index];
+            let _ = entry.observed_writes();
+            let captured = Instant::now();
+            entry
+                .observed
+                .extend(observed.into_iter().map(|rows| ObservedWrite {
+                    rows,
+                    tokens: capture_tokens.len(),
+                    captured,
+                }));
+        }
         let durable = Arc::new(DurableCapture {
             _metadata: metadata,
             branch,
@@ -4470,6 +4874,10 @@ impl<R: TextModelRunner> ComponentLease<R> {
             entry.reply_ends.push(live_tokens.len() - 1);
             entry.reply_ends.push(live_tokens.len());
         }
+        // The idle session keeps its frontier's pages.
+        if let Some(account) = &self.account {
+            let _ = account.set_need(live_tokens.len());
+        }
         entry.live_tokens = live_tokens;
         entry.live_input = live_input;
         entry.history = self.history.take();
@@ -4595,6 +5003,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
         }
         self.slot = None;
         self.history = None;
+        if let Some(account) = &self.account {
+            let _ = account.set_need(0);
+        }
         let mut state = lock(&self.shared.state);
         let entry = &mut state.entries[self.index];
         entry.history = None;

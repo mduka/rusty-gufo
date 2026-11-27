@@ -810,6 +810,7 @@ pub(super) fn fail(
             let reason = match status {
                 408 => "Request Timeout",
                 429 => "Too Many Requests",
+                507 => "Insufficient Storage",
                 _ => "Service Unavailable",
             };
             let mut response = err(status, reason, message, "server_error", code.stable_code());

@@ -83,6 +83,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             cache_prefix_tokens,
             stop_at_eos,
             persist,
+            mut state,
         } = options;
         sampling.validate()?;
         if prompt.is_empty() {
@@ -97,7 +98,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         let Some(_admission) = self.admission.lock(is_cancelled.as_ref()) else {
             return Ok(PoolRequest::empty());
         };
-        let Some(lease) = self.cache.acquire_restoring(
+        let Some(lease) = self.cache.acquire_claiming(
             &prompt,
             is_cancelled.as_ref(),
             context.clone(),
@@ -106,10 +107,16 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             stop_at_eos,
             persist,
             run_copies,
+            state.as_mut().map(|ticket| StateClaim {
+                tokens: ticket.tokens,
+                reservation: &mut ticket.reservation,
+            }),
         )?
         else {
             return Ok(PoolRequest::empty());
         };
+        // What the session did not claim returns to the budget.
+        drop(state);
         let request = ComponentRequest::new(
             self.validated.runner.clone(),
             self.validated.descriptor.capabilities,

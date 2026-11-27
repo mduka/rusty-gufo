@@ -21,9 +21,10 @@ use gufo_core::text::{
     TextRunnerDescriptor, TextRunnerResourceClaim, TextRunnerState, Token, sample_host_meminfo,
     sample_host_memory,
 };
+use gufo_mem::{SessionFit, StateLedger, StateReservation};
 
 pub use crate::component_text_cache::RestoreRunner;
-use crate::component_text_cache::{ComponentCacheMetrics, ComponentTextCache};
+use crate::component_text_cache::{ComponentCacheMetrics, ComponentTextCache, StateClaim};
 use crate::continuation_types::{ContinuationLookup, SnapshotEventReason, SnapshotPurpose};
 use crate::logging;
 use crate::publication_wait::PendingPublication;
@@ -166,6 +167,11 @@ pub struct AcquireOptions<C> {
     /// the disk cache; it may still restore existing disk checkpoints and
     /// use the RAM cache.
     pub persist: bool,
+    /// State the request reserved ahead of its session
+    /// ([`TextRunnerPool::reserve_state`]): the session it lands on claims
+    /// the ticket's tokens from its reservation, and what it does not claim
+    /// returns to the budget with the ticket.
+    pub state: Option<StateTicket>,
 }
 
 impl<C> Default for AcquireOptions<C> {
@@ -178,14 +184,63 @@ impl<C> Default for AcquireOptions<C> {
             cache_prefix_tokens: 0,
             stop_at_eos: true,
             persist: true,
+            state: None,
         }
     }
+}
+
+/// State a request reserved ahead of its session (`StateTicket`).
+#[derive(Debug)]
+pub struct StateTicket {
+    pub tokens: usize,
+    pub reservation: StateReservation,
 }
 
 struct Validated<R> {
     runner: Arc<R>,
     descriptor: TextRunnerDescriptor,
     plans: Vec<TextExecutionPlan>,
+    /// Set when the sessions share their demand-mapped state (Gufo #715).
+    shared_state: Option<SessionFit>,
+}
+
+/// Caps the state ledger's promise while sessions share their state, from
+/// before their regions exist until after they are gone
+/// (`SharedStateCap`).
+struct SharedStateCap {
+    active: bool,
+}
+
+impl SharedStateCap {
+    fn new(fit: Option<&SessionFit>, sessions: usize, context: u32) -> Result<Self> {
+        let Some(fit) = fit else {
+            return Ok(Self { active: false });
+        };
+        let ledger = StateLedger::process();
+        if ledger.promise_cap() != 0 {
+            return Err(Error::logic(
+                "only one text model may share session state per process",
+            ));
+        }
+        ledger.set_promise_cap(fit.cap_bytes);
+        logging::info(
+            "memory",
+            &format!(
+                "event=sessions_share_state sessions={sessions} context={context} \
+                 full_context_sessions={} shared_state_bytes={}",
+                fit.full_sessions, fit.cap_bytes
+            ),
+        );
+        Ok(Self { active: true })
+    }
+}
+
+impl Drop for SharedStateCap {
+    fn drop(&mut self) {
+        if self.active {
+            StateLedger::process().set_promise_cap(0);
+        }
+    }
 }
 
 fn per_state_reservation_bytes(resources: &TextRunnerResourceClaim) -> Result<Option<usize>> {
@@ -243,6 +298,8 @@ pub struct TextRunnerPool<R: TextModelRunner> {
     shared_prefix_max_boundaries: usize,
     /// Replaces the live host sample, for tests.
     host_sampler: Mutex<Option<HostSampler>>,
+    /// Dropped after the cache: the cap outlives the sessions' regions.
+    _shared_state_cap: SharedStateCap,
 }
 
 /// A source of host memory samples ([`gufo_core::text::sample_host_memory`]).
@@ -296,6 +353,11 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         ram_cache: TextRunnerRamCacheOptions,
     ) -> Result<Self> {
         let validated = Arc::new(validate_runner(runner, state_count)?);
+        let shared_state_cap = SharedStateCap::new(
+            validated.shared_state.as_ref(),
+            state_count,
+            validated.descriptor.max_context,
+        )?;
         let cache = Self::component_cache(
             &validated.runner,
             state_count,
@@ -313,6 +375,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             shared_prefix_min_tokens: disk.map_or(0, |d| d.shared_prefix_min_tokens),
             shared_prefix_max_boundaries: disk.map_or(0, |d| d.shared_prefix_max_boundaries),
             host_sampler: Mutex::new(None),
+            _shared_state_cap: shared_state_cap,
         })
     }
 
@@ -377,5 +440,152 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
     /// Replaces the live host sample, for tests (`SetHostSampler`).
     pub fn set_host_sampler(&self, sampler: HostSampler) {
         *self.host_sampler.lock().unwrap_or_else(|e| e.into_inner()) = Some(sampler);
+    }
+
+    /// Generated tokens a request claims ahead, at admission and each time
+    /// decoding nears its claim (`kStateDecodeTokens`).
+    pub const STATE_DECODE_TOKENS: usize = 8192;
+
+    /// Whether sessions share their demand-mapped state (Gufo #715): more
+    /// sessions are configured at full context than fit at once. Each
+    /// request then claims the tokens it may write, and is admitted only
+    /// when they fit.
+    pub fn shared_state(&self) -> bool {
+        self.cache.shared_state()
+    }
+
+    /// Tokens a request of `prompt_tokens` claims at admission: the prompt
+    /// and up to [`Self::STATE_DECODE_TOKENS`] of `max_new_tokens`, within
+    /// the context and as far as the shared state could ever hold
+    /// (`StateClaimTokens`). `None` when not even the prompt and one token
+    /// fit in it: the request can never run.
+    pub fn state_claim_tokens(&self, prompt_tokens: usize, max_new_tokens: usize) -> Option<usize> {
+        let context = self.validated.descriptor.max_context as usize;
+        let tokens = context
+            .min(prompt_tokens.saturating_add(max_new_tokens.min(Self::STATE_DECODE_TOKENS)));
+        if !self.shared_state() {
+            return Some(tokens);
+        }
+        let cap = StateLedger::process().promise_cap();
+        let bytes = |tokens: usize| self.cache.state_bytes_for(tokens);
+        if bytes(tokens) <= cap {
+            return Some(tokens);
+        }
+        let least = context.min(prompt_tokens.saturating_add(1));
+        if bytes(least) > cap {
+            return None;
+        }
+        // The most decode tokens the budget could ever hold beside the
+        // prompt.
+        let (mut low, mut high) = (least, tokens);
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if bytes(mid) <= cap {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        Some(low)
+    }
+
+    /// The longest prompt the shared state can hold with one generated
+    /// token, at most one token short of the context (`MaxPromptTokens`).
+    pub fn max_prompt_tokens(&self) -> usize {
+        let context = self.validated.descriptor.max_context as usize;
+        if !self.shared_state() {
+            return context.saturating_sub(1);
+        }
+        let cap = StateLedger::process().promise_cap();
+        let bytes = |tokens: usize| self.cache.state_bytes_for(tokens);
+        if bytes(context) <= cap {
+            return context.saturating_sub(1);
+        }
+        let (mut low, mut high) = (0, context);
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if bytes(mid) <= cap {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        // One generated token beside the prompt.
+        low.saturating_sub(1)
+    }
+
+    /// Reserves `tokens` of state for a request about to be admitted, first
+    /// reclaiming idle sessions' state when short (never the frontier
+    /// `prompt` continues): `ReserveState`. `None` when they do not fit now.
+    /// Call where no model work is in flight.
+    pub fn reserve_state(
+        &self,
+        tokens: usize,
+        prompt: &[Token],
+        context: Option<&R::PromptContext>,
+    ) -> Option<StateTicket> {
+        let bytes = self.cache.state_bytes_for(tokens);
+        let reservation = StateReservation::new(bytes);
+        if reservation.ok() {
+            return Some(StateTicket {
+                tokens,
+                reservation,
+            });
+        }
+        drop(reservation);
+        // Waiters retry on every scheduler turn: skip the prefix lookup
+        // when even everything reclaimable would not cover them.
+        if StateLedger::process()
+            .chargeable_bytes()
+            .saturating_add(self.cache.reclaimable_state_bytes())
+            < bytes
+            || !self.cache.reclaim_state(
+                bytes,
+                prompt,
+                context,
+                ComponentTextCache::<R>::STATE_WRITE_WAIT,
+            )
+        {
+            return None;
+        }
+        let reservation = StateReservation::new(bytes);
+        reservation.ok().then_some(StateTicket {
+            tokens,
+            reservation,
+        })
+    }
+
+    /// Charged state bytes [`ComponentTextCache::reclaim_state`] could free.
+    pub fn reclaimable_state_bytes(&self) -> usize {
+        self.cache.reclaimable_state_bytes()
+    }
+
+    /// Raises a running request's claim to `tokens`, reclaiming idle
+    /// sessions' state when short (`ExtendState`). False when it does not
+    /// fit now.
+    pub fn extend_state(&self, request: &PoolRequest<R>, tokens: usize) -> bool {
+        let Some(account) = request.state_account() else {
+            return true;
+        };
+        let tokens = tokens.min(self.validated.descriptor.max_context as usize);
+        if account.claim(tokens, None) {
+            return true;
+        }
+        let needed = account
+            .bytes_for(tokens)
+            .saturating_sub(account.charged_bytes());
+        if StateLedger::process()
+            .chargeable_bytes()
+            .saturating_add(self.cache.reclaimable_state_bytes())
+            < needed
+        {
+            return false;
+        }
+        self.cache.reclaim_state(
+            needed,
+            request.prompt(),
+            request.prompt_context(),
+            Duration::ZERO,
+        ) && account.claim(tokens, None)
     }
 }

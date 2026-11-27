@@ -717,6 +717,8 @@ impl Executor {
         &mut self,
         items: &mut [BatchItem<'_>],
     ) -> std::result::Result<(), String> {
+        // Batches run between passes, on the narrow row set.
+        self.core.use_narrow();
         self.core.selected = None;
         let c = self.config().clone();
         let options = self.core.options;
@@ -771,7 +773,7 @@ impl Executor {
             sparse[i] = end > c.indexer_top_k;
             complete[i] = end / c.compress_ratio;
         }
-        if rows > options.max_batch {
+        if rows > self.core.widths.scratch_rows as u32 {
             return Err("decode batch exceeds executor capacity".into());
         }
         if !any_active(items.iter_mut().map(|i| &mut *i.session)) {
@@ -922,6 +924,7 @@ impl Executor {
         &mut self,
         items: &mut [MtpBatchItem<'_>],
     ) -> std::result::Result<(), String> {
+        self.core.use_narrow();
         let c = self.config().clone();
         let options = self.core.options;
         if !self.has_mtp() || items.is_empty() || items.len() > BATCH_SESSIONS {
@@ -963,7 +966,7 @@ impl Executor {
             rows += n;
             final_rows[i] = rows - 1;
         }
-        if rows > options.max_batch {
+        if rows > self.core.widths.scratch_rows as u32 {
             return Err("MTP body batch exceeds executor capacity".into());
         }
         if !any_active(items.iter_mut().map(|i| &mut *i.session)) {
@@ -1019,6 +1022,7 @@ impl Executor {
     /// Projects each session's carried draft residual with shared weights
     /// (`MtpHeads`).
     pub fn mtp_heads(&mut self, items: &mut [MtpHeadItem<'_>]) -> std::result::Result<(), String> {
+        self.core.use_narrow();
         self.core.selected = None;
         let c = self.config().clone();
         if !self.has_mtp()
@@ -1449,7 +1453,7 @@ impl Core {
                             .s
                             .phase
                             .slice_mut(pass.s.qkvz.at(0))
-                            .split_at(w.max_batch * w.channels);
+                            .split_at(w.scratch_rows * w.channels);
                         pass.ctx
                             .dense_batch(qkv, at(&pass.s.mixed, 0), qkv_part, rows)?;
                         pass.ctx
@@ -1692,7 +1696,7 @@ impl Core {
                 channels,
                 channels as u32,
                 value as u32,
-                w.max_batch * channels,
+                w.scratch_rows * channels,
                 value,
             ),
         };

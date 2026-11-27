@@ -952,8 +952,10 @@ pub struct FlashNextAdapter {
     mode: SessionMode,
     context: u32,
     vocab: usize,
-    prefill_capacity: u32,
-    prefill_through_capacity: u32,
+    /// The pass widths prompt captures are planned around: the widest
+    /// passes (`PlannedChunk`, `PlannedThrough`).
+    planned_chunk: usize,
+    planned_through: usize,
     decode_concurrency: u32,
     layout: Layout,
     descriptors: Vec<ComponentDescriptor>,
@@ -997,8 +999,8 @@ impl FlashNextAdapter {
             .collect();
         let adapter = Self {
             vocab: m.vocab_size() as usize,
-            prefill_capacity: m.prefill_capacity(),
-            prefill_through_capacity: m.prefill_through_capacity(),
+            planned_chunk: m.planned_chunk(),
+            planned_through: m.planned_through(),
             decode_concurrency: m.decode_concurrency(),
             config,
             mode: if mtp {
@@ -1516,12 +1518,12 @@ impl Adapter for FlashNextAdapter {
         let mut result = Vec::new();
         while first < end {
             let remaining = end - first;
-            let capacity = if remaining <= Rows::from(self.prefill_through_capacity) {
-                self.prefill_through_capacity
+            let capacity = if remaining <= self.planned_through as Rows {
+                self.planned_through
             } else {
-                self.prefill_capacity
+                self.planned_chunk
             };
-            first += remaining.min(Rows::from(capacity));
+            first += remaining.min(capacity as Rows);
             result.push(first);
         }
         result

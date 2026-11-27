@@ -1,7 +1,8 @@
 //! The region and page-pool policy (Gufo's `tests/mem/region_test.cpp`
 //! cases that need no kernel) on a host fake of the device backend: segment
 //! growth, the ledger, capped accounts, map-ahead, recycled pages, the
-//! whole-allocation fallback, and trimming only with remapping on.
+//! whole-allocation fallback, and trimmed rows mapped again behind the
+//! remap barrier.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -17,7 +18,6 @@ use gufo_mem::{
 /// it holds rows (`dirty`).
 #[derive(Default)]
 struct Fake {
-    remapping: bool,
     refuse_reserve: AtomicBool,
     next_base: AtomicUsize,
     live_pages: Arc<AtomicUsize>,
@@ -119,10 +119,6 @@ impl StateBackend for Fake {
     type Whole = Vec<u8>;
     type Home = ();
 
-    fn remapping(&self) -> bool {
-        self.remapping
-    }
-
     fn create_page(&self) -> Option<FakePage> {
         self.created.fetch_add(1, Ordering::SeqCst);
         self.live_pages.fetch_add(1, Ordering::SeqCst);
@@ -159,8 +155,7 @@ impl StateBackend for Fake {
         drop(closed);
         let mut slots = range.slots();
         match slots.get(index) {
-            Some(Slot::Never) => {}
-            Some(Slot::Unmapped) if self.remapping => {}
+            Some(Slot::Never | Slot::Unmapped) => {}
             _ => return Err(page),
         }
         slots[index] = Slot::Mapped {
@@ -345,7 +340,8 @@ fn ledger_follows_the_region() {
 }
 
 /// A session's account charges its regions' pages under a promise cap:
-/// writes past it fail and map nothing, and map-ahead stops at the need.
+/// writes past it fail and map nothing, map-ahead stops at the need, and a
+/// trim gives back the pages rows no longer use.
 #[test]
 fn capped_accounts_map_only_their_need() {
     let _serial = serial();
@@ -365,25 +361,22 @@ fn capped_accounts_map_only_their_need() {
         assert_eq!(region.backed_rows(), 2048);
         assert_eq!(region.ensure(3000), Err(RegionError::Exhausted));
         assert_eq!(region.mapped_bytes(), 4 * PAGE_BYTES);
-        // Trimming is a remapping path: with remapping off it keeps every
-        // page and the rows stay backed.
-        assert_eq!(account.trim_to(1024), 0);
-        assert_eq!(region.mapped_bytes(), 4 * PAGE_BYTES);
-        assert_eq!(region.backed_rows(), 2048);
+        // Trim to 1,024 rows: one page per segment returns, the rows stay.
+        assert_eq!(account.trim_to(1024), 2 * PAGE_BYTES);
+        assert_eq!(region.mapped_bytes(), 2 * PAGE_BYTES);
+        assert_eq!(region.backed_rows(), 1024);
+        assert_eq!(account.charged_bytes(), 2 * PAGE_BYTES);
         ledger.set_promise_cap(0);
     }
     assert_eq!(ledger.charged_bytes(), charged_before);
 }
 
-/// With remapping on, trimming unmaps the pages rows no longer use, and
-/// growing again maps new pages there only after the remap barrier.
+/// Trimming unmaps the pages rows no longer use, and growing again maps
+/// new pages there only after the remap barrier.
 #[test]
 fn trimmed_pages_come_back_after_the_barrier() {
     let _serial = serial();
-    let pool = Pool::on_demand(Fake {
-        remapping: true,
-        ..Fake::default()
-    });
+    let pool = Pool::on_demand(Fake::default());
     let account = Arc::new(StateAccount::new(0));
     let region = pool.region(shape(2048, 4096, 2), Some(&account));
     assert!(account.claim(2048, None));
@@ -411,16 +404,51 @@ fn trimmed_pages_come_back_after_the_barrier() {
     assert!(pool.fake().cleared.load(Ordering::SeqCst) >= 2);
 }
 
-/// Without remapping an address that lost its page is never mapped again.
+/// Rust only: a settle the barrier refuses (its drain may not wait on this
+/// thread, which captures a graph) publishes no remapped row; the next
+/// ensure settles and clears the pages the refused one mapped.
 #[test]
-fn dirty_addresses_stay_unmapped_without_remapping() {
+fn a_refused_settle_publishes_no_remapped_row() {
     let _serial = serial();
-    let fake = Fake::default();
-    let range = fake.reserve(2).unwrap();
-    let page = fake.create_page().unwrap();
-    assert!(fake.map(&range, 0, page).is_ok());
-    let page = fake.unmap(&range, 0, 1).pop().unwrap();
-    assert!(fake.map(&range, 0, page).is_err());
+    fn refused() -> bool {
+        false
+    }
+    let pool = Pool::on_demand(Fake::default());
+    let account = Arc::new(StateAccount::new(0));
+    let region = pool.region(shape(2048, 4096, 2), Some(&account));
+    assert!(account.claim(2048, None));
+    region.ensure(2048).unwrap();
+    region.range().unwrap().write_all();
+    assert_eq!(account.trim_to(1024), 2 * PAGE_BYTES);
+    let cleared = pool.fake().cleared.load(Ordering::SeqCst);
+    RemapBarrier::set_device_drain(Some(refused));
+    assert!(account.claim(2048, None));
+    assert_eq!(region.ensure(2048), Err(RegionError::SettleFailed));
+    RemapBarrier::set_device_drain(None);
+    assert_eq!(region.backed_rows(), 1024);
+    assert!(RemapBarrier::pending());
+    region.ensure(2048).unwrap();
+    assert!(!RemapBarrier::pending());
+    assert_eq!(region.backed_rows(), 2048);
+    // The recycled pages the refused call mapped were cleared before their
+    // rows were published; the pages kept hold their rows.
+    assert!(pool.fake().cleared.load(Ordering::SeqCst) >= cleared + 2);
+    assert_eq!(region.range().unwrap().dirty_pages(), 2);
+}
+
+/// A region created right after another gave its addresses back runs the
+/// remap barrier first: the backend may hand it the same addresses.
+#[test]
+fn a_region_after_a_released_one_settles_first() {
+    let _serial = serial();
+    let pool = Pool::on_demand(Fake::default());
+    {
+        let region = pool.region(shape(2048, 2048, 1), None);
+        region.ensure(2048).unwrap();
+    }
+    let settles = RemapBarrier::stats().settles;
+    let _region = pool.region(shape(2048, 2048, 1), None);
+    assert!(RemapBarrier::stats().settles > settles);
 }
 
 /// The pool thread maps ahead; a writer then finds its rows backed.

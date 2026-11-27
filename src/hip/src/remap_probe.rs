@@ -1,5 +1,5 @@
-//! Kernel-read probes of the remap hazard, for the GPU tests that decide
-//! whether remapping (feature `remap`) may be enabled on a host: Gufo
+//! Kernel-read probes of the remap hazard, for the GPU tests that show
+//! whether the remap barrier holds on a host (feature `gpu`): Gufo
 //! v0.36.0's `docs/internal/state-memory-shared-pages/{idle2,sdma,rules}.hip`.
 //!
 //! After `hipMemUnmap` and `hipMemMap` of another page, the device keeps
@@ -303,8 +303,9 @@ impl Drop for Space {
             let _ = self.unmap(address, 1);
         }
         // Let every translation of the probe's addresses go before the pages
-        // go back to the driver; the addresses stay reserved.
-        RemapBarrier::settle();
+        // go back to the driver; the addresses stay reserved, so a failed
+        // settle leaves nothing that reaches the freed pages.
+        let _ = RemapBarrier::settle();
         for page in 0..self.handles.len() {
             if self.handles[page].is_some() {
                 let _ = self.release(page);
@@ -326,7 +327,8 @@ fn wait(how: Wait) {
         Wait::Idle(time) => spin(time),
         Wait::Barrier => {
             RemapBarrier::note_remap();
-            RemapBarrier::settle();
+            // A failed settle shows as old pages in the counts.
+            let _ = RemapBarrier::settle();
         }
         Wait::Flush => {
             // A failed flush shows as old pages in the counts.
@@ -420,6 +422,46 @@ pub fn run_kernels_for(time: Duration) -> Result<(), HipError> {
     thread
         .join()
         .unwrap_or(Err(HipError::refused("probe kernel thread panicked")))
+}
+
+/// Times of [`settle_cost`], one per settle.
+#[derive(Clone, Debug, Default)]
+pub struct SettleCost {
+    /// [`RemapBarrier::settle`] as it runs: drain, drain, flush.
+    pub barrier: Vec<Duration>,
+    /// The same with Gufo's idle time (#1429's barrier): drain,
+    /// [`RemapBarrier::IDLE_MICROS`] idle, drain, flush.
+    pub with_idle: Vec<Duration>,
+}
+
+/// What a settle costs, and what it would cost with Gufo's idle time, on a
+/// device with no other work: `reps` of each, alternating in blocks of 50,
+/// each after a noted remap. The idle side runs the barrier's drains, the
+/// idle time and the flush directly. Measure it on an otherwise idle
+/// machine.
+pub fn settle_cost(reps: usize) -> SettleCost {
+    crate::vmm::install_remap_drain();
+    let mut cost = SettleCost::default();
+    while cost.barrier.len() < reps {
+        for _ in 0..50 {
+            RemapBarrier::note_remap();
+            let start = Instant::now();
+            let _ = RemapBarrier::settle();
+            cost.barrier.push(start.elapsed());
+        }
+        for _ in 0..50 {
+            RemapBarrier::note_remap();
+            let start = Instant::now();
+            let _ = crate::vmm::drain_device();
+            spin(Duration::from_micros(RemapBarrier::IDLE_MICROS));
+            let _ = crate::vmm::drain_device();
+            let _ = crate::vmm::flush_translations();
+            cost.with_idle.push(start.elapsed());
+        }
+    }
+    // Answer the notes of the idle side.
+    let _ = RemapBarrier::settle();
+    cost
 }
 
 /// `idle2.hip`: eight addresses and a canary, remapped `reps` times, each
@@ -563,7 +605,9 @@ pub fn released_page_writes(reps: usize, how: Wait) -> Result<(usize, usize), Hi
         }
         space.unmap(x, 1)?;
         // A clean slate for the next repetition, before the page goes.
-        RemapBarrier::settle();
+        if !RemapBarrier::settle() {
+            return Err(HipError::refused("remap barrier failed"));
+        }
         space.release(second)?;
     }
     Ok((new, old))

@@ -651,6 +651,12 @@ impl Session {
         self.replay_capacity
     }
 
+    /// The account that charges this session's K/V pages to the shared
+    /// session state (Gufo #715); `None` without demand mapping.
+    pub fn state_account(&self) -> Option<std::sync::Arc<gufo_mem::StateAccount>> {
+        self.buffers.kv.state_region()?.account().cloned()
+    }
+
     /// Device bytes the replay ring holds beyond its ordinary
     /// [`SSM_REPLAY_CAPACITY`] slots once a wide verification grew it:
     /// rollback scratch, not snapshot state (`GetMemoryUsage`).

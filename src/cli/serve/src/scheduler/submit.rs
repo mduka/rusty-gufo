@@ -34,6 +34,9 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             failed: AtomicBool::new(false),
             progress: AtomicU64::new(0),
             loop_working: AtomicBool::new(false),
+            state_waits: AtomicU64::new(0),
+            state_pauses: AtomicU64::new(0),
+            state_preemptions: AtomicU64::new(0),
         });
         let worker = Worker {
             shared: shared.clone(),
@@ -167,6 +170,24 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             .collect()
     }
 
+    /// `None` unless sessions share their demand-mapped state (Gufo #715,
+    /// `SharedStateSnapshot`).
+    pub fn shared_state_snapshot(&self) -> Option<SharedState> {
+        if !self.pool.shared_state() {
+            return None;
+        }
+        let ledger = gufo_mem::StateLedger::process();
+        Some(SharedState {
+            max_prompt_tokens: self.pool.max_prompt_tokens(),
+            shared_bytes: ledger.promise_cap(),
+            charged_bytes: ledger.charged_bytes(),
+            reclaimable_bytes: self.pool.reclaimable_state_bytes(),
+            waits: self.shared.state_waits.load(Ordering::Relaxed),
+            pauses: self.shared.state_pauses.load(Ordering::Relaxed),
+            preemptions: self.shared.state_preemptions.load(Ordering::Relaxed),
+        })
+    }
+
     pub fn capacity(&self) -> usize {
         self.pool.capacity()
     }
@@ -205,11 +226,28 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
         }
         // Zero generates until EOS or the context is full.
         let available = context - prompt.len();
-        let token_limit = if max_tokens > 0 {
+        let mut token_limit = if max_tokens > 0 {
             max_tokens.min(available)
         } else {
             available
         };
+        // Shared session state (Gufo #715): a request ends where the shared
+        // state ends, as at the context; one that cannot hold its prompt is
+        // refused for good.
+        if self.pool.shared_state() {
+            let max_prompt = self.pool.max_prompt_tokens();
+            if prompt.len() > max_prompt {
+                return Err(Error::generation(
+                    GenerationErrorCode::InsufficientMemoryPermanent,
+                    format!(
+                        "prompt has {} tokens but the shared session state holds at most \
+                         {max_prompt}",
+                        prompt.len()
+                    ),
+                ));
+            }
+            token_limit = token_limit.min(max_prompt + 1 - prompt.len());
+        }
         sampling.validate()?;
         validate_stop_sequences(&metadata.stop_sequences, MAX_STOP_SEQUENCES)
             .map_err(Error::invalid)?;
@@ -325,6 +363,9 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             publication: None,
             disk_warm: None,
             disk_warm_start: None,
+            state_ticket: None,
+            memory_waiting: false,
+            memory_wait_start: None,
             counted_processing: false,
             session: None,
             sessions: self.shared.sessions.clone(),
