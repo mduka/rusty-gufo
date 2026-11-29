@@ -512,7 +512,7 @@ Every model uses the cache options with these meanings:
 | Option | Meaning |
 | --- | --- |
 | `--cache-ram-bytes` | The automatic and explicit sizing above, as a cap. Up to about 89% of it is backing for checkpoint state, rows, partial tails and idle-session spill, committed in pinned 64 KiB pages as needed; the rest is reserved for cache metadata, which grows with use. There is no separate spill budget. |
-| `--cache-ram-reserve-bytes` | Free backing committed before readiness and kept through idle periods, within the RAM budget: the first captures, and those after a pause, find it ready. 512 MiB by default; 0 commits nothing before the first prefill and returns all free backing when idle. |
+| `--cache-ram-reserve-bytes` | Free backing committed before readiness and kept through idle periods, within the RAM budget: the first captures, and those after a pause, find it ready. By default the model's: 2 GiB for dense Qwen (the 27B) and DeepSeek V4 Flash, where it saves a freshly started server 1 to 2% in time to first token for 1.5 GiB more pinned memory while idle, and 512 MiB for the other models; 0 commits nothing before the first prefill and returns all free backing when idle. Gufo commits a fixed 2 GiB for every model. |
 | `--cache-disk-bytes` | Counts referenced, temporary, orphaned and use-history files. A lower budget at startup removes temporaries and orphans, then applies the runtime's lineage-aware eviction order with the persisted use history. |
 | `--cache-disk-staging-bytes` | Ignored, with an `event=option_ignored` warning. Disk transfers use an internal 8 MiB pinned buffer; checkpoints of any size stream through it. Writes move one 1 MiB piece at a time, whose size did not change write speed in Gufo (#562); restores read and check eight pieces in parallel while copying others out. |
 | `--cache-disk DIR` | Owned by one server. A second one fails at startup, before committing its RAM budget, with an ownership error naming the directory. |
@@ -524,10 +524,12 @@ larger explicit budgets can reach the record limit.
 The backing is committed in segments of at least 128 MiB, large enough for two
 of the model's largest payloads; a payload stays within one segment. Before
 readiness the server commits a free reserve of `--cache-ram-reserve-bytes`
-(512 MiB by default; Gufo commits 2 GiB). Before a prefill, a helper thread
+(the model's default: 2 GiB for dense Qwen and DeepSeek V4 Flash, else
+512 MiB; Gufo commits 2 GiB). Before a prefill, a helper thread
 commits segments until the free committed backing reaches 2 GiB (prefills of
-at least 512 tokens) or 512 MiB, as Gufo grows ahead of a prefill (Gufo:
-2 GiB or 1 GiB); a capture
+at least 512 tokens) or the model's short target, 1 GiB for dense Qwen and
+DeepSeek V4 Flash and 512 MiB for the others, as Gufo grows ahead of a
+prefill (Gufo: 2 GiB or 1 GiB); a capture
 that still finds no free space commits a segment itself and pays for it on its
 own thread. A segment whose checkpoints all left the cache stays committed
 while the server works; after 30 s without prefill, capture or restore, free

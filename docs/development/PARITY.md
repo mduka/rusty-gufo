@@ -82,7 +82,7 @@ Against Gufo v0.34.0, for users and contributors alike. Everything not listed be
 | `gufo model` (Gufo #1203, v0.36.0) | The same commands, messages, store layout (`installed.json`, `blobs/`, hard-linked model directories, `downloads/`) and `--model <ID>` resolution as Gufo v0.36.0. The catalog is embedded per model crate: the "models" entries and `models.lock.json` of Gufo v0.36.0's built-in extensions and of the gufo-extensions releases for Nemotron 3.5 Bolt, Nemotron 3.5 ASR, OmniVoice and VoxCPM2, under their extension names. Downloads run one thread per transfer over ureq instead of libcurl's multi interface: a connection that delivers nothing for 60 s is retried (libcurl: under 1 KiB/s for 60 s), a CDN location that expired is resolved again once for all ranges that used it, and a file downloaded afresh after a SHA-256 mismatch is fetched once rather than twice. `installed.json` entries whose paths would leave the store are refused, and a model source's repositories and LFS digests must be well-formed. `gufo help model` prints the usage. |
 | GGUF headers (Gufo #1261) | Gufo 0.36.0's reader (`gufo-gguf`) with its descriptor budget and messages, over the mapped file. Every tensor must have a storage type this build sizes and a UTF-8 name: Gufo also opens a file with other tensors for its extensions and refuses it, with the same message, once no extension takes the model, and accepts any bytes as a name. |
 | Conversation cache | Gufo 0.34.0's component cache (`gufo-cache`), with its policies, logs, `usage.gufo.component_cache` report and disk format, for every text model; each model's adapter has its C++ adapter's components and identity. In Rust the adapter's slot is the runner's state, and the pool's in-pass captures stop the step at each boundary (`TextPrefillProgress::Boundary`) instead of calling back into the cache from inside the runner. A runner guards the rows a step may write once, before the step, where Gufo's hooks guard at each write. |
-| Component-cache backing | Pinned 64 KiB pages in segments of at least 128 MiB, committed ahead of each prefill on a helper thread until 2 GiB (prompts of at least 512 tokens) or 512 MiB are free (Gufo: 2 GiB or 1 GiB), or by a capture that finds no free space. Before readiness the server commits a free reserve of `--cache-ram-reserve-bytes`, 512 MiB by default (Gufo commits a fixed 2 GiB), and after 30 s without cache work free segments beyond the reserve go back to the system (Gufo keeps what it committed until exit). The backing events (`backing_prepared`, `backing_grown`, `backing_released`, `backing_limited`) and `transfer_resources` reach the server log for every model; Gufo's Flash-Next routes them to its log, its other runners pass no-op log hooks. Pages HIP refuses to register are used pageable. Not ported: the io_uring long-term page pin (`long_term_pinned_bytes` stays 0). |
+| Component-cache backing | Pinned 64 KiB pages in segments of at least 128 MiB, committed ahead of each prefill on a helper thread until 2 GiB (prompts of at least 512 tokens) or the model's short target are free (1 GiB for dense Qwen and DeepSeek V4 Flash, 512 MiB for the others; Gufo: 2 GiB or 1 GiB), or by a capture that finds no free space. Before readiness the server commits a free reserve of `--cache-ram-reserve-bytes`, by default the model's (2 GiB for dense Qwen and DeepSeek V4 Flash, 512 MiB for the others; Gufo commits a fixed 2 GiB), and after 30 s without cache work free segments beyond the reserve go back to the system (Gufo keeps what it committed until exit). The backing events (`backing_prepared`, `backing_grown`, `backing_released`, `backing_limited`) and `transfer_resources` reach the server log for every model; Gufo's Flash-Next routes them to its log, its other runners pass no-op log hooks. Pages HIP refuses to register are used pageable. Not ported: the io_uring long-term page pin (`long_term_pinned_bytes` stays 0). |
 | RAM cache on state pages (Gufo #1251, #1272, #1275) | Where sessions map their state as rows are written and the GPU heap covers host memory, the cache's segments take state pages the CPU maps at their GPU address and lends whole free pages to sessions at the host floor, as Gufo's. Under host pressure whole free state pages go back to the driver first, then pinned segments, and growth commits the state pages again at their addresses behind the remap barrier, as Gufo's; pinned segments given back leave the pool and come back as new segments (Gufo keeps their blocks reserved and recommits them first), and relief stops evicting once nothing it can give back is left. Transfers to and from state pages take `hipMemcpyAsync` or the snapshot kernel through the stream path as for pinned pages, never Gemma 4's gather. |
 | Shared session state (Gufo #1258, #1264) | As Gufo's, for Qwen3.8 27B, Flash-Next and DeepSeek V4 Flash: sessions that do not all fit at full context share the demand-mapped state of those that do, requests reserve their tokens and wait in arrival order, reclaim trims tails and drops idle frontiers (disk writes reading rows in place last, up to 30 s), decoders claim ahead, pause, and the youngest is stopped with 503 `memory_pressure`; 507 `insufficient_memory_permanent`, `/props` `max_prompt_tokens` and `/metrics` `gufo_shared_state_*` as Gufo's. Admission counts paused requests against the sessions, which Gufo's admission loop does not (it could then pick a session none is free for). Flash-Next has no wide copy verification, so its load has no copy-width narrowing to fit the sessions (the 27B narrows as Gufo's). |
 | Remap barrier (Gufo #1308) | As Gufo's, a settle waits for the device; instead of keeping it idle for 400 us it has the kernel driver flush the process's GPU translations (it frees the 4 MiB block the previous flush allocated and allocates the next) and fails, settling nothing, when three attempts fail, as Gufo #1429 does (open upstream; Gufo 0.36.0 waits for the idle time only, #1429 keeps it beside the flush). The flush alone reaches every remapped address for kernels and the copy engine, quiet and beside another process (`remap_probes`), so a settle takes 0.07 ms instead of 0.48 ms with the idle time (gfx1151, 2,000 settles each). A region whose growth met a failed settle keeps the pages it mapped, unpublished, and owes their barrier and clear to its next call; Gufo #1429 gives them back. Its device synchronisation waits until no graph capture runs (a synchronisation invalidates another thread's capture), and a settle on a thread that captures settles nothing, so the remapped rows stay unpublished until a later settle; Gufo synchronises regardless. Gufo's idle time does not reach them while another process keeps the GPU busy (its own `idle2.hip` on gfx1151: 20 of 100 remaps new, the other 80 still old after 500 ms; with the flush 100 of 100), a gap of in-tree amdgpu drivers before Linux commit 566ed98e48be. The barrier's kernel-read probes are GPU tests (`gufo-hip --test remap_probes`). |
@@ -140,16 +140,32 @@ Rust twice, with a third run of a side whose two runs disagree; the C++
 runs stay the baseline for later candidates while the reference and the
 toolchain stay the same.
 Rust must be no slower than C++ in prompt processing and generation within
-0.5%, load no more than 5% slower and peak memory no more than 1% higher;
-each verdict uses the upper bound of the bootstrapped 95% interval of the
-ratio of a Rust run's rounds to the pooled C++ rounds. Peak memory is
+0.5% and take no more than 1% more peak memory; each of these verdicts uses
+the upper bound of the bootstrapped 95% interval of the ratio of a Rust
+run's rounds to the pooled C++ rounds. Load time passes when the median
+ratio is at most 10% slower and warns above 5%: a server loads its model
+once and then serves many requests, the load depends on the SSD and the page
+cache, and load time may be traded for faster prefill, decode or time to
+first token. Peak memory is
 everything a run takes from the machine: host memory the kernel cannot
 reclaim, which on the APU includes the GTT, plus VRAM. Device memory (VRAM
 plus GTT) is reported but not judged, as both sides keep some buffers in
 different places: C++ commits 2 GiB of pinned cache backing at load and
-keeps all it commits, Rust commits a 512 MiB reserve at load and returns
-free backing beyond it when idle
-([component-cache backing](#implemented-differently)).
+keeps all it commits, Rust commits the model's reserve at load (2 GiB for
+dense Qwen and DeepSeek V4 Flash, 512 MiB for the others) and returns free backing beyond it when
+idle ([component-cache backing](#implemented-differently)). Rust's text
+servers therefore run with `--cache-ram-reserve-bytes 2147483648`, Gufo's
+2 GiB, for every model (`tools/bench/ab-upstream.sh`,
+`CANDIDATE_SERVE_ARGS`): with 512 MiB each new server grows its backing
+during its first requests, which cost the 27B with DFlash2 1.1 to 1.7% in
+time to first token and 1.2 to 2.0% at concurrency 4, against −0.4 to +0.9%
+and +0.5 to +1.8% with 2 GiB (2026-11-28/29). DeepSeek V4 Flash with DSpark
+grows a segment inside every request and lost 2.3% in time to first token
+against Gufo in paired rounds, 0.2 to 1.7% with 2 GiB, four concurrent
+requests even (2026-11-29). Both default to 2 GiB; the other models keep
+512 MiB, so an idle server holds less pinned
+memory (Gemma 4 lost 5% on its first request after a pause to a larger
+grow-ahead in 0.35).
 
 ### Results
 
@@ -159,7 +175,8 @@ Gemma 4, Nemotron 3.5 Bolt and OmniVoice were added (they do not touch these
 workloads). Each cell
 gives, per Rust run, the median ratio Rust/C++ as a change in percent (bold
 where that run fails the gate), and in brackets the highest upper bound of
-the runs' 95% intervals.
+the runs' 95% intervals. These runs were judged with the earlier load gate
+(the upper bound within 5%), and Rust served with its default reserve.
 
 | Workload | Request | Gated stages | Load | Memory | Device memory | Verdict |
 | --- | --- | --- | --- | --- | --- | --- |

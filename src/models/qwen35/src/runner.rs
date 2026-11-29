@@ -1827,6 +1827,23 @@ impl TextModelRunner for QwenRunner {
         })
     }
 
+    /// Gufo's fixed 2 GiB: with the host's 512 MiB the 27B's first requests
+    /// after load grow the backing inside their queue time (serving against
+    /// Gufo 0.36.0: time to first token +1.1 to +1.7 %, four concurrent
+    /// requests +1.2 to +2.0 % per token; with 2 GiB -0.4 to +0.9 % and +0.5
+    /// to +1.8 %), for 1.5 GiB more RAM held when idle.
+    fn ram_cache_reserve_bytes(&self) -> Option<usize> {
+        Some(2 << 30)
+    }
+
+    /// Gufo's 1 GiB: four concurrent requests capture more than 512 MiB
+    /// between prefills, so with the host's 512 MiB their captures grow the
+    /// backing on their own threads (serving against Gufo 0.36.0, paired
+    /// rounds: four concurrent requests +1.1 % per token).
+    fn ram_cache_short_grow_ahead_bytes(&self) -> Option<usize> {
+        Some(1 << 30)
+    }
+
     /// Each session owns its caches and recurrent state, and a stopped pass
     /// parks the scratch rows it carries, so the decode steps between
     /// groups, batched ones included, share no buffer with it

@@ -29,10 +29,13 @@ status 3); of three candidate runs, two must pass.
 
 The candidate passes a gate when the upper bound of the 95% interval is at
 most 1 + tolerance, i.e. it is plausibly no more than `tolerance` slower.
-Load time and peak memory are judged like the request time, as are the
-stages a workload gates (for `gufo serve` the client TTFT, the decode time
-per token and the aggregate time per generated token at every concurrency
-level).
+Peak memory is judged like the request time, as are the stages a workload
+gates (for `gufo serve` the client TTFT, the decode time per token and the
+aggregate time per generated token at every concurrency level). Load time
+passes when the median ratio is at most 1 + `--load-tolerance` (10%) and
+warns above 1 + `--load-warning` (5%): a model loads once per server, its
+time depends on the SSD and the page cache, and the gate is there to catch a
+load that goes clearly wrong, not to hold faster serving back.
 
 Every invocation must produce identical outputs (transcript and token counts,
 and the generated token IDs where both sides report them; for `gufo bench` the
@@ -305,16 +308,21 @@ class ServeWorkload(Workload):
     warmup: int = 1
     repetitions: int = 3
     temperature: float = 0.0
+    # Server arguments of the candidate only, for settings the baseline has
+    # no option for (rusty-gufo's cache reserve, which Gufo fixes at 2 GiB).
+    # Not part of the digest: the baseline runs the same workload.
+    candidate_args: list[str] = field(default_factory=list)
 
     def invoke(self, binary: Path, side: str, round_index: int, timeout: float) -> Invocation:
         env = {k: v for k, v in os.environ.items() if k not in {"HOST", "PORT", "GUFO_HOST", "GUFO_PORT"}}
         env["NO_COLOR"] = "1"
         base_url = f"http://127.0.0.1:{self.port}"
         deadline = time.monotonic() + timeout
+        extra = self.candidate_args if side.startswith("B") else []
         with tempfile.TemporaryFile() as log:
             started = time.perf_counter()
             process = subprocess.Popen(
-                [str(binary), *self.command, "--port", str(self.port)],
+                [str(binary), *self.command, *extra, "--port", str(self.port)],
                 stdout=log, stderr=subprocess.STDOUT, env=env, preexec_fn=kill_first_on_oom,
             )
             try:
@@ -794,6 +802,7 @@ def serve_workload(args: argparse.Namespace) -> Workload:
         warmup=args.warmup,
         repetitions=args.repeat,
         temperature=args.temperature,
+        candidate_args=shlex.split(args.candidate_server_args),
     )
 
 
@@ -1156,6 +1165,14 @@ def gated_metrics(gated_stages: list[str], args: argparse.Namespace) -> dict[str
     return metrics
 
 
+def load_verdict(v: dict[str, Any], warning: float) -> dict[str, Any]:
+    """The load gate: by the median ratio rather than the interval's upper
+    bound, with a warning above 1 + `warning`."""
+    ratio = v["median_ratio"]
+    return {**v, "pass": ratio <= 1.0 + v["tolerance"], "warning": ratio > 1.0 + warning,
+            "warning_above": warning}
+
+
 def judged_sides(
     sides: dict[str, list[Invocation]], stage_fields: list[str], gated_stages: list[str],
     args: argparse.Namespace, gate,
@@ -1178,7 +1195,7 @@ def judged_sides(
 
     metrics = gated_metrics(gated_stages, args)
     request = gate(*metrics["request"])
-    load = gate(*metrics["load"])
+    load = load_verdict(gate(*metrics["load"]), args.load_warning)
     gated = {name: gate(*metrics[name]) for name in gated_stages}
     memory, memory_bytes = memory_gate(*metrics["memory"])
     device_memory, device_memory_bytes = memory_gate(lambda inv: inv.peak_device_memory_bytes, args.memory_tolerance)
@@ -1222,6 +1239,8 @@ def compare(args: argparse.Namespace, workload: Workload) -> dict[str, Any]:
         "schema": SCHEMA,
         "workload": {"name": workload.name, "arguments": workload.command},
         "procedure": {"rounds": args.rounds, "warmup_rounds": args.warmup_rounds, "order": "ABBA",
+                      **({"candidate_args": workload.candidate_args}
+                         if getattr(workload, "candidate_args", None) else {}),
                       "warmup": args.warmup, "repeat": args.repeat},
         "environment": environment(),
         "baseline": described["A"],
@@ -1238,8 +1257,9 @@ def compare(args: argparse.Namespace, workload: Workload) -> dict[str, Any]:
 def workload_digest(workload: Workload) -> str:
     """SHA-256 of what a workload runs and sends, for the servers more than
     the command line (prompts, request bodies, repetitions). The port does
-    not change what is measured."""
-    fields = {name: value for name, value in asdict(workload).items() if name != "port"}
+    not change what is measured, and the candidate's own arguments are
+    recorded with its runs."""
+    fields = {name: value for name, value in asdict(workload).items() if name not in {"port", "candidate_args"}}
     # Greedy serving keeps the digest it had before sampled runs existed, so
     # its stored baselines stay valid.
     if not fields.get("temperature", 1.0):
@@ -1284,6 +1304,8 @@ def record(args: argparse.Namespace, workload: Workload) -> dict[str, Any]:
     invocations = measure({side: binary}, lambda _: (side,), workload, args, found[1] if found else None, True)
     procedure = {"rounds": args.rounds, "warmup_rounds": args.warmup_rounds,
                  "warmup": args.warmup, "repeat": args.repeat}
+    if side == "B" and getattr(workload, "candidate_args", None):
+        procedure["candidate_args"] = workload.candidate_args
     report = run_report(side, workload, described, procedure, invocations, found)
     report["cooling"] = cooling
     return report
@@ -1419,9 +1441,15 @@ def print_metrics(measured: dict[str, Any]) -> None:
         a, b = measured[key]["A"]["median"] / scale, measured[key]["B"]["median"] / scale
         low, high = v["ci95"]
         status = "PASS" if v["pass"] else "FAIL"
+        bound = f"≤ {1 + v['tolerance']:.2f}"
+        if "warning" in v:
+            # The load gate judges the median ratio.
+            bound = f"median {bound}"
+            if v["warning"]:
+                status += f" (warning: median > {1 + v['warning_above']:.2f})"
         print(
             f"{label:<9} A {a:9.2f} {unit}  B {b:9.2f} {unit}  B/A {v['median_ratio']:.4f} "
-            f"[{low:.4f}, {high:.4f}]  ≤ {1 + v['tolerance']:.2f}  {status}"
+            f"[{low:.4f}, {high:.4f}]  {bound}  {status}"
         )
 
     line("request", "request_ms", "request")
@@ -1465,6 +1493,8 @@ def print_run(report: dict[str, Any], path: Path) -> None:
     print(f"recorded  {path}: {report['workload']['name']}, side {report['side']}, "
           f"{len(invocations)} rounds, key {report['key'][:12]}")
     print(f"binary    {binary['path']} ({binary['sha256'][:12]}), runtime {binary['library']}")
+    if candidate_args := report["procedure"].get("candidate_args"):
+        print(f"arguments {shlex.join(candidate_args)} (candidate only)")
     if (cooling := report.get("cooling")) and cooling["start_temperature_c"] is not None:
         print(f"start     GPU at {cooling['start_temperature_c']:.1f} °C after {cooling['waited_s']:.0f} s")
     request = statistics.median(statistics.median(inv["request_ms"]) for inv in invocations)
@@ -1500,6 +1530,9 @@ def print_judgement(report: dict[str, Any]) -> None:
     else:
         for label, text in texts.items():
             print(f"settings  {label}: {text}")
+    for run in candidate["runs"]:
+        if candidate_args := run["procedure"].get("candidate_args"):
+            print(f"arguments {run['label']}: {shlex.join(candidate_args)} (candidate only)")
     print_consistency("baseline", baseline)
     pooled = "+".join(run["label"] for run in baseline["runs"])
     for run in candidate["runs"]:
@@ -1539,10 +1572,13 @@ def add_procedure_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def add_gate_arguments(parser: argparse.ArgumentParser) -> None:
-    # The gates of the comparison against Gufo: time within 0.5%, load within 5%,
-    # memory within 1%.
+    # The gates of the comparison against Gufo: time within 0.5%, load within 10%
+    # (median, warning above 5%), memory within 1%.
     parser.add_argument("--tolerance", type=float, default=0.005, help="allowed request slowdown")
-    parser.add_argument("--load-tolerance", type=float, default=0.05, help="allowed load-time slowdown")
+    parser.add_argument("--load-tolerance", type=float, default=0.10,
+                        help="allowed load-time slowdown of the median")
+    parser.add_argument("--load-warning", type=float, default=0.05,
+                        help="load-time slowdown of the median that warns")
     parser.add_argument("--memory-tolerance", type=float, default=0.01, help="allowed peak-memory increase")
     parser.add_argument("--allow-mixed-runtime", action="store_true")
     parser.add_argument(
@@ -1624,6 +1660,8 @@ def add_workloads(parser: argparse.ArgumentParser) -> None:
     serve.add_argument("--model", type=Path, required=True)
     serve.add_argument("--name", default="", help="suffix for the workload name, e.g. dflash2")
     serve.add_argument("--server-args", default="", help="further `gufo serve llm` arguments (shell words)")
+    serve.add_argument("--candidate-server-args", default="",
+                       help="arguments for the candidate's server only (shell words), outside the workload key")
     serve.add_argument("--concurrency", default="1,2,4", help="levels; the largest sets --sessions")
     serve.add_argument("--context", type=int, default=8192)
     serve.add_argument("--max-tokens", type=int, default=128)

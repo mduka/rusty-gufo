@@ -104,9 +104,11 @@ of text, images, video and audio.
   RAM keeps more conversations ready to continue without prefilling them
   again ([limits](KV-CACHE.md#limits)).
 - `--cache-ram-reserve-bytes` — cache memory committed before the server is
-  ready and kept when idle (512 MiB by default). In practice: the first
+  ready and kept when idle (by default the model's: 2 GiB for dense Qwen
+  such as the 27B and for DeepSeek V4 Flash, 512 MiB for the others). In practice: the first
   requests, and requests after a pause, do not wait for the cache to grow; 0
-  returns that memory to the system while the server is idle.
+  returns that memory to the system while the server is idle, and 2147483648
+  matches Gufo's fixed 2 GiB.
 - `--cache-disk` — enable an on-disk cache of computed prompt state, reused
   across requests and restarts. In practice: repeated or shared prompts get
   much faster; costs disk space. One server owns a directory at a time.

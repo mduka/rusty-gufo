@@ -92,8 +92,10 @@ pub struct TextRunnerRamCacheOptions {
     /// Free backing committed before readiness and kept through idle
     /// periods, within the budget (`--cache-ram-reserve-bytes`; C++ commits
     /// a fixed 2 GiB and keeps everything). Zero commits nothing before the
-    /// first prefill and returns all free backing when idle.
-    pub reserve_bytes: usize,
+    /// first prefill and returns all free backing when idle; `None` takes the
+    /// model's default ([`TextModelRunner::ram_cache_reserve_bytes`]), else
+    /// [`Self::DEFAULT_RESERVE_BYTES`].
+    pub reserve_bytes: Option<usize>,
 }
 
 impl Default for TextRunnerRamCacheOptions {
@@ -101,13 +103,14 @@ impl Default for TextRunnerRamCacheOptions {
         Self {
             capacity_bytes: 0,
             enabled: true,
-            reserve_bytes: Self::DEFAULT_RESERVE_BYTES,
+            reserve_bytes: None,
         }
     }
 }
 
 impl TextRunnerRamCacheOptions {
     pub const AUTOMATIC_MAX_BYTES: usize = 32 << 30;
+    /// The reserve of a model that sets none of its own.
     pub const DEFAULT_RESERVE_BYTES: usize = 512 << 20;
 }
 

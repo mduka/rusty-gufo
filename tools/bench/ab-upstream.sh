@@ -2,7 +2,8 @@
 # The A/B runs of the performance comparison against Gufo: the Rust build
 # against a C++ build of the Gufo reference release, per workload of the
 # results table, with ab.py's default gates (request and stage times within
-# 0.5%, load within 5%, peak memory within 1%).
+# 0.5%, load within 10% by the median with a warning above 5%, peak memory
+# within 1%).
 #
 #   A=<C++ gufo> [B=target/release/gufo] [OUT=target/ab/upstream] \
 #     tools/bench/ab-upstream.sh [NAME...]        (no names: every workload)
@@ -26,6 +27,10 @@
 # wait; at most COOL_TIMEOUT seconds, default 300), and the second follows
 # the first directly on both sides: pAA(pA) pBB(pB). Each run records the
 # temperature it started at.
+#
+# The candidate's `serve llm` servers also get CANDIDATE_SERVE_ARGS (default
+# `--cache-ram-reserve-bytes 2147483648`, Gufo's fixed cache reserve; empty:
+# rusty-gufo's default of 512 MiB), which the baseline's key leaves out.
 #
 # Models come from the environment; a workload whose model is unset is
 # skipped:
@@ -54,6 +59,11 @@ SELECTED=("$@")
 failed=0
 
 COOL=${COOL:-50} COOL_TIMEOUT=${COOL_TIMEOUT:-300}
+# rusty-gufo commits 512 MiB of RAM-cache backing before readiness by default
+# (--cache-ram-reserve-bytes), Gufo a fixed 2 GiB: the candidate's text
+# servers get Gufo's value, so both sides start with the same backing.
+# Empty measures rusty-gufo's default. Outside the baseline's key.
+CANDIDATE_SERVE_ARGS=${CANDIDATE_SERVE_ARGS-"--cache-ram-reserve-bytes 2147483648"}
 record() { # run --baseline|--candidate binary rounds repeat workload args...
   local run=$1 cool=()
   case $(basename "$run") in
@@ -90,7 +100,10 @@ ab() { # name rounds repeat VARIABLE... -- workload args...
   # hipBLASLt timing picks the embedding GEMMs per load on both sides, so
   # its outputs repeat within a side only (the workload checks that).
   case $name in embedding) extra=(--allow-output-mismatch) ;; esac
-  local base dir status i last baseline=() runs=()
+  local base dir status i last baseline=() runs=() own=()
+  if [ "$1" = serve ] && [ -n "$CANDIDATE_SERVE_ARGS" ]; then
+    own=(--candidate-server-args "$CANDIDATE_SERVE_ARGS")
+  fi
   base=$OUT/baseline-$A_SHA/$name-$(printf '%s\0' "$rounds" "$repeat" "$@" | sha256sum | cut -c1-12)
   dir=$CANDIDATE/$name
   mkdir -p "$base" "$dir"
@@ -122,7 +135,7 @@ ab() { # name rounds repeat VARIABLE... -- workload args...
   fi
   [ ! -f "$base/A3.json" ] || baseline+=(--baseline-run "$base/A3.json")
   for i in 1 2; do
-    if ! record "$dir/B$i" --candidate "$B" "$rounds" "$repeat" "$@"; then
+    if ! record "$dir/B$i" --candidate "$B" "$rounds" "$repeat" "$@" "${own[@]}"; then
       finish "$name" 2 "$dir/B$i.log"
       return
     fi
@@ -135,7 +148,7 @@ ab() { # name rounds repeat VARIABLE... -- workload args...
   # 3: B1 and B2 differ, or only one of them passes.
   if [ $status -eq 3 ]; then
     echo "   B1 and B2 disagree"
-    if ! record "$dir/B3" --candidate "$B" "$rounds" "$repeat" "$@"; then
+    if ! record "$dir/B3" --candidate "$B" "$rounds" "$repeat" "$@" "${own[@]}"; then
       finish "$name" 2 "$dir/B3.log"
       return
     fi

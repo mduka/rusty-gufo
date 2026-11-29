@@ -218,10 +218,10 @@ excludes it.
 The 128 checkpoint records are independent of `--sessions`; more than one can
 belong to a conversation.
 The cache pins pages for up to about 89% of its budget: before each prefill a
-helper thread commits them until 512 MiB is free (2 GiB before 512 prompt tokens
-or more), and a capture that finds no free space commits more; the rest covers
-cache metadata as it grows. Before readiness it commits 512 MiB of them
-(`--cache-ram-reserve-bytes`), and free pages beyond that go back to the system
+helper thread commits them until 512 MiB is free (1 GiB for dense Qwen and
+DeepSeek V4 Flash, 2 GiB before 512 prompt tokens or more), and a capture that finds no free space commits more; the rest covers
+cache metadata as it grows. Before readiness it commits the model's reserve of
+them (`--cache-ram-reserve-bytes`: 2 GiB for dense Qwen and DeepSeek V4 Flash, else 512 MiB), and free pages beyond that go back to the system
 after 30 s without cache work. Growth stops early while the host would keep less than
 4 GiB available. The pages hold checkpoint state and rows, partial tails and
 idle-session spill; there is no separate spill option.

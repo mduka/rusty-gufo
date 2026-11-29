@@ -896,6 +896,22 @@ impl TextModelRunner for DeepSeekRunner {
         }
     }
 
+    /// Gufo's fixed 2 GiB: with the host's 512 MiB every request grows the
+    /// backing by a segment of state pages, and a growth that waits for a
+    /// running graph capture slows the decoders beside it (DSpark serving
+    /// against Gufo 0.36.0, paired rounds: time to first token +2.3 %, three
+    /// of eight rounds above 1.8 s; with 2 GiB +0.2 to +1.7 %, four
+    /// concurrent requests even), for 1.5 GiB more RAM held when idle.
+    fn ram_cache_reserve_bytes(&self) -> Option<usize> {
+        Some(2 << 30)
+    }
+
+    /// Gufo's 1 GiB, as for the 27B: concurrent requests capture more than
+    /// 512 MiB between prefills.
+    fn ram_cache_short_grow_ahead_bytes(&self) -> Option<usize> {
+        Some(1 << 30)
+    }
+
     /// The decodes between layer groups, batched ones and DSpark
     /// verification included, use the engine's decode workspace
     /// (`rocm_graph_yield_prefill`).

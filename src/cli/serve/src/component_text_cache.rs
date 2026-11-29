@@ -2607,6 +2607,15 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         }
     }
 
+    /// The free backing grown ahead of short prompts (the model's
+    /// [`TextModelRunner::ram_cache_short_grow_ahead_bytes`]); set before
+    /// readiness.
+    pub fn set_short_grow_ahead(&self, bytes: usize) {
+        if let Some(set) = &self.shared.resources.short_grow_ahead {
+            set(bytes);
+        }
+    }
+
     /// The cache's ledger, for gauges and tests.
     pub fn ledger(&self) -> &ResourceLedger {
         &self.shared.ledger

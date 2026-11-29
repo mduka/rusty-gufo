@@ -1682,7 +1682,15 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             );
         }
         if ram_cache.enabled {
-            cache.reserve_backing(ram_cache.reserve_bytes);
+            if let Some(bytes) = runner.ram_cache_short_grow_ahead_bytes() {
+                cache.set_short_grow_ahead(bytes);
+            }
+            cache.reserve_backing(
+                ram_cache
+                    .reserve_bytes
+                    .or_else(|| runner.ram_cache_reserve_bytes())
+                    .unwrap_or(TextRunnerRamCacheOptions::DEFAULT_RESERVE_BYTES),
+            );
         }
         cache.start_serving();
         Ok(cache)

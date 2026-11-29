@@ -224,6 +224,7 @@ pub fn make_fake_cache_resources<A: Adapter>(
         background_stream: None,
         restore_beside_decode: options.restore_beside_decode,
         reserve_backing: None,
+        short_grow_ahead: None,
         backing_activity: None,
         can_capture,
         commit_backing: None,

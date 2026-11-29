@@ -530,6 +530,22 @@ pub trait TextModelRunner: Send + Sync + 'static {
 
     fn descriptor(&self) -> TextRunnerDescriptor;
     fn resource_claim(&self) -> TextRunnerResourceClaim;
+
+    /// The model's default for the free RAM-cache backing committed before
+    /// readiness and kept through idle periods, where
+    /// `--cache-ram-reserve-bytes` is not given; `None` takes the host's
+    /// default of 512 MiB. Rust only (Gufo commits a fixed 2 GiB for every
+    /// model).
+    fn ram_cache_reserve_bytes(&self) -> Option<usize> {
+        None
+    }
+
+    /// The model's free RAM-cache backing grown ahead of a prompt shorter
+    /// than 512 tokens; `None` takes the host's 512 MiB. Gufo grows 1 GiB
+    /// ahead of them for every model (2 GiB ahead of longer ones, as here).
+    fn ram_cache_short_grow_ahead_bytes(&self) -> Option<usize> {
+        None
+    }
     fn supported_plans(&self) -> Vec<TextExecutionPlan>;
 
     fn tokenize(&self, text: &str) -> Result<Vec<Token>>;

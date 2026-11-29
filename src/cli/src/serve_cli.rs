@@ -26,7 +26,7 @@ use gufo_serve::scheduler::{
 use gufo_serve::tts_model::decode_wav;
 use gufo_serve::tts_service::TtsVoicePreset;
 
-use crate::arg_parser::ArgParser;
+use crate::arg_parser::{ArgParser, OptionValue};
 use crate::sampling_options::{register_sampling_options, sampling_options_supplied};
 
 const MODALITIES: [&str; 5] = ["llm", "tts", "asr", "image", "embedding"];
@@ -624,7 +624,7 @@ struct LlmCli {
     max_buffered_output_bytes: usize,
     max_buffered_output_bytes_total: usize,
     cache_ram: TextRunnerRamCacheOptions,
-    cache_ram_reserve_bytes: usize,
+    cache_ram_reserve_bytes: Option<usize>,
     cache_disk_directory: PathBuf,
     cache_disk_bytes: usize,
     cache_disk_staging_bytes: usize,
@@ -669,7 +669,7 @@ impl LlmCli {
             max_buffered_output_bytes: DEFAULT_MAX_BUFFERED_OUTPUT_BYTES,
             max_buffered_output_bytes_total: DEFAULT_MAX_BUFFERED_OUTPUT_BYTES_TOTAL,
             cache_ram: TextRunnerRamCacheOptions::default(),
-            cache_ram_reserve_bytes: TextRunnerRamCacheOptions::DEFAULT_RESERVE_BYTES,
+            cache_ram_reserve_bytes: None,
             cache_disk_directory: PathBuf::new(),
             cache_disk_bytes: TextRunnerDiskCacheOptions::DEFAULT_CAPACITY_BYTES,
             // Zero: automatic, see `ContinuationDiskStoreOptions`.
@@ -1000,16 +1000,21 @@ fn llm_parser<'a>(cli: &'a mut LlmCli, server: &'a mut ServerOptions) -> ArgPars
                 Ok(())
             },
         )
-        .add_option(
+        .add_custom_option(
             "",
             "--cache-ram-reserve-bytes",
             "N",
             "Free RAM-cache memory committed before the server is ready and kept when idle, \
              within the RAM-cache budget, so the first requests and those after a pause find it \
-             ready (default: 536870912; 0 commits it as prefills need it and returns it after 30 s \
-             idle)",
+             ready (default: the model's, 536870912 unless it sets one; 0 commits it as prefills \
+             need it and returns it after 30 s idle)",
             "Cache",
-            cache_ram_reserve_bytes,
+            move |name, value| {
+                let mut bytes = 0usize;
+                bytes.parse_option(value, name)?;
+                *cache_ram_reserve_bytes = Some(bytes);
+                Ok(())
+            },
         )
         .add_option(
             "",
@@ -2100,7 +2105,7 @@ mod tests {
             TextRunnerRamCacheOptions {
                 capacity_bytes: 1 << 30,
                 enabled: true,
-                reserve_bytes: 0,
+                reserve_bytes: Some(0),
             }
         );
 
@@ -2127,7 +2132,8 @@ mod tests {
         assert!(!options.prefill_chunk_supplied);
         assert_eq!(options.reasoning, ReasoningOptions::default());
         assert_eq!(options.sampling, SamplingConfig::default());
-        assert_eq!(options.cache_ram.reserve_bytes, 512 << 20);
+        // Unset: the model's default.
+        assert_eq!(options.cache_ram.reserve_bytes, None);
 
         let request = run_request(
             &["--dflash-model", "d.gguf", "-m", "m.gguf"],

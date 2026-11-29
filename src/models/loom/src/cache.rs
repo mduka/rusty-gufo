@@ -821,6 +821,7 @@ pub(crate) fn cache_resources<E: TextEmbed>(
         background_stream: None,
         restore_beside_decode: false,
         reserve_backing: None,
+        short_grow_ahead: None,
         backing_activity: None,
         can_capture: None,
         commit_backing: None,

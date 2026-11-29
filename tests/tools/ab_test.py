@@ -115,6 +115,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 """ + HOLD + """log = os.environ["FAKE_LOG"]
 with open(log, "a") as f:
     f.write(os.environ["FAKE_SIDE"] + "\\n")
+if "FAKE_ARGV" in os.environ:
+    with open(os.environ["FAKE_ARGV"], "a") as f:
+        f.write(os.environ["FAKE_SIDE"] + " " + " ".join(sys.argv[1:]) + "\\n")
 scale = float(os.environ.get("FAKE_SCALE", "1.0"))
 port = int(sys.argv[sys.argv.index("--port") + 1])
 time.sleep(0.05)
@@ -254,7 +257,7 @@ class AbTest(unittest.TestCase):
         return path
 
     def run_serve(self, baseline: Path, candidate: Path,
-                  timing: tuple[str, ...] = SLOWER_SIDES) -> tuple[int, dict | None]:
+                  timing: tuple[str, ...] = SLOWER_SIDES, *extra: str) -> tuple[int, dict | None]:
         import socket
 
         with socket.socket() as probe:
@@ -265,7 +268,7 @@ class AbTest(unittest.TestCase):
         argv = ["--baseline", str(baseline), "--candidate", str(candidate), "--rounds", "4", "--repeat", "2",
                 "--output", str(output), *self.counters, *timing,
                 "serve", "--model", "m.gguf", "--concurrency", "1,2", "--port", str(port),
-                "--server-args", "--speculative dflash2"]
+                "--server-args", "--speculative dflash2", *extra]
         code = ab.main(argv)
         return code, json.loads(output.read_text()) if output.exists() else None
 
@@ -274,11 +277,27 @@ class AbTest(unittest.TestCase):
             return ab.ServeWorkload(name="serve", command=["serve"], samples="", stage_fields=[],
                                     gated_stages=[], **fields)
         before_sampling = {name: value for name, value in dataclasses.asdict(workload()).items()
-                           if name not in {"port", "temperature"}}
+                           if name not in {"port", "temperature", "candidate_args"}}
         digest = hashlib.sha256(
             json.dumps(["ServeWorkload", before_sampling], sort_keys=True, default=str).encode()).hexdigest()
         self.assertEqual(ab.workload_digest(workload()), digest)
         self.assertNotEqual(ab.workload_digest(workload(temperature=0.8)), digest)
+        # The candidate's own arguments leave the baseline's key alone.
+        self.assertEqual(ab.workload_digest(workload(candidate_args=["--cache-ram-reserve-bytes", "1"])), digest)
+
+    def test_candidate_server_args_reach_the_candidate_only(self) -> None:
+        argv_log = self.dir / "argv"
+        a = self.fake_server("A", FAKE_ARGV=str(argv_log))
+        b = self.fake_server("B", FAKE_ARGV=str(argv_log))
+        code, report = self.run_serve(a, b, EQUAL_SIDES, "--candidate-server-args",
+                                      "--cache-ram-reserve-bytes 2147483648")
+        self.assertEqual(code, 0)
+        lines = argv_log.read_text().splitlines()
+        self.assertTrue(lines)
+        for line in lines:
+            self.assertEqual("--cache-ram-reserve-bytes 2147483648" in line, line.startswith("B "), line)
+        self.assertEqual(report["procedure"]["candidate_args"], ["--cache-ram-reserve-bytes", "2147483648"])
+        self.assertNotIn("--cache-ram-reserve-bytes", report["workload"]["arguments"])
 
     def test_serve_judges_latency_and_throughput_per_level(self) -> None:
         code, report = self.run_serve(self.fake_server("A"), self.fake_server("B"), EQUAL_SIDES)
@@ -577,12 +596,14 @@ class AbTest(unittest.TestCase):
         self.assertEqual(ab.main(argv), 0)
         return output
 
-    def stored_run(self, name: str, side: str, request: float = 1000.0, *, load: float = 300.0,
+    def stored_run(self, name: str, side: str, request: float = 1000.0, *, load: float | list[float] = 300.0,
                    text: str = "hello", sha256: str = "", library: str = "/rocm/lib/libamdhip64.so",
                    **workload: object) -> Path:
-        """A recorded run of eight rounds, request times within 0.05% of `request`."""
+        """A recorded run of eight rounds, request times within 0.05% of `request`,
+        loads `load` (one per round when a list)."""
         invocations = [
-            ab.Invocation(side=side, round=i, request_ms=[request * (1 + 0.00025 * (i % 5 - 2))], load_ms=load,
+            ab.Invocation(side=side, round=i, request_ms=[request * (1 + 0.00025 * (i % 5 - 2))],
+                          load_ms=load[i] if isinstance(load, list) else load,
                           stages={"audio_encoder_ms": 30.0, "text_decoder_ms": 900.0}, identity={"text": text},
                           peak_memory_bytes=10**9, peak_device_memory_bytes=10**9)
             for i in range(8)
@@ -671,7 +692,7 @@ class AbTest(unittest.TestCase):
         self.assertEqual([run["verdict"]["pass"] for run in report["candidate"]["runs"]], [True, False])
 
     def test_differing_baseline_runs_call_for_a_third(self) -> None:
-        first, second, third = (self.stored_run("A1", "A"), self.stored_run("A2", "A", load=330.0),
+        first, second, third = (self.stored_run("A1", "A"), self.stored_run("A2", "A", load=340.0),
                                 self.stored_run("A3", "A"))
         candidate = [self.stored_run("B1", "B"), self.stored_run("B2", "B")]
         code, report = self.judge([first, second], [])
@@ -685,6 +706,21 @@ class AbTest(unittest.TestCase):
         code, report = self.judge([first, second, third], candidate)
         self.assertEqual(code, 0)
         self.assertEqual(report["candidate"]["runs"][0]["verdict"]["load"]["baseline_rounds"], 24)
+
+    def test_load_passes_by_the_median_within_ten_percent_and_warns_above_five(self) -> None:
+        baseline = [self.stored_run("A1", "A"), self.stored_run("A2", "A")]
+        for load, passes, warns in ((309.0, True, False), (321.0, True, True), (336.0, False, True)):
+            code, report = self.judge(baseline, [self.stored_run("B1", "B", load=load),
+                                                 self.stored_run("B2", "B", load=load)])
+            verdict = report["candidate"]["runs"][0]["verdict"]["load"]
+            self.assertEqual((verdict["pass"], verdict["warning"], code), (passes, warns, 0 if passes else 1), load)
+        # Two slow loads of eight widen the interval past 10%; the median decides.
+        noisy = [300.0] * 6 + [450.0, 450.0]
+        code, report = self.judge(baseline, [self.stored_run("B1", "B", load=noisy),
+                                             self.stored_run("B2", "B", load=noisy)])
+        verdict = report["candidate"]["runs"][0]["verdict"]["load"]
+        self.assertGreater(verdict["ci95"][1], 1.10)
+        self.assertEqual((verdict["pass"], verdict["warning"], code), (True, False, 0))
 
     def test_judge_refuses_other_workloads_binaries_sides_and_runtimes(self) -> None:
         baseline = [self.stored_run("A1", "A"), self.stored_run("A2", "A")]

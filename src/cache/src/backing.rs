@@ -66,10 +66,16 @@ pub const IDLE_RELEASE: Duration = Duration::from_secs(30);
 
 /// The free committed backing to prepare before a prefill of `tokens`.
 pub fn grow_ahead_target(tokens: usize) -> usize {
+    grow_ahead_target_with(tokens, GROW_AHEAD_SHORT_BYTES)
+}
+
+/// [`grow_ahead_target`] with the model's target for short prefills in
+/// place of [`GROW_AHEAD_SHORT_BYTES`]; never above the long target.
+pub fn grow_ahead_target_with(tokens: usize, short_bytes: usize) -> usize {
     if tokens >= LONG_PREFILL_TOKENS {
         GROW_AHEAD_LONG_BYTES
     } else {
-        GROW_AHEAD_SHORT_BYTES
+        short_bytes.min(GROW_AHEAD_LONG_BYTES)
     }
 }
 

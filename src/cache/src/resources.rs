@@ -20,7 +20,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,9 @@ use gufo_mem::{RemapBarrier, StateLedger};
 
 use crate::adapter::Adapter;
 use crate::backing::{
-    BackingBlock, BackingPoolConfig, CommittedBackingPool, PageProvider, Shed, StatePages,
-    grow_ahead_target, heap_fits_above_reserve, registration_charged, registration_keeps_reserve,
+    BackingBlock, BackingPoolConfig, CommittedBackingPool, GROW_AHEAD_SHORT_BYTES, PageProvider,
+    Shed, StatePages, grow_ahead_target_with, heap_fits_above_reserve, registration_charged,
+    registration_keeps_reserve,
 };
 use crate::checkpoint::{Payload, PayloadRequest};
 use crate::completion::StreamLease;
@@ -106,6 +107,7 @@ pub type PreparePrefill = Arc<dyn Fn(usize) + Send + Sync>;
 pub type PrepareCapture = Arc<dyn Fn(usize) + Send + Sync>;
 pub type AwaitCapture = Arc<dyn Fn() + Send + Sync>;
 pub type ReserveBacking = Arc<dyn Fn(usize) + Send + Sync>;
+pub type SetShortGrowAhead = Arc<dyn Fn(usize) + Send + Sync>;
 pub type BackingActivity = Arc<dyn Fn() + Send + Sync>;
 pub type CanCapture = Arc<dyn Fn(&[PayloadRequest]) -> bool + Send + Sync>;
 pub type CommitBacking = Arc<dyn Fn(usize) -> Result<()> + Send + Sync>;
@@ -158,6 +160,10 @@ pub struct ComponentCacheResources<A: Adapter + ?Sized> {
     /// free backing and keeps them free through idle periods
     /// (`--cache-ram-reserve-bytes`); returns when they are committed.
     pub reserve_backing: Option<ReserveBacking>,
+    /// Optional: the free backing `prepare_prefill` grows ahead of prompts
+    /// shorter than [`crate::backing::LONG_PREFILL_TOKENS`], the model's in
+    /// place of [`GROW_AHEAD_SHORT_BYTES`]; set before readiness.
+    pub short_grow_ahead: Option<SetShortGrowAhead>,
     /// Records a restore for the backing's idle release.
     pub backing_activity: Option<BackingActivity>,
     /// Optional capacity bound before assigning a complete capture. False
@@ -651,15 +657,23 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
     };
 
     // Prepare after any fallback capture, alongside the prefill's work.
-    // Short turns need a smaller reserve for private states and row tails.
+    // Short turns need a smaller reserve for private states and row tails,
+    // how much smaller the model sets.
+    let short_ahead = Arc::new(AtomicUsize::new(GROW_AHEAD_SHORT_BYTES));
     let prepare_prefill: PreparePrefill = {
         let current = current.clone();
+        let short_ahead = short_ahead.clone();
         Arc::new(move |tokens: usize| {
             if let Some(pool) = current() {
-                pool.grow_ahead(grow_ahead_target(tokens));
+                pool.grow_ahead(grow_ahead_target_with(
+                    tokens,
+                    short_ahead.load(Ordering::Relaxed),
+                ));
             }
         })
     };
+    let short_grow_ahead: SetShortGrowAhead =
+        Arc::new(move |bytes: usize| short_ahead.store(bytes, Ordering::Relaxed));
 
     let prepare_capture: PrepareCapture = {
         let current = current.clone();
@@ -759,6 +773,7 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         prepare_capture: Some(prepare_capture),
         await_capture: Some(await_capture),
         reserve_backing: Some(reserve_backing),
+        short_grow_ahead: Some(short_grow_ahead),
         backing_activity: Some(backing_activity),
         can_capture: Some(can_capture),
         commit_backing: Some(commit_backing),
