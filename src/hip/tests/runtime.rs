@@ -263,6 +263,32 @@ fn fork_body(
     s.graph_copy(b.handed.as_slice(), b.last.as_mut_slice())
 }
 
+/// Only a replay's validation reports itself to the body, not the eager run
+/// or the capture: it runs record-only after the launch, so what the body
+/// decides there (a cancellation, say) is the next step's.
+#[test]
+fn bodies_see_validation_only_on_replays() {
+    let stream = Stream::new().unwrap();
+    let n = 1024;
+    let source = stream.alloc::<u32>(n).unwrap();
+    let mut target = stream.alloc::<u32>(n).unwrap();
+    let mut graphs = GraphCache::new().with_validation(true);
+    let (mut seen, mut runs) = (Vec::new(), Vec::new());
+    for _ in 0..3 {
+        let run = graphs
+            .run(&stream, 0u32, |s| {
+                seen.push(s.is_validating());
+                s.graph_copy(source.as_slice(), target.as_mut_slice())
+            })
+            .unwrap();
+        runs.push(run);
+    }
+    use GraphRun::*;
+    assert_eq!(runs, [Eager, Captured, Replayed]);
+    assert_eq!(seen, [false, false, true]);
+    assert!(!stream.is_validating());
+}
+
 /// A fork inside a graph body joins its side stream to the capture: the
 /// side's work replays inside the graph, after the parent's work before the
 /// fork and before the parent's work after the join; validation compares

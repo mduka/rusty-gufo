@@ -2546,7 +2546,7 @@ impl Core {
         let hc_dim = c.hc_dim() as usize;
         for il in layers {
             let last = il + 1 == c.num_layers;
-            if session.check_cancelled() {
+            if session.check_cancelled_in(stream) {
                 return Err("generation cancelled".into());
             }
             let layer: &Layer = &model.layers[il as usize];

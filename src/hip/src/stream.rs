@@ -242,6 +242,15 @@ impl Stream {
         self.recorder.borrow().is_some() || self.inner.is_capturing()
     }
 
+    /// Whether a graph replay's validation is recording launches: the body
+    /// runs record-only and must reproduce the capture, so it must not decide
+    /// anew what the replay already ran (a cancellation, say, belongs to the
+    /// next step). False during a capture, whose body runs for real.
+    pub fn is_validating(&self) -> bool {
+        self.with_recorder(|recorder| recorder.validates())
+            .unwrap_or(false)
+    }
+
     /// Whether HIP captures the work queued on this stream
     /// (`hipStreamIsCapturing`): the stream a capture began on, and a stream
     /// that joined it through a fork, from the fork until the capture ends.

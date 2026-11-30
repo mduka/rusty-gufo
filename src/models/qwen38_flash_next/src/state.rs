@@ -1519,6 +1519,15 @@ impl Session {
         self.cancelled
     }
 
+    /// [`check_cancelled`](Self::check_cancelled) inside a forward body run
+    /// on `stream`. A graph replay's validation runs the body record-only
+    /// after the launch, when the step already ran: Gufo's replay runs no
+    /// body, so only the forward's check before the launch applies, and a
+    /// cancellation seen during validation is left to the next step.
+    pub(crate) fn check_cancelled_in(&mut self, stream: &Stream) -> bool {
+        !stream.is_validating() && self.check_cancelled()
+    }
+
     /// Whether a check reported cancellation (`Cancelled`).
     pub fn cancelled(&self) -> bool {
         self.cancelled

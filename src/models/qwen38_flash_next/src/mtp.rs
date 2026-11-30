@@ -728,7 +728,7 @@ impl Core {
             eps,
         )
         .map_err(launch_error("draft embedding norm"))?;
-        let cancelled = session.check_cancelled();
+        let cancelled = session.check_cancelled_in(stream);
         let Session {
             mtp,
             control,

@@ -106,6 +106,11 @@ impl Recorder {
         }
     }
 
+    /// Whether this records a replay's validation, not a capture.
+    pub(crate) fn validates(&self) -> bool {
+        matches!(self, Self::Validate { .. })
+    }
+
     /// `Ok(None)`: launch on `stream` as usual. `Ok(Some(result))`:
     /// validation, do not launch and return the result the capture saw.
     pub(crate) fn record(
