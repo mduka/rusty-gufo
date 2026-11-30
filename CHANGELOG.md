@@ -10,6 +10,20 @@ Notable user-facing changes are recorded here. Versions follow
   size and SHA-256, downloaded over parallel, resumable connections with the
   Hugging Face cache reused; `--model <ID>` then names an installed model in
   every command.
+* Loom packages, as in Gufo 0.36.0 (experimental): the loom-fun text
+  packages on Hugging Face (Qwen3, Qwen3.5, Qwen3.8, Gemma, gpt-oss, Llama
+  3.2 and more) run on AMD's Loom runtime, which drives the GPU through its
+  own driver and needs no ROCm. `gufo model install loom-fun/<NAME>`
+  installs a package at the revision built for the runtime's SDK, and
+  `prompt`, `chat`, `bench` and `serve llm` take that name or a package
+  directory as `--model`; the runtime library (`libloom_text_embed`, built
+  from hrx-system v0.2.0) is found through `GUFO_LOOM_LIBRARY`, Gufo's
+  install layout or the loader's path. Tool calls follow each package's own
+  syntax (Qwen XML, hermes, GLM, Gemma 4, harmony, Llama JSON, pythonic or
+  Glimmer), with grammars built from Gufo 0.36.0's tool-syntax descriptors,
+  keyword arguments and call lists included; harmony and Glimmer calls are
+  constrained only for `required` or a named tool choice. A Loom package and
+  a HIP model run in separate servers.
 * Nemotron 3.5 ASR Streaming 0.6B (NVIDIA) speech recognition in 40
   languages through `gufo serve asr`, from the Nemotron ASR extension for
   Gufo: language detection or a requested language, WAV, FLAC, MP3 and Ogg
@@ -131,9 +145,13 @@ Notable user-facing changes are recorded here. Versions follow
   drops `cache_shared_prefix_snapshots`, `cache_shared_prefix_bytes` and
   `cache_shared_prefix_ms`. The cache's pinned host memory grows ahead of
   each prefill from a free reserve committed before readiness
-  (`--cache-ram-reserve-bytes`, 512 MiB by default), and what checkpoints do
-  not use beyond that reserve goes back to the system after 30 s without
-  cache work.
+  (`--cache-ram-reserve-bytes`: by default Gufo's 2 GiB for Qwen3.8 27B, the
+  dense Qwen3.5 and DeepSeek V4 Flash, which saves a freshly started server
+  1 to 2% in time to first token, and 512 MiB for the other models), and
+  what checkpoints do not use beyond that reserve goes back to the system
+  after 30 s without cache work. Ahead of a prompt under 512 tokens it grows
+  until 1 GiB is free for those three models, as in Gufo, and 512 MiB for
+  the others; ahead of longer prompts 2 GiB.
 * **Breaking:** the binary targets x86-64-v3 with PCLMULQDQ, which every
   Strix Halo has, and does not run on older x86-64 CPUs; host-side image
   resizing, JSON escaping, base64 and the disk cache's CRC-64 run faster.
@@ -197,6 +215,23 @@ Notable user-facing changes are recorded here. Versions follow
   by Gufo 0.36.0's Rust components, with Gufo's limits and messages: a GGUF
   header beyond the 128 MiB descriptor limit names that limit, and a
   `split.count` of 0 reads as one file, as llama.cpp reads it.
+* Serving follows Gufo 0.36.0: HTTP/1.1 connections stay open for
+  sequential requests (until 5 s idle or 100 requests, or until a new client
+  needs the slot, since idle connections do not count toward
+  `--max-connections`), and each SSE frame goes out in one send with Nagle
+  off. While `gufo serve llm` loads, its 503 body reports the load stage as
+  `progress` and `message`, which llama-swap v269 and later show. A prompt
+  prefilling alone takes the pass width the model uses beside decoders while
+  a session is free, so a request arriving meanwhile waits for one such pass
+  only. `completion_tokens_details.reasoning_tokens` counts the reasoning in
+  the text the response parsers read, without its delimiters.
+* Qwen3-ASR takes FLAC, MP3 and Ogg Vorbis uploads besides WAV, in `gufo
+  serve asr` and `gufo transcribe`, as in Gufo 0.36.0 (Ogg Opus is refused;
+  WAV reads as before), and an upload it cannot decode answers 400
+  `invalid_audio_input` instead of 500 `transcription_failed`. Qwen-Image-2.1
+  sizes may reach 4.5 megapixels instead of 4, which covers every
+  recommended aspect ratio, and `gufo diagnose` reports the compute units
+  `rocminfo` counts, not HIP's count, which halves them in WGP mode.
 * The prompt cache keeps what Gufo 0.36.0 keeps: a system prompt shared by
   short requests is learned as a branch point from 192 common tokens, one
   grid checkpoint of a long document reaches disk so another question about
@@ -216,22 +251,60 @@ Notable user-facing changes are recorded here. Versions follow
 * Qwen3.8 27B and the dense Qwen3.5 back a session's attention K/V with GPU
   memory page by page as its rows are written, as in Gufo 0.36.0, instead of
   holding the whole context from the start; snapshot copies split where the
-  pages are mapped, as in Gufo's fix after 0.36.0.
+  pages are mapped, as in Gufo's fix after 0.36.0. Qwen3.8 Flash-Next does
+  the same with its K/V, and DeepSeek V4 Flash with its compressed attention
+  and indexer rows, as in Gufo 0.36.0.
 * The RAM cache of Qwen3.8 27B, the dense Qwen3.5, Flash-Next and DeepSeek
   V4 Flash may hold checkpoints in session state that is promised but not
   written yet, on GPU pages the CPU maps too, as in Gufo 0.36.0: a session
   that needs such a page while free memory is at its floor borrows it back
   from the cache, which evicts checkpoints for it. Host budgets leave the
   promised state out, and the load line reports it (`state_*_mib`).
-* Qwen3.8 Flash-Next follows Gufo 0.36.0's host side of its decoding
-  kernels: batched decoding reuses rows already quantized, and MTP drafts
-  under a grammar are verified with the cached token masks on the GPU,
-  downloading only the row a check needs.
-* Qwen3.8 Flash-Next prefills a prompt with nothing decoding beside it in
-  passes of up to 14,336 tokens instead of 4,224 when the host has the
-  memory, as in Gufo 0.36.0 (served prompts of 28K to 85K tokens 2 to 7%
+* With Qwen3.8 27B, Flash-Next and DeepSeek V4 Flash, `--sessions` that do
+  not all fit at full context share the memory of those that do, as in Gufo
+  0.36.0 (`event=sessions_share_state` at load), where the load was refused
+  before: a request runs once its prompt and up to 8,192 generated tokens
+  fit, idle sessions giving up their live conversations for it, cheapest to
+  lose first; otherwise it waits in arrival order. A decoding request that
+  cannot claim more pauses until it can; when all are paused, the most
+  recently admitted stops with 503 `memory_pressure` (retryable). A prompt
+  the shared state can never hold is refused with 507
+  `insufficient_memory_permanent`; `/props` reports the longest it holds as
+  `max_prompt_tokens`, and `/metrics` adds `gufo_shared_state_*`.
+* When other processes leave the host short of its 4 GiB memory reserve, an
+  idle server's RAM cache gives memory back until `MemAvailable` is 2 GiB
+  above the reserve, its free state pages first and evicting checkpoints as
+  needed (`event=host_pressure_release`), and new text requests answer 503
+  `insufficient_memory` (retryable, the shortfall as `error.required_bytes`)
+  while the host is more than 2 GiB short, as in Gufo 0.36.0. An explicit
+  `--cache-ram-bytes` may take up to `MemAvailable` less the larger of
+  `CmaFree` and 4 GiB.
+* Qwen3.8 Flash-Next checkpoints in the RAM cache keep the session pages
+  their K/V rows live in instead of copies, and a restore maps those pages
+  into the session instead of copying the rows back, as in Gufo 0.36.0; a
+  session copies a shared page before it writes there. `event=acquire` and
+  `usage.gufo.component_cache` report the `remapped_bytes` a restore took
+  without a copy, and `event=row_storage` at startup whether checkpoints
+  share pages. Wherever session or cache memory is mapped again at an
+  address, the GPU's address translations are flushed before the GPU uses
+  it, as Gufo does since 0.38.0 (Gufo #1429), so the new pages are seen
+  even while another process keeps the GPU busy, which Gufo 0.36.0's idle
+  wait does not ensure.
+* Qwen3.8 Flash-Next decodes with Gufo 0.36.0's MoE, quantizer and MTP
+  draft-head kernels and their host side: batched decoding reuses rows
+  already quantized, and MTP drafts under a grammar are verified with the
+  cached token masks on the GPU, downloading only the row a check needs. A
+  lone MTP draft now rounds differently in the last bits from a batched one,
+  as in Gufo, so seeded sampled MTP text can change.
+* Qwen3.8 Flash-Next prefills a prompt with nothing decoding beside it and
+  no session free for another request in passes of up to 14,336 tokens
+  instead of 4,224 when the host has the memory, as in Gufo 0.36.0 (served prompts of 28K to 85K tokens 2 to 7%
   faster there). Their scratch is mapped only while such passes run and
   goes back at the next decode step or once the server is idle.
+* A Qwen3.8 Flash-Next stream whose client disconnects keeps what it decoded
+  live for the next request, as Gufo's does: a disconnect seen while a
+  replayed decoding step was being checked failed that step after it had
+  run, and the session's state was dropped.
 
 ## 0.1.0 (2026-11-12)
 
