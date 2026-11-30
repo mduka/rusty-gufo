@@ -1189,3 +1189,27 @@ fn resources_commit_on_demand() {
         .count();
     assert_eq!(refusals, 1);
 }
+
+/// Resources that end release the segments their backing committed: the
+/// pool's own segment admission does not keep it.
+#[test]
+fn ended_resources_release_their_backing() {
+    let ledger = ResourceLedger::new(limits(64 << 20));
+    let pages = Arc::new(Pages::default());
+    let plan = vec![BackingClass {
+        block_bytes: 4096,
+        blocks: 8,
+        metadata_bytes: 64 << 10,
+    }];
+    let (built, _) = resources(plan, &pages, &ledger, 4, usize::MAX);
+    let cache = built.expect("resources");
+    (cache.commit_backing.clone().expect("commit"))(1 << 20).expect("commit");
+    let payload = (cache.allocate)(&request(3, Category::PrivateState, 0, 32))
+        .expect("allocate")
+        .finish()
+        .expect("finish");
+    drop(payload);
+    assert_eq!(pages.live(), 1);
+    drop(cache);
+    assert_eq!(pages.live(), 0, "ended resources keep their backing");
+}

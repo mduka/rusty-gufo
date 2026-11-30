@@ -21,7 +21,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use gufo_mem::{RemapBarrier, StateLedger};
@@ -547,10 +547,17 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                 let refuse = refuse.clone();
                 let host_ceiling = hooks.host_ceiling.clone();
                 let pages = pages.clone();
-                let pool = pool.clone();
+                // The pool keeps this admission: a strong handle would keep
+                // the pool, and every segment it committed, after the cache
+                // ends.
+                let pool: Weak<Mutex<Option<Arc<CommittedBackingPool>>>> = Arc::downgrade(&pool);
                 let shared_bytes = shared_bytes.clone();
                 let payload_capacity = payload_capacity.clone();
                 Arc::new(move |bytes: usize| {
+                    // The cache ended: nothing grows any more.
+                    let Some(pool) = pool.upgrade() else {
+                        return false;
+                    };
                     // Read before the refusal state: the pool's lock is
                     // never taken under it.
                     let committed = lock(&pool)
