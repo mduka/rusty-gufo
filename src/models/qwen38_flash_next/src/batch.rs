@@ -779,6 +779,29 @@ impl Executor {
         if !any_active(items.iter_mut().map(|i| &mut *i.session)) {
             return Ok(());
         }
+        // Pages of the rows the batch writes that a checkpoint or another
+        // session shares become each session's own first (Gufo #1308's
+        // `BeforeWrite`).
+        for item in items.iter() {
+            let s = &item.session;
+            if s.cancelled() {
+                continue;
+            }
+            let end = s.position + item.tokens.len() as u32;
+            s.unshare_kv(
+                false,
+                s.position,
+                end,
+                s.position,
+                s.blocks,
+                if end > c.indexer_top_k {
+                    end / c.compress_ratio
+                } else {
+                    s.blocks
+                },
+                s.blocks,
+            )?;
+        }
         for item in items.iter_mut() {
             item.session.prepare_vision(item.tokens.len() as u32)?;
         }
@@ -983,6 +1006,29 @@ impl Executor {
                     ..MtpOutput::default()
                 },
             );
+        }
+        // Pages of the draft rows the batch writes that a checkpoint shares
+        // become each session's own first (Gufo #1308's `BeforeWrite`).
+        for item in items.iter() {
+            let s = &item.session;
+            if s.cancelled() {
+                continue;
+            }
+            let (position, blocks) = s.mtp.as_ref().map_or((0, 0), |m| (m.position, m.blocks));
+            let end = position + item.tokens.len() as u32;
+            s.unshare_kv(
+                true,
+                position,
+                end,
+                position,
+                blocks,
+                if end > c.indexer_top_k {
+                    end / c.compress_ratio
+                } else {
+                    blocks
+                },
+                blocks,
+            )?;
         }
         {
             let host = self

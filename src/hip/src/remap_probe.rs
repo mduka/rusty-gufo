@@ -409,6 +409,88 @@ impl Drop for Background {
     }
 }
 
+/// Fills `words` words of `range` from byte `offset` on with `value` by a
+/// kernel, and waits: the device writes through its own translation of the
+/// addresses, as a model's kernels do (a runtime copy can disagree with a
+/// kernel after a remap, Gufo's region test). Refused unless every word lies
+/// in a mapped, accessible page, which stays so until the kernel finished.
+/// For the GPU tests of regions and the park.
+pub fn kernel_fill(
+    range: &crate::vmm::VirtualRange,
+    offset: usize,
+    words: usize,
+    value: u32,
+) -> Result<(), HipError> {
+    let slots = range.locked();
+    if !offset.is_multiple_of(4)
+        || !words
+            .checked_mul(4)
+            .is_some_and(|bytes| slots.reaches(offset, bytes))
+    {
+        return Err(HipError::refused("kernel fill outside mapped pages"));
+    }
+    if words == 0 {
+        return Ok(());
+    }
+    let stream = Stream::new()?;
+    // SAFETY: the words lie in mapped, accessible pages of the range
+    // (checked), which stay mapped while `slots` is held; the stream is
+    // synchronised before that.
+    let status = unsafe {
+        ffi::gufo_hip_remap_probe_fill(
+            (range.address() + offset) as *mut u32,
+            words,
+            value,
+            stream.as_raw(),
+        )
+    };
+    check(status, "gufo_hip_remap_probe_fill")?;
+    stream.synchronize()
+}
+
+/// Reads `count` words of `range` (at most 64), the first at byte `offset`
+/// and the others `stride_words` apart, with a kernel ([`kernel_fill`]'s
+/// rules).
+pub fn kernel_sample(
+    range: &crate::vmm::VirtualRange,
+    offset: usize,
+    stride_words: usize,
+    count: usize,
+) -> Result<Vec<u32>, HipError> {
+    let slots = range.locked();
+    if !offset.is_multiple_of(4)
+        || count == 0
+        || count > 64
+        || !(0..count).all(|i| {
+            stride_words
+                .checked_mul(4 * i)
+                .and_then(|at| at.checked_add(offset))
+                .is_some_and(|at| slots.reaches(at, 4))
+        })
+    {
+        return Err(HipError::refused("kernel sample outside mapped pages"));
+    }
+    let stream = Stream::new()?;
+    let mut out = stream.alloc_persistent::<u32>(64)?;
+    // SAFETY: every word read lies in a mapped, accessible page (checked)
+    // that stays mapped while `slots` is held; `out` holds 64 words of this
+    // stream; the download below synchronises the stream.
+    let status = unsafe {
+        ffi::gufo_hip_remap_probe_read(
+            (range.address() + offset) as *const u32,
+            stride_words,
+            count as u32,
+            out.as_mut_slice().as_mut_ptr(),
+            stream.as_raw(),
+        )
+    };
+    check(status, "gufo_hip_remap_probe_read")?;
+    let mut words = vec![0; 64];
+    stream.download(out.as_slice(), &mut words)?;
+    words.truncate(count);
+    Ok(words)
+}
+
 /// Runs kernels back to back that this process's barrier cannot see, for
 /// `time`: the load of a second process beside a probe.
 pub fn run_kernels_for(time: Duration) -> Result<(), HipError> {

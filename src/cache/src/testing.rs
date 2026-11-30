@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use crate::adapter::{Adapter, SlotGuard};
+use crate::adapter::{Adapter, RestoreSource, RestoredRows, SlotGuard};
 use crate::completion::{Completion, CompletionSignal, Stream, TransferResult};
 use crate::error::{Error, Result};
 use crate::identity::Identity;
@@ -485,6 +485,11 @@ pub struct FakeAdapter {
     invalidations: AtomicUsize,
     prefill_pass_rows: AtomicU64,
     slot_accounts: Mutex<Option<SlotAccounts>>,
+    /// Takes restore sources in place ([`FakeAdapter::set_shared_restore`]),
+    /// and the rows it took and loaded so far.
+    shared_restore: AtomicBool,
+    taken_rows: AtomicU64,
+    loaded_rows: AtomicU64,
 }
 
 /// Gives each new slot its shared-state account
@@ -507,7 +512,85 @@ impl FakeAdapter {
             invalidations: AtomicUsize::new(0),
             prefill_pass_rows: AtomicU64::new(2048),
             slot_accounts: Mutex::new(None),
+            shared_restore: AtomicBool::new(false),
+            taken_rows: AtomicU64::new(0),
+            loaded_rows: AtomicU64::new(0),
         }
+    }
+
+    /// Reports [`Capabilities::shared_restore`] and takes the rows of every
+    /// restore source in place, as an adapter that maps shared pages does
+    /// (Gufo #1308's test `SharingAdapter`).
+    pub fn set_shared_restore(&self, shared: bool) {
+        self.shared_restore.store(shared, Ordering::Relaxed);
+    }
+
+    /// [`Adapter::copy_rows_in`] without counting the load.
+    fn load_rows(
+        &self,
+        slot: &mut FakeSlot,
+        id: ComponentId,
+        first: Rows,
+        end: Rows,
+        source: &Region,
+        stream: &mut dyn Stream,
+    ) -> Result<Completion> {
+        let checked = (|| -> Result<()> {
+            let data = slot.data();
+            require_load(&data)?;
+            check_range(first, end, source.len())?;
+            if self.ring_rows != 0 && id == WINDOW {
+                // Only rows a continuation reads, from the first retained
+                // chunk.
+                let window = self.window().ok_or(Error::Logic("no window"))?;
+                if first < first_chunk_row(window, data.window_rows) || end > data.window_rows {
+                    return Err(Error::InvalidArgument("restore range outside the window"));
+                }
+            } else if end as usize > data.rows(id)?.len() {
+                return Err(Error::InvalidArgument(
+                    "restore range exceeds prepared capacity",
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(error) = checked {
+            if !matches!(error, Error::Logic(_)) {
+                slot.data().failed = true;
+            }
+            return Err(error);
+        }
+        let source = source.clone();
+        let ring_rows = self.ring_rows;
+        self.submit(&slot.data, stream, true, move |data| {
+            let tokens = read_tokens(&source.to_vec()?);
+            if ring_rows != 0 && id == WINDOW {
+                for (row, token) in (first..end).zip(tokens) {
+                    let at = (row % ring_rows) as usize;
+                    data.ring[at] = token;
+                    data.occupant[at] = row;
+                    data.window_loaded[row as usize] = true;
+                }
+            } else {
+                let (rows, loaded) = if id == TARGET {
+                    (&mut data.target, &mut data.target_loaded)
+                } else {
+                    (&mut data.draft, &mut data.draft_loaded)
+                };
+                rows[first as usize..end as usize].copy_from_slice(&tokens);
+                loaded[first as usize..end as usize].fill(true);
+            }
+            Ok(())
+        })
+    }
+
+    /// Rows restores took in place.
+    pub fn taken_rows(&self) -> u64 {
+        self.taken_rows.load(Ordering::Relaxed)
+    }
+
+    /// Rows restores loaded through [`Adapter::copy_rows_in`].
+    pub fn loaded_rows(&self) -> u64 {
+        self.loaded_rows.load(Ordering::Relaxed)
     }
 
     /// Slots created from now on take an account from `accounts`, as a
@@ -822,6 +905,7 @@ impl Adapter for FakeAdapter {
         Capabilities {
             continuation: true,
             persistent_encoding: true,
+            shared_restore: self.shared_restore.load(Ordering::Relaxed),
         }
     }
 
@@ -1133,6 +1217,49 @@ impl Adapter for FakeAdapter {
         Some(Region::new(HostMemory::from_vec(token_bytes(&tokens))))
     }
 
+    /// With [`FakeAdapter::set_shared_restore`], "maps" every source: its
+    /// rows are in place when this returns, as Gufo's test
+    /// `SharingAdapter::BeginSharedRestore` copies them.
+    fn begin_shared_restore(
+        &self,
+        slot: &mut FakeSlot,
+        positions: &[ComponentPosition],
+        sources: &[RestoreSource],
+    ) -> Result<Vec<RestoredRows>> {
+        self.begin_restore(slot, positions)?;
+        if !self.shared_restore.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        let mut taken: Vec<RestoredRows> = Vec::new();
+        let mut stream = FakeStream::new();
+        for source in sources {
+            let mut load = self.load_rows(
+                slot,
+                source.component,
+                source.first,
+                source.end,
+                &source.bytes,
+                &mut stream,
+            )?;
+            if load.wait() != TransferResult::Succeeded {
+                return Err(Error::Runtime("fake shared restore failed".into()));
+            }
+            match taken.last_mut() {
+                Some(last) if last.component == source.component && last.end == source.first => {
+                    last.end = source.end;
+                }
+                _ => taken.push(RestoredRows {
+                    component: source.component,
+                    first: source.first,
+                    end: source.end,
+                }),
+            }
+            self.taken_rows
+                .fetch_add(source.end - source.first, Ordering::Relaxed);
+        }
+        Ok(taken)
+    }
+
     fn copy_rows_in(
         &self,
         slot: &mut FakeSlot,
@@ -1142,52 +1269,8 @@ impl Adapter for FakeAdapter {
         source: &Region,
         stream: &mut dyn Stream,
     ) -> Result<Completion> {
-        let checked = (|| -> Result<()> {
-            let data = slot.data();
-            require_load(&data)?;
-            check_range(first, end, source.len())?;
-            if self.ring_rows != 0 && id == WINDOW {
-                // Only rows a continuation reads, from the first retained
-                // chunk.
-                let window = self.window().ok_or(Error::Logic("no window"))?;
-                if first < first_chunk_row(window, data.window_rows) || end > data.window_rows {
-                    return Err(Error::InvalidArgument("restore range outside the window"));
-                }
-            } else if end as usize > data.rows(id)?.len() {
-                return Err(Error::InvalidArgument(
-                    "restore range exceeds prepared capacity",
-                ));
-            }
-            Ok(())
-        })();
-        if let Err(error) = checked {
-            if !matches!(error, Error::Logic(_)) {
-                slot.data().failed = true;
-            }
-            return Err(error);
-        }
-        let source = source.clone();
-        let ring_rows = self.ring_rows;
-        self.submit(&slot.data, stream, true, move |data| {
-            let tokens = read_tokens(&source.to_vec()?);
-            if ring_rows != 0 && id == WINDOW {
-                for (row, token) in (first..end).zip(tokens) {
-                    let at = (row % ring_rows) as usize;
-                    data.ring[at] = token;
-                    data.occupant[at] = row;
-                    data.window_loaded[row as usize] = true;
-                }
-            } else {
-                let (rows, loaded) = if id == TARGET {
-                    (&mut data.target, &mut data.target_loaded)
-                } else {
-                    (&mut data.draft, &mut data.draft_loaded)
-                };
-                rows[first as usize..end as usize].copy_from_slice(&tokens);
-                loaded[first as usize..end as usize].fill(true);
-            }
-            Ok(())
-        })
+        self.loaded_rows.fetch_add(end - first, Ordering::Relaxed);
+        self.load_rows(slot, id, first, end, source, stream)
     }
 
     fn load_private(

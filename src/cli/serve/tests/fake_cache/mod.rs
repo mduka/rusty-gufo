@@ -237,6 +237,10 @@ pub fn make_fake_cache_resources<A: Adapter>(
         host_releasable: None,
         set_shed: None,
         start_serving: None,
+        share: None,
+        device_only: None,
+        copy_device_only: None,
+        settle: None,
     })
 }
 
@@ -463,6 +467,21 @@ impl<F: SlotFields> Adapter for ObservedAdapter<F> {
         guard.before_overwrite(slot, TARGET, 0, target.max(rows_of(positions, TARGET)))?;
         guard.before_overwrite(slot, DRAFT, 0, draft.max(rows_of(positions, DRAFT)))?;
         self.inner.begin_restore(&mut slot.slot, positions)
+    }
+
+    fn begin_shared_restore(
+        &self,
+        slot: &mut Self::Slot,
+        positions: &[ComponentPosition],
+        sources: &[gufo_cache::RestoreSource],
+    ) -> gufo_cache::Result<Vec<gufo_cache::RestoredRows>> {
+        self.observer.restore_began();
+        let guard = slot.guard.clone();
+        let (target, draft) = slot.rows();
+        guard.before_overwrite(slot, TARGET, 0, target.max(rows_of(positions, TARGET)))?;
+        guard.before_overwrite(slot, DRAFT, 0, draft.max(rows_of(positions, DRAFT)))?;
+        self.inner
+            .begin_shared_restore(&mut slot.slot, positions, sources)
     }
 
     fn capture_private(

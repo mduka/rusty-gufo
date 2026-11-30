@@ -384,6 +384,7 @@ impl<E: TextEmbed> Adapter for LoomAdapter<E> {
         Capabilities {
             continuation: true,
             persistent_encoding: self.images.is_some(),
+            shared_restore: false,
         }
     }
 
@@ -834,6 +835,10 @@ pub(crate) fn cache_resources<E: TextEmbed>(
         host_releasable: None,
         set_shed: None,
         start_serving: None,
+        share: None,
+        device_only: None,
+        copy_device_only: None,
+        settle: None,
     })
 }
 

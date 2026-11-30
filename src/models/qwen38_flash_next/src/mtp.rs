@@ -186,6 +186,21 @@ impl Executor {
             return Err("MTP context is full".into());
         }
         session.ensure_kv(session.position, pos + n)?;
+        // Pages of the draft rows it writes that a checkpoint shares become
+        // the session's own first (Gufo #1308's `BeforeWrite`).
+        session.unshare_kv(
+            true,
+            pos,
+            pos + n,
+            pos,
+            blocks,
+            if pos + n > c.indexer_top_k {
+                (pos + n) / c.compress_ratio
+            } else {
+                blocks
+            },
+            blocks,
+        )?;
         session.mutation_epoch += 1;
         if let Some(mtp) = session.mtp.as_mut() {
             mtp.residual_valid = false;

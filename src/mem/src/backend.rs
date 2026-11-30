@@ -1,7 +1,8 @@
 //! The device primitives demand-mapped state needs: Gufo's HIP calls in
-//! `src/core/hip/state_page_pool.cpp` and `state_region.cpp`, behind a trait
-//! so the policy ([`crate::PagePool`], [`crate::Region`]) stays safe and
-//! runs on the host with a fake. gufo-hip implements it.
+//! `src/core/hip/state_page_pool.cpp`, `state_region.cpp` and
+//! `state_shared_page.cpp`, behind a trait so the policy
+//! ([`crate::PagePool`], [`crate::Region`], [`crate::PagePark`]) stays safe
+//! and runs on the host with a fake. gufo-hip implements it.
 
 /// Physical pages, reserved device address ranges and the mappings between
 /// them, plus the whole allocations regions fall back to.
@@ -69,16 +70,63 @@ pub trait StateBackend: Send + Sync + 'static {
     fn whole_address(&self, whole: &Self::Whole) -> usize;
 
     /// Releases a region whose last handle the page pool's thread (a
-    /// map-ahead job) or an account's trim held when everything else let it
-    /// go. Dropping it unmaps its pages, which waits for the device's work:
-    /// a backend whose unmaps must not run beside other work (gufo-hip:
-    /// beside a graph capture) defers it. The default drops it here.
+    /// map-ahead job), an account's trim or a checkpoint's share held when
+    /// everything else let it go. Dropping it unmaps its pages, which waits
+    /// for the device's work: a backend whose unmaps must not run beside
+    /// other work (gufo-hip: beside a graph capture) defers it. The default
+    /// drops it here.
     fn release_region(&self, region: crate::Region<Self>)
     where
         Self: Sized,
     {
         drop(region);
     }
+
+    /// A second handle of the page mapped at page `index` of `range`, for
+    /// another address that maps the same page (Gufo's `SharedPage`: the
+    /// park a checkpoint reads it from, a session that restores the
+    /// checkpoint, the scratch alias a copy reads it through). The page is
+    /// released only once every handle is gone. `None` where the index has
+    /// no page, or for a backend whose pages cannot be shared (the
+    /// default): regions then share no page and the cache copies rows.
+    fn share_mapped(&self, range: &Self::Range, index: usize) -> Option<Self::Page> {
+        let _ = (range, index);
+        None
+    }
+
+    /// A second handle of `page`, as [`StateBackend::share_mapped`];
+    /// `None` by default.
+    fn share_page(&self, page: &Self::Page) -> Option<Self::Page> {
+        let _ = page;
+        None
+    }
+
+    /// Runs `fixups` in order on a stream of the backend's own and waits
+    /// for them, also after one failed: copies still queued read their
+    /// sources. False when one failed or reached a page of a range that is
+    /// not mapped and accessible (that one is not run). The page pool runs
+    /// them after the remap barrier ([`crate::PagePool::settle_remaps`]).
+    /// The default runs none and fails unless there are none.
+    fn fix_pages(&self, fixups: &[PageFixup<'_, Self::Range>]) -> bool {
+        fixups.is_empty()
+    }
+}
+
+/// One page of work that must follow the remap barrier: a page that
+/// replaced a shared one gets its copy, or is cleared (Gufo's
+/// `PagePool::Fixup`).
+#[derive(Debug)]
+pub enum PageFixup<'a, R> {
+    /// Copies page `source_page` of `source` (a scratch alias of the shared
+    /// page) to page `page` of `destination`.
+    Copy {
+        destination: &'a R,
+        page: usize,
+        source: &'a R,
+        source_page: usize,
+    },
+    /// Zeroes page `page` of `destination`.
+    Clear { destination: &'a R, page: usize },
 }
 
 /// The device side of a lendable range ([`crate::LendingRange`]): reserved

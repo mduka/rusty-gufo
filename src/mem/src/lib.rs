@@ -21,7 +21,12 @@
 //! barrier's device drain. A [`LendingRange`] holds the RAM cache's payloads
 //! in pool pages that the device and the CPU map at one address (the
 //! backend's [`LendBackend`] view) and lends them to regions when the host
-//! is at its floor ([`PageLender`]). Pitched copies over a region
+//! is at its floor ([`PageLender`]). A checkpoint keeps the session pages
+//! its rows live in instead of a copy ([`SharedPage`], mapped a second time
+//! in the [`PagePark`]; [`ParkedRows`] is the cache's view of it), a restore
+//! maps them back into a session ([`RestorePlan`]), and a session that
+//! writes shared rows takes a page of its own first
+//! ([`Region::prepare_write`]). Pitched copies over a region
 //! stay inside its pages ([`page_pieces`]). A [`ScratchArena`] holds pass
 //! scratch whose wide rows take pages only while a wide pass runs. This crate
 //! holds no `unsafe` code and no device calls.
@@ -38,13 +43,16 @@ pub mod page_split;
 pub mod region;
 pub mod remap_barrier;
 pub mod scratch_arena;
+pub mod shared_page;
 pub mod shared_rows;
 pub mod state_declaration;
 
 pub use account::{
     FitKind, RegionShape, SessionFit, StateAccount, StateReservation, TrimRows, fit_sessions,
 };
-pub use backend::{LendBackend, ReleasedPages, StateBackend, ViewDecommit, ViewMapError};
+pub use backend::{
+    LendBackend, PageFixup, ReleasedPages, StateBackend, ViewDecommit, ViewMapError,
+};
 pub use ledger::{
     PAGE_BYTES, StateLedger, StateMemoryTotals, background_floor_bytes,
     can_create_pages_without_reclaim, heap_covers_host, host_available_bytes, host_floor_bytes,
@@ -56,11 +64,12 @@ pub use lendable::{
     create_lendable_range, set_lendable_range_factory,
 };
 pub use lending::{LendingRange, maps_cover};
-pub use page_pool::{HostAvailable, MayCreate, PageLender, PagePool, PagePoolStats};
+pub use page_pool::{HostAvailable, MayCreate, PageKeep, PageLender, PagePool, PagePoolStats};
 pub use page_split::{PagePiece, page_pieces};
 pub use region::{Region, RegionError};
 pub use remap_barrier::{DeviceWorkScope, RemapBarrier, RemapCounts};
 pub use scratch_arena::{ScratchArena, ScratchBackend, ScratchError, TransientHold};
+pub use shared_page::{PagePark, PageParkStats, ParkedPage, ParkedRows, RestorePlan, SharedPage};
 pub use shared_rows::{
     SharedRows, SharedRowsFactory, SharedRowsView, create_shared_rows, set_shared_rows_factory,
 };

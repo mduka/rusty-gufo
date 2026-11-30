@@ -149,20 +149,20 @@ impl Model {
     /// guard): drains the session's queued work, has borrowing snapshots copy
     /// their rows out, and sizes the token history and logits the loads
     /// rewrite. The session refuses execution until
-    /// [`finish_component_restore`](Self::finish_component_restore).
+    /// [`finish_component_restore`](Self::finish_component_restore). The K/V
+    /// rows are backed by the adapter's restore plan, the loads and the
+    /// validation (Gufo #1308), not here: a restore that maps a checkpoint's
+    /// pages needs no pages of its own for them.
     pub(crate) fn begin_component_restore(
         &mut self,
         s: &mut Session,
         target: u32,
-        draft: u32,
     ) -> Result<(), String> {
         self.executor
             .stream()
             .synchronize()
             .map_err(|e| format!("restore drain: {e}"))?;
         s.native.preserve(0, 0)?;
-        // Restores write K/V rows without a forward pass: back them first.
-        s.native.ensure_kv(target, draft)?;
         s.valid = false;
         // Greedy anchors and the draft table follow the rewritten history.
         s.anchor_hint = None;

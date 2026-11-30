@@ -789,8 +789,14 @@ fn capture_capacity() {
         request(2, Category::BackingAssigned, 8, BLOCK + 1),
     ];
     let before = ledger.snapshot();
-    assert!(pool.can_fit(&capture));
-    assert!(pool.can_fit(&[]));
+    assert!(pool.can_fit(&capture, 0));
+    assert!(pool.can_fit(&[], 0));
+    // Budget that payloads outside the pool hold (rows sharing session
+    // pages) is capacity the pool cannot grow into: the capture needs four
+    // blocks (Gufo #1308).
+    assert!(pool.can_fit(&capture, 2 * BLOCK));
+    assert!(!pool.can_fit(&capture, 2 * BLOCK + 1));
+    assert!(!pool.can_fit(&capture, usize::MAX));
     // Capacity checks neither commit pages nor charge metadata.
     assert!(pool.block_count() == 0 && ledger.snapshot() == before);
     assert_eq!(pages.commits.load(Ordering::Relaxed), 0);
@@ -798,45 +804,45 @@ fn capture_capacity() {
         .try_acquire(Category::PrivateState, 2 * BLOCK)
         .expect("acquire")
         .expect("first");
-    assert!(pool.block_count() == 3 && pool.can_fit(&capture));
+    assert!(pool.block_count() == 3 && pool.can_fit(&capture, 0));
     let second = pool
         .try_acquire(Category::PrivateTail, BLOCK)
         .expect("acquire")
         .expect("second");
     // Only three uncommitted blocks.
-    assert!(!pool.can_fit(&capture));
+    assert!(!pool.can_fit(&capture, 0));
     first.convert().expect("convert");
     let pin = first.pin_persistence().expect("pin");
     drop(first);
     // Persistence retains the assignment.
-    assert!(!pool.can_fit(&capture));
+    assert!(!pool.can_fit(&capture, 0));
     drop(pin);
-    assert!(pool.can_fit(&capture));
+    assert!(pool.can_fit(&capture, 0));
     let third = pool
         .try_acquire(Category::PrivateState, 3 * BLOCK)
         .expect("acquire");
     assert!(third.is_some() && pool.block_count() == PAGES);
     drop(third);
     let saved = ledger.snapshot();
-    assert!(pool.can_fit(&capture));
+    assert!(pool.can_fit(&capture, 0));
     assert_eq!(ledger.snapshot(), saved);
     // A payload cannot cross a segment.
     capture[0].bytes = 3 * BLOCK + 1;
-    assert!(!pool.can_fit(&capture));
+    assert!(!pool.can_fit(&capture, 0));
     capture[0].bytes = usize::MAX;
-    assert!(!pool.can_fit(&capture));
+    assert!(!pool.can_fit(&capture, 0));
     capture[0].bytes = 3 * BLOCK;
     capture[1].bytes = 3 * BLOCK;
-    assert!(!pool.can_fit(&capture));
+    assert!(!pool.can_fit(&capture, 0));
     drop(second);
-    assert!(pool.can_fit(&capture));
+    assert!(pool.can_fit(&capture, 0));
     let a = pool
         .try_acquire(capture[0].category, capture[0].bytes)
         .expect("acquire");
     let b = pool
         .try_acquire(capture[1].category, capture[1].bytes)
         .expect("acquire");
-    assert!(a.is_some() && b.is_some() && !pool.can_fit(&capture));
+    assert!(a.is_some() && b.is_some() && !pool.can_fit(&capture, 0));
     drop((a, b));
     let mut scattered: Vec<_> = (0..PAGES)
         .map(|_| {
@@ -850,7 +856,7 @@ fn capture_capacity() {
         scattered[i] = None;
     }
     capture[0].bytes = 2 * BLOCK;
-    assert!(pool.can_fit(&capture[..1]));
+    assert!(pool.can_fit(&capture[..1], 0));
     assert!(
         pool.try_acquire(capture[0].category, capture[0].bytes)
             .expect("acquire")
@@ -1089,6 +1095,7 @@ fn resources(
         copy_observed_rows: None,
         owner: None,
         state_pages: None,
+        shared_rows: None,
     };
     let adapter = Arc::new(Planned {
         inner: FakeAdapter::new(4),

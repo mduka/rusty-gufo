@@ -1014,6 +1014,10 @@ impl Executor {
             return Err("snapshot positions do not fit this session".into());
         }
         session.ensure_kv(h.position, h.mtp_position)?;
+        // The payload overwrites these rows: never in a page a checkpoint
+        // shares (Gufo #1308).
+        session.unshare_kv(false, 0, h.position, 0, 0, h.blocks, 0)?;
+        session.unshare_kv(true, 0, h.mtp_position, 0, 0, h.mtp_blocks, 0)?;
         if h.position - h.blocks * h.compress_ratio > session.index_capacity {
             return Err("unpooled indexer rows exceed the ring capacity".into());
         }

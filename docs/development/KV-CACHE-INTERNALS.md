@@ -80,7 +80,7 @@ the C++ build of the same model.
 | --- | --- | --- |
 | Qwen3.8 27B, dense Qwen3.5 | `qwen35`, Gufo `src/models/qwen/continuation_*` | metadata, logits, attention K/V append rows (256 per chunk, FP16), convolution and DeltaNet state, frontier; DFlash2 metadata, ring K/V and pending features. Rows are lent. |
 | Qwen3.6 35B-A3B | `qwen35moe`, the extension's `q35/model/continuation_*` | as the 27B; MTP metadata, last target row and the head's FP32 K/V as append rows one row behind the target, copied through device staging, never lent |
-| Qwen3.8 Flash-Next | `qwen38_flash_next`, Gufo `src/models/qwen38_flash_next/continuation_*` | tokens, logits, 160-byte metadata, convolution and recurrent state, K, V and pooled indexer append rows, the raw indexer tail, PLE history; with MTP the draft block's rows, residual and kept trunk rows. Rows are lent. |
+| Qwen3.8 Flash-Next | `qwen38_flash_next`, Gufo `src/models/qwen38_flash_next/continuation_*` | tokens, logits, 160-byte metadata, convolution and recurrent state, K, V and pooled indexer append rows, the raw indexer tail, PLE history; with MTP the draft block's rows, residual and kept trunk rows. Rows are lent; where pages can be shared, checkpoints keep the K, V and pooled-key pages and restores map them (`shared_restore`, Gufo #1308). |
 | DeepSeek V4 Flash | `deepseek_v4_flash`, Gufo #1003 | tokens, logits, 192-byte metadata, per layer the sliding window and compressor frontiers, compressed attention and ratio-4 indexer rows as append rows (one per `ratio` tokens), DSpark windows. Rows are copied at capture; a checkpoint inherits its parent's chunks. |
 | Gemma 4 | `gemma4`, the extension's `continuation_*` | tokens and global layers' K/V as append rows (256 per chunk), sliding layers' K/V as window rows (64 per chunk), logits, the frontier hidden state, image records. Rows are copied by a gather kernel (`copy_runs`). |
 | Nemotron 3.5 Bolt | `nemotron`, the extension's `continuation_*` | logits, 16-byte metadata, Mamba convolution and SSM state, attention K/V append rows; with LiLiCorr the drafter's rings and anchor rows. Rows are copied. |
@@ -147,6 +147,23 @@ on the adapter's copy stream, which waits GPU side for the slot's capture
 fence (`CopyRuns::download_fenced`), with no model lock; copies the gather
 cannot take wait for the fence on the host. Gemma 4 restores stay on the
 model's stream: its gathers there would queue behind decode graphs.
+
+Shared pages (Gufo #1308): where state is demand-mapped and the cache may
+hold device pages, `gufo-hip` gives the resources the process's park
+(`event=row_storage mode=shared_pages`). For an adapter that sets
+`Capabilities::shared_restore`, a capture keeps completed append rows of a
+lent view in their session page instead of a copy (`resources.share`:
+`gufo-mem`'s `ParkedRows` parks the page, the payload is `DeviceRows` at the
+park address, charged with `ResourceLedger::reserve_shared` and counted
+against the RAM budget beside the pool's committed blocks, `can_fit`'s held
+bytes). A RAM restore names every unborrowed chunk of append rows
+(`RestoreSource`) to `Adapter::begin_shared_restore`, which maps the pages
+those chunks fill (`gufo-mem` `RestorePlan`, `Region::restore`) and returns
+the rows it took; the cache loads the rest. The disk writer copies parked
+rows to staging on the copy engine (`resources.copy_device_only`), else
+through its stream; prefill starts and idle periods sweep the park's
+released addresses (`resources.settle`), and host-pressure relief gives the
+state pool's free pages back before pinned segments.
 
 Copies between device memory and registered pages use Gufo's snapshot copy
 (`CopySnapshotToHost`/`ToDevice`): its kernel, verbatim, reads or writes the

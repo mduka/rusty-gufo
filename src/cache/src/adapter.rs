@@ -59,6 +59,25 @@ impl std::fmt::Debug for CaptureScope {
     }
 }
 
+/// Rows `[first, end)` of an append component as a resident checkpoint keeps
+/// them (`RestoreSource`, Gufo #1308): immutable bytes the caller pins for
+/// the whole restore.
+#[derive(Clone, Debug)]
+pub struct RestoreSource {
+    pub component: ComponentId,
+    pub first: Rows,
+    pub end: Rows,
+    pub bytes: Region,
+}
+
+/// Rows a restore took without a load (`RestoredRows`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoredRows {
+    pub component: ComponentId,
+    pub first: Rows,
+    pub end: Rows,
+}
+
 /// One pinned-host backing class: block size, block count and per-block host
 /// metadata. Models own the arithmetic that fills it; the backing provider
 /// commits what the plan asks for.
@@ -139,6 +158,25 @@ pub trait Adapter: Send + Sync + 'static {
     /// execution and allow loads. Refuse if any slot transfer is pending or a
     /// failure is latched.
     fn begin_restore(&self, slot: &mut Self::Slot, positions: &[ComponentPosition]) -> Result<()>;
+
+    /// [`Adapter::begin_restore`] for a resident checkpoint, with where it
+    /// keeps its complete chunks (`BeginSharedRestore`, Gufo #1308). An
+    /// adapter whose storage can be shared takes rows from `sources` without
+    /// a load (for example by mapping the pages that hold them) and returns
+    /// them, in ascending order per component; the caller loads every other
+    /// row as after `begin_restore`. Rows it returns are in place when this
+    /// returns and count as loaded for [`Adapter::validate`]. The default
+    /// takes none.
+    fn begin_shared_restore(
+        &self,
+        slot: &mut Self::Slot,
+        positions: &[ComponentPosition],
+        sources: &[RestoreSource],
+    ) -> Result<Vec<RestoredRows>> {
+        let _ = sources;
+        self.begin_restore(slot, positions)?;
+        Ok(Vec::new())
+    }
 
     /// Called once before a capture reads `slot` (its copies, borrowed views
     /// and host components). The caller holds the slot exclusively and runs

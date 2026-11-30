@@ -1012,6 +1012,7 @@ impl Adapter for QwenAdapter {
         Capabilities {
             continuation: true,
             persistent_encoding: true,
+            shared_restore: false,
         }
     }
 

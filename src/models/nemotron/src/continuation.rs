@@ -641,6 +641,7 @@ impl Adapter for NemotronAdapter {
         Capabilities {
             continuation: true,
             persistent_encoding: true,
+            shared_restore: false,
         }
     }
 

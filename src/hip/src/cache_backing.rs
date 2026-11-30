@@ -70,6 +70,7 @@ use gufo_cache::resources::{
 use gufo_cache::{
     Adapter, Completion, CompletionSignal, Memory, Region, ResourceLedger, TransferResult,
 };
+use gufo_mem::{PAGE_BYTES, ParkedPage, RemapBarrier, SharedRowsView};
 
 use crate::copy_engine::{CopyEngine, EngineFence, copy_reachable, engine_readable};
 use crate::deferred;
@@ -78,6 +79,7 @@ use crate::lendable::StatePageMemory;
 use crate::memory::{Allocation, DeviceSlice, DeviceSliceMut, PinnedBuffer};
 use crate::stream::{Event, Stream, StreamInner, device_memory};
 use crate::sys;
+use crate::vmm::HipStateBackend;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -571,11 +573,27 @@ impl Settled {
 /// component with one transfer, as Gufo joins borrowed rows of one owner.
 /// A joined region covers exactly the lent ranges it was joined from: no
 /// region of lent rows reaches bytes that were not lent.
+///
+/// Rows a checkpoint keeps in a session page (Gufo #1308) are device rows
+/// too, at their address in the park ([`DeviceRows::is_parked`]): written
+/// and settled before they were shared, and never written again (a session
+/// that writes shared rows takes a page of its own first).
 pub struct DeviceRows {
-    /// Keeps the memory allocated while the rows live.
-    allocation: Arc<Allocation>,
+    /// Keeps the memory mapped while the rows live.
+    keeper: RowsKeeper,
     address: usize,
     len: usize,
+}
+
+enum RowsKeeper {
+    /// Rows of a device allocation of an execution stream.
+    Allocation(Arc<Allocation>),
+    /// Rows in a page of the park: the view holds the page at its address;
+    /// the cache's accounting goes with the payload.
+    Parked {
+        _view: SharedRowsView,
+        _keep: gufo_cache::resources::ShareKeep,
+    },
 }
 
 impl DeviceRows {
@@ -590,11 +608,53 @@ impl DeviceRows {
             return Err(HipError::refused("rows of another stream"));
         }
         Ok(Region::new(Arc::new(Self {
-            allocation: rows.allocation().clone(),
+            keeper: RowsKeeper::Allocation(rows.allocation().clone()),
             address: rows.address(),
             len: rows.len(),
         })))
     }
+
+    /// The rows of `view`, which the park of this process's state pages
+    /// keeps, as a cache region holding `keep` while it lives. Refused for a
+    /// view that is not a parked page's, or whose bytes leave that page: the
+    /// page stays mapped, and readable, while the view lives.
+    fn parked(view: SharedRowsView, keep: gufo_cache::resources::ShareKeep) -> Option<Region> {
+        let parked = view
+            .owner()
+            .as_ref()
+            .downcast_ref::<ParkedPage<HipStateBackend>>()?;
+        let (address, len) = (view.address(), view.bytes());
+        let end = address.checked_add(len)?;
+        if len == 0 || address < parked.address() || end > parked.address() + PAGE_BYTES {
+            return None;
+        }
+        Some(Region::new(Arc::new(Self {
+            keeper: RowsKeeper::Parked {
+                _view: view,
+                _keep: keep,
+            },
+            address,
+            len,
+        })))
+    }
+
+    /// Rows a checkpoint keeps in the park (device-only memory).
+    pub fn is_parked(&self) -> bool {
+        matches!(self.keeper, RowsKeeper::Parked { .. })
+    }
+
+    /// The device address of the first byte.
+    pub fn address(&self) -> usize {
+        self.address
+    }
+}
+
+/// The device address of `region`'s first byte when it is device rows
+/// ([`DeviceRows`]): a slot's lent rows, or rows a checkpoint keeps in the
+/// park, whose pages a restore may map instead of copying them.
+pub fn device_rows_address(region: &Region) -> Option<usize> {
+    let rows = device_rows(region)?;
+    (region.offset() + region.len() <= rows.len).then(|| rows.address + region.offset())
 }
 
 impl Memory for DeviceRows {
@@ -614,9 +674,13 @@ impl Memory for DeviceRows {
         Err(gufo_cache::Error::Logic("device rows have no host bytes"))
     }
 
-    /// The allocation, and these rows' device address in it.
+    /// The allocation, and these rows' device address in it; parked rows
+    /// join nothing.
     fn extent(&self) -> Option<(u64, usize)> {
-        Some((self.allocation.id(), self.address))
+        match &self.keeper {
+            RowsKeeper::Allocation(allocation) => Some((allocation.id(), self.address)),
+            RowsKeeper::Parked { .. } => None,
+        }
     }
 
     fn join(
@@ -627,20 +691,112 @@ impl Memory for DeviceRows {
     ) -> Option<Arc<dyn Memory>> {
         let any: &dyn Any = next;
         let next = any.downcast_ref::<Self>()?;
+        let (RowsKeeper::Allocation(allocation), RowsKeeper::Allocation(next_allocation)) =
+            (&self.keeper, &next.keeper)
+        else {
+            return None;
+        };
         let adjacent = first.start <= first.end
             && first.end <= self.len
             && second.start <= second.end
             && second.end <= next.len
-            && Arc::ptr_eq(&self.allocation, &next.allocation)
+            && Arc::ptr_eq(allocation, next_allocation)
             && self.address.checked_add(first.end) == next.address.checked_add(second.start);
         adjacent.then(|| {
             Arc::new(Self {
-                allocation: self.allocation.clone(),
+                keeper: RowsKeeper::Allocation(allocation.clone()),
                 address: self.address + first.start,
                 len: first.len() + second.len(),
             }) as Arc<dyn Memory>
         })
     }
+}
+
+/// Session pages the cache keeps for checkpoints where the process's state
+/// pages can be shared (Gufo #1308's `CreateSharedRows` in
+/// `CreateHipComponentCacheResources`), or `None`.
+fn shared_rows_backing() -> Option<gufo_cache::resources::SharedRowsBacking> {
+    let rows = gufo_mem::create_shared_rows()?;
+    let share = {
+        let rows = rows.clone();
+        Arc::new(
+            move |view: &Region, keep: gufo_cache::resources::ShareKeep| -> Option<Region> {
+                // Rows a slot lends in place: their address in the session's
+                // region.
+                let lent = device_rows(view)?;
+                if lent.is_parked() {
+                    return None;
+                }
+                let address = device_rows_address(view)?;
+                DeviceRows::parked(rows.share(address, view.len())?, keep)
+            },
+        ) as gufo_cache::resources::ShareView
+    };
+    let device_only =
+        Arc::new(|region: &Region| device_rows(region).is_some_and(|rows| rows.is_parked()))
+            as gufo_cache::resources::DeviceOnly;
+    Some(gufo_cache::resources::SharedRowsBacking {
+        rows,
+        share,
+        device_only,
+        copy_device_only: crate::copy_engine::device_copy_engine().map(copy_device_only),
+    })
+}
+
+/// Copies device-only rows (parked rows) into host staging on the copy
+/// engine and waits (Gufo #1308's `copy_device_only`): a disk write's copy
+/// on its stream completes only behind the decode rounds that share its
+/// queue (2.2 GB took 6-13 s beside a decoder upstream). False, copying
+/// nothing, where the engine does not reach both sides at their addresses
+/// or refuses: the writer then copies through its stream. The copy is
+/// device work of this thread's own for the remap barrier.
+fn copy_device_only(engine: CopyEngine) -> gufo_cache::resources::CopyDeviceOnly {
+    Arc::new(move |source: &Region, destination: &Region| -> bool {
+        thread_local! {
+            static FENCE: std::cell::RefCell<Option<EngineFence>> = const { std::cell::RefCell::new(None) };
+        }
+        let Some(rows) = device_rows(source) else {
+            return false;
+        };
+        let Some(from) = device_rows_address(source) else {
+            return false;
+        };
+        if !rows.is_parked() || source.len() != destination.len() {
+            return false;
+        }
+        let Ok((host, access)) = host_side(destination, true) else {
+            return false;
+        };
+        let (to, bytes) = (host.host as usize, source.len());
+        if bytes == 0 {
+            return true;
+        }
+        if engine_readable(from, bytes) < bytes || engine_readable(to, bytes) < bytes {
+            return false;
+        }
+        FENCE.with(|fence| {
+            let mut fence = fence.borrow_mut();
+            if fence.is_none() {
+                *fence = EngineFence::new(&engine).ok();
+            }
+            let Some(fence) = fence.as_ref() else {
+                return false;
+            };
+            // Device work of this thread's own, for the remap barrier.
+            let _work = gufo_mem::DeviceWorkScope::new();
+            // SAFETY: the engine reaches both ranges at these addresses
+            // (checked); they are `bytes` long and stay mapped until the
+            // wait below: the source is parked rows that `rows` keeps and
+            // nothing writes, the destination host pages under the write
+            // access `access` holds.
+            let queued = unsafe { fence.copy(to as *mut u8, from as *const u8, bytes) };
+            if queued {
+                fence.wait();
+            }
+            drop(access);
+            queued
+        })
+    })
 }
 
 /// A native transfer stream. In a shared pool several leases queue on it
@@ -872,6 +1028,7 @@ impl TransferPool {
                 on_engine: on_engine && !lost && self.state.engine.is_some(),
                 engine_used: AtomicBool::new(false),
                 fence: Mutex::new(Fence::default()),
+                working: AtomicBool::new(false),
             }),
             sealed: false,
             keep: Vec::new(),
@@ -972,9 +1129,29 @@ struct Lease {
     /// Serializes drains of the stream and the completion (Gufo's
     /// `drain_mutex`); never held while the pool's status is locked.
     fence: Mutex<Fence>,
+    /// Device work of this lease may be in flight (Gufo #1308's `working`):
+    /// a remap barrier on another thread waits for it and holds new work
+    /// back ([`RemapBarrier::enter`]).
+    working: AtomicBool,
 }
 
 impl Lease {
+    /// Work of this lease is about to be submitted: inside the remap
+    /// barrier's bracket until it is drained (`Enter`). Waits while another
+    /// thread's barrier holds device work back, at most its hold limit.
+    fn enter(&self) {
+        if !self.working.swap(true, Ordering::AcqRel) {
+            RemapBarrier::enter();
+        }
+    }
+
+    /// Nothing of this lease runs until its next submission (`Leave`).
+    fn leave(&self) {
+        if self.working.swap(false, Ordering::AcqRel) {
+            RemapBarrier::leave();
+        }
+    }
+
     fn lane(&self) -> &Lane {
         &self.state.lanes[self.index % self.state.lanes.len()]
     }
@@ -1087,6 +1264,8 @@ impl Lease {
                 }
             }
         }
+        // Drained: nothing of this lease runs until its next submission.
+        self.leave();
         if self.failed() {
             TransferResult::Failed
         } else {
@@ -1098,6 +1277,7 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let _ = self.drain();
+        self.leave();
         if !self.lost {
             lock(&self.state.status)[self.index] = (false, self.failed.load(Ordering::Acquire));
         }
@@ -1308,9 +1488,11 @@ fn device_rows(region: &Region) -> Option<Arc<DeviceRows>> {
 
 impl TransferStream {
     /// Where the copies go: the bound home stream, else the lease's lane.
-    /// Called right before a submission: work on the lane is drained by the
-    /// lease's fence.
+    /// Called right before a submission (Gufo's `Native`): work on the lane
+    /// is drained by the lease's fence, and the work is inside the remap
+    /// barrier's bracket from now on.
     fn raw(&self) -> sys::HipStream {
+        self.lease.enter();
         match &self.home {
             Some(home) => home.raw,
             None => {
@@ -1555,6 +1737,9 @@ impl TransferStream {
             ));
         };
         self.lease.engine_used.store(true, Ordering::Release);
+        // The barrier cannot wait for the engine: its copies stay inside
+        // the bracket until the lease drains.
+        self.lease.enter();
         if bytes == 0 {
             return Ok(());
         }
@@ -1671,6 +1856,12 @@ impl TransferStream {
             self.lease.recorded_on_lane(status.is_ok());
         }
         status.map_err(|error| self.fail(error))?;
+        // Submitted: the barrier's own wait for the device covers what is
+        // queued on a stream. Engine copies it cannot wait for stay counted
+        // until the lease drains.
+        if !self.lease.engine_used.load(Ordering::Acquire) {
+            self.lease.leave();
+        }
         // The completion's event follows every copy on the home stream; the
         // completion drains that stream only when the event fails.
         Ok(Completion::new(Box::new(Signal {
@@ -2094,6 +2285,8 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         owner: Some(Arc::new((pool, classes))),
         // State pages of the state pool where they can be lent (Gufo #1251).
         state_pages: Some(Arc::new(crate::lendable::create_state_pages)),
+        // Session pages checkpoints keep instead of copies (Gufo #1308).
+        shared_rows: shared_rows_backing(),
     };
     gufo_cache::resources::component_cache_resources(adapter, ledger, hooks, backing)
 }

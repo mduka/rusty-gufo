@@ -64,7 +64,7 @@ tiers take the caller's scratch (Flash-Next) and the engine's own stream
 | `gufo` | `src/cli` | The binary: every command and the model bindings of `serve` |
 | `gufo-serve` | `src/cli/serve` | HTTP server, APIs, scheduler, runner pool, the continuation cache's serving side |
 | `gufo-cache` | `src/cache` | Gufo's component cache: checkpoints, retention, prefix index, disk tier ([internals](KV-CACHE-INTERNALS.md)) |
-| `gufo-mem` | `src/mem` | Gufo's demand-mapped state memory, without HIP: the state ledger and host floors, state declarations, session accounts under the promise cap, the remap barrier, regions and the page pool over a device backend (gufo-hip's `vmm`), the RAM cache's lendable range and the pool's lending, the page split of pitched copies over regions, the scratch arena of wide passes, and the traits that backend implements |
+| `gufo-mem` | `src/mem` | Gufo's demand-mapped state memory, without HIP: the state ledger and host floors, state declarations, session accounts under the promise cap, the remap barrier, regions and the page pool over a device backend (gufo-hip's `vmm`), pages shared with checkpoints (the park, restores by mapping, page copies behind the barrier), the RAM cache's lendable range and the pool's lending, the page split of pitched copies over regions, the scratch arena of wide passes, and the traits that backend implements |
 | `gufo-core` | `src/core` | GGUF, tokenizers, sampling, grammars, the text runner interface |
 | `gufo-audio-decode`, `gufo-base64`, `gufo-cache-manifest`, `gufo-gguf`, `gufo-http`, `gufo-jpeg-decode`, `gufo-json`, `gufo-json-schema`, `gufo-png-decode`, `gufo-resample`, `gufo-wav-decode`, `gufo-websocket` | `src/core/<component>` | Gufo's Rust components at Gufo's paths: their inner modules verbatim, a safe Rust interface instead of the C ABI |
 | `gufo-eval` | `src/eval` | `gufo eval` against an OpenAI-compatible server |
@@ -254,7 +254,24 @@ remain a review item.
   included, and the page pool's thread or an account's trim through
   `StateBackend::release_region`) through the queue of deferred frees, after
   a device synchronisation outside any capture, because unmapping waits for
-  the device.
+  the device; the copies still queued into its pages are dropped first,
+  outside that queue's gate, which a settle running them may wait for.
+- Shared state pages (Gufo #1308, #1429): a page another address maps
+  (gufo-mem's `SharedPage`: the RAM cache's park, a session that restored
+  the checkpoint, a copy's scratch alias) gets a handle of its own
+  (`PhysicalPage::share`), so the driver releases it only once no address
+  maps it, whatever the pool does with it. The process's park
+  (`vmm::state_park`, where the cache may hold device pages) is installed
+  as gufo-mem's shared-rows factory; its sweep and its release of free
+  pages unmap or release pages, so they run with no graph capture in the
+  process. The copies and clears that follow the remap barrier
+  (`StateBackend::fix_pages`) run on the backend's stream with every range
+  they reach locked until it has finished, and only into mapped, accessible
+  pages. The GPU tests read and write regions and the park through the
+  probe kernels (`remap_probe::kernel_fill`, `kernel_sample`). Transfer
+  leases bracket their stream and copy-engine work for the barrier
+  (`RemapBarrier::enter` when work is submitted, `leave` once it is drained
+  or, without engine copies, once its completion is recorded), as Gufo's.
 - RAM cache on state pages: `lendable.rs` holds the view behind gufo-mem's
   `LendingRange` (which pages are committed and lent is gufo-mem's):
   a reserved range whose pages are mapped for the device and, from their

@@ -1,10 +1,13 @@
 //! Device checks of demand-mapped state regions (Gufo's
-//! `tests/mem/region_test.cpp` cases without shared pages, and
+//! `tests/mem/region_test.cpp` at #1429, and
 //! `tests/mem/session_state_test.cpp`): the whole-buffer fallback cleared
 //! before its first write, segment growth, the ledger and the device's free
 //! memory, capped accounts trimmed and grown back behind the remap barrier,
 //! map-ahead, recycled pages, a failed barrier, a session's declared
-//! buffers, and graphs replayed over rows mapped after their capture.
+//! buffers, graphs replayed over rows mapped after their capture, and pages
+//! shared with checkpoints (the park, restores by mapping, rewinds that copy
+//! through scratch aliases behind the barrier, the cache's view), read and
+//! written by kernels.
 //! cargo test --profile gpu-test -p gufo-hip --features gpu --test state_region
 //!
 //! Map pages only with the user at the machine: a missed mapping faults the
@@ -16,10 +19,10 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gufo_hip::vmm::{self, SessionState, StateRegion};
-use gufo_hip::{DeviceBuffer, Event, Graph, Stream};
+use gufo_hip::{DeviceBuffer, Event, Graph, Stream, remap_probe};
 use gufo_mem::{
-    PAGE_BYTES, RegionError, RegionShape, RemapBarrier, StateAccount, StateBytes, StateDeclaration,
-    StateLedger, round_up_to_page,
+    PAGE_BYTES, ParkedPage, RegionError, RegionShape, RemapBarrier, SharedPage, StateAccount,
+    StateBytes, StateDeclaration, StateLedger, round_up_to_page,
 };
 
 /// One test at a time: the pool, the ledger and the device are shared.
@@ -560,4 +563,452 @@ fn copies_across_streams_span_mapped_pages() {
             .chain(&all[span.end..])
             .all(|&b| b == 0)
     );
+}
+
+// Shared pages (Gufo #1308 at #1429's region test). Every check reads and
+// writes through kernels: after a remap a runtime copy can disagree with
+// what kernels see through the same address. Pages are filled with one
+// value each, so a read tells which page an address reaches.
+
+/// Words of one page.
+const PAGE_WORDS: usize = PAGE_BYTES / 4;
+
+/// The process's park, or `None` where the cache may not hold device pages
+/// (then nothing is shared and these checks are skipped).
+fn park() -> Option<Arc<vmm::StatePark>> {
+    pool()?;
+    vmm::state_park()
+}
+
+/// Fills `words` words of `region` from byte `offset` on with `value`, by
+/// a kernel.
+fn kernel_fill(region: &StateRegion, offset: usize, words: usize, value: u32) {
+    remap_probe::kernel_fill(region.range().unwrap(), offset, words, value).unwrap();
+}
+
+/// Whether 64 words spread over `words` words of `range` from byte
+/// `offset` on, read by a kernel, are all `value`.
+fn range_is(range: &vmm::VirtualRange, offset: usize, words: usize, value: u32) -> bool {
+    let stride = (words / 64).max(1);
+    let count = words.min(64);
+    remap_probe::kernel_sample(range, offset, stride, count)
+        .unwrap()
+        .iter()
+        .all(|&word| word == value)
+}
+
+fn region_is(region: &StateRegion, offset: usize, words: usize, value: u32) -> bool {
+    range_is(region.range().unwrap(), offset, words, value)
+}
+
+/// Whether the parked page holds `value`, read by a kernel through its park
+/// address.
+fn parked_is(park: &vmm::StatePark, parked: &ParkedPage<vmm::HipStateBackend>, value: u32) -> bool {
+    let (range, offset) = park.range_of(parked.address()).unwrap();
+    range_is(&range, offset, PAGE_WORDS, value)
+}
+
+/// Page `p` of `region` filled with `salt + p`.
+fn fill_pages(region: &StateRegion, pages: std::ops::Range<usize>, salt: u32) {
+    for p in pages {
+        kernel_fill(region, p * PAGE_BYTES, PAGE_WORDS, salt + p as u32);
+    }
+}
+
+fn pages_are(region: &StateRegion, pages: std::ops::Range<usize>, salt: u32) -> bool {
+    pages
+        .into_iter()
+        .all(|p| region_is(region, p * PAGE_BYTES, PAGE_WORDS, salt + p as u32))
+}
+
+/// A checkpoint keeps a session's pages instead of copying its rows: the
+/// park maps them a second time, a second session restores them by mapping,
+/// the writer copies a page only when it rewrites shared rows, and the
+/// ledger counts every page once (`SharedPages`).
+#[test]
+fn checkpoints_share_session_pages() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    let Some(park) = park() else {
+        eprintln!("pages cannot be shared here: sharing skipped");
+        return;
+    };
+    let pool = pool().unwrap();
+    let ledger = StateLedger::process();
+    let before = ledger.totals();
+    let used_before = pool.stats().pages_in_use;
+    let (row_bytes, rows_per_page) = (1024, PAGE_BYTES / 1024);
+    let pages = 6;
+    let rows = pages * rows_per_page;
+    let a = vmm::create_state_region(&home, RegionShape::new(row_bytes, rows), None, 1).unwrap();
+    let b = vmm::create_state_region(&home, RegionShape::new(row_bytes, rows), None, 1).unwrap();
+    assert!(Arc::ptr_eq(&pool.find_region(a.address()).unwrap(), &a));
+    assert!(Arc::ptr_eq(&pool.find_region(b.address() + 5).unwrap(), &b));
+    // The writer fills four pages and half of the fifth.
+    let frontier = 4 * rows_per_page + rows_per_page / 2;
+    a.ensure(frontier).unwrap();
+    fill_pages(&a, 0..4, 0xa0);
+    kernel_fill(&a, 4 * PAGE_BYTES, PAGE_WORDS / 2, 0xa4);
+    let mapped = ledger.totals().mapped_bytes;
+    // A checkpoint shares the rows written so far: no copy, no new page.
+    let mut parked = Vec::new();
+    for p in 0..5 {
+        let end = ((p + 1) * PAGE_BYTES).min(frontier * row_bytes);
+        let page = a.share(p, end).unwrap();
+        let at = park.park(&page).unwrap();
+        assert!(Arc::ptr_eq(&park.park(&page).unwrap(), &at));
+        assert!(park.contains(at.address()));
+        parked.push(at);
+    }
+    assert_eq!(a.shared_pages(), 5);
+    assert_eq!(ledger.totals().mapped_bytes, mapped);
+    assert_eq!(pool.stats().pages_in_use, used_before + 5);
+    for (p, at) in parked.iter().enumerate().take(4) {
+        assert!(parked_is(&park, at, 0xa0 + p as u32), "parked page {p}");
+    }
+    // Appending past the shared rows writes in place.
+    a.prepare_write(frontier, frontier + 16, frontier).unwrap();
+    assert_eq!(a.shared_pages(), 5);
+    // A second session restores the four whole pages by mapping them.
+    let mut plan: Vec<Option<Arc<SharedPage<vmm::HipStateBackend>>>> = vec![None; pages];
+    for p in 0..4 {
+        plan[p] = Some(parked[p].page().clone());
+    }
+    let adopted = b.restore(&plan, frontier);
+    b.settle_remaps().unwrap();
+    assert_eq!(adopted, [true, true, true, true, false, false]);
+    assert_eq!(b.backed_rows(), 4 * rows_per_page);
+    assert_eq!(ledger.totals().mapped_bytes, mapped);
+    b.ensure(frontier).unwrap();
+    assert_eq!(ledger.totals().mapped_bytes, mapped + PAGE_BYTES);
+    assert!(pages_are(&b, 0..4, 0xa0));
+    // b rewinds into page 2 and rewrites from there: a copy of page 2, a
+    // cleared page 3, reachable, copied and cleared only after the barrier.
+    let rewind = 2 * rows_per_page + 100;
+    b.prepare_write(rewind, 4 * rows_per_page, rewind).unwrap();
+    b.settle_remaps().unwrap();
+    assert_eq!(b.shared_pages(), 2);
+    assert_eq!(ledger.totals().mapped_bytes, mapped + 3 * PAGE_BYTES);
+    assert!(pages_are(&b, 0..3, 0xa0));
+    assert!(region_is(&b, 3 * PAGE_BYTES, PAGE_WORDS, 0));
+    let tail = (4 * rows_per_page - rewind) * row_bytes / 4;
+    kernel_fill(&b, rewind * row_bytes, tail, 0xbb);
+    assert!(region_is(&b, 2 * PAGE_BYTES, 100 * row_bytes / 4, 0xa2));
+    assert!(region_is(&b, rewind * row_bytes, tail, 0xbb));
+    // Neither the writer nor the checkpoint saw that.
+    assert!(pages_are(&a, 0..4, 0xa0));
+    assert!(parked_is(&park, &parked[3], 0xa3));
+    // The writer is given to another conversation: the checkpoint keeps the
+    // pages, and the writer maps new ones as it writes.
+    let _ = a.restore(&[], rows);
+    a.settle_remaps().unwrap();
+    assert_eq!((a.backed_rows(), a.shared_pages()), (0, 0));
+    assert_eq!(ledger.totals().mapped_bytes, mapped);
+    assert_eq!(
+        ledger.totals().lendable_bytes,
+        before.lendable_bytes + 3 * PAGE_BYTES
+    );
+    a.ensure(frontier).unwrap();
+    fill_pages(&a, 0..4, 0xc0);
+    for (p, at) in parked.iter().enumerate().take(4) {
+        assert!(parked_is(&park, at, 0xa0 + p as u32));
+    }
+    // a restores the checkpoint into its new pages behind the barrier.
+    let adopted = a.restore(&plan, frontier);
+    a.settle_remaps().unwrap();
+    assert!(adopted[0] && adopted[3] && !adopted[4]);
+    assert!(pages_are(&a, 0..4, 0xa0));
+    // The checkpoint is evicted; the park addresses go at the next sweep.
+    parked.clear();
+    plan.clear();
+    assert!(park.stats().stale >= 5);
+    assert!(park.sweep() >= 5);
+    assert!(pages_are(&a, 0..4, 0xa0));
+    assert!(pages_are(&b, 0..2, 0xa0));
+    // Pages 0 and 1 are still shared by the two sessions: rewriting page 0
+    // in place copies it.
+    let mapped_now = ledger.totals().mapped_bytes;
+    b.prepare_write(0, rows_per_page, rows_per_page).unwrap();
+    b.settle_remaps().unwrap();
+    assert_eq!(ledger.totals().mapped_bytes, mapped_now + PAGE_BYTES);
+    kernel_fill(&b, 0, PAGE_WORDS, 0xdd);
+    assert!(pages_are(&a, 0..1, 0xa0));
+    drop((a, b));
+    gufo_hip::collect_deferred_frees();
+    let after = ledger.totals();
+    assert_eq!(after.mapped_bytes, before.mapped_bytes);
+    assert_eq!(after.lendable_bytes, before.lendable_bytes);
+}
+
+/// A region of several segments shares pages when each segment starts on a
+/// page, and copies one page per segment back to back on a rewind: every
+/// copy reaches its own new page, which it does only after the barrier
+/// (`SharedSegments`).
+#[test]
+fn segments_share_and_copy_pages() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    let Some(park) = park() else {
+        return;
+    };
+    let (row_bytes, rows_per_page) = (1024, PAGE_BYTES / 1024);
+    let (segments, segment_pages) = (3, 4);
+    let rows = segment_pages * rows_per_page;
+    let a = vmm::create_state_region(&home, shape(row_bytes, rows, segments), None, 1).unwrap();
+    let b = vmm::create_state_region(&home, shape(row_bytes, rows, segments), None, 1).unwrap();
+    let frontier = 2 * rows_per_page + rows_per_page / 2;
+    a.ensure(frontier).unwrap();
+    for s in 0..segments {
+        fill_pages(
+            &a,
+            s * segment_pages..s * segment_pages + 3,
+            0x10 * (s as u32 + 1),
+        );
+    }
+    let mut parked = Vec::new();
+    let mut plan: Vec<Option<Arc<SharedPage<vmm::HipStateBackend>>>> =
+        vec![None; segments * segment_pages];
+    let stride = rows * row_bytes;
+    for s in 0..segments {
+        for p in 0..3 {
+            let page = s * segment_pages + p;
+            let shared = a
+                .share(
+                    page,
+                    s * stride + ((p + 1) * PAGE_BYTES).min(frontier * row_bytes),
+                )
+                .unwrap();
+            parked.push(park.park(&shared).unwrap());
+            if p < 2 {
+                plan[page] = Some(shared);
+            }
+        }
+    }
+    assert_eq!(a.shared_pages(), 9);
+    let adopted = b.restore(&plan, frontier);
+    b.settle_remaps().unwrap();
+    for (page, &adopted) in adopted.iter().enumerate() {
+        assert_eq!(adopted, page % segment_pages < 2, "page {page}");
+    }
+    b.ensure(frontier).unwrap();
+    let rewind = rows_per_page + 100;
+    b.prepare_write(rewind, frontier, rewind).unwrap();
+    b.settle_remaps().unwrap();
+    assert_eq!(b.shared_pages(), 3);
+    for s in 0..segments {
+        let salt = 0x10 * (s as u32 + 1);
+        let start = s * segment_pages;
+        // Each segment's copy reached its own page.
+        assert!(pages_are(&b, start..start + 2, salt), "segment {s}");
+        kernel_fill(
+            &b,
+            s * stride + rewind * row_bytes,
+            (frontier - rewind) * row_bytes / 4,
+            0xbb,
+        );
+        assert!(region_is(
+            &b,
+            (start + 1) * PAGE_BYTES,
+            100 * row_bytes / 4,
+            salt + start as u32 + 1
+        ));
+        assert!(pages_are(&a, start..start + 3, salt));
+        assert!(parked_is(
+            &park,
+            &parked[s * 3 + 1],
+            salt + start as u32 + 1
+        ));
+    }
+    let _ = a.restore(&[], frontier);
+    a.settle_remaps().unwrap();
+    assert_eq!((a.shared_pages(), a.backed_rows()), (0, 0));
+    parked.clear();
+    plan.clear();
+    let _ = park.sweep();
+}
+
+/// Regions a and b over three pages filled `salt + p` in a; b maps a's
+/// pages, as a restore does, and rewinds into page 1 with `rewound`, which
+/// queues a copy of the page whose first 100 rows b keeps.
+struct Pair {
+    a: Arc<StateRegion>,
+    b: Arc<StateRegion>,
+    parked: Vec<Arc<ParkedPage<vmm::HipStateBackend>>>,
+}
+
+const PAIR_ROW_BYTES: usize = 1024;
+const PAIR_ROWS_PER_PAGE: usize = PAGE_BYTES / PAIR_ROW_BYTES;
+const PAIR_ROWS: usize = 3 * PAIR_ROWS_PER_PAGE;
+
+fn restored(home: &Stream, park: &vmm::StatePark, salt: u32) -> Pair {
+    let create =
+        || vmm::create_state_region(home, RegionShape::new(PAIR_ROW_BYTES, PAIR_ROWS), None, 1);
+    let (a, b) = (create().unwrap(), create().unwrap());
+    a.ensure(PAIR_ROWS).unwrap();
+    fill_pages(&a, 0..3, salt);
+    let mut parked = Vec::new();
+    let mut plan = Vec::new();
+    for p in 0..3 {
+        let at = park
+            .park(&a.share(p, (p + 1) * PAGE_BYTES).unwrap())
+            .unwrap();
+        plan.push(Some(at.page().clone()));
+        parked.push(at);
+    }
+    let _ = b.restore(&plan, PAIR_ROWS);
+    b.settle_remaps().unwrap();
+    assert_eq!(b.shared_pages(), 3);
+    Pair { a, b, parked }
+}
+
+fn rewind(pair: &Pair) -> Result<(), RegionError> {
+    let rewind = PAIR_ROWS_PER_PAGE + 100;
+    pair.b.prepare_write(rewind, 2 * PAIR_ROWS_PER_PAGE, rewind)
+}
+
+fn rewound(home: &Stream, park: &vmm::StatePark, salt: u32) -> Pair {
+    let pair = restored(home, park, salt);
+    rewind(&pair).unwrap();
+    pair
+}
+
+/// b's page 1 holds its first 100 rows, copied from a's.
+fn kept_rows_match(pair: &Pair, salt: u32) -> bool {
+    region_is(&pair.b, PAGE_BYTES, 100 * PAIR_ROW_BYTES / 4, salt + 1)
+}
+
+/// The copies one region queued survive a failed barrier in another
+/// region's settle; the next barrier that succeeds runs them
+/// (`SharedCopiesSurviveFailedBarrier`).
+#[test]
+fn shared_copies_survive_a_failed_barrier() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    let Some(park) = park() else {
+        return;
+    };
+    let pair = rewound(&home, &park, 0xb0);
+    RemapBarrier::set_translation_flush(Some(|| false));
+    let failed = pair.a.settle_remaps();
+    vmm::install_remap_drain();
+    assert_eq!(failed, Err(RegionError::SettleFailed));
+    pair.b.settle_remaps().unwrap();
+    assert!(kept_rows_match(&pair, 0xb0));
+}
+
+/// A copy dropped before its barrier leaves its alias mapped and its source
+/// page held; the next settle unmaps it, after a barrier run directly too.
+/// Aliases given back go without a barrier, and a done alias goes even when
+/// the barrier fails (`DroppedCopyAfterDirectBarrier`).
+#[test]
+fn dropped_copies_free_their_aliases() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    let Some(park) = park() else {
+        return;
+    };
+    let pool = pool().unwrap();
+    {
+        let pair = rewound(&home, &park, 0xe0);
+        let stats = pool.stats();
+        assert_eq!((stats.fixups, stats.aliases, stats.held_sources), (1, 1, 0));
+        pair.b.trim_to(PAIR_ROWS_PER_PAGE);
+        let stats = pool.stats();
+        assert_eq!((stats.fixups, stats.aliases, stats.held_sources), (0, 1, 1));
+        let users = Arc::strong_count(pair.parked[1].page());
+        assert!(RemapBarrier::settle());
+        pair.b.settle_remaps().unwrap();
+        let stats = pool.stats();
+        assert_eq!((stats.aliases, stats.held_sources), (0, 0));
+        assert_eq!(Arc::strong_count(pair.parked[1].page()), users - 1);
+    }
+    let pair = rewound(&home, &park, 0xe8);
+    pair.b.settle_remaps().unwrap();
+    assert!(kept_rows_match(&pair, 0xe8));
+    let alias = pool
+        .alias_for_copy(pair.parked[0].page().handle().unwrap())
+        .unwrap();
+    pool.return_alias(alias, Some(pair.parked[0].page().clone()));
+    let settles = RemapBarrier::stats().settles;
+    RemapBarrier::hold();
+    pool.unmap_done_aliases();
+    RemapBarrier::release();
+    assert_eq!((pool.stats().aliases, pool.stats().held_sources), (0, 0));
+    assert_eq!(RemapBarrier::stats().settles, settles);
+    let failing = rewound(&home, &park, 0xf0);
+    failing.b.trim_to(PAIR_ROWS_PER_PAGE);
+    RemapBarrier::set_translation_flush(Some(|| false));
+    let settled = failing.b.settle_remaps();
+    vmm::install_remap_drain();
+    assert_eq!(settled, Err(RegionError::SettleFailed));
+    assert_eq!((pool.stats().aliases, pool.stats().held_sources), (0, 0));
+    failing.b.settle_remaps().unwrap();
+}
+
+/// An alias handed out before its copy was queued stays mapped through
+/// every settle and still reaches its page; a rewind that finds every
+/// scratch alias held fails and takes none for good
+/// (`UnqueuedAliasStaysMapped`, `FullScratch`).
+#[test]
+fn held_aliases_stay_mapped_and_a_full_scratch_fails() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    let Some(park) = park() else {
+        return;
+    };
+    let pool = pool().unwrap();
+    let pair = rewound(&home, &park, 0xf1);
+    let alias = pool
+        .alias_for_copy(pair.parked[0].page().handle().unwrap())
+        .unwrap();
+    pair.b.settle_remaps().unwrap();
+    assert!(kept_rows_match(&pair, 0xf1));
+    assert!(RemapBarrier::settle());
+    pair.a.settle_remaps().unwrap();
+    assert_eq!(pool.stats().aliases, 1);
+    pool.return_alias(alias, Some(pair.parked[0].page().clone()));
+    pair.a.settle_remaps().unwrap();
+    assert_eq!(pool.stats().aliases, 0);
+    drop(pair);
+    let pair = restored(&home, &park, 0xf3);
+    let page = pair.parked[0].page().clone();
+    let mut held: Vec<usize> = (0..vmm::StatePool::SCRATCH_PAGES)
+        .map(|_| pool.alias_for_copy(page.handle().unwrap()).unwrap())
+        .collect();
+    assert_eq!(rewind(&pair), Err(RegionError::SettleFailed));
+    pool.return_alias(held.pop().unwrap(), None);
+    rewind(&pair).unwrap();
+    for alias in held {
+        pool.return_alias(alias, None);
+    }
+    pair.b.settle_remaps().unwrap();
+    assert!(kept_rows_match(&pair, 0xf3));
+    assert_eq!(pool.stats().aliases, 0);
+}
+
+/// The cache's view of the park, as the factory gives it: rows within one
+/// page of a region are shared at their park address and read there by a
+/// kernel; the sweep after the view went unmaps the address.
+#[test]
+fn the_cache_shares_rows_through_the_park() {
+    let _serial = serial();
+    let home = Stream::new().unwrap();
+    let Some(park) = park() else {
+        return;
+    };
+    let rows = gufo_mem::create_shared_rows().expect("the pool installs the factory");
+    let rows_per_page = PAGE_BYTES / 1024;
+    let a = vmm::create_state_region(&home, RegionShape::new(1024, 2 * rows_per_page), None, 1)
+        .unwrap();
+    a.ensure(2 * rows_per_page).unwrap();
+    fill_pages(&a, 0..2, 0x70);
+    let view = rows.share(a.address() + PAGE_BYTES + 4096, 8192).unwrap();
+    assert!(rows.contains(view.address()));
+    let (range, offset) = park.range_of(view.address()).unwrap();
+    assert!(range_is(&range, offset, 2048, 0x71));
+    assert!(rows.share(a.address() + PAGE_BYTES - 1024, 2048).is_none());
+    drop(view);
+    rows.sweep();
+    assert_eq!(park.stats().stale, 0);
+    assert_eq!(a.shared_pages(), 0);
 }

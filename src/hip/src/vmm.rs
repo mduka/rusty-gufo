@@ -28,10 +28,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use gufo_mem::{
-    LendBackend, PAGE_BYTES, PagePool, Region, RegionError, RegionShape, ReleasedPages,
-    RemapBarrier, StateAccount, StateBackend, StateBufferId, StateDeclaration, StateKind,
-    StateLedger, ViewDecommit, ViewMapError, background_floor_bytes,
-    can_create_pages_without_reclaim, heap_covers_host, host_available_bytes, host_total_bytes,
+    LendBackend, PAGE_BYTES, PageFixup, PagePark, PagePool, ParkedRows, Region, RegionError,
+    RegionShape, ReleasedPages, RemapBarrier, SharedRows, StateAccount, StateBackend,
+    StateBufferId, StateDeclaration, StateKind, StateLedger, ViewDecommit, ViewMapError,
+    background_floor_bytes, can_create_pages_without_reclaim, heap_covers_host,
+    host_available_bytes, host_total_bytes, set_shared_rows_factory,
 };
 
 use crate::error::{HipError, check};
@@ -358,6 +359,21 @@ impl VirtualRange {
             .collect()
     }
 
+    /// The range locked: no page maps or unmaps while it lives. For the GPU
+    /// tests' kernel checks.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn locked(&self) -> LockedRange<'_> {
+        LockedRange(self.slots())
+    }
+
+    /// A second handle of the page mapped at `index`, for another address.
+    fn share(&self, index: usize) -> Option<PhysicalPage> {
+        match self.slots().get(index) {
+            Some(Slot::Mapped { page, .. }) => Some(page.share()),
+            _ => None,
+        }
+    }
+
     /// Whether bytes `[offset, offset + len)` lie in mapped, accessible
     /// pages.
     fn accessible(slots: &[Slot], offset: usize, len: usize) -> bool {
@@ -380,6 +396,19 @@ impl VirtualRange {
                     )
                 })
             })
+    }
+}
+
+/// A [`VirtualRange`] whose mappings stay as they are while this lives.
+#[cfg(feature = "gpu")]
+pub(crate) struct LockedRange<'a>(MutexGuard<'a, Vec<Slot>>);
+
+#[cfg(feature = "gpu")]
+impl LockedRange<'_> {
+    /// Whether bytes `[offset, offset + len)` lie in mapped, accessible
+    /// pages.
+    pub(crate) fn reaches(&self, offset: usize, len: usize) -> bool {
+        VirtualRange::accessible(&self.0, offset, len)
     }
 }
 
@@ -417,11 +446,15 @@ impl Drop for VirtualRange {
     }
 }
 
-/// The device side of gufo-mem's regions and page pool on device 0. Clears
-/// and checking copies run on a stream of its own, one at a time.
+/// The device side of gufo-mem's regions and page pool on device 0. Clears,
+/// the page copies after the remap barrier and checking copies run on a
+/// stream of its own, one at a time.
 pub struct HipStateBackend {
     stream: Arc<StreamInner>,
     copies: Mutex<()>,
+    /// One [`StateBackend::fix_pages`] at a time: it locks several ranges,
+    /// and only it does.
+    fixing: Mutex<()>,
 }
 
 impl std::fmt::Debug for HipStateBackend {
@@ -438,6 +471,7 @@ impl HipStateBackend {
         Ok(Self {
             stream: stream.inner().clone(),
             copies: Mutex::new(()),
+            fixing: Mutex::new(()),
         })
     }
 
@@ -607,12 +641,112 @@ impl StateBackend for HipStateBackend {
         whole.address()
     }
 
-    /// The last handle of a region the pool's thread or a trim held: its
-    /// unmaps wait for the device's work, so it goes through the queue of
-    /// deferred frees, after a device synchronisation outside any capture,
-    /// like a region its buffer released.
+    /// The last handle of a region the pool's thread, a trim or a
+    /// checkpoint's share held: its unmaps wait for the device's work, so it
+    /// goes through the queue of deferred frees, after a device
+    /// synchronisation outside any capture, like a region its buffer
+    /// released.
     fn release_region(&self, region: StateRegion) {
+        // Outside the queue's gate, which a settle running them may wait
+        // for.
+        region.drop_queued_work();
         crate::deferred::defer(crate::deferred::Deferred::Region(Arc::new(region)));
+    }
+
+    fn share_mapped(&self, range: &VirtualRange, index: usize) -> Option<PhysicalPage> {
+        range.share(index)
+    }
+
+    fn share_page(&self, page: &PhysicalPage) -> Option<PhysicalPage> {
+        Some(page.share())
+    }
+
+    /// The copies and clears after the remap barrier, on this backend's
+    /// stream (Gufo's `SettleRemaps` on the pool's zero stream). Every range
+    /// they reach stays locked, so no page they touch is unmapped, until the
+    /// stream has finished; a fixup outside mapped, accessible pages is
+    /// refused and ends the batch.
+    fn fix_pages(&self, fixups: &[PageFixup<'_, VirtualRange>]) -> bool {
+        if fixups.is_empty() {
+            return true;
+        }
+        let _fixing = self.fixing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut ranges: Vec<&VirtualRange> = Vec::new();
+        for fixup in fixups {
+            let (destination, source) = match *fixup {
+                PageFixup::Copy {
+                    destination,
+                    source,
+                    ..
+                } => (destination, Some(source)),
+                PageFixup::Clear { destination, .. } => (destination, None),
+            };
+            for range in std::iter::once(destination).chain(source) {
+                if !ranges.iter().any(|&seen| std::ptr::eq(seen, range)) {
+                    ranges.push(range);
+                }
+            }
+        }
+        let locked: Vec<(&VirtualRange, MutexGuard<'_, Vec<Slot>>)> =
+            ranges.iter().map(|&range| (range, range.slots())).collect();
+        let reaches = |range: &VirtualRange, page: usize| {
+            locked.iter().any(|(locked, slots)| {
+                std::ptr::eq(*locked, range)
+                    && page
+                        .checked_mul(PAGE_BYTES)
+                        .is_some_and(|offset| VirtualRange::accessible(slots, offset, PAGE_BYTES))
+            })
+        };
+        let _copies = self.copies();
+        let mut ok = true;
+        for fixup in fixups {
+            let status = match *fixup {
+                PageFixup::Copy {
+                    destination,
+                    page,
+                    source,
+                    source_page,
+                } => {
+                    if !reaches(destination, page) || !reaches(source, source_page) {
+                        ok = false;
+                        break;
+                    }
+                    // SAFETY: both pages are mapped and accessible (checked
+                    // above) and stay mapped while their ranges are locked,
+                    // which they are until the stream is synchronised below.
+                    unsafe {
+                        sys::hipMemcpyAsync(
+                            destination.page_address(page),
+                            source.page_address(source_page),
+                            PAGE_BYTES,
+                            sys::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                            self.stream.raw,
+                        )
+                    }
+                }
+                PageFixup::Clear { destination, page } => {
+                    if !reaches(destination, page) {
+                        ok = false;
+                        break;
+                    }
+                    // SAFETY: as above, for the one destination page.
+                    unsafe {
+                        sys::hipMemsetAsync(
+                            destination.page_address(page),
+                            0,
+                            PAGE_BYTES,
+                            self.stream.raw,
+                        )
+                    }
+                }
+            };
+            if check(status, "page fixup").is_err() {
+                ok = false;
+                break;
+            }
+        }
+        // Wait even after a failure: queued copies still read their sources.
+        self.synchronize().is_ok() && ok
     }
 }
 
@@ -690,6 +824,70 @@ pub fn lending_supported() -> bool {
 pub type StatePool = PagePool<HipStateBackend>;
 /// gufo-mem's region on device 0.
 pub type StateRegion = Region<HipStateBackend>;
+/// gufo-mem's park of shared pages on device 0.
+pub type StatePark = PagePark<HipStateBackend>;
+
+static PARK: OnceLock<Arc<StatePark>> = OnceLock::new();
+
+/// The process's park of shared pages (`PagePark::ForDevice`): `None` where
+/// regions are not demand-mapped, or where the cache may not hold device
+/// pages ([`lending_supported`]): the cache then copies rows as before.
+pub fn state_park() -> Option<Arc<StatePark>> {
+    let pool = state_pool()?;
+    if !StateLedger::process().lending_enabled() {
+        return None;
+    }
+    Some(PARK.get_or_init(|| PagePark::new(pool)).clone())
+}
+
+/// The cache's view of the process's park (gufo-mem's [`ParkedRows`]),
+/// installed as the shared-rows factory by [`state_pool`]. Its sweep and
+/// its release of free pages unmap or release pages, which waits for the
+/// device: they run only with no graph capture in the process (the queue
+/// of deferred frees' gate) and are skipped on a thread that captures.
+struct HipParkedRows(ParkedRows<HipStateBackend>);
+
+impl SharedRows for HipParkedRows {
+    fn share(&self, address: usize, bytes: usize) -> Option<gufo_mem::SharedRowsView> {
+        self.0.share(address, bytes)
+    }
+
+    fn contains(&self, address: usize) -> bool {
+        self.0.contains(address)
+    }
+
+    fn sweep(&self) {
+        // Nothing to unmap: no gate.
+        if self.0.park().stats().stale == 0 {
+            return;
+        }
+        let Ok(_exclusive) = crate::deferred::exclusive("park sweep") else {
+            return;
+        };
+        self.0.sweep();
+    }
+
+    fn free_pages(&self) -> usize {
+        self.0.free_pages()
+    }
+
+    fn release_free(&self, bytes: usize) -> usize {
+        let Ok(_exclusive) = crate::deferred::exclusive("state page release") else {
+            return 0;
+        };
+        self.0.release_free(bytes)
+    }
+
+    fn settle_remaps(&self) -> bool {
+        self.0.settle_remaps()
+    }
+}
+
+/// The shared-rows factory (`CreateParkedRows`).
+fn parked_rows() -> Option<Arc<dyn SharedRows>> {
+    let park = state_park()?;
+    Some(Arc::new(HipParkedRows(ParkedRows::new(park))))
+}
 
 static DEMAND_MAPPING: AtomicBool = AtomicBool::new(false);
 
@@ -735,9 +933,11 @@ pub fn state_pool() -> Option<Arc<StatePool>> {
             background_floor_bytes(host_total_bytes()),
         )
         .ok()?;
-        // Only now may the RAM cache borrow outstanding state.
+        // Only now may the RAM cache borrow outstanding state, and keep the
+        // session pages of its checkpoints instead of copies.
         if lending {
             StateLedger::process().enable_lending();
+            set_shared_rows_factory(Some(parked_rows));
         }
         install_remap_drain();
         // SAFETY: registers a function without arguments that only stops

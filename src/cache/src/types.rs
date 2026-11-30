@@ -142,4 +142,9 @@ pub struct Capabilities {
     /// False explicitly describes models with no token-prefix continuation.
     pub continuation: bool,
     pub persistent_encoding: bool,
+    /// [`crate::Adapter::begin_shared_restore`] can take rows from the
+    /// storage a resident checkpoint keeps them in; the cache then tells it
+    /// where they are, and keeps the rows of its captures in the session's
+    /// pages where it can (Gufo #1308).
+    pub shared_restore: bool,
 }

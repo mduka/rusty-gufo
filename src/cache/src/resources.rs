@@ -121,6 +121,45 @@ pub type SetShed = Arc<dyn Fn(Option<Shed>) + Send + Sync>;
 /// cannot be lent.
 pub type StatePagesFactory = Arc<dyn Fn(usize) -> Option<Arc<dyn StatePages>> + Send + Sync>;
 
+/// A payload for completed append rows that shares their storage (`view`,
+/// from [`Adapter::borrow_rows_view`]) instead of copying it, charged to the
+/// ledger like a copy (Gufo #1308's `share`). The rows stay valid when the
+/// slot is rewound, reused or dropped, so they need no borrow, guard or
+/// preservation. `None` when this storage cannot be shared; the caller
+/// then allocates.
+pub type ShareRows = Arc<dyn Fn(&PayloadRequest, &Region) -> Option<Payload> + Send + Sync>;
+/// Whether payload memory is readable by the device only (Gufo's
+/// `device_only`): a reader on the host copies it through a stream
+/// (`copy_observed_rows`) instead.
+pub type DeviceOnly = Arc<dyn Fn(&Region) -> bool + Send + Sync>;
+/// Copies device-only payload bytes (`source`) to host memory the device
+/// can address (`destination`, staging), on the caller's thread and outside
+/// every stream, and waits for the copy (Gufo's `copy_device_only`). False
+/// when it cannot: the reader then copies through its stream, behind
+/// whatever that stream's queue is running.
+pub type CopyDeviceOnly = Arc<dyn Fn(&Region, &Region) -> bool + Send + Sync>;
+/// Housekeeping that waits for the device (Gufo's `settle`: releasing the
+/// addresses of shared storage that is gone). The serving layer calls it
+/// on the thread that runs the model, between its launches, and while idle.
+pub type Settle = Arc<dyn Fn() + Send + Sync>;
+/// Keeps a shared payload counted until it drops.
+pub type ShareKeep = Box<dyn Any + Send + Sync>;
+/// The rows of an adapter's lent view kept in their session page, as a
+/// payload region that holds `keep` while it lives; `None` when they
+/// cannot be.
+pub type ShareView = Arc<dyn Fn(&Region, ShareKeep) -> Option<Region> + Send + Sync>;
+
+/// Session pages a checkpoint keeps instead of copying their rows (Gufo
+/// #1308): the device's shared rows (`mem::CreateSharedRows`) and how the
+/// provider turns a lent view of rows into a payload region in their page.
+#[derive(Clone)]
+pub struct SharedRowsBacking {
+    pub rows: Arc<dyn gufo_mem::SharedRows>,
+    pub share: ShareView,
+    pub device_only: DeviceOnly,
+    pub copy_device_only: Option<CopyDeviceOnly>,
+}
+
 /// The provider contract for one component cache.
 pub struct ComponentCacheResources<A: Adapter + ?Sized> {
     /// Keeps provider state alive with the resources.
@@ -200,6 +239,17 @@ pub struct ComponentCacheResources<A: Adapter + ?Sized> {
     /// then come only from free 2 MiB blocks, never by compaction beside
     /// running work.
     pub start_serving: Option<BackingActivity>,
+    /// Optional: payloads of completed append rows that share the session
+    /// pages they live in ([`ShareRows`]); used only for an adapter that
+    /// sets [`crate::Capabilities::shared_restore`].
+    pub share: Option<ShareRows>,
+    /// Optional: whether payload bytes are readable by the device only.
+    pub device_only: Option<DeviceOnly>,
+    /// Optional: copies device-only payload bytes to staging off every
+    /// stream.
+    pub copy_device_only: Option<CopyDeviceOnly>,
+    /// Optional housekeeping that waits for the device.
+    pub settle: Option<Settle>,
 }
 
 /// Policy inputs the backing provider does not own.
@@ -296,6 +346,50 @@ pub struct BackingProvider {
     /// State pages segments may take (`mem::CreateLendableRange`); `None`
     /// commits host pages only.
     pub state_pages: Option<StatePagesFactory>,
+    /// Session pages checkpoints may keep (`mem::CreateSharedRows`); `None`
+    /// copies rows to the backing.
+    pub shared_rows: Option<SharedRowsBacking>,
+}
+
+/// Counts a shared payload's bytes until it drops (Gufo's `Counted`).
+struct Counted {
+    shared_bytes: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Counted {
+    fn new(shared_bytes: &Arc<AtomicUsize>, bytes: usize) -> Self {
+        shared_bytes.fetch_add(bytes, Ordering::Relaxed);
+        Self {
+            shared_bytes: shared_bytes.clone(),
+            bytes,
+        }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.shared_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Logs what the remap barrier cost this server when the resources end
+/// (Gufo's `~Backing`): `unquiet` counts settles that gave up waiting for a
+/// quiet device, `unflushed` those whose translation flush failed.
+struct BarrierReport {
+    info: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+impl Drop for BarrierReport {
+    fn drop(&mut self) {
+        let barrier = RemapBarrier::stats();
+        if barrier.settles != 0 {
+            (self.info)(&format!(
+                "{SCHEMA} event=remap_barrier settles={} unquiet={} unflushed={} total_us={}",
+                barrier.settles, barrier.unquiet, barrier.unflushed, barrier.micros
+            ));
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -378,8 +472,21 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
     // this lock (it holds the cache's state through a weak handle), so a
     // cache that ends during a call is never waited for here.
     let shed_slot: Arc<Mutex<Option<Shed>>> = Arc::default();
+    // Keeps checkpoint rows in the session pages that hold them; `None`
+    // where rows are copied to the pool instead.
+    let shared = backing.shared_rows.clone();
+    // Bytes of payloads that share session pages, and the payload bytes the
+    // RAM budget covers (set with the backing). Shared payloads and the
+    // pool's committed blocks together stay within it: what the budget
+    // holds beyond is the ledger's room for metadata, and a payload that
+    // took it would fail every later capture and disk write.
+    let shared_bytes = Arc::new(AtomicUsize::new(0));
+    let payload_capacity = Arc::new(AtomicUsize::new(0));
 
     let commit_backing = {
+        let shared = shared.clone();
+        let shared_bytes = shared_bytes.clone();
+        let payload_capacity = payload_capacity.clone();
         let pool = pool.clone();
         let adapter = adapter.clone();
         let ledger = ledger.clone();
@@ -408,6 +515,7 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
             let target = ((128usize << 20).max(2 * largest) / block).max(1);
             let parts = allocation.blocks.div_ceil(target).max(1);
             let segment = allocation.blocks.div_ceil(parts) * block;
+            payload_capacity.store(allocation.blocks * block, Ordering::Relaxed);
             // Commit segments from state pages that sessions can borrow
             // back, when the state backend can lend them. The pages are
             // device heap pages, so the heap reserve applies from the first
@@ -440,12 +548,24 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                 let host_ceiling = hooks.host_ceiling.clone();
                 let pages = pages.clone();
                 let pool = pool.clone();
+                let shared_bytes = shared_bytes.clone();
+                let payload_capacity = payload_capacity.clone();
                 Arc::new(move |bytes: usize| {
                     // Read before the refusal state: the pool's lock is
                     // never taken under it.
                     let committed = lock(&pool)
                         .as_ref()
                         .map_or(0, |pool| pool.committed_bytes());
+                    // Payloads that share session pages hold this part of
+                    // the budget. The capture evicts and asks again, so no
+                    // latch: the answer changes with the next eviction.
+                    if committed
+                        .saturating_add(bytes)
+                        .saturating_add(shared_bytes.load(Ordering::Relaxed))
+                        > payload_capacity.load(Ordering::Relaxed)
+                    {
+                        return false;
+                    }
                     let mut limited = lock(&limited);
                     // Pressure retries ask once per capture; recheck at most
                     // once a second while growth is refused.
@@ -582,6 +702,12 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                         let shed_slot = shed_slot.clone();
                         Arc::new(move || lock(&shed_slot).is_some())
                     }),
+                    // An evicted checkpoint's shared pages go straight back
+                    // to the state pool.
+                    state_pool_free_pages: shared.as_ref().map(|shared| {
+                        let rows = shared.rows.clone();
+                        Arc::new(move || rows.free_pages()) as crate::backing::StatePoolFreePages
+                    }),
                 },
             )?;
             (hooks.info)(&format!(
@@ -609,6 +735,7 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         let current = current.clone();
         let classes = classes.clone();
         let info = hooks.info.clone();
+        let shared_rows = shared.as_ref().map(|shared| shared.rows.clone());
         Arc::new(
             move |request: &PayloadRequest| -> Result<CaptureBuffer<A>> {
                 // Bound the logical capture, then assign whole backing blocks.
@@ -628,8 +755,12 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                 // atomic reads otherwise. Without it (its flush failed, or
                 // this thread captures a graph) the block cannot be used.
                 // That is no lack of room, so the capture fails without
-                // evicting anything (gufo-org/gufo#1429).
-                let settled = !RemapBarrier::pending() || RemapBarrier::settle();
+                // evicting anything (gufo-org/gufo#1429). With shared pages
+                // the state pool's settle runs the barrier, as Gufo's.
+                let settled = match &shared_rows {
+                    Some(rows) => rows.settle_remaps(),
+                    None => !RemapBarrier::pending() || RemapBarrier::settle(),
+                };
                 if pool.segment_commits() != commits {
                     info(&format!(
                         "{SCHEMA} event=backing_grown committed_bytes={} segments={} long_term_pinned_bytes={} acquire_ms={:.6}",
@@ -713,8 +844,10 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
 
     let can_capture = {
         let current = current.clone();
+        let shared_bytes = shared_bytes.clone();
         Arc::new(move |payloads: &[PayloadRequest]| {
-            current().is_some_and(|pool| pool.can_fit(payloads))
+            current()
+                .is_some_and(|pool| pool.can_fit(payloads, shared_bytes.load(Ordering::Relaxed)))
         })
     };
 
@@ -732,8 +865,69 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
 
     let release_host: ReleaseHost = {
         let current = current.clone();
-        Arc::new(move |bytes: usize| current().map_or(0, |pool| pool.surrender(bytes)))
+        let shared_rows = shared.as_ref().map(|shared| shared.rows.clone());
+        Arc::new(move |bytes: usize| {
+            // Evicted checkpoints' shared pages are back in the state pool;
+            // their park addresses still map them until swept.
+            let mut released = 0;
+            if let Some(rows) = &shared_rows {
+                rows.sweep();
+                released = rows.release_free(bytes);
+            }
+            if released < bytes {
+                released += current().map_or(0, |pool| pool.surrender(bytes - released));
+            }
+            released
+        })
     };
+
+    (hooks.info)(&format!(
+        "{SCHEMA} event=row_storage mode={}",
+        if shared.is_some() {
+            "shared_pages"
+        } else {
+            "backing"
+        }
+    ));
+    // Completed rows in a session's own pages: the checkpoint keeps the
+    // pages, mapped a second time in the park, instead of a copy. The
+    // session goes on appending to them and copies a page only when it
+    // rewrites rows a checkpoint holds.
+    let share: Option<ShareRows> = shared.as_ref().map(|shared| {
+        let current = current.clone();
+        let ledger = ledger.clone();
+        let shared_bytes = shared_bytes.clone();
+        let payload_capacity = payload_capacity.clone();
+        let view_share = shared.share.clone();
+        Arc::new(
+            move |request: &PayloadRequest, view: &Region| -> Option<Payload> {
+                if view.len() != request.bytes {
+                    return None;
+                }
+                // Within the part of the budget the pool has not committed. Past
+                // it the budget is in pool blocks, free or not: the rows go
+                // there.
+                let committed = current().map_or(0, |pool| pool.committed_bytes());
+                if committed
+                    .saturating_add(shared_bytes.load(Ordering::Relaxed))
+                    .saturating_add(request.bytes)
+                    > payload_capacity.load(Ordering::Relaxed)
+                {
+                    return None;
+                }
+                // The payload's owner holds the shared page, counted until it
+                // drops.
+                let rows = view_share(view, Box::new(Counted::new(&shared_bytes, request.bytes)))?;
+                let mut reservation = ledger.reserve_shared(request.bytes).ok()?;
+                let charge = reservation.convert().ok()?;
+                Payload::committed(charge, rows).ok()
+            },
+        ) as ShareRows
+    });
+    let settle: Option<Settle> = shared.as_ref().map(|shared| {
+        let rows = shared.rows.clone();
+        Arc::new(move || rows.sweep()) as Settle
+    });
 
     let host_releasable: PinnedBytes = {
         let current = current.clone();
@@ -759,7 +953,10 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         })
     };
 
-    let owner: Arc<dyn Any + Send + Sync> = Arc::new((pool, backing.owner));
+    let report = BarrierReport {
+        info: hooks.info.clone(),
+    };
+    let owner: Arc<dyn Any + Send + Sync> = Arc::new((pool, backing.owner, report));
     Ok(ComponentCacheResources {
         owner: Some(owner),
         adapter,
@@ -786,5 +983,11 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         host_releasable: Some(host_releasable),
         set_shed: Some(set_shed),
         start_serving: Some(start_serving),
+        share,
+        device_only: shared.as_ref().map(|shared| shared.device_only.clone()),
+        copy_device_only: shared
+            .as_ref()
+            .and_then(|shared| shared.copy_device_only.clone()),
+        settle,
     })
 }

@@ -705,7 +705,9 @@ Cache lines start with `schema=component-cache-v1`:
 | `event=backing_prepared`, `event=backing_grown`, `event=backing_released reason=idle` or `reason=host_pressure` | committed backing: the pool was created (with its `capacity_bytes` and `backing=state_pages` or `host_pages`), grew ahead of a prefill or for a capture (`acquire_ms`), or gave free segments of pinned host pages back when idle or, with whole free state pages (`state_pages`), under host memory pressure; each reports `committed_bytes` |
 | `event=backing_limited reason=own_share` | with state pages: a segment of pinned host pages would take the cache past its own share (`own_grant_bytes`); it grows on state pages only |
 | `event=backing_limited reason=host_reserve` or `reason=device_heap_reserve` | the backing stopped growing below its budget, because the host would keep less than 4 GiB available or the device heap less than its dispatch reserve |
-| `event=acquire` | a request's reuse (`live`, `ram`, `disk` or `none`), the restored tokens and bytes and `restore_ms` |
+| `event=acquire` | a request's reuse (`live`, `ram`, `disk` or `none`), the restored tokens and bytes, the `remapped_bytes` of them a restore took by mapping the pages a checkpoint keeps instead of copying, and `restore_ms` |
+| `event=row_storage` | at startup: `mode=shared_pages` where checkpoints of a model that supports it keep the session pages their rows live in instead of copies (demand-mapped session state and a GPU heap that covers host memory), else `mode=backing` |
+| `event=remap_barrier` | at shutdown, once a remap barrier ran: `settles`, those that gave up waiting for a quiet device (`unquiet`), those whose translation flush failed (`unflushed`), and `total_us` |
 | `event=cost_estimate` | Qwen 27B and dense Qwen3.5, Flash-Next and DeepSeek V4 Flash: the fixed calibration's estimated `prefill_ms` for the prompt rows after `from` and `restore_ms` for the restored bytes, beside the measured times; diagnostic only, it changes no policy (Gufo #1183) |
 | `event=captured`, `event=capture_refused`, `event=capture_failed` | a checkpoint was captured (`capture_ms`), refused by the RAM budget, or failed |
 | `event=snapshot_skipped` | a planned checkpoint was not retained: `reason=0` byte capacity, `1` capture failure, `2` a payload that does not match its reservation |
@@ -747,9 +749,12 @@ longest agreement and `cache_checkpoint_tokens` the deepest compatible
 boundary), and `disabled`.
 
 `usage.gufo.component_cache` reports the request's reuse, the deepest live,
-RAM and disk boundaries it found, the selected and prefilled tokens, its
-captures with their bytes and `captured_checkpoint_ids`, idle-session spill,
-and the cache's ledger by category. Match the request-local checkpoint IDs to
+RAM and disk boundaries it found, the selected and prefilled tokens, the
+restored bytes and the `remapped_bytes` of them that took no copy, its
+captures with their bytes and `captured_checkpoint_ids` (with
+`shared_payload_bytes`, the captured bytes that share their session's pages,
+part of `borrowed_capacity_bytes`), idle-session spill, and the cache's
+ledger by category. Match the request-local checkpoint IDs to
 `checkpoint_id` in publication and refusal lines: an earlier request's
 asynchronous write may finish after the current response. IDs belong to one
 server lifetime; correlate each restart separately.

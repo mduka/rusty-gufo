@@ -35,7 +35,9 @@ pub mod streaming;
 pub mod testing;
 pub mod types;
 
-pub use adapter::{Adapter, BackingClass, CaptureScope, MutationGuard, SlotGuard};
+pub use adapter::{
+    Adapter, BackingClass, CaptureScope, MutationGuard, RestoreSource, RestoredRows, SlotGuard,
+};
 pub use checkpoint::{
     Checkpoint, CheckpointChunk, CheckpointComponent, CheckpointId, CheckpointPurpose,
     CheckpointRequest, ChunkId, ChunkReference, ChunkReferences, ExecutionHistory, LineageId,

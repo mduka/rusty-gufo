@@ -1190,6 +1190,7 @@ impl<D: ServeDraft> Adapter for QwenAdapter<D> {
         Capabilities {
             continuation: true,
             persistent_encoding: true,
+            shared_restore: false,
         }
     }
 

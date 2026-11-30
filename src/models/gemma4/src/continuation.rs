@@ -1414,6 +1414,7 @@ impl Adapter for Gemma4Adapter {
         Capabilities {
             continuation: true,
             persistent_encoding: true,
+            shared_restore: false,
         }
     }
 

@@ -124,6 +124,9 @@ pub type Shed = Arc<dyn Fn() -> bool + Send + Sync>;
 /// Asked before lending any page; false lends none.
 pub type MayLend = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Free pages in the state pool now.
+pub type StatePoolFreePages = Arc<dyn Fn() -> usize + Send + Sync>;
+
 /// Commits host pages for payload backing.
 pub trait PageProvider: Send + Sync {
     /// At least `bytes` of zeroed host memory: pinned when possible, pageable
@@ -328,6 +331,12 @@ pub struct BackingPoolConfig {
     /// only stages captures on their way to disk has nothing to shed, and
     /// every page lent away refuses a capture (Gufo #1272).
     pub may_lend: Option<MayLend>,
+    /// Optional: free pages in the state pool now. A checkpoint that shares
+    /// session pages returns them straight to that pool when it is evicted,
+    /// so a shed can satisfy a borrower without freeing a page of this
+    /// pool: lending stops evicting once the state pool gained what was
+    /// asked (Gufo #1308).
+    pub state_pool_free_pages: Option<StatePoolFreePages>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -391,6 +400,7 @@ struct Lending {
     admit: Option<AdmitStatePages>,
     shed: Option<Shed>,
     may_lend: Option<MayLend>,
+    state_pool_free_pages: Option<StatePoolFreePages>,
     /// Per state page: why its blocks are reserved, if they are.
     held: Mutex<Vec<Option<Held>>>,
     lent_pages: AtomicUsize,
@@ -500,6 +510,7 @@ impl CommittedBackingPool {
                 admit: config.admit_state_pages,
                 shed: config.shed,
                 may_lend: config.may_lend,
+                state_pool_free_pages: config.state_pool_free_pages,
                 held: Mutex::new((0..capacity.div_ceil(page_blocks)).map(|_| None).collect()),
                 lent_pages: AtomicUsize::new(0),
                 lent_total: AtomicUsize::new(0),
@@ -861,7 +872,9 @@ impl CommittedBackingPool {
     /// Rejects a whole capture only when its rounded payloads exceed free
     /// plus uncommitted capacity. Allocates nothing; fragmentation, growth
     /// limits and races still need [`CommittedBackingPool::try_acquire`].
-    pub fn can_fit(&self, payloads: &[PayloadRequest]) -> bool {
+    /// `held_bytes` is budget that payloads outside the pool hold (rows that
+    /// share session pages, Gufo #1308): the pool cannot grow into it.
+    pub fn can_fit(&self, payloads: &[PayloadRequest], held_bytes: usize) -> bool {
         let shared = &self.shared;
         let mut needed = 0usize;
         for payload in payloads {
@@ -875,7 +888,11 @@ impl CommittedBackingPool {
         }
         // Read the committed size first: concurrent growth can then only
         // overestimate the space, leaving admission to `try_acquire`.
-        let uncommitted = shared.capacity - shared.block_count();
+        let growable = shared.capacity - shared.block_count();
+        // Payloads kept outside the pool hold budget the pool cannot grow
+        // into.
+        let held = held_bytes.div_ceil(shared.block_bytes);
+        let uncommitted = growable - growable.min(held);
         if needed <= uncommitted {
             return true;
         }
@@ -1487,6 +1504,13 @@ impl Shared {
             return 0;
         }
         let start = out.len();
+        let pool_free = || {
+            lending
+                .state_pool_free_pages
+                .as_ref()
+                .map_or(0, |free| free())
+        };
+        let pool_before = pool_free();
         for sheds in 0.. {
             {
                 let segments = lock(&self.segments);
@@ -1524,6 +1548,12 @@ impl Shared {
                 || sheds == MAX_SHEDS
                 || !lending.shed.as_ref().is_some_and(|shed| shed())
             {
+                break;
+            }
+            // Pages the evicted checkpoint shared with sessions are already
+            // back in the state pool.
+            let now = pool_free();
+            if now > pool_before && out.len() - start + (now - pool_before) >= want {
                 break;
             }
         }

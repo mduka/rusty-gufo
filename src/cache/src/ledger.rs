@@ -711,6 +711,22 @@ impl ResourceLedger {
                 "ledger reserve requires a nonzero allocation category",
             ));
         }
+        self.admit(category, bytes)
+    }
+
+    /// Admits completed rows whose storage the cache shares with the
+    /// session that wrote them, instead of copying them to pool backing
+    /// (`ReserveShared`, Gufo #1308). Charged like a copy: the bytes count
+    /// as [`ResourceCategory::BackingMaterialized`] and against RAM, and the
+    /// converted charge is committed payload outside the pool.
+    pub fn reserve_shared(&self, bytes: usize) -> Result<ResourceReservation> {
+        if bytes == 0 {
+            return Err(Error::InvalidArgument("shared payload has no bytes"));
+        }
+        self.admit(CHUNK, bytes)
+    }
+
+    fn admit(&self, category: ResourceCategory, bytes: usize) -> Result<ResourceReservation> {
         let allocation = Arc::new(Allocation {
             ledger: self.state.clone(),
             category: AtomicU8::new(category as u8),

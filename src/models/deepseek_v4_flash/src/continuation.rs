@@ -876,6 +876,7 @@ impl Adapter for DeepSeekAdapter {
         Capabilities {
             continuation: true,
             persistent_encoding: true,
+            shared_restore: false,
         }
     }
 

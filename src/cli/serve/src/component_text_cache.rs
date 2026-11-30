@@ -34,8 +34,8 @@ use gufo_cache::{
     Adapter, BorrowedLocation, BorrowedRows, Checkpoint, CheckpointId, CheckpointPurpose,
     Completion, ComponentKind, ComponentPosition, ExecutionHistory, IdleSpillConfig, InputPrefix,
     LeasedSlot, Region, ResourceCategory, ResourceCharge, ResourceLedger, ResourceLimits,
-    ResourceSnapshot, Rows, SlotId, SlotLease, SpillMetrics, StopSource, StopToken, Stream,
-    TransferResult, first_chunk_row,
+    ResourceSnapshot, RestoreSource, Rows, SlotId, SlotLease, SpillMetrics, StopSource, StopToken,
+    Stream, TransferResult, first_chunk_row,
 };
 use gufo_core::json::Value;
 use gufo_core::text::{
@@ -105,6 +105,11 @@ pub struct ComponentCacheMetrics {
     pub captured_bytes: usize,
     pub borrowed_capacity_bytes: usize,
     pub copied_payload_bytes: usize,
+    /// Restored bytes that took no copy, and captured bytes that share
+    /// their session's pages (part of `borrowed_capacity_bytes`; Gufo
+    /// #1308).
+    pub remapped_bytes: usize,
+    pub shared_payload_bytes: usize,
     pub captured_checkpoint_ids: Vec<u64>,
     pub disk_queued_bytes: usize,
     pub disk_enqueue_ms: f64,
@@ -128,6 +133,8 @@ impl Default for ComponentCacheMetrics {
             captured_bytes: 0,
             borrowed_capacity_bytes: 0,
             copied_payload_bytes: 0,
+            remapped_bytes: 0,
+            shared_payload_bytes: 0,
             captured_checkpoint_ids: Vec::new(),
             disk_queued_bytes: 0,
             disk_enqueue_ms: 0.0,
@@ -149,11 +156,13 @@ pub fn component_cache_json(value: &ComponentCacheMetrics) -> Value {
         .with("deepest_disk_tokens", value.deepest_disk)
         .with("selected_tokens", value.selected)
         .with("restored_bytes", value.restored_bytes)
+        .with("remapped_bytes", value.remapped_bytes)
         .with("prefilled_tokens", value.prefilled)
         .with("captures", value.captures)
         .with("captured_capacity_bytes", value.captured_bytes)
         .with("borrowed_capacity_bytes", value.borrowed_capacity_bytes)
-        .with("copied_payload_bytes", value.copied_payload_bytes);
+        .with("copied_payload_bytes", value.copied_payload_bytes)
+        .with("shared_payload_bytes", value.shared_payload_bytes);
     let mut checkpoints = Value::array();
     for id in &value.captured_checkpoint_ids {
         checkpoints.push(*id);
@@ -1091,14 +1100,48 @@ impl<R: TextModelRunner> Shared<R> {
             let owner = payload.owner()?.ok_or(gufo_cache::Error::Logic(
                 "persistence source is not immutable",
             ))?;
+            let device_only = self
+                .resources
+                .device_only
+                .as_ref()
+                .is_some_and(|device_only| device_only(&owner));
+            let copy = match (&self.resources.copy_observed_rows, device_only) {
+                // Shared session pages have no host view: the provider copies
+                // them out on the writer's own thread where it can, outside
+                // the write's stream, else through that stream as rows still
+                // in a slot (Gufo #1308).
+                (Some(copy), true) => {
+                    let (copy, direct) = (copy.clone(), self.resources.copy_device_only.clone());
+                    let source = owner.clone();
+                    Box::new(
+                        move |offset: u64,
+                              destination: &Region,
+                              stream: &mut dyn Stream|
+                              -> CacheResult<Completion> {
+                            let offset = usize::try_from(offset).map_err(|_| {
+                                gufo_cache::Error::InvalidArgument("invalid persistence piece")
+                            })?;
+                            let source = source.sub(offset, destination.len())?;
+                            if direct
+                                .as_ref()
+                                .is_some_and(|direct| direct(&source, destination))
+                            {
+                                return Ok(Completion::succeeded());
+                            }
+                            copy(&source, destination, stream)
+                        },
+                    ) as gufo_cache::streaming::SourceCopy
+                }
+                _ => PersistenceSource::host_copy(owner.clone()),
+            };
             sources.push(PersistenceSource::committed(
                 private_file,
                 file,
                 bytes as u64,
                 1,
                 payload.committed_charge()?,
-                owner.clone(),
-                PersistenceSource::host_copy(owner),
+                owner,
+                copy,
             )?);
             Ok(DiskPayload {
                 file,
@@ -1962,6 +2005,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             prompt: prompt.to_vec(),
             cached: 0,
             restored: 0,
+            remapped: 0,
             stable,
             capture_boundary: 0,
             disk_grid: 0,
@@ -2647,6 +2691,11 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     /// released. Call it only while no work runs (the idle scheduler).
     pub fn relieve_host_pressure(&self, sample: &HostMemorySample) -> usize {
         let shared = &self.shared;
+        // Idle: nothing is in flight, so what waits for the device costs
+        // nothing (Gufo #1308).
+        if let Some(settle) = &shared.resources.settle {
+            settle();
+        }
         let shortfall = sample.reserve_shortfall_bytes();
         if shortfall == 0 {
             shared
@@ -3215,6 +3264,7 @@ impl<R: TextModelRunner> FrontierTask<R> {
             prompt: self.prompt,
             cached: self.cached,
             restored: 0,
+            remapped: 0,
             stable: self.stable,
             capture_boundary: self.live.len(),
             disk_grid: 0,
@@ -3266,6 +3316,9 @@ pub struct ComponentLease<R: TextModelRunner> {
     prompt: Vec<Token>,
     cached: usize,
     restored: usize,
+    /// Restored bytes that took no copy: rows whose pages the slot now
+    /// shares (Gufo #1308).
+    remapped: usize,
     stable: usize,
     capture_boundary: usize,
     /// The planned grid boundary this lease also persists (0: none).
@@ -3501,6 +3554,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                         self.settle_capture();
                         self.source = CheckpointId::default();
                         self.restored = 0;
+                        self.remapped = 0;
                         self.disk_hit = false;
                         continue;
                     }
@@ -3517,6 +3571,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                     }
                     clean = true;
                     self.restored = 0;
+                    self.remapped = 0;
                 }
             }
         }
@@ -3563,6 +3618,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         self.metrics.selection_reason = found.reason as u32;
         self.metrics.selected = self.cached;
         self.metrics.restored_bytes = self.restored;
+        self.metrics.remapped_bytes = self.remapped;
         let mut nearest = 0;
         for candidate in &found.candidates {
             let boundary = candidate.boundary as usize;
@@ -3597,8 +3653,8 @@ impl<R: TextModelRunner> ComponentLease<R> {
             "cache",
             &format!(
                 "{SCHEMA} event=acquire reuse={reuse_name} selected_tokens={} restored_bytes={} \
-                 restore_ms={:.3}",
-                self.cached, self.restored, self.restore_time
+                 remapped_bytes={} restore_ms={:.3}",
+                self.cached, self.restored, self.remapped, self.restore_time
             ),
         );
         if let Some(estimate) = shared.adapter().cost() {
@@ -3635,7 +3691,73 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 .slot
                 .as_mut()
                 .ok_or(gufo_cache::Error::Logic("inactive component lease"))?;
-            adapter.begin_restore(slot.execution()?, &positions)?;
+            // Chunks whose storage the adapter may share take no load: say
+            // where they are. Rows still borrowed from a slot are left out;
+            // that slot's guard may yet copy them (Gufo #1308).
+            let none = StopToken::none();
+            let mut sources = Vec::new();
+            let mut source_pins = Vec::new();
+            let mut _source_metadata = None;
+            if shared.resources.share.is_some() && adapter.capabilities().shared_restore {
+                let count: usize = checkpoint
+                    .components()
+                    .iter()
+                    .filter(|c| c.descriptor.kind == ComponentKind::AppendRows)
+                    .map(|c| c.chunks.len())
+                    .sum();
+                // A checkpoint shorter than one chunk has none: every row is
+                // in its tails, and the ledger reserves no empty allocation.
+                if count != 0 {
+                    _source_metadata = Some(shared.ledger.reserve(
+                        ResourceCategory::Metadata,
+                        count
+                            * (std::mem::size_of::<gufo_cache::RowPin>()
+                                + std::mem::size_of::<RestoreSource>()),
+                    )?);
+                }
+                sources.reserve(count);
+                source_pins.reserve(count);
+                for c in checkpoint.components() {
+                    if c.descriptor.kind != ComponentKind::AppendRows {
+                        continue;
+                    }
+                    for chunk in &c.chunks {
+                        let storage = chunk.storage();
+                        if storage.borrowed_from().is_some() {
+                            continue;
+                        }
+                        let pin = storage.pin_rows(&none)?;
+                        let bytes = (chunk.end() - chunk.first()) as usize * c.descriptor.row_bytes;
+                        let Some(view) = pin.bytes() else {
+                            continue;
+                        };
+                        if pin.location().is_some() || view.len() < bytes {
+                            continue;
+                        }
+                        sources.push(RestoreSource {
+                            component: c.descriptor.id,
+                            first: chunk.first(),
+                            end: chunk.end(),
+                            bytes: view.prefix(bytes)?,
+                        });
+                        source_pins.push(pin);
+                    }
+                }
+            }
+            // Rows the adapter took in place, ascending per component.
+            let taken = adapter.begin_shared_restore(slot.execution()?, &positions, &sources)?;
+            let taken_bytes: usize = taken
+                .iter()
+                .map(|rows| {
+                    checkpoint
+                        .components()
+                        .iter()
+                        .filter(|c| c.descriptor.id == rows.component)
+                        .map(|c| (rows.end - rows.first) as usize * c.descriptor.row_bytes)
+                        .sum::<usize>()
+                })
+                .sum();
+            self.remapped += taken_bytes;
             // Every pin outlives all submitted loads, including the failure
             // drain. Borrowed views name immutable native rows; materialized
             // views name assigned host backing.
@@ -3656,7 +3778,6 @@ impl<R: TextModelRunner> ComponentLease<R> {
             } else {
                 None
             };
-            let none = StopToken::none();
             let mut pins = Vec::with_capacity(pin_count);
             for c in checkpoint.components() {
                 if let Some(private_state) = &c.private_state {
@@ -3679,7 +3800,8 @@ impl<R: TextModelRunner> ComponentLease<R> {
                         c.position.valid_rows as usize * c.descriptor.row_bytes
                     }
                 })
-                .sum();
+                .sum::<usize>()
+                .saturating_sub(taken_bytes);
             let mut restored = 0;
             // Restore streams only: this may run beside decode rounds.
             let mut copies = || -> CacheResult<()> {
@@ -3697,20 +3819,57 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 let mut base = 0;
                 for c in checkpoint.components() {
                     let d = c.descriptor;
+                    // Loads rows [first, end), whose bytes start at the
+                    // region's, except those the adapter already took in
+                    // place (Gufo #1308), which count as restored.
                     let mut load = |region: Region,
                                     first: Rows,
                                     end: Rows,
                                     transfers: &mut TransferBatch|
                      -> CacheResult<()> {
-                        let state = slot.execution()?;
-                        transfers.add(&acquire, |stream| {
-                            if d.kind == ComponentKind::PrivateState {
-                                adapter.load_private(state, d.id, &region, stream)
-                            } else {
-                                adapter.copy_rows_in(state, d.id, first, end, &region, stream)
+                        let mut pieces = Vec::new();
+                        if d.kind == ComponentKind::PrivateState {
+                            pieces.push((region, first, end));
+                        } else {
+                            let offset = |row: Rows| (row - first) as usize * d.row_bytes;
+                            let mut at = first;
+                            for rows in taken.iter().filter(|rows| rows.component == d.id) {
+                                if rows.end <= at {
+                                    continue;
+                                }
+                                if rows.first >= end {
+                                    break;
+                                }
+                                if rows.first > at {
+                                    pieces.push((
+                                        region.sub(offset(at), offset(rows.first) - offset(at))?,
+                                        at,
+                                        rows.first,
+                                    ));
+                                }
+                                let skip = rows.end.min(end);
+                                restored += (skip - rows.first.max(at)) as usize * d.row_bytes;
+                                at = skip;
                             }
-                        })?;
-                        restored += region.len();
+                            if at < end || first == end {
+                                pieces.push((
+                                    region.sub(offset(at), region.len() - offset(at))?,
+                                    at,
+                                    end,
+                                ));
+                            }
+                        }
+                        for (region, first, end) in pieces {
+                            let state = slot.execution()?;
+                            transfers.add(&acquire, |stream| {
+                                if d.kind == ComponentKind::PrivateState {
+                                    adapter.load_private(state, d.id, &region, stream)
+                                } else {
+                                    adapter.copy_rows_in(state, d.id, first, end, &region, stream)
+                                }
+                            })?;
+                            restored += region.len();
+                        }
                         Ok(())
                     };
                     let view = |pin: &gufo_cache::RowPin, bytes: usize| -> CacheResult<Region> {
@@ -4107,9 +4266,14 @@ impl<R: TextModelRunner> ComponentLease<R> {
             let captured_capacity = Cell::new(0usize);
             let borrowed_capacity = Cell::new(0usize);
             let copied_payload = Cell::new(0usize);
+            let shared_capacity = Cell::new(0usize);
             let buffers: RefCell<Vec<Option<CaptureBuffer<DynAdapter<R>>>>> =
                 RefCell::new(Vec::new());
             let borrowed: RefCell<Vec<Option<Region>>> = RefCell::new(Vec::new());
+            // Payloads that share their rows' storage; they need no buffer
+            // (Gufo #1308).
+            let shared_payloads: RefCell<Vec<Option<gufo_cache::Payload>>> =
+                RefCell::new(Vec::new());
             let next_buffer = Cell::new(0usize);
             let mut buffer_metadata = None;
             let result = history.capture(
@@ -4117,6 +4281,16 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 &mut |_request: &PayloadRequest| {
                     let i = next_buffer.get();
                     next_buffer.set(i + 1);
+                    if let Some(storage) = shared_payloads
+                        .borrow_mut()
+                        .get_mut(i)
+                        .and_then(Option::take)
+                    {
+                        captured_capacity.set(captured_capacity.get() + storage.bytes());
+                        borrowed_capacity.set(borrowed_capacity.get() + storage.bytes());
+                        shared_capacity.set(shared_capacity.get() + storage.bytes());
+                        return Ok(storage);
+                    }
                     let buffer = buffers
                         .borrow_mut()
                         .get_mut(i)
@@ -4142,8 +4316,18 @@ impl<R: TextModelRunner> ComponentLease<R> {
                         payloads.len().max(1)
                             * (std::mem::size_of::<CaptureBuffer<DynAdapter<R>>>()
                                 + std::mem::size_of::<Option<Region>>()
-                                + std::mem::size_of::<usize>()),
+                                + std::mem::size_of::<usize>()
+                                + std::mem::size_of::<Option<gufo_cache::Payload>>()),
                     )?);
+                    // Rows whose pages the cache can share cost no backing
+                    // and no copy, now or when the slot moves on; only for an
+                    // adapter that keeps its writes off shared pages and
+                    // restores them (`Capabilities::shared_restore`).
+                    let share_rows = shared
+                        .resources
+                        .share
+                        .as_ref()
+                        .filter(|_| adapter.capabilities().shared_restore);
                     // Small row and tail allocations must not split the
                     // remaining runs that larger private states require.
                     let mut order: Vec<usize> = (0..payloads.len()).collect();
@@ -4176,26 +4360,47 @@ impl<R: TextModelRunner> ComponentLease<R> {
                             }
                             let mut buffers = buffers.borrow_mut();
                             let mut borrowed = borrowed.borrow_mut();
+                            let mut shared_payloads = shared_payloads.borrow_mut();
                             buffers.clear();
                             borrowed.clear();
+                            shared_payloads.clear();
                             buffers.resize_with(payloads.len(), || None);
                             borrowed.resize(payloads.len(), None);
+                            shared_payloads.resize_with(payloads.len(), || None);
                             let lease = slot.borrow();
                             let state = lease.slot()?;
                             for &i in &order {
                                 let payload = &payloads[i];
-                                let buffer = (shared.resources.allocate)(payload)?;
-                                let can_borrow = buffer.can_borrow();
-                                buffers[i] = Some(buffer);
-                                borrowed[i] = if can_borrow
-                                    && payload.category == ResourceCategory::BackingAssigned
-                                {
-                                    adapter.borrow_rows_view(
+                                let rows = payload.category == ResourceCategory::BackingAssigned;
+                                let mut view = None;
+                                if rows && let Some(share) = share_rows {
+                                    let lent = adapter.borrow_rows_view(
                                         state,
                                         payload.component,
                                         payload.first,
                                         payload.end,
-                                    )
+                                    );
+                                    if let Some(lent) =
+                                        lent.as_ref().filter(|lent| !lent.is_empty())
+                                        && let Some(storage) = share(payload, lent)
+                                    {
+                                        shared_payloads[i] = Some(storage);
+                                        continue;
+                                    }
+                                    view = Some(lent);
+                                }
+                                let buffer = (shared.resources.allocate)(payload)?;
+                                let can_borrow = buffer.can_borrow();
+                                buffers[i] = Some(buffer);
+                                borrowed[i] = if can_borrow && rows {
+                                    view.unwrap_or_else(|| {
+                                        adapter.borrow_rows_view(
+                                            state,
+                                            payload.component,
+                                            payload.first,
+                                            payload.end,
+                                        )
+                                    })
                                 } else {
                                     None
                                 };
@@ -4210,6 +4415,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                                 // plan's shared chunks alive.
                                 borrowed.borrow_mut().clear();
                                 buffers.borrow_mut().clear();
+                                shared_payloads.borrow_mut().clear();
                                 if !reclaim() {
                                     return Err(error);
                                 }
@@ -4221,11 +4427,16 @@ impl<R: TextModelRunner> ComponentLease<R> {
                     let state = lease.slot()?;
                     let buffers = buffers.borrow();
                     let borrowed = borrowed.borrow();
+                    let taken: Vec<bool> = shared_payloads
+                        .borrow()
+                        .iter()
+                        .map(Option::is_some)
+                        .collect();
                     let acquire = || (shared.resources.stream)();
                     let mut transfers = TransferBatch::new(shared.resources.transfer_batch_size)?;
                     let mut i = 0;
                     while i < payloads.len() {
-                        if borrowed[i].is_some() {
+                        if taken[i] || borrowed[i].is_some() {
                             i += 1;
                             continue;
                         }
@@ -4238,6 +4449,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                         let mut next = i + 1;
                         if payload.category != ResourceCategory::PrivateState {
                             while next < payloads.len()
+                                && !taken[next]
                                 && borrowed[next].is_none()
                                 && payloads[next].component == payload.component
                                 && payloads[next].category != ResourceCategory::PrivateState
@@ -4283,6 +4495,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                         captured_capacity.get(),
                         borrowed_capacity.get(),
                         copied_payload.get(),
+                        shared_capacity.get(),
                     ));
                     break;
                 }
@@ -4308,7 +4521,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 }
             }
         }
-        let Some((checkpoint, captured, borrowed, copied)) = outcome else {
+        let Some((checkpoint, captured, borrowed, copied, shared_bytes)) = outcome else {
             // RAM refused the copy; the disk fallback, when there is one,
             // may still hold a checkpoint of this boundary.
             if shared.queue.is_some()
@@ -4333,6 +4546,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         self.metrics.captured_bytes += captured;
         self.metrics.borrowed_capacity_bytes += borrowed;
         self.metrics.copied_payload_bytes += copied;
+        self.metrics.shared_payload_bytes += shared_bytes;
         Ok(ComponentSnapshot {
             checkpoint: Some(checkpoint),
             durable: None,
@@ -5025,6 +5239,12 @@ impl<R: TextModelRunner> ComponentLease<R> {
     }
 
     pub fn prepare_prefill(&mut self, tokens: usize) {
+        // Between this thread's launches: nothing of the model's is in
+        // flight (Gufo #1308: release the addresses of shared rows that are
+        // gone).
+        if let Some(settle) = &self.shared.resources.settle {
+            settle();
+        }
         if let Some(prepare) = &self.shared.resources.prepare_prefill {
             prepare(tokens);
         }

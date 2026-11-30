@@ -359,6 +359,33 @@ fn limits_and_faults() {
         invalid(ledger.reserve(category, 1));
     }
     invalid(ledger.reserve(PRIVATE, 0));
+    // Shared rows are charged like a copied chunk, outside the pool (Gufo
+    // #1308).
+    invalid(ledger.reserve_shared(0));
+    {
+        let before = ledger.snapshot();
+        let mut shared = ledger.reserve_shared(8).unwrap();
+        let info = shared.info().unwrap();
+        assert!(info.category == CHUNK && info.reserved && !info.pool_backing);
+        let mut charge = shared.convert().unwrap();
+        assert_eq!(
+            ledger.snapshot().bytes[CHUNK.index()],
+            before.bytes[CHUNK.index()] + 8
+        );
+        assert_eq!(ledger.snapshot().ram_bytes, before.ram_bytes + 8);
+        {
+            let _pin = charge.pin_persistence().unwrap();
+            assert_eq!(
+                ledger.snapshot().persistence_pinned_bytes,
+                before.persistence_pinned_bytes + 8
+            );
+        }
+        charge = ResourceCharge::default();
+        assert_eq!(ledger.snapshot().bytes, before.bytes);
+        assert_eq!(ledger.snapshot().ram_bytes, before.ram_bytes);
+        exhausted(ledger.reserve_shared(ledger.limits().ram_bytes + 1));
+        let _ = charge;
+    }
 
     let partitions = ResourceLedger::new(limits(1000, 80, 30, 20));
     let ram = charge(&partitions, METADATA, 80);

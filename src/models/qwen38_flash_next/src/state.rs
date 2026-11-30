@@ -1401,6 +1401,80 @@ impl Session {
         Ok(())
     }
 
+    /// Asks the page pool to back the rows [`Session::ensure_kv`] would,
+    /// without waiting (`MapKvAhead`, Gufo #1308).
+    pub(crate) fn map_kv_ahead(&self, trunk_end: u32, mtp_end: u32) {
+        let ahead = |cache: &AttentionState, end: u32| {
+            for buffer in [&cache.k_cache, &cache.v_cache] {
+                if let Some(region) = buffer.state_region() {
+                    region.map_ahead(end as usize + KV_AHEAD_ROWS);
+                }
+            }
+        };
+        for cache in self.attention.iter().flatten() {
+            ahead(cache, trunk_end);
+        }
+        if let Some(mtp) = &self.mtp {
+            ahead(&mtp.attention, mtp_end);
+        }
+    }
+
+    /// Before rows `[first, end)` of the trunk's K/V (the predictor's with
+    /// `draft`) and blocks `[first_block, end_block)` of its pooled keys are
+    /// written: pages of them that a checkpoint or another session shares
+    /// become the session's own, copied where they hold rows below `kept`
+    /// (blocks below `kept_block`) and cleared otherwise (`UnshareKv`, Gufo
+    /// #1308; [`gufo_mem::Region::prepare_write`]). Then the replaced pages
+    /// reach the device and get their copies: one settle for every buffer,
+    /// two atomic reads when nothing waits for one, before the write
+    /// launches. One atomic read per buffer when nothing in it can be
+    /// shared.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn unshare_kv(
+        &self,
+        draft: bool,
+        first: u32,
+        end: u32,
+        kept: u32,
+        first_block: u32,
+        end_block: u32,
+        kept_block: u32,
+    ) -> Result<(), String> {
+        let error = |e: gufo_mem::RegionError| format!("Flash-Next state page copy failed: {e}");
+        let caches: Vec<&AttentionState> = if draft {
+            self.mtp.iter().map(|mtp| &mtp.attention).collect()
+        } else {
+            self.attention.iter().flatten().collect()
+        };
+        let mut settle = None;
+        for cache in caches {
+            for buffer in [&cache.k_cache, &cache.v_cache] {
+                if let Some(region) = buffer.state_region() {
+                    region
+                        .prepare_write(first as usize, end as usize, kept as usize)
+                        .map_err(error)?;
+                    settle.get_or_insert_with(|| region.clone());
+                }
+            }
+            if let Some(region) = cache.block_k.state_region() {
+                region
+                    .prepare_write(
+                        first_block as usize,
+                        end_block as usize,
+                        kept_block as usize,
+                    )
+                    .map_err(error)?;
+                settle.get_or_insert_with(|| region.clone());
+            }
+        }
+        // Replaced pages reach the device, and get their copies, only now:
+        // one barrier for every buffer of the device.
+        match settle {
+            Some(region) => region.settle_remaps().map_err(error),
+            None => Ok(()),
+        }
+    }
+
     pub fn position(&self) -> u32 {
         self.position
     }

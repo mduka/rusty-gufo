@@ -4900,3 +4900,137 @@ fn request_reports_the_ngram_rows_it_gathered() {
     assert_eq!(metrics.ngram_rows.rows, 8);
     assert_eq!(metrics.ngram_rows.dedup_rows, 0);
 }
+
+/// A provider that shares row storage instead of copying it (Gufo #1308):
+/// the shared rows are host copies by memory, as the park is for device
+/// pages, and a reader on the host must copy them through a stream.
+#[derive(Default)]
+struct SharingRows {
+    storage: Arc<Mutex<Vec<Arc<dyn gufo_cache::Memory>>>>,
+    observed: Arc<AtomicUsize>,
+}
+
+impl Hooks for SharingRows {
+    fn resources(
+        &self,
+        runner: &FakeRunner,
+        resources: &mut FakeResources,
+        ledger: &ResourceLedger,
+        _ram: usize,
+    ) -> gufo_core::text::Result<()> {
+        runner.adapter().set_shared_restore(true);
+        let (ledger, storage) = (ledger.clone(), self.storage.clone());
+        resources.share = Some(Arc::new(
+            move |request: &PayloadRequest, view: &Region| -> Option<Payload> {
+                let rows = gufo_cache::HostMemory::region(view.len());
+                rows.copy_from(&view.to_vec().ok()?).ok()?;
+                lock(&storage).push(rows.memory().clone());
+                let mut reservation = ledger.reserve_shared(request.bytes).ok()?;
+                Payload::committed(reservation.convert().ok()?, rows).ok()
+            },
+        ));
+        let storage = self.storage.clone();
+        resources.device_only = Some(Arc::new(move |region: &Region| {
+            lock(&storage)
+                .iter()
+                .any(|memory| Arc::ptr_eq(memory, region.memory()))
+        }));
+        let copy = resources
+            .copy_observed_rows
+            .clone()
+            .expect("observed-row copy");
+        let observed = self.observed.clone();
+        resources.copy_observed_rows = Some(Arc::new(move |source, destination, stream| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            copy(source, destination, stream)
+        }));
+        Ok(())
+    }
+}
+
+/// A checkpoint's rows that share their storage take no pool backing and
+/// no borrow, stay valid when their slot moves on, and a restore takes them
+/// in place without a load; a checkpoint shorter than one chunk restores
+/// from its tails; the disk writer reads shared rows through a stream, and
+/// a restart restores what it wrote (Gufo #1308
+/// `SharedRowsNeedNoBackingAndRestoreInPlace`).
+#[test]
+fn shared_rows_need_no_backing_and_restore_in_place() {
+    let runner = Arc::new(FakeRunner::with_hooks(SharingRows::default()));
+    let cache = cache(&runner, 2);
+    let prompt = iota(40, 10);
+    let mut source = acquire(&cache, &prompt, true);
+    append(&runner, &mut source, &prompt);
+    let expected = hash(&runner, &source);
+    assert!(publish(&mut source, &prompt) != 0);
+    // Two row components of 40 four-byte rows: all shared, none borrowed,
+    // and charged to the budget like copies.
+    let metrics = source.metrics();
+    assert_eq!(metrics.shared_payload_bytes, 320);
+    assert_eq!(metrics.borrowed_capacity_bytes, 320);
+    assert_eq!(
+        metrics.ledger.bytes[ResourceCategory::BackingAssigned.index()],
+        0
+    );
+    assert_eq!(
+        metrics.ledger.bytes[ResourceCategory::BackingMaterialized.index()],
+        320
+    );
+    // The slot moves on at once: nothing to preserve, the checkpoint intact.
+    append(&runner, &mut source, &[999]);
+    assert_eq!(source.metrics().spill.foreground_bytes, 0);
+    // A second session restores it: every chunk is taken in place.
+    let peer = acquire(&cache, &prompt, true);
+    assert_eq!(peer.cached_tokens(), prompt.len());
+    assert_eq!(hash(&runner, &peer), expected);
+    assert_eq!(runner.adapter().taken_rows(), 80);
+    assert_eq!(runner.adapter().loaded_rows(), 0);
+    let metrics = peer.metrics();
+    assert_eq!(metrics.restored_bytes, 320 + 32);
+    assert_eq!(metrics.remapped_bytes, 320);
+    drop((source, peer));
+    // A checkpoint shorter than one chunk has no rows to take in place: its
+    // restore loads everything from the tails, and is still a restore.
+    {
+        let short_runner = Arc::new(FakeRunner::with_hooks(SharingRows::default()));
+        let small = self::cache(&short_runner, 2);
+        let few = iota(3, 10);
+        let mut first = acquire(&small, &few, true);
+        append(&short_runner, &mut first, &few);
+        assert!(publish(&mut first, &few) != 0);
+        assert_eq!(first.metrics().shared_payload_bytes, 0);
+        let second = acquire(&small, &few, true);
+        assert_eq!(second.cached_tokens(), few.len());
+        assert_eq!(short_runner.adapter().taken_rows(), 0);
+    }
+    // The disk writer reads shared rows through a stream, never the
+    // address: a device page has no host view. A restart restores what it
+    // wrote.
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let disk = TextRunnerDiskCacheOptions {
+        directory: temp.path().to_path_buf(),
+        capacity_bytes: 1 << 30,
+        min_checkpoint_step_tokens: 1,
+        ..TextRunnerDiskCacheOptions::default()
+    };
+    let sharing = SharingRows::default();
+    let observed = sharing.observed.clone();
+    let disk_runner = Arc::new(FakeRunner::with_hooks(sharing));
+    let stable = prompt.len() - 4;
+    let token;
+    {
+        let pool = disk_pool(&disk_runner, 1, &disk);
+        let mut first = request(&pool, &prompt, options(true, stable));
+        prefill(&mut first);
+        token = generate(&mut first);
+        first.commit().expect("commit");
+        pool.flush_disk();
+    }
+    assert!(observed.load(Ordering::Relaxed) > 0);
+    let pool = disk_pool(&disk_runner, 1, &disk);
+    let mut again = request(&pool, &prompt, options(true, stable));
+    assert!(again.cache_disk_hit() && again.cached_prompt_tokens() != 0);
+    prefill(&mut again);
+    assert_eq!(generate(&mut again), token);
+    again.invalidate();
+}

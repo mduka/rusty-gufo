@@ -32,11 +32,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use gufo_cache::{
     Adapter, BackingClass, Capabilities, CaptureScope, Completion, CompletionSignal,
     ComponentDescriptor, ComponentId, ComponentKind, ComponentPosition, Error as CacheError,
-    Identity, Region, Result as CacheResult, Rows, SlotGuard, Stream as CacheStream,
-    TransferResult,
+    Identity, Region, RestoreSource, RestoredRows, Result as CacheResult, Rows, SlotGuard,
+    Stream as CacheStream, TransferResult,
 };
-use gufo_hip::cache_backing::{DeviceRows, Settled, TransferStream};
+use gufo_hip::cache_backing::{DeviceRows, Settled, TransferStream, device_rows_address};
+use gufo_hip::vmm;
 use gufo_hip::{DeviceSlice, DeviceSliceMut, F16};
+use gufo_mem::{PAGE_BYTES, RestorePlan};
 
 use crate::checkpoint::PrefillCheckpoint;
 use crate::config::Config;
@@ -961,6 +963,9 @@ pub struct FlashNextAdapter {
     descriptors: Vec<ComponentDescriptor>,
     rows: Arc<[(ComponentId, bool, bool)]>,
     identity: Identity,
+    /// Where the cache keeps the session pages it shares; `None` where it
+    /// copies (Gufo #1308).
+    park: Option<Arc<vmm::StatePark>>,
 }
 
 impl FlashNextAdapter {
@@ -1014,6 +1019,7 @@ impl FlashNextAdapter {
             rows,
             identity,
             model: model.clone(),
+            park: vmm::state_park(),
         };
         drop(m);
         Ok(adapter)
@@ -1294,6 +1300,31 @@ impl FlashNextAdapter {
         })
     }
 
+    /// The demand-mapped region that holds a K/V component's rows
+    /// (`KvRegion`), or `None`: trunk and predictor keys and values, and
+    /// their pooled keys.
+    fn kv_region(
+        &self,
+        native: &state::Session,
+        component: &Component,
+    ) -> Option<Arc<vmm::StateRegion>> {
+        let attention = if component.part.draft() {
+            native.mtp.as_ref().map(|m| &m.attention)
+        } else {
+            native
+                .attention
+                .get(component.layer as usize)
+                .and_then(Option::as_ref)
+        }?;
+        let buffer = match component.part {
+            Part::Key | Part::DraftKey => &attention.k_cache,
+            Part::Value | Part::DraftValue => &attention.v_cache,
+            Part::PooledKeys | Part::DraftPooledKeys => &attention.block_k,
+            _ => return None,
+        };
+        buffer.state_region().cloned()
+    }
+
     /// A component's append rows `first..end` in the session's device
     /// memory.
     fn rows<'a>(
@@ -1460,6 +1491,7 @@ impl Adapter for FlashNextAdapter {
         Capabilities {
             continuation: true,
             persistent_encoding: true,
+            shared_restore: self.park.is_some(),
         }
     }
 
@@ -1571,6 +1603,18 @@ impl Adapter for FlashNextAdapter {
         state: &mut FlashNextState,
         positions: &[ComponentPosition],
     ) -> CacheResult<()> {
+        self.begin_shared_restore(state, positions, &[]).map(|_| ())
+    }
+
+    /// K/V rows whose pages the cache shares are restored by mapping those
+    /// pages into the session: whole pages only, the rest is loaded
+    /// (`BeginSharedRestore`, Gufo #1308).
+    fn begin_shared_restore(
+        &self,
+        state: &mut FlashNextState,
+        positions: &[ComponentPosition],
+        sources: &[RestoreSource],
+    ) -> CacheResult<Vec<RestoredRows>> {
         self.ready(state)?;
         if positions.len() != self.descriptors.len() {
             return Err(CacheError::InvalidArgument(
@@ -1625,15 +1669,81 @@ impl Adapter for FlashNextAdapter {
         // Preserve borrowers while the old rows are still readable.
         guard_all(state).map_err(|e| CacheError::Runtime(e.to_string()))?;
         lock(&self.model)
-            .begin_component_restore(&mut state.session, target, draft)
+            .begin_component_restore(&mut state.session, target)
             .map_err(runtime)?;
+        // Pages the checkpoint's rows already live in are mapped into the
+        // session as they are; pages others share that the restore rewrites
+        // are released. Every K/V region goes through this, sources or not:
+        // a load must never write a page a checkpoint still reads.
+        let mut coverage = vec![Vec::new(); self.descriptors.len()];
+        let mut taken: Vec<RestoredRows> = Vec::new();
+        {
+            let native = state.session.native();
+            let plans: Vec<(Arc<vmm::StateRegion>, &Component, usize)> = self
+                .layout
+                .components()
+                .iter()
+                .zip(&ordered)
+                .filter_map(|(component, position)| {
+                    let region = self.kv_region(native, component)?;
+                    region.demand_mapped().then_some((
+                        region,
+                        component,
+                        position.valid_rows as usize,
+                    ))
+                })
+                .collect();
+            for (region, component, rows) in &plans {
+                let (id, row_bytes) = (component.descriptor.id, component.descriptor.row_bytes);
+                let mut pages = RestorePlan::new(region, self.park.as_deref());
+                if row_bytes != 0 && PAGE_BYTES.is_multiple_of(row_bytes) {
+                    for source in sources.iter().filter(|source| source.component == id) {
+                        if let Some(address) = device_rows_address(&source.bytes) {
+                            pages.add(
+                                source.first as usize * row_bytes,
+                                address,
+                                source.bytes.len(),
+                            );
+                        }
+                    }
+                }
+                let adopted = pages.apply(*rows);
+                let page_rows = PAGE_BYTES / row_bytes.max(1);
+                for (p, _) in adopted.iter().enumerate().filter(|(_, adopted)| **adopted) {
+                    let (first, end) = ((p * page_rows) as Rows, ((p + 1) * page_rows) as Rows);
+                    match taken.last_mut() {
+                        Some(last) if last.component == id && last.end == first => last.end = end,
+                        _ => taken.push(RestoredRows {
+                            component: id,
+                            first,
+                            end,
+                        }),
+                    }
+                    coverage[id.0 as usize - 1].push((p * PAGE_BYTES, (p + 1) * PAGE_BYTES));
+                }
+            }
+            // The pages mapped above reach the device only after the remap
+            // barrier: once for all buffers, before any load or read.
+            if let Some((region, _, _)) = plans.first() {
+                region.settle_remaps().map_err(|e| {
+                    CacheError::Runtime(format!("Flash-Next state page map failed: {e}"))
+                })?;
+            }
+            // Restores write K/V rows without a forward pass. A session that
+            // gave its pages to a checkpoint needs new ones for every row a
+            // load brings, and making a page takes 50-80 us: the page pool's
+            // thread backs the rows instead while the loads read their files;
+            // each load backs what it writes if the pool is not there yet
+            // (`copy_rows_in`), and validation backs the rest.
+            native.map_kv_ahead(target, draft);
+        }
         state.component.restore = Some(Restore {
             expected: ordered,
-            coverage: vec![Vec::new(); self.descriptors.len()],
+            coverage,
             metadata: vec![0; METADATA_BYTES],
             logits: vec![0; self.vocab * 4],
         });
-        Ok(())
+        Ok(taken)
     }
 
     /// One synchronization of the model stream, under the model lock once,
@@ -1931,6 +2041,13 @@ impl Adapter for FlashNextAdapter {
                 }
                 return Ok(Completion::succeeded());
             }
+            // Back the rows this load writes; lock-free once they are (the
+            // restore no longer backs every row up front, Gufo #1308).
+            if let Some(region) = self.kv_region(state.session.native(), &component) {
+                region
+                    .ensure(end as usize)
+                    .map_err(|e| CacheError::Runtime(format!("Flash-Next restore rows: {e}")))?;
+            }
             let transfer = transfer(stream)?;
             let tracking = state.component.tracking.clone();
             let destination = self.rows_mut(state.session.native_mut(), &component, first, end)?;
@@ -2041,6 +2158,15 @@ impl Adapter for FlashNextAdapter {
         ) {
             Ok(p) if p == restore.expected => {}
             _ => return refuse(state, restore),
+        }
+        // Every row and the tile past the frontier that attention reads.
+        if state
+            .session
+            .native()
+            .ensure_kv(frontier.target, frontier.draft)
+            .is_err()
+        {
+            return refuse(state, restore);
         }
         let applied =
             lock(&self.model).finish_component_restore(&mut state.session, &frontier, &image);

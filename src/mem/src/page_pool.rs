@@ -1,13 +1,17 @@
 //! Physical pages of one device, made ahead of use (Gufo's
-//! `src/core/hip/state_page_pool.{hpp,cpp}`, with the RAM cache's lending,
-//! without the remap fix-ups of shared pages).
+//! `src/core/hip/state_page_pool.{hpp,cpp}` at gufo-org/gufo#1429), with the
+//! RAM cache's lending and the work that must follow the remap barrier when
+//! regions replace shared pages: copies read through scratch aliases, and
+//! clears.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::backend::StateBackend;
+use crate::backend::{PageFixup, StateBackend};
 use crate::ledger::{PAGE_BYTES, StateLedger};
 use crate::region::Region;
 use crate::remap_barrier::RemapBarrier;
@@ -48,6 +52,84 @@ pub struct PagePoolStats {
     /// Pages the RAM cache lent to regions, and pages back with it.
     pub lent: usize,
     pub returned: usize,
+    /// Copies and clears queued, or taken by a [`PagePool::settle_remaps`]
+    /// that has not finished them.
+    pub fixups: usize,
+    /// Scratch aliases mapped as copy sources, until a settle unmaps them,
+    /// and the source pages held until then.
+    pub aliases: usize,
+    pub held_sources: usize,
+}
+
+/// What keeps a page alive until the work that reads it is done (Gufo's
+/// `std::shared_ptr<void> keep`): a region's replaced shared page.
+pub type PageKeep = Arc<dyn Any + Send + Sync>;
+
+/// A scratch address of the pool (`Alias`): handed out by
+/// [`PagePool::alias_for_copy`], read by a queued copy, or done (its copy ran
+/// or was dropped, or it came back) and waiting for a settle to unmap it,
+/// with the page it maps held until then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AliasState {
+    Free,
+    Held,
+    Queued,
+    Done,
+}
+
+struct Alias {
+    state: AliasState,
+    keep: Option<PageKeep>,
+}
+
+/// One page of work after the barrier (`Fixup`): a copy from a scratch
+/// alias, or a clear.
+struct Fixup<B: StateBackend> {
+    destination: Arc<B::Range>,
+    page: usize,
+    /// The scratch slot of a copy's source; `None` for a clear.
+    source: Option<usize>,
+    keep: Option<PageKeep>,
+}
+
+/// The key of a destination range: its address, while a fixup holds it.
+fn range_key<R>(range: &Arc<R>) -> usize {
+    Arc::as_ptr(range).cast::<()>() as usize
+}
+
+struct Fixups<B: StateBackend> {
+    queued: Vec<Fixup<B>>,
+    /// The destinations (range key, page) of the work a settle took and
+    /// has neither finished nor queued again (`taken_`): only that settle
+    /// changes them; [`PagePool::drop_fixups`] reads them.
+    taken: Vec<(usize, usize)>,
+    /// The scratch addresses, reserved at the first alias.
+    scratch: Option<Arc<B::Range>>,
+    aliases: Vec<Alias>,
+}
+
+impl<B: StateBackend> Fixups<B> {
+    fn done(&self) -> Vec<bool> {
+        self.aliases
+            .iter()
+            .map(|alias| alias.state == AliasState::Done)
+            .collect()
+    }
+
+    /// Frees the slots marked in `unmapped`, moving the pages they held into
+    /// `sources` (`FreeAliases`). A failed unmap is ignored, as for every
+    /// other unmap of the pool, the regions and the park.
+    fn free(&mut self, unmapped: &[bool], sources: &mut Vec<PageKeep>) {
+        for (alias, &unmapped) in self.aliases.iter_mut().zip(unmapped) {
+            if !unmapped {
+                continue;
+            }
+            if let Some(keep) = alias.keep.take() {
+                sources.push(keep);
+            }
+            alias.state = AliasState::Free;
+        }
+    }
 }
 
 type Lender<B> = Weak<dyn PageLender<<B as StateBackend>::Page>>;
@@ -136,7 +218,23 @@ pub struct PagePool<B: StateBackend> {
     idle: Condvar,
     thread: Mutex<Option<JoinHandle<()>>>,
     lenders: Mutex<Lenders<B>>,
+    /// One [`PagePool::settle_remaps`] at a time; never held with `state`.
+    settle: Mutex<()>,
+    fixups: Mutex<Fixups<B>>,
+    /// Queued and taken fixups and done aliases (`unfinished_`): zero only
+    /// when a settle has no copy or clear to finish and no alias to unmap.
+    /// The fast paths of [`PagePool::settle_remaps`] and
+    /// [`PagePool::drop_fixups`] read it.
+    unfinished: AtomicUsize,
+    /// Demand-mapped regions of this pool by base address, with their
+    /// bytes (`Region::Find`'s registry: every demand-mapped region of the
+    /// device comes from its pool).
+    regions: Mutex<BTreeMap<usize, Registered<B>>>,
 }
+
+/// A region in the pool's registry: its bytes and a handle that does not
+/// keep it.
+type Registered<B> = (usize, Weak<Region<B>>);
 
 impl<B: StateBackend> PagePool<B> {
     /// Free pages kept for map-ahead and first writes.
@@ -146,6 +244,8 @@ impl<B: StateBackend> PagePool<B> {
     pub const WARM_CAP_BYTES: usize = 8 << 30;
     /// Pages taken from lenders per pass: 128 MiB, a bounded eviction.
     pub const BORROW_BATCH_PAGES: usize = 64;
+    /// Scratch addresses for copy sources (`kScratchPages`).
+    pub const SCRATCH_PAGES: usize = 64;
 
     /// A pool over `backend` and its thread. `may_create(bytes)`: pages can
     /// be made from free 2 MiB blocks without reclaim; `host_available`
@@ -184,6 +284,20 @@ impl<B: StateBackend> PagePool<B> {
                 list: Vec::new(),
                 homes: HashMap::new(),
             }),
+            settle: Mutex::new(()),
+            fixups: Mutex::new(Fixups {
+                queued: Vec::new(),
+                taken: Vec::new(),
+                scratch: None,
+                aliases: (0..Self::SCRATCH_PAGES)
+                    .map(|_| Alias {
+                        state: AliasState::Free,
+                        keep: None,
+                    })
+                    .collect(),
+            }),
+            unfinished: AtomicUsize::new(0),
+            regions: Mutex::new(BTreeMap::new()),
         });
         let runner = pool.clone();
         let thread = std::thread::Builder::new()
@@ -301,6 +415,22 @@ impl<B: StateBackend> PagePool<B> {
     }
 
     pub fn stats(&self) -> PagePoolStats {
+        let (fixups, aliases, held_sources) = {
+            let fixups = self.fixups();
+            (
+                fixups.queued.len() + fixups.taken.len(),
+                fixups
+                    .aliases
+                    .iter()
+                    .filter(|alias| alias.state != AliasState::Free)
+                    .count(),
+                fixups
+                    .aliases
+                    .iter()
+                    .filter(|alias| alias.keep.is_some())
+                    .count(),
+            )
+        };
         let state = self.lock();
         PagePoolStats {
             free_pages: state.pooled(),
@@ -310,6 +440,9 @@ impl<B: StateBackend> PagePool<B> {
             skipped_below_floor: state.skipped_below_floor,
             lent: state.lent,
             returned: state.returned,
+            fixups,
+            aliases,
+            held_sources,
         }
     }
 
@@ -474,15 +607,380 @@ impl<B: StateBackend> PagePool<B> {
         released
     }
 
-    /// Runs the remap barrier when a remap waits for one, so the device
-    /// reaches memory mapped where other memory was unmapped
-    /// (`SettleRemaps` without the queued copies and clears of shared
-    /// pages). Call it on the thread that runs the model, between its
-    /// launches. Two atomic reads when nothing waits. False when a remap
-    /// waits and the barrier could not settle it on this thread (it
-    /// captures a graph): the remapped addresses may not be used yet.
+    fn fixups(&self) -> MutexGuard<'_, Fixups<B>> {
+        self.fixups.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn settle_lock(&self) -> MutexGuard<'_, ()> {
+        self.settle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stores `unfinished` (`CountFixups`), under the fixups' lock.
+    fn count_fixups(&self, fixups: &Fixups<B>) {
+        let done = fixups
+            .aliases
+            .iter()
+            .filter(|alias| alias.state == AliasState::Done)
+            .count();
+        self.unfinished.store(
+            fixups.queued.len() + fixups.taken.len() + done,
+            Ordering::Release,
+        );
+    }
+
+    // Remaps and what must follow them. Memory mapped at an address that
+    // just lost a mapping is not reachable there until the barrier ran
+    // (RemapBarrier): a page that replaces another is filled or cleared only
+    // after it. Regions queue that work here; settle_remaps runs the barrier
+    // once for everything queued, then the work.
+
+    /// Maps `page`, a handle of a shared page, at a scratch address as the
+    /// source of a copy queued with [`PagePool::queue_copy`], or given back
+    /// with [`PagePool::return_alias`], and returns its slot
+    /// (`AliasForCopy`). `None` when no scratch address is free or the
+    /// driver refuses. A settle unmaps an alias once its copy ran, was
+    /// dropped or it came back; one handed out and neither queued nor given
+    /// back stays mapped.
+    pub fn alias_for_copy(&self, page: B::Page) -> Option<usize> {
+        let mut fixups = self.fixups();
+        if fixups.scratch.is_none() {
+            fixups.scratch = Some(Arc::new(self.backend.reserve(Self::SCRATCH_PAGES)?));
+        }
+        let scratch = fixups.scratch.clone()?;
+        let slot = fixups
+            .aliases
+            .iter()
+            .position(|alias| alias.state == AliasState::Free)?;
+        if self.backend.map(&scratch, slot, page).is_err() {
+            return None;
+        }
+        if !self.backend.set_access(&scratch, slot, 1) {
+            // Unmapped by the next settle, with the others.
+            fixups.aliases[slot].state = AliasState::Done;
+            self.count_fixups(&fixups);
+            return None;
+        }
+        fixups.aliases[slot].state = AliasState::Held;
+        // The scratch address had another page until an earlier settle: it
+        // reaches this one only after the next, which runs before the copy.
+        RemapBarrier::note_remap();
+        Some(slot)
+    }
+
+    /// Gives back an alias no copy will read (`ReturnAlias`); `keep` holds
+    /// the page it maps until a settle or [`PagePool::unmap_done_aliases`]
+    /// unmaps it. Ignored for a slot that is not a handed-out alias.
+    pub fn return_alias(&self, slot: usize, keep: Option<PageKeep>) {
+        let mut fixups = self.fixups();
+        let Some(alias) = fixups.aliases.get_mut(slot) else {
+            return;
+        };
+        if alias.state != AliasState::Held {
+            return;
+        }
+        alias.state = AliasState::Done;
+        alias.keep = keep;
+        self.count_fixups(&fixups);
+    }
+
+    /// Unmaps the aliases given back or of dropped copies now, without a
+    /// barrier: the device never read them (`UnmapDoneAliases`). Call it
+    /// within this thread's [`RemapBarrier::hold`]: an unmap waits for
+    /// device work in flight.
+    pub fn unmap_done_aliases(&self) {
+        // Released after the locks, as in settle_remaps.
+        let mut sources = Vec::new();
+        let _settle = self.settle_lock();
+        let (scratch, unmap) = {
+            let fixups = self.fixups();
+            (fixups.scratch.clone(), fixups.done())
+        };
+        let Some(scratch) = scratch else {
+            return;
+        };
+        if !unmap.contains(&true) {
+            return;
+        }
+        self.unmap_aliases(&scratch, &unmap);
+        let mut fixups = self.fixups();
+        fixups.free(&unmap, &mut sources);
+        self.count_fixups(&fixups);
+    }
+
+    /// After the barrier: copies the page at scratch alias `slot` (`keep`
+    /// holds its page until then) to page `page` of `destination`
+    /// (`QueueCopy`).
+    pub fn queue_copy(
+        &self,
+        destination: &Arc<B::Range>,
+        page: usize,
+        slot: usize,
+        keep: Option<PageKeep>,
+    ) {
+        let mut fixups = self.fixups();
+        fixups.queued.push(Fixup {
+            destination: destination.clone(),
+            page,
+            source: Some(slot),
+            keep,
+        });
+        if let Some(alias) = fixups.aliases.get_mut(slot)
+            && alias.state == AliasState::Held
+        {
+            alias.state = AliasState::Queued;
+        }
+        self.count_fixups(&fixups);
+    }
+
+    /// After the barrier: clears page `page` of `destination` (`QueueClear`).
+    pub fn queue_clear(&self, destination: &Arc<B::Range>, page: usize) {
+        let mut fixups = self.fixups();
+        fixups.queued.push(Fixup {
+            destination: destination.clone(),
+            page,
+            source: None,
+            keep: None,
+        });
+        self.count_fixups(&fixups);
+    }
+
+    /// Drops the queued fixups into pages `[first, end)` of `range` (the
+    /// caller holds the fixups' lock); the pages a dropped copy's alias
+    /// maps stay held by the alias until a settle unmaps it.
+    fn drop_queued_into(
+        &self,
+        fixups: &mut Fixups<B>,
+        range: &Arc<B::Range>,
+        first: usize,
+        end: usize,
+        dropped: &mut Vec<Fixup<B>>,
+    ) {
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut fixups.queued)
+            .into_iter()
+            .partition(|fixup| {
+                Arc::ptr_eq(&fixup.destination, range) && (first..end).contains(&fixup.page)
+            });
+        fixups.queued = kept;
+        for mut fixup in gone {
+            if let Some(slot) = fixup.source
+                && let Some(alias) = fixups.aliases.get_mut(slot)
+                && alias.state == AliasState::Queued
+            {
+                alias.state = AliasState::Done;
+                alias.keep = fixup.keep.take();
+            }
+            dropped.push(fixup);
+        }
+        self.count_fixups(fixups);
+    }
+
+    /// Forgets the queued copies and clears into pages `[first, end)` of
+    /// `range`, after a settle that runs some of them (`DropFixups`): a
+    /// region calls it for the pages it unmaps. True when it waited for
+    /// that settle, which may have ended the caller's
+    /// [`RemapBarrier::hold`].
+    pub fn drop_fixups(&self, range: &Arc<B::Range>, first: usize, end: usize) -> bool {
+        // Zero only when no settle runs work it took either: such a call
+        // finishes that work or queues it again.
+        if self.unfinished.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let key = range_key(range);
+        // Released after the locks: the last reference to a page sends it
+        // back to the pool or to a lender.
+        let mut dropped = Vec::new();
+        {
+            let mut fixups = self.fixups();
+            if !fixups
+                .taken
+                .iter()
+                .any(|&(taken, page)| taken == key && (first..end).contains(&page))
+            {
+                self.drop_queued_into(&mut fixups, range, first, end, &mut dropped);
+                return false;
+            }
+        }
+        // A settle runs work into these pages: wait for it, since a call
+        // whose barrier fails queues that work again, for this one to drop.
+        let _settle = self.settle_lock();
+        let mut fixups = self.fixups();
+        self.drop_queued_into(&mut fixups, range, first, end, &mut dropped);
+        true
+    }
+
+    /// Unmaps the aliases marked in `unmap`, one call per run of
+    /// neighbours (`UnmapAliases`); their handles go.
+    fn unmap_aliases(&self, scratch: &B::Range, unmap: &[bool]) {
+        let mut slot = 0;
+        while slot < unmap.len() {
+            if !unmap[slot] {
+                slot += 1;
+                continue;
+            }
+            let mut end = slot + 1;
+            while end < unmap.len() && unmap[end] {
+                end += 1;
+            }
+            // One call per run: each waits for device work in flight.
+            drop(self.backend.unmap(scratch, slot, end - slot));
+            slot = end;
+        }
+    }
+
+    /// Runs the barrier when a remap waits for one
+    /// ([`RemapBarrier::pending`]) or work is queued, then the queued work,
+    /// and waits for it, as for the work another thread's call runs now,
+    /// which may be this thread's (`SettleRemaps`). False when the barrier
+    /// failed (or was refused on a thread that captures a graph), and then
+    /// no queued work runs and it waits for the next call, or when a copy or
+    /// a clear it ran failed, and then that work is given up. Call it after
+    /// a batch of [`Region::prepare_write`] or [`Region::restore`] calls and
+    /// before the device uses those rows, on the thread that runs the model,
+    /// between its launches. With no remap pending, no work queued or
+    /// running in any thread and no alias left to unmap, it costs two
+    /// atomic reads.
     pub fn settle_remaps(&self) -> bool {
-        !RemapBarrier::pending() || RemapBarrier::settle()
+        // Work another thread's call runs counts as unfinished: it may be
+        // this thread's, so this call waits for it below. So does a done
+        // alias (its copy dropped, or given back): a barrier another caller
+        // runs directly unmaps none, and alias_for_copy needs a free one.
+        if self.unfinished.load(Ordering::Acquire) == 0 && !RemapBarrier::pending() {
+            return true;
+        }
+        // Released after the locks and the aliases: a copy may hold the
+        // last reference to its source page, which goes back to the pool or
+        // to a lender.
+        let work: Vec<Fixup<B>>;
+        let mut sources: Vec<PageKeep> = Vec::new();
+        // Another model's thread may be settling: its barrier does not cover
+        // what this thread remapped after it began.
+        let _settle = self.settle_lock();
+        // The aliases this call unmaps: those done now, and those its copies
+        // read once they ran. An alias handed out and not queued yet stays
+        // mapped: a region between alias_for_copy and queue_copy queues its
+        // copy later.
+        let (scratch, mut unmap, copied) = {
+            let mut fixups = self.fixups();
+            // Still unfinished, and visible to drop_fixups, until it ran or
+            // is queued again.
+            work = std::mem::take(&mut fixups.queued);
+            fixups.taken = work
+                .iter()
+                .map(|fixup| (range_key(&fixup.destination), fixup.page))
+                .collect();
+            let mut copied = vec![false; Self::SCRATCH_PAGES];
+            for slot in work.iter().filter_map(|fixup| fixup.source) {
+                if let Some(copied) = copied.get_mut(slot) {
+                    *copied = true;
+                }
+            }
+            (fixups.scratch.clone(), fixups.done(), copied)
+        };
+        let any = !work.is_empty();
+        if (RemapBarrier::pending() || any) && !RemapBarrier::settle() {
+            // The device may still reach the old pages: nothing runs through
+            // them. Other threads' regions queued some of this work, and
+            // their own call must still find it, so it waits, with the
+            // aliases its copies read, for the next barrier that succeeds. A
+            // region drops what targets the pages it unmaps meanwhile
+            // (drop_fixups). The done aliases go now: the device never read
+            // them, and an unmap needs no barrier.
+            if let Some(scratch) = &scratch
+                && unmap.contains(&true)
+            {
+                RemapBarrier::hold();
+                self.unmap_aliases(scratch, &unmap);
+                RemapBarrier::release();
+            }
+            let mut fixups = self.fixups();
+            let newer = std::mem::take(&mut fixups.queued);
+            fixups.queued = work;
+            fixups.queued.extend(newer);
+            fixups.taken.clear();
+            fixups.free(&unmap, &mut sources);
+            self.count_fixups(&fixups);
+            return false;
+        }
+        for (unmap, &copied) in unmap.iter_mut().zip(&copied) {
+            *unmap |= copied;
+        }
+        let unmapping = unmap.contains(&true);
+        // The copies read aliases this thread unmaps right after: other
+        // threads' device work stays held back until both are done.
+        if any || unmapping {
+            RemapBarrier::hold();
+        }
+        let mut ok = true;
+        if any {
+            let fixups: Option<Vec<PageFixup<'_, B::Range>>> = work
+                .iter()
+                .map(|fixup| match fixup.source {
+                    Some(source_page) => scratch.as_deref().map(|source| PageFixup::Copy {
+                        destination: &*fixup.destination,
+                        page: fixup.page,
+                        source,
+                        source_page,
+                    }),
+                    None => Some(PageFixup::Clear {
+                        destination: &*fixup.destination,
+                        page: fixup.page,
+                    }),
+                })
+                .collect();
+            ok = fixups.is_some_and(|fixups| self.backend.fix_pages(&fixups));
+        }
+        // Idle here: nothing reads these aliases any more.
+        if let Some(scratch) = &scratch
+            && unmapping
+        {
+            self.unmap_aliases(scratch, &unmap);
+        }
+        {
+            // Done, or a copy failed and the work is given up: callers
+            // waiting for it may go on.
+            let mut fixups = self.fixups();
+            fixups.free(&unmap, &mut sources);
+            fixups.taken.clear();
+            self.count_fixups(&fixups);
+        }
+        RemapBarrier::release();
+        ok
+    }
+
+    /// Whether nothing waits for [`PagePool::settle_remaps`]: no remap
+    /// pending, no copy or clear queued or running, no alias left to unmap.
+    /// Two atomic reads; never runs a barrier (the pool's thread asks it).
+    pub fn settled(&self) -> bool {
+        self.unfinished.load(Ordering::Acquire) == 0 && !RemapBarrier::pending()
+    }
+
+    /// Records a demand-mapped region of this pool for
+    /// [`PagePool::find_region`].
+    pub(crate) fn register_region(&self, base: usize, bytes: usize, region: Weak<Region<B>>) {
+        self.regions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(base, (bytes, region));
+    }
+
+    pub(crate) fn unregister_region(&self, base: usize) {
+        self.regions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&base);
+    }
+
+    /// The demand-mapped region of this pool whose range holds `address`
+    /// (`Region::Find`), or `None`. A region leaves the registry before its
+    /// addresses go. The caller hands a handle that turns out to be the
+    /// region's last to [`StateBackend::release_region`].
+    pub fn find_region(&self, address: usize) -> Option<Arc<Region<B>>> {
+        let regions = self.regions.lock().unwrap_or_else(PoisonError::into_inner);
+        let (&base, (bytes, region)) = regions.range(..=address).next_back()?;
+        if address - base >= *bytes {
+            return None;
+        }
+        region.upgrade()
     }
 
     fn run(self: Arc<Self>) {

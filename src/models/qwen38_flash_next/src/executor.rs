@@ -1252,6 +1252,21 @@ impl Executor {
         let to = self.yarn_rope_for(factor);
         let from = session.yarn_rope;
         session.preserve(0, 0)?;
+        // Every key row is rewritten in place from its own contents: pages
+        // a checkpoint shares are copied first (Gufo #1308's
+        // `BeforeRewrite`).
+        session.unshare_kv(
+            false,
+            0,
+            session.position,
+            session.position,
+            0,
+            session.blocks,
+            session.blocks,
+        )?;
+        if let Some((position, blocks)) = session.mtp.as_ref().map(|m| (m.position, m.blocks)) {
+            session.unshare_kv(true, 0, position, position, 0, blocks, blocks)?;
+        }
         let c = self.config().clone();
         let error = |e: LaunchError| format!("dynamic YaRN re-rotation failed: {e}");
         let (position, blocks) = (session.position, session.blocks);
@@ -1628,6 +1643,24 @@ impl Executor {
         // Snapshots borrowing rows this pass writes copy them out first.
         let mtp_position = session.mtp.as_ref().map_or(0, |m| m.position);
         session.preserve(start_pos, mtp_position)?;
+        // Pages of the rows this pass writes that a checkpoint or another
+        // session shares become the session's own (Gufo #1308's
+        // `BeforeWrite`; after the snapshots' copies, which read the shared
+        // pages, as in the batch and predictor paths).
+        let end = start_pos + n;
+        session.unshare_kv(
+            false,
+            start_pos,
+            end,
+            start_pos,
+            session.blocks,
+            if end > c.indexer_top_k {
+                end / c.compress_ratio
+            } else {
+                session.blocks
+            },
+            session.blocks,
+        )?;
         session.mutation_epoch += 1;
         session.spec_base = start_pos;
         session.spec_tokens = if speculative { n } else { 0 };
@@ -2085,6 +2118,20 @@ impl Executor {
         session.spec_tokens = 0;
         let vocab = c.vocab_size as usize;
         if keep < n {
+            // The rows past the kept prefix are written again later: pages
+            // of them a checkpoint shares become the session's own (Gufo
+            // #1308's `BeforeWrite`).
+            let end = session.spec_base + keep;
+            let first_block = session.blocks.min(end / c.compress_ratio);
+            session.unshare_kv(
+                false,
+                end,
+                session.position,
+                end,
+                first_block,
+                session.blocks,
+                first_block,
+            )?;
             let slot = (keep - 1) as usize;
             let conv_len = (c.ssm_conv_kernel as usize - 1) * c.ssm_conv_channels() as usize;
             let state_len = c.ssm_num_v_heads as usize * (c.ssm_head_dim as usize).pow(2);

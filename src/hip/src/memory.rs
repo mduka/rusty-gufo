@@ -376,8 +376,11 @@ impl Drop for Allocation {
             Backing::Region(region) => {
                 // Unmapping the region's pages waits for the device's work,
                 // and its pages go to other regions: released once every
-                // stream finished and no capture runs.
+                // stream finished and no capture runs. Copies still queued
+                // into its pages go now, outside the queue's gate, which a
+                // settle running them may wait for.
                 if let Some(region) = region.take() {
+                    region.drop_queued_work();
                     deferred::defer(Deferred::Region(region));
                 }
                 return;
