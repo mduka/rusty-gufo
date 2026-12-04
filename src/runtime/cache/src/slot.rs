@@ -25,7 +25,8 @@ use crate::ledger::{
     PersistencePin, ResourceCategory, ResourceCharge, ResourceLedger, ResourceReservation, charge,
 };
 use crate::memory::Region;
-use crate::stop::{self, StopSource, StopToken};
+use crate::signal::Signal;
+use crate::stop::{self, StopSource, StopToken, StopWake};
 use crate::types::{BorrowedLocation, ComponentId, Rows, SlotId};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -39,43 +40,40 @@ fn wait<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T>
 /// Process-wide notification of borrowed-row preservation transitions: rows
 /// materialized or retired, a failed idle copy, a slot generation change.
 /// The persistence queue's writer sleeps on it while every job it could run
-/// waits for preservation, where Gufo #1549 polls (1 ms, backing off to
-/// 16 ms); a timed poll costs GPU clock on gfx1151. The mutex is a leaf:
-/// nothing is locked while holding it.
-struct PreservationSignal {
-    epoch: Mutex<u64>,
-    changed: Condvar,
-}
-
-static PRESERVATION: PreservationSignal =
-    PreservationSignal { epoch: Mutex::new(0), changed: Condvar::new() };
+/// waits for preservation, and a disk write while its borrowed sources do,
+/// where Gufo #1549 polls (the writer every 1 ms, backing off to 16 ms; a
+/// write every 1 ms); a timed poll costs GPU clock on gfx1151. Its gate is
+/// a leaf.
+static PRESERVATION: Signal = Signal::new();
 
 /// The count of preservation transitions so far. Read it before checking
 /// rows, then wait with [`wait_for_preservation`].
 pub(crate) fn preservation_epoch() -> u64 {
-    *lock(&PRESERVATION.epoch)
+    PRESERVATION.epoch()
 }
 
 /// Announces a preservation transition, after its state is published.
 fn preservation_changed() {
-    *lock(&PRESERVATION.epoch) += 1;
-    PRESERVATION.changed.notify_all();
+    PRESERVATION.notify();
 }
 
 /// Wakes [`wait_for_preservation`] callers to recheck their condition,
 /// which the caller changed before.
 pub(crate) fn wake_preservation_waiters() {
-    drop(lock(&PRESERVATION.epoch));
-    PRESERVATION.changed.notify_all();
+    PRESERVATION.wake();
 }
 
 /// Sleeps until a preservation transition after epoch `seen`, or until
 /// `waiting` (which may only read atomics) turns false.
 pub(crate) fn wait_for_preservation(seen: u64, waiting: impl Fn() -> bool) {
-    let mut epoch = lock(&PRESERVATION.epoch);
-    while *epoch == seen && waiting() {
-        epoch = wait(&PRESERVATION.changed, epoch);
-    }
+    PRESERVATION.wait(seen, None, waiting);
+}
+
+/// Sleeps until a preservation transition after epoch `seen` or a stop
+/// request.
+pub(crate) fn wait_for_preservation_or_stop(seen: u64, stop: &StopToken) {
+    let _registration = stop.register_static(&PRESERVATION);
+    PRESERVATION.wait(seen, None, || !stop.stop_requested());
 }
 
 fn nanoseconds(start: Instant) -> u64 {
@@ -140,6 +138,14 @@ impl RowState {
         let mut inner = lock(&self.inner);
         inner.readers -= 1;
         drop(inner);
+        self.changed.notify_all();
+    }
+}
+
+/// Ends stop-aware waits on the row state (pins, preservation's readers).
+impl StopWake for RowState {
+    fn wake(&self) {
+        drop(lock(&self.inner));
         self.changed.notify_all();
     }
 }
@@ -221,7 +227,7 @@ impl BorrowedRows {
     pub fn pin(&self, stop: &StopToken) -> Result<RowPin> {
         let r = &self.state;
         let guard = lock(&r.inner);
-        let (guard, ready) = stop::wait_until(&r.changed, guard, stop, |inner| !inner.closing);
+        let (guard, ready) = stop::wait_until(&r.changed, guard, stop, r, |inner| !inner.closing);
         if !ready || stop.stop_requested() {
             return Err(Error::Cancelled("borrowed row read cancelled"));
         }
@@ -594,7 +600,7 @@ impl<A: Adapter + ?Sized> GuardState<A> {
         } else {
             let stop = self.stop_token();
             let (_inner, ready) =
-                stop::wait_until(&r.changed, inner, &stop, |inner| inner.readers == 0);
+                stop::wait_until(&r.changed, inner, &stop, r, |inner| inner.readers == 0);
             if !ready {
                 return Err(Error::Cancelled("slot lease cancelled while waiting for readers"));
             }
@@ -844,6 +850,14 @@ impl<A: Adapter + ?Sized> GuardState<A> {
             first: rows.first,
             end: rows.end,
         });
+    }
+}
+
+/// Ends a stop-aware acquisition waiting for the idle piece.
+impl<A: Adapter + ?Sized> StopWake for GuardState<A> {
+    fn wake(&self) {
+        drop(lock(&self.inner));
+        self.changed.notify_all();
     }
 }
 
@@ -1344,7 +1358,7 @@ impl<A: Adapter + ?Sized> LeasedSlot<A> {
             // current piece before making the slot executable.
             inner.leased = true;
             let (mut inner, ready) =
-                stop::wait_until(&guard.changed, inner, stop, |inner| !inner.spilling);
+                stop::wait_until(&guard.changed, inner, stop, guard, |inner| !inner.spilling);
             if !ready || stop.stop_requested() {
                 inner.leased = false;
                 inner.idle_next = 0;
@@ -1471,4 +1485,42 @@ pub fn acquire_slot<A: Adapter + ?Sized>(
         }
     }
     Err(Error::Runtime("no idle execution slot".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Long enough that only a lost wakeup reaches it.
+    const HANG: Duration = Duration::from_secs(10);
+
+    /// A write waiting for preservation wakes on a transition or a stop
+    /// request (the integration tests share the process-wide signal with
+    /// other tests' slots, so only this binary isolates it).
+    #[test]
+    fn preservation_wait_ends_on_transition_or_stop() {
+        for stop in [false, true] {
+            let source = StopSource::new();
+            let seen = preservation_epoch();
+            let (sender, receiver) = mpsc::channel();
+            {
+                let token = source.token();
+                std::thread::spawn(move || {
+                    wait_for_preservation_or_stop(seen, &token);
+                    let _ = sender.send(());
+                });
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(receiver.try_recv().is_err(), "the wait did not sleep");
+            if stop {
+                source.request_stop();
+            } else {
+                preservation_changed();
+            }
+            assert!(receiver.recv_timeout(HANG).is_ok(), "lost wakeup (stop: {stop})");
+        }
+    }
 }

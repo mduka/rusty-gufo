@@ -14,6 +14,7 @@ fn builtins() -> Builtins {
     for (manifest, lock) in [
         (gufo_deepseek_v4_flash::MODEL_MANIFEST, gufo_deepseek_v4_flash::MODEL_LOCK),
         (gufo_embedding_gemma2::MODEL_MANIFEST, gufo_embedding_gemma2::MODEL_LOCK),
+        (gufo_inkling2::MODEL_MANIFEST, gufo_inkling2::MODEL_LOCK),
         (gufo_nemotron::MODEL_MANIFEST, gufo_nemotron::MODEL_LOCK),
         (gufo_nemotron_asr::MODEL_MANIFEST, gufo_nemotron_asr::MODEL_LOCK),
         (gufo_omnivoice::MODEL_MANIFEST, gufo_omnivoice::MODEL_LOCK),
@@ -93,6 +94,7 @@ mod tests {
                 "deepseek4",
                 "embeddinggemma-2",
                 "flash-next-q4",
+                "inkling-2-mini",
                 "nemotron-3.5-asr",
                 "nemotron-3.5-bolt",
                 "omnivoice",

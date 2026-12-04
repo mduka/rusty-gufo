@@ -11,20 +11,43 @@ use gufo_cache::disk::{
     DiskComponent, DiskFileId, DiskManifest, DiskPayload, DiskStore, disk_file_name,
 };
 use gufo_cache::streaming::{
-    CopyRows, PersistenceDependency, PersistenceJob, PersistenceQueue, PersistenceQueueConfig,
-    PersistenceSource, PrefetchCursor, StagingAllocator, StreamedStore, TransferTiming,
-    minimum_staging_bytes,
+    CopyRows, ModelYield, PersistenceDependency, PersistenceJob, PersistenceQueue,
+    PersistenceQueueConfig, PersistenceSource, PrefetchCursor, StagingAllocator, StreamedStore,
+    TransferTiming, minimum_staging_bytes,
 };
 use gufo_cache::testing::{FakeAdapter, FakeSlot, FakeStream, TARGET};
 use gufo_cache::{
     Adapter, AssignedBacking, CheckpointId, CheckpointPurpose, ComponentDescriptor, ComponentKind,
     Error, HostMemory, IdleSpillConfig, LeasedSlot, LedgerStep, LineageId, Memory, Region,
-    ResourceCategory, ResourceCharge, ResourceLedger, ResourceLimits, Rows, SlotId, StopSource,
-    StopToken, Stream, StreamLease, Token, TransferResult,
+    ResourceCategory, ResourceCharge, ResourceLedger, ResourceLimits, Rows, Signal, SlotId,
+    StopSource, StopToken, Stream, StreamLease, Token, TransferResult,
 };
 use stream_fixture::{Gate, allocate, corrupt, directory, guard, id, lease, within};
 
 type Hook = Option<Arc<dyn Fn() + Send + Sync>>;
+
+/// The model's idleness as a test sets it: a store notifies the writer, as
+/// the server notifies it whenever a slot stops being busy.
+#[derive(Clone, Default)]
+struct Idle {
+    flag: Arc<AtomicBool>,
+    changed: Arc<Signal>,
+}
+
+impl Idle {
+    fn new(idle: bool) -> Self {
+        Self { flag: Arc::new(AtomicBool::new(idle)), changed: Arc::default() }
+    }
+
+    fn store(&self, idle: bool, order: Ordering) {
+        self.flag.store(idle, order);
+        self.changed.notify();
+    }
+
+    fn load(&self, order: Ordering) -> bool {
+        self.flag.load(order)
+    }
+}
 
 struct Captured {
     charge: ResourceCharge,
@@ -264,9 +287,10 @@ fn queue(
     depth: usize,
     bytes: usize,
     idle: impl Fn() -> bool + Send + Sync + 'static,
+    changed: &Arc<Signal>,
     yield_limit: Option<Duration>,
 ) -> PersistenceQueue {
-    let mut config = PersistenceQueueConfig::new(depth, bytes, Arc::new(idle));
+    let mut config = PersistenceQueueConfig::new(depth, bytes, Arc::new(idle), changed.clone());
     if let Some(limit) = yield_limit {
         config.yield_limit = limit;
     }
@@ -883,7 +907,7 @@ fn borrowed_sources_wait_without_blocking_foreground() {
     ];
     sources.extend(committed.into_iter().skip(1));
     {
-        let queue = queue(&ledger, &streams, 2, 4096, || true, None);
+        let queue = queue(&ledger, &streams, 2, 4096, || true, &Arc::default(), None);
         assert!(queue.try_submit(job(&ledger, 100, &fixture.manifest, sources)));
         // An assigned reservation is pinned before materialization, without
         // a second physical charge or a reader pin blocking mutation.
@@ -966,7 +990,7 @@ fn live_borrowed_sources_publish_from_slot() {
         .expect("source"),
     ];
     sources.extend(committed.into_iter().skip(1));
-    let queue = queue(&ledger, &streams, 2, 4096, || true, None);
+    let queue = queue(&ledger, &streams, 2, 4096, || true, &Arc::default(), None);
     assert!(queue.try_submit(job(&ledger, 100, &fixture.manifest, sources)));
     queue.drain();
     assert!(queue.stats().completed == 1 && live_reads.load(Ordering::Relaxed) != 0);
@@ -1019,7 +1043,7 @@ fn stop_waiting_borrowed_publication(fail_idle: bool) {
             .expect("source"),
     ];
     sources.extend(committed.into_iter().skip(1));
-    let queue = queue(&ledger, &streams, 2, 4096, || true, None);
+    let queue = queue(&ledger, &streams, 2, 4096, || true, &Arc::default(), None);
     assert!(queue.try_submit(job(&ledger, 100, &fixture.manifest, sources)));
     let mut lease = Some(lease);
     if fail_idle {
@@ -1108,16 +1132,17 @@ fn queue_bounds_and_yield() {
     let first = Fixture::new(&ledger);
     let second = Fixture::with(&ledger, 2, 30, 40);
     let third = Fixture::with(&ledger, 3, 60, 40);
-    let idle = Arc::new(AtomicBool::new(false));
+    let idle = Idle::new(false);
     let copied = Arc::new(AtomicBool::new(false));
     let queue = {
-        let idle = idle.clone();
+        let flag = idle.clone();
         queue(
             &ledger,
             &streams,
             2,
             672,
-            move || idle.load(Ordering::Relaxed),
+            move || flag.load(Ordering::Relaxed),
+            &idle.changed,
             Some(Duration::from_secs(3600)),
         )
     };
@@ -1178,7 +1203,15 @@ fn busy_model_yield_is_bounded() {
     let streams = streams(&ledger, &disk, 16);
     let fixture = Fixture::new(&ledger);
     // A model that is never idle must not keep a job's pins forever.
-    let queue = queue(&ledger, &streams, 1, 336, || false, Some(Duration::from_millis(20)));
+    let queue = queue(
+        &ledger,
+        &streams,
+        1,
+        336,
+        || false,
+        &Arc::default(),
+        Some(Duration::from_millis(20)),
+    );
     assert!(queue.try_submit(job(&ledger, 100, &fixture.manifest, fixture.sources())));
     queue.drain();
     assert_eq!(queue.stats().completed, 1);
@@ -1208,12 +1241,13 @@ fn newest_pending_frontier_survives() {
             if learned {
                 prior.manifest.purpose = CheckpointPurpose::Learned;
             }
-            let idle = Arc::new(AtomicBool::new(false));
+            let idle = Idle::new(false);
             let started = Arc::new(AtomicBool::new(false));
             let discarded = Arc::new(AtomicBool::new(false));
             let query: Arc<OnceLock<Weak<PersistenceQueue>>> = Arc::new(OnceLock::new());
             let mut config = {
-                let (idle, started) = (idle.clone(), started.clone());
+                let (idle, started, changed) =
+                    (idle.clone(), started.clone(), idle.changed.clone());
                 PersistenceQueueConfig::new(
                     2,
                     800,
@@ -1221,6 +1255,7 @@ fn newest_pending_frontier_survives() {
                         started.store(true, Ordering::Relaxed);
                         idle.load(Ordering::Relaxed)
                     }),
+                    changed,
                 )
             };
             config.yield_limit = Duration::from_secs(3600);
@@ -1288,10 +1323,10 @@ fn generated_jobs_yield_to_prompt_anchors() {
         let latest = Fixture::with(&ledger, 4, 90, 56);
         active.manifest.compatibility[1] = 1;
         generated.manifest.purpose = CheckpointPurpose::Generated;
-        let idle = Arc::new(AtomicBool::new(false));
+        let idle = Idle::new(false);
         let started = Arc::new(AtomicBool::new(false));
         let queue = {
-            let (idle, started) = (idle.clone(), started.clone());
+            let (idle, started, changed) = (idle.clone(), started.clone(), idle.changed.clone());
             queue(
                 &ledger,
                 &streams,
@@ -1301,6 +1336,7 @@ fn generated_jobs_yield_to_prompt_anchors() {
                     started.store(true, Ordering::Relaxed);
                     idle.load(Ordering::Relaxed)
                 },
+                &changed,
                 Some(Duration::from_secs(3600)),
             )
         };
@@ -1337,10 +1373,10 @@ fn coalescing_keeps_frontier_headroom() {
     for fixture in [&mut prior, &mut next, &mut latest] {
         fixture.manifest.purpose = CheckpointPurpose::Generated;
     }
-    let idle = Arc::new(AtomicBool::new(false));
+    let idle = Idle::new(false);
     let started = Arc::new(AtomicBool::new(false));
     let queue = {
-        let (idle, started) = (idle.clone(), started.clone());
+        let (idle, started, changed) = (idle.clone(), started.clone(), idle.changed.clone());
         queue(
             &ledger,
             &streams,
@@ -1350,6 +1386,7 @@ fn coalescing_keeps_frontier_headroom() {
                 started.store(true, Ordering::Relaxed);
                 idle.load(Ordering::Relaxed)
             },
+            &changed,
             Some(Duration::from_secs(3600)),
         )
     };
@@ -1380,12 +1417,12 @@ fn discard_pending_releases_pins_and_drain_waits_for_its_callback() {
     let streams = streams(&ledger, &disk, 16);
     let active = Fixture::with(&ledger, 1, 100, 40);
     let pending = Fixture::with(&ledger, 2, 200, 40);
-    let idle = Arc::new(AtomicBool::new(false));
+    let idle = Idle::new(false);
     let started = Arc::new(AtomicBool::new(false));
     let entered = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
     let mut config = {
-        let (idle, started) = (idle.clone(), started.clone());
+        let (idle, started, changed) = (idle.clone(), started.clone(), idle.changed.clone());
         PersistenceQueueConfig::new(
             2,
             8192,
@@ -1393,6 +1430,7 @@ fn discard_pending_releases_pins_and_drain_waits_for_its_callback() {
                 started.store(true, Ordering::Relaxed);
                 idle.load(Ordering::Relaxed)
             }),
+            changed,
         )
     };
     config.yield_limit = Duration::from_secs(3600);
@@ -1449,10 +1487,10 @@ fn first_pending_anchor_survives_coalescing() {
     let middle = Fixture::with(&ledger, 3, 60, 48);
     let latest = Fixture::with(&ledger, 4, 90, 56);
     active.manifest.compatibility[1] = 1;
-    let idle = Arc::new(AtomicBool::new(false));
+    let idle = Idle::new(false);
     let started = Arc::new(AtomicBool::new(false));
     let queue = {
-        let (idle, started) = (idle.clone(), started.clone());
+        let (idle, started, changed) = (idle.clone(), started.clone(), idle.changed.clone());
         queue(
             &ledger,
             &streams,
@@ -1462,6 +1500,7 @@ fn first_pending_anchor_survives_coalescing() {
                 started.store(true, Ordering::Relaxed);
                 idle.load(Ordering::Relaxed)
             },
+            &changed,
             Some(Duration::from_secs(3600)),
         )
     };
@@ -1560,12 +1599,12 @@ fn completion_queue(
     ledger: &ResourceLedger,
     streams: &Arc<StreamedStore>,
     depth: usize,
-    idle: &Arc<AtomicBool>,
+    idle: &Idle,
     started: &Arc<AtomicBool>,
     completions: &Arc<Mutex<Vec<(u64, bool)>>>,
 ) -> PersistenceQueue {
     let mut config = {
-        let (idle, started) = (idle.clone(), started.clone());
+        let (idle, started, changed) = (idle.clone(), started.clone(), idle.changed.clone());
         PersistenceQueueConfig::new(
             depth,
             1 << 20,
@@ -1573,6 +1612,7 @@ fn completion_queue(
                 started.store(true, Ordering::Relaxed);
                 idle.load(Ordering::Relaxed)
             }),
+            changed,
         )
     };
     config.yield_limit = Duration::from_secs(3600);
@@ -1598,7 +1638,7 @@ fn dependent_write_waits_for_its_ancestor() {
     let parent = Fixture::with(&ledger, 2, 200, 40);
     let child = Fixture::with(&ledger, 3, 300, 56);
     active.manifest.compatibility[1] = 1;
-    let (idle, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (idle, started) = (Idle::new(false), Arc::new(AtomicBool::new(false)));
     let completions = Arc::new(Mutex::new(Vec::new()));
     let queue = completion_queue(&ledger, &streams, 3, &idle, &started, &completions);
     assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
@@ -1649,7 +1689,7 @@ fn failed_ancestor_fails_its_dependents() {
     let child = Fixture::with(&ledger, 3, 300, 56);
     let late = Fixture::with(&ledger, 4, 400, 64);
     active.manifest.compatibility[1] = 1;
-    let (idle, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (idle, started) = (Idle::new(false), Arc::new(AtomicBool::new(false)));
     let completions = Arc::new(Mutex::new(Vec::new()));
     let queue = completion_queue(&ledger, &streams, 3, &idle, &started, &completions);
     assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
@@ -1696,7 +1736,7 @@ fn discarded_ancestor_hands_sources_to_its_dependent() {
     let parent = Fixture::with(&ledger, 2, 200, 40);
     let child = Fixture::with(&ledger, 3, 300, 56);
     active.manifest.compatibility[1] = 1;
-    let (idle, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (idle, started) = (Idle::new(false), Arc::new(AtomicBool::new(false)));
     let completions = Arc::new(Mutex::new(Vec::new()));
     let queue = completion_queue(&ledger, &streams, 3, &idle, &started, &completions);
     assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
@@ -1745,7 +1785,7 @@ fn coalesced_ancestor_hands_sources_to_its_descendant() {
         let mut latest = Fixture::with(&ledger, 4, 90, 56);
         let newest = Fixture::with(&ledger, 5, 150, 64);
         active.manifest.compatibility[1] = 1;
-        let (idle, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (idle, started) = (Idle::new(false), Arc::new(AtomicBool::new(false)));
         let completions = Arc::new(Mutex::new(Vec::new()));
         let queue = completion_queue(&ledger, &streams, 4, &idle, &started, &completions);
         assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
@@ -1807,12 +1847,12 @@ fn recording_queue(
     ledger: &ResourceLedger,
     streams: &Arc<StreamedStore>,
     depth: usize,
-    idle: &Arc<AtomicBool>,
+    idle: &Idle,
     started: &Arc<AtomicBool>,
     superseded: &Arc<Mutex<Vec<CheckpointId>>>,
 ) -> PersistenceQueue {
     let mut config = {
-        let (idle, started) = (idle.clone(), started.clone());
+        let (idle, started, changed) = (idle.clone(), started.clone(), idle.changed.clone());
         PersistenceQueueConfig::new(
             depth,
             8192,
@@ -1820,6 +1860,7 @@ fn recording_queue(
                 started.store(true, Ordering::Relaxed);
                 idle.load(Ordering::Relaxed)
             }),
+            changed,
         )
     };
     config.yield_limit = Duration::from_secs(3600);
@@ -1853,7 +1894,7 @@ fn turn_ends_survive_while_queue_has_room() {
         for fixture in &mut fixtures {
             fixture.manifest.purpose = CheckpointPurpose::Generated;
         }
-        let idle = Arc::new(AtomicBool::new(false));
+        let idle = Idle::new(false);
         let started = Arc::new(AtomicBool::new(false));
         let superseded = Arc::new(Mutex::new(Vec::new()));
         let depth = if full { 3 } else { 4 };
@@ -1905,7 +1946,7 @@ fn turn_end_backlog_leaves_room_for_other_conversations() {
     }
     fixtures[4].manifest.lineage = LineageId(2);
     fixtures[4].manifest.compatibility[0] = 43;
-    let idle = Arc::new(AtomicBool::new(false));
+    let idle = Idle::new(false);
     let started = Arc::new(AtomicBool::new(false));
     let superseded = Arc::new(Mutex::new(Vec::new()));
     let queue = recording_queue(&ledger, &streams, 4, &idle, &started, &superseded);
@@ -1946,7 +1987,7 @@ fn newest_turn_end_coalesces_enough_to_fit() {
             turn
         })
         .collect();
-    let idle = Arc::new(AtomicBool::new(false));
+    let idle = Idle::new(false);
     let started = Arc::new(AtomicBool::new(false));
     let superseded = Arc::new(Mutex::new(Vec::new()));
     let queue = recording_queue(&ledger, &streams, 8, &idle, &started, &superseded);
@@ -2038,7 +2079,7 @@ fn admission_failures() {
     }
     let fixture = Fixture::new(&ledger);
     let streams = streams(&ledger, &disk, 16);
-    let queue = queue(&ledger, &streams, 1, 336, || false, None);
+    let queue = queue(&ledger, &streams, 1, 336, || false, &Arc::default(), None);
     for failure in 0..fixture.buffers.len() {
         ledger.fail_after(LedgerStep::Pin, failure).expect("fault");
         assert!(!queue.try_submit(job(&ledger, 100, &fixture.manifest, fixture.sources())));
@@ -2136,6 +2177,7 @@ fn restore_preempts_yield() {
                 yielding.open();
                 false
             },
+            &Arc::default(),
             Some(Duration::from_secs(3600)),
         )
     };
@@ -2263,10 +2305,11 @@ fn cancelled_publication_wait() {
                 yielding.open();
                 false
             },
+            &Arc::default(),
             None,
         )
     };
-    let cancelled = Arc::new(queue(&ledger, &streams, 1, 336, || true, None));
+    let cancelled = Arc::new(queue(&ledger, &streams, 1, 336, || true, &Arc::default(), None));
     assert!(blocked.try_submit(job(&ledger, 100, &first.manifest, first.sources())));
     yielding.wait();
     let second_job = job(&ledger, 101, &second.manifest, second.sources());
@@ -2299,7 +2342,7 @@ fn concurrent_stop() {
     let entered = Gate::new();
     let release = Gate::new();
     let observed = Arc::new(AtomicBool::new(false));
-    let queue = Arc::new(queue(&ledger, &streams, 1, 336, || true, None));
+    let queue = Arc::new(queue(&ledger, &streams, 1, 336, || true, &Arc::default(), None));
     let on_settle: Hook = {
         let (entered, release, observed) = (entered.clone(), release.clone(), observed.clone());
         Some(Arc::new(move || {
@@ -2337,4 +2380,247 @@ fn concurrent_stop() {
     two.join().expect("stop");
     assert_eq!(queue.stats().pending, 0);
     assert_eq!(ledger.snapshot().persistence_pinned_bytes, 0);
+}
+
+/// Long enough that only a lost wakeup reaches it.
+const HANG: Duration = Duration::from_secs(10);
+
+/// A write blocked in its first copy while it holds staging and the disk
+/// store's I/O lock, until `release` opens. Returns once it holds both.
+fn held_write(
+    streams: &Arc<StreamedStore>,
+    fixture: &Fixture,
+    file: u32,
+    release: &Gate,
+) -> std::thread::JoinHandle<gufo_cache::Result<()>> {
+    let holding = Gate::new();
+    let on_copy: Hook = {
+        let (holding, release) = (holding.clone(), release.clone());
+        Some(Arc::new(move || {
+            holding.open();
+            release.wait();
+        }))
+    };
+    let mut sources = fixture.sources_with(on_copy, None, &[]);
+    let manifest = fixture.manifest.clone();
+    let writer = {
+        let streams = streams.clone();
+        std::thread::spawn(move || {
+            let mut timing = TransferTiming::default();
+            streams.write(id(file), &manifest, &mut sources, &mut timing, &StopToken::none(), None)
+        })
+    };
+    holding.wait();
+    writer
+}
+
+/// A restore waiting for staging that a write holds takes it once the
+/// write releases it, where Gufo polls every 2 ms.
+#[test]
+fn staging_wait_ends_when_released() {
+    let dir = directory();
+    let ledger = ledger(1 << 22, 1 << 21, 16, 4096);
+    let disk = disk(&ledger, dir.path());
+    let streams = streams(&ledger, &disk, 16);
+    let first = Arc::new(Mutex::new(Fixture::new(&ledger)));
+    let second = Fixture::with(&ledger, 2, 30, 40);
+    {
+        let first = first.lock().expect("fixture");
+        let mut sources = first.sources();
+        write(&streams, 100, &first.manifest, &mut sources).expect("write");
+    }
+    let release = Gate::new();
+    let writer = held_write(&streams, &second, 101, &release);
+    let (sender, restored) = std::sync::mpsc::channel();
+    {
+        let (first, streams) = (first.clone(), streams.clone());
+        std::thread::spawn(move || {
+            let first = first.lock().expect("fixture");
+            let mut destination = first.create_slot();
+            let mut timing = TransferTiming::default();
+            let restored = first.restore(&streams, 1, &mut destination, &mut timing)
+                && first.adapter.recurrent_hash(&destination) == first.hash;
+            let _ = sender.send((restored, timing));
+        });
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(restored.try_recv().is_err(), "the restore did not wait");
+    release.open();
+    let (restored, timing) = restored.recv_timeout(HANG).expect("the release ends the wait");
+    assert!(restored);
+    assert!(timing.staging_wait_ns >= 20_000_000, "{timing:?}");
+    writer.join().expect("writer thread").expect("write");
+    assert!(open(&disk, CheckpointId(2)).is_some());
+}
+
+/// A write waiting for the disk store's I/O lock takes it once its holder
+/// releases it, where Gufo retries every 1 ms.
+#[test]
+fn publication_lock_wait_ends_when_released() {
+    let dir = directory();
+    let ledger = ledger(1 << 22, 1 << 21, 16, 8192);
+    let disk = disk(&ledger, dir.path());
+    let streams = streams(&ledger, &disk, 16);
+    let first = Fixture::new(&ledger);
+    let second = Fixture::with(&ledger, 2, 30, 40);
+    let release = Gate::new();
+    let holder = held_write(&streams, &first, 100, &release);
+    let (sender, written) = std::sync::mpsc::channel();
+    {
+        let mut sources = second.sources();
+        let manifest = second.manifest.clone();
+        let streams = streams.clone();
+        std::thread::spawn(move || {
+            let mut timing = TransferTiming::default();
+            let result = streams.write(
+                id(101),
+                &manifest,
+                &mut sources,
+                &mut timing,
+                &StopSource::new().token(),
+                None,
+            );
+            let _ = sender.send((result, timing));
+        });
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(written.try_recv().is_err(), "the write did not wait");
+    release.open();
+    let (result, timing) = written.recv_timeout(HANG).expect("the release ends the wait");
+    result.expect("write");
+    assert!(timing.io_lock_ns >= 20_000_000, "{timing:?}");
+    holder.join().expect("holder thread").expect("write");
+    assert!(open(&disk, CheckpointId(1)).is_some() && open(&disk, CheckpointId(2)).is_some());
+}
+
+/// A write whose borrowed source still lives in its slot sleeps until the
+/// rows are preserved, or until it is stopped, where Gufo polls every 1 ms.
+fn direct_write_waits_for_preservation(stop: bool) {
+    let dir = directory();
+    let ledger = ledger(1 << 22, 1 << 21, 11, 4096);
+    let disk = disk(&ledger, dir.path());
+    let streams = streams(&ledger, &disk, 10);
+    let fixture = Fixture::new(&ledger);
+    let slot =
+        LeasedSlot::new(&ledger, fixture.adapter.clone(), FakeStream::boxed(), SlotId(1), None)
+            .expect("slot");
+    let mut lease = slot.acquire(None, &StopToken::none()).expect("lease");
+    let tokens = fixture.manifest.tokens.clone();
+    fixture
+        .adapter
+        .append(lease.execution().expect("execution"), &tokens, &tokens[..36])
+        .expect("append");
+    let (rows, _allocation, _pool) = borrow_first_chunk(&ledger, &mut lease, None);
+    let mut sources = vec![
+        PersistenceSource::borrowed(false, fixture.buffers[0].file, 16, 4, rows.clone(), None)
+            .expect("source"),
+    ];
+    sources.extend(fixture.sources().into_iter().skip(1));
+    let source = StopSource::new();
+    let (sender, written) = std::sync::mpsc::channel();
+    {
+        let (streams, manifest, token) =
+            (streams.clone(), fixture.manifest.clone(), source.token());
+        std::thread::spawn(move || {
+            let mut timing = TransferTiming::default();
+            let result = streams.write(id(100), &manifest, &mut sources, &mut timing, &token, None);
+            let _ = sender.send((result, timing));
+        });
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(written.try_recv().is_err(), "the write did not wait");
+    assert!(rows.location().is_some());
+    if stop {
+        source.request_stop();
+    } else {
+        // Cold reassignment preserves the rows first.
+        lease.commit().expect("commit");
+        let _replacement = slot.acquire(None, &StopToken::none()).expect("replacement");
+    }
+    let (result, timing) = written.recv_timeout(HANG).expect("the wait ends");
+    if stop {
+        assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+        assert!(rows.location().is_some() && rows.is_valid());
+        assert!(open(&disk, CheckpointId(1)).is_none());
+    } else {
+        result.expect("write");
+        assert!(timing.yield_ns >= 20_000_000, "{timing:?}");
+        assert!(open(&disk, CheckpointId(1)).is_some());
+    }
+}
+
+#[test]
+fn direct_write_waits_for_preservation_until_preserved() {
+    direct_write_waits_for_preservation(false);
+}
+
+#[test]
+fn direct_write_waits_for_preservation_until_stopped() {
+    direct_write_waits_for_preservation(true);
+}
+
+/// A write yielding to a busy model sleeps until the model's idleness may
+/// have changed, or until it is stopped; a 2 ms poll, as Gufo's, would ask
+/// the model about 25 times here.
+fn model_yield_sleeps(stop: bool) {
+    let dir = directory();
+    let ledger = ledger(1 << 22, 1 << 21, 16, 4096);
+    let disk = disk(&ledger, dir.path());
+    let streams = streams(&ledger, &disk, 16);
+    let fixture = Fixture::new(&ledger);
+    let idle = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(AtomicU32::new(0));
+    let changed = Arc::new(Signal::new());
+    let source = StopSource::new();
+    let (sender, written) = std::sync::mpsc::channel();
+    {
+        let mut sources = fixture.sources();
+        let (streams, manifest, token) =
+            (streams.clone(), fixture.manifest.clone(), source.token());
+        let (idle, asked, changed) = (idle.clone(), asked.clone(), changed.clone());
+        std::thread::spawn(move || {
+            let model_idle = move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                idle.load(Ordering::SeqCst)
+            };
+            let model = ModelYield { idle: &model_idle, changed: &changed, deadline: None };
+            let mut timing = TransferTiming::default();
+            let result =
+                streams.write(id(100), &manifest, &mut sources, &mut timing, &token, Some(model));
+            let _ = sender.send(result);
+        });
+    }
+    let deadline = Instant::now() + HANG;
+    while asked.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the write never asked the model");
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let polls = asked.load(Ordering::SeqCst);
+    assert!(polls <= 2, "asked the busy model {polls} times: the yield polls");
+    assert!(written.try_recv().is_err(), "the write did not yield");
+    if stop {
+        source.request_stop();
+    } else {
+        idle.store(true, Ordering::SeqCst);
+        changed.notify();
+    }
+    let result = written.recv_timeout(HANG).expect("the yield ends");
+    if stop {
+        assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+        assert!(open(&disk, CheckpointId(1)).is_none());
+    } else {
+        result.expect("write");
+        assert!(open(&disk, CheckpointId(1)).is_some());
+    }
+}
+
+#[test]
+fn model_yield_sleeps_until_notified() {
+    model_yield_sleeps(false);
+}
+
+#[test]
+fn model_yield_sleeps_until_stopped() {
+    model_yield_sleeps(true);
 }

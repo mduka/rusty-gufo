@@ -77,6 +77,16 @@ pub trait PromptContext: Send + Sync + 'static {
         let _ = up;
         position
     }
+
+    /// Whether the context stays correct for any tokenization of the same
+    /// prompt text: no token positions, input rows or prepared handles
+    /// (`TokenizationIndependent`, Gufo #1427). The host may then rewrite a
+    /// replayed answer to the tokens a live frontier sampled for that text
+    /// (#1154), as for a request without a context. A context with cache
+    /// inputs is never rewritten. The default keeps the rendered tokens.
+    fn tokenization_independent(&self) -> bool {
+        false
+    }
 }
 
 /// The prompt context of runners without model-owned prompt inputs.
@@ -546,6 +556,33 @@ pub trait TextModelRunner: Send + Sync + 'static {
     fn reasoning_markup(&self) -> ReasoningMarkup {
         ReasoningMarkup::default()
     }
+
+    /// Whether unconstrained output may open further thoughts after
+    /// content, as a model that writes its turn as a list of blocks can
+    /// (Gufo 0.39.0's `ReasoningMarkup::repeats`, #1427): the response
+    /// parsers move each later `start`...`end` span of
+    /// [`Self::reasoning_markup`] to the reasoning, in order, and join the
+    /// content around it; otherwise a later `start` is content. Needs a
+    /// non-empty `start`. A method rather than a field of
+    /// [`ReasoningMarkup`], so that the runners' markup literals stay valid.
+    fn reasoning_repeats(&self) -> bool {
+        false
+    }
+
+    /// Whether the model may still open its reasoning when a request turns
+    /// reasoning off. In an automatic output state with
+    /// [`ReasoningMarkup::model_opens`], constrained output then keeps the
+    /// optional reasoning phase and a budget waits for the start tag
+    /// whatever the request asks, as Gufo 0.39.0's host does for every
+    /// runner that reports `kAuto` (since Gufo #1340: a runner whose prompt
+    /// closed reasoning reports a text state, so `kAuto` with reasoning off
+    /// is a model whose lowest effort still thinks, such as Inkling 2).
+    /// `false` keeps both off for a request that turns reasoning off, the
+    /// rule of Gufo 0.36.0 and of the Gemma 4 extension.
+    fn reasoning_room_when_off(&self) -> bool {
+        true
+    }
+
     fn render_and_tokenize(&self, request: &ChatRequest) -> Result<Option<Vec<Token>>>;
 
     /// The text [`Self::render_and_tokenize`] tokenizes (`RenderPrompt`), or
@@ -761,6 +798,17 @@ pub trait TextModelRunner: Send + Sync + 'static {
     ) -> Result<TextDecodeSelection>;
 
     fn advance(&self, state: &mut Self::State, token: Token) -> Result<()>;
+
+    /// Text the selections' pieces have held back so far (`HeldText`, Gufo
+    /// #1451): a runner that lets later tokens decide what earlier ones
+    /// mean, such as Inkling's block headers, as of the advanced tokens plus
+    /// `unadvanced`, a selected token not advanced yet. Generation that ends
+    /// on a stop token or the token limit publishes it as the reply's last
+    /// text.
+    fn held_text(&self, state: &Self::State, unadvanced: Option<Token>) -> Result<Vec<u8>> {
+        let _ = (state, unadvanced);
+        Ok(Vec::new())
+    }
 
     fn decode_step(
         &self,

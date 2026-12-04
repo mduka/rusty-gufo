@@ -14,9 +14,9 @@ use gufo_cache::testing::FakeAdapter;
 use gufo_cache::{ResourceLedger, Rows};
 use gufo_core::sampling::{SamplingConfig, TokenLogprob, TokenLogprobs};
 use gufo_core::text::{
-    ChatRequest, ComponentCacheResources, DeviceStatus, Error, GenerationErrorCode,
-    NoPromptContext, Result, Sampler, TextDecodeSelection, TextDecodeStep, TextExecutionPlan,
-    TextModelRunner, TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextRunnerAdvance,
+    ChatRequest, ComponentCacheResources, DeviceStatus, Error, GenerationErrorCode, PromptContext,
+    Result, Sampler, TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner,
+    TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextRunnerAdvance,
     TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerResourceClaim,
     TextRunnerState, TextSchedulingProfile, Token, default_advance_batch, default_decode_batch,
     default_decode_step,
@@ -90,6 +90,13 @@ pub struct Config {
     /// The pieces of each request's generated tokens in order, with a stop
     /// after the last; empty means the token numbers.
     pub output_pieces: Vec<&'static str>,
+    /// Text the pieces hold back ([`TextModelRunner::held_text`]); a `*`
+    /// marks a selected token not advanced yet.
+    pub held_text: &'static str,
+    /// Reading this request's held text fails.
+    pub throw_held_text_label: Option<Token>,
+    /// Requests may carry a [`FakePromptContext`].
+    pub accepts_prompt_context: bool,
     pub max_context: u32,
     /// Generation stops after this many decoded tokens.
     pub stop_after: Option<usize>,
@@ -150,6 +157,9 @@ impl Default for Config {
             prefix_reuse: true,
             preview_first_token: false,
             output_pieces: Vec::new(),
+            held_text: "",
+            throw_held_text_label: None,
+            accepts_prompt_context: false,
             max_context: 128,
             stop_after: None,
             eos_after: None,
@@ -361,6 +371,24 @@ impl SlotFields for FakeFields {
 
 pub type FakeState = ObservedSlot<FakeFields>;
 
+/// A prompt context that may declare itself independent of the prompt's
+/// tokenization ([`PromptContext::tokenization_independent`]).
+#[derive(Debug, Default)]
+pub struct FakePromptContext {
+    pub independent: bool,
+    pub identity: Vec<u8>,
+}
+
+impl PromptContext for FakePromptContext {
+    fn cache_identity(&self) -> &[u8] {
+        &self.identity
+    }
+
+    fn tokenization_independent(&self) -> bool {
+        self.independent
+    }
+}
+
 /// A layered pass of the fake: its rows apply once every group has run.
 pub struct FakePass {
     pub prompt_len: usize,
@@ -540,7 +568,7 @@ impl FakeRunner {
 impl TextModelRunner for FakeRunner {
     type State = FakeState;
     type Sampler = FakeSampler;
-    type PromptContext = NoPromptContext;
+    type PromptContext = FakePromptContext;
 
     fn descriptor(&self) -> TextRunnerDescriptor {
         let c = &self.control.config;
@@ -755,6 +783,32 @@ impl TextModelRunner for FakeRunner {
             piece: frontier.to_string().into_bytes(),
             logprobs,
         })
+    }
+
+    fn set_prompt_context(
+        &self,
+        _state: &mut FakeState,
+        context: Option<&Arc<FakePromptContext>>,
+    ) -> Result<()> {
+        if context.is_some() && !self.control.config.accepts_prompt_context {
+            return Err(Error::invalid("model does not support this prompt context"));
+        }
+        Ok(())
+    }
+
+    fn held_text(&self, state: &FakeState, unadvanced: Option<Token>) -> Result<Vec<u8>> {
+        let config = &self.control.config;
+        if config.throw_held_text_label == Some(state.fields.frontier.label) {
+            return Err(Error::runtime("injected held text failure"));
+        }
+        if config.held_text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut held = config.held_text.as_bytes().to_vec();
+        if unadvanced.is_some() {
+            held.push(b'*');
+        }
+        Ok(held)
     }
 
     fn preview_first_token(

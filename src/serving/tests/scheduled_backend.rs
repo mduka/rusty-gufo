@@ -63,6 +63,12 @@ struct EchoRunner {
     /// The reasoning markers the model writes, when they differ from the
     /// parser's ([`TextModelRunner::reasoning_grammar_markers`]).
     grammar_markers: Option<ReasoningMarkup>,
+    /// No request turns the model's reasoning off
+    /// ([`TextModelRunner::reasoning_room_when_off`]).
+    room_when_off: bool,
+    /// Content may open further thoughts
+    /// ([`TextModelRunner::reasoning_repeats`]).
+    repeats: bool,
 }
 
 impl Default for EchoRunner {
@@ -78,6 +84,8 @@ impl Default for EchoRunner {
             constraint: Mutex::new(None),
             markup: None,
             grammar_markers: None,
+            room_when_off: false,
+            repeats: false,
         }
     }
 }
@@ -177,6 +185,14 @@ impl TextModelRunner for EchoRunner {
 
     fn reasoning_grammar_markers(&self, _: &ChatRequest) -> Option<ReasoningMarkup> {
         self.grammar_markers
+    }
+
+    fn reasoning_room_when_off(&self) -> bool {
+        self.room_when_off
+    }
+
+    fn reasoning_repeats(&self) -> bool {
+        self.repeats
     }
 
     fn initial_output_state(&self, _: &ChatRequest) -> InitialOutputState {
@@ -900,4 +916,125 @@ fn content_after_prompt_closed_reasoning() {
         accepts(grammar, "{}") && !accepts(grammar, "<think>plan</think>{}"),
         "content output admits no reasoning phase"
     );
+}
+
+/// A model whose lowest effort still thinks (Inkling 2) keeps its automatic
+/// output's reasoning phase and budget when the request turns reasoning off
+/// (Gufo #1340, upstream's "kAuto keeps the model's own reasoning when the
+/// request disables it").
+#[test]
+fn reasoning_that_cannot_be_turned_off() {
+    let runner = Arc::new(EchoRunner { opens: true, room_when_off: true, ..EchoRunner::default() });
+    let pool = Arc::new(TextRunnerPool::new(runner.clone(), 1, None).expect("pool"));
+    let backend = ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend");
+    let mut request = chat("a");
+    request.reasoning.budget_tokens = Some(7);
+    request.response_format = Some(OutputGrammar(
+        JsonConstraint::compile(
+            &gufo_core::json::parse_str(
+                r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            )
+            .expect("schema"),
+            false,
+        )
+        .expect("grammar"),
+    ));
+    for enabled in [None, Some(false)] {
+        request.reasoning.enabled = enabled;
+        backend.chat(&request, 4, &SamplingConfig::default(), None, None).expect("chat");
+        let constraint = runner.constraint.lock().expect("constraint").clone().expect("a grammar");
+        let grammar = constraint.grammar();
+        assert!(accepts(grammar, "{}"), "answers directly: {enabled:?}");
+        assert!(accepts(grammar, "<think>plan</think>{}"), "reasoning first: {enabled:?}");
+        let budget = runner.budget.lock().expect("budget").clone();
+        assert_eq!(budget.and_then(|b| b.opener), Some(300), "budget: {enabled:?}");
+    }
+}
+
+/// The runner's repeating reasoning reaches the response parsers.
+#[test]
+fn generations_report_repeating_reasoning() {
+    for repeats in [false, true] {
+        let backend: Arc<dyn TextGenerationBackend> =
+            Arc::new(backend_over(EchoRunner { repeats, ..EchoRunner::default() }));
+        let generation =
+            backend::start_chat(&backend, &chat("go"), 4, &SamplingConfig::default(), None, false)
+                .expect("start");
+        assert_eq!(generation.reasoning_repeats(), repeats);
+    }
+}
+
+/// Inkling 2's grammars (its runner in Gufo 0.39.0): calls in the streamed
+/// syntax, compact with sorted keys, after a thought written in the model's
+/// own spelling; under a call ban the thought is required and the text
+/// block it closes into ends at `<|end_message|>`.
+#[test]
+fn inkling2_grammars() {
+    const HEADER: &str = "<|message_model|>";
+    const THINKING: &str = "<|content_thinking|>";
+    const END: &str = "<|end_message|>";
+    const CLOSE: &str = "<|end_message|><|message_model|><|content_text|>";
+    const INVOKE: &str = "<|content_invoke_tool_json|>";
+    let streamed = ReasoningMarkup {
+        start: "<|message_model|><|content_thinking|>",
+        end: END,
+        model_opens: true,
+    };
+    let runner = Arc::new(EchoRunner {
+        tool_format: ToolFormat::Inkling2,
+        opens: true,
+        room_when_off: true,
+        repeats: true,
+        markup: Some(streamed),
+        grammar_markers: Some(ReasoningMarkup { start: THINKING, end: CLOSE, model_opens: true }),
+        ..EchoRunner::default()
+    });
+    let pool = Arc::new(TextRunnerPool::new(runner.clone(), 1, None).expect("pool"));
+    let backend: Arc<dyn TextGenerationBackend> =
+        Arc::new(ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend"));
+    let mut request = chat("go");
+    request.reasoning.enabled = Some(false);
+    request.tool_choice = ToolChoice::Required;
+    request.tools = vec![ChatTool {
+        name: "record".into(),
+        parameters_json: r#"{"type":"object","properties":{"text":{"type":"string"},"n":{"type":"integer"}},"required":["text","n"],"additionalProperties":false}"#.into(),
+        ..ChatTool::default()
+    }];
+    let mut generation =
+        backend::start_chat(&backend, &request, 4096, &SamplingConfig::default(), None, false)
+            .expect("start");
+    assert_eq!(generation.tool_format(), Some(ToolFormat::Inkling2));
+    assert!(generation.reasoning_repeats());
+    assert_eq!(generation.wait(None).expect("wait").text, b"go", "no JSON-call instruction");
+    let constraint = runner.constraint.lock().expect("constraint").take().expect("a grammar");
+    let grammar = constraint.grammar();
+    let call = |arguments: &str| format!(r#"{INVOKE}{{"name":"record","args":{arguments}}}{END}"#);
+    const ARGUMENTS: &str = r#"{"n":2,"text":"hi"}"#;
+    assert!(accepts(grammar, &call(ARGUMENTS)), "sorted keys");
+    assert!(!accepts(grammar, &call(r#"{"text":"hi","n":2}"#)), "not in schema order");
+    assert!(!accepts(grammar, &call(r#"{"n": 2,"text":"hi"}"#)), "compact JSON");
+    assert!(!accepts(grammar, &call(r#"{"text":"hi"}"#)), "the schema applies");
+    assert!(
+        accepts(grammar, &format!("{THINKING}Plan.{END}{HEADER}record{}", call(ARGUMENTS))),
+        "the call header ends the thought, even with reasoning off"
+    );
+    assert!(
+        !accepts(grammar, &format!("{HEADER}{THINKING}Plan.{END}{}", call(ARGUMENTS))),
+        "the prompt wrote the thought's header"
+    );
+
+    // A banned call after earlier ones.
+    backend.chat(&after_a_call(), 4, &SamplingConfig::default(), None, None).expect("chat");
+    let constraint = runner.constraint.lock().expect("constraint").take().expect("a grammar");
+    let grammar = constraint.grammar();
+    assert!(accepts(grammar, &format!("{THINKING}Plan.{CLOSE}No.{END}")));
+    assert!(accepts(grammar, &format!("{THINKING}Use {INVOKE} again?{CLOSE}No.")));
+    for text in [
+        "No.".to_owned(),
+        format!("{THINKING}Plan.{END}{HEADER}record{}", call("{}")),
+        format!("{THINKING}Plan.{CLOSE}No.{END}{HEADER}record"),
+        format!("{THINKING}Plan.{CLOSE}Now {INVOKE}"),
+    ] {
+        assert!(!accepts(grammar, &text), "banned: {text}");
+    }
 }

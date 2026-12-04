@@ -22,12 +22,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::checkpoint::CheckpointId;
 use crate::error::{Error, Result};
 use crate::ledger::{ResourceCategory, ResourceCharge, ResourceLedger, ResourceReservation};
 use crate::memory::Region;
+use crate::signal::Signal;
 use crate::stop::StopToken;
 use crate::types::{ComponentDescriptor, Rows, Token, first_chunk_row};
 
@@ -732,9 +733,42 @@ struct IndexState {
     next_epoch: u64,
 }
 
+/// The I/O lock ([`StoreShared::lock_io`]). Its fields drop in order: the
+/// mutex unlocks, then the release is announced.
+struct IoGuard<'a> {
+    state: MutexGuard<'a, IoState>,
+    _released: IoReleased<'a>,
+}
+
+struct IoReleased<'a>(&'a Signal);
+
+impl Drop for IoReleased<'_> {
+    fn drop(&mut self) {
+        self.0.notify();
+    }
+}
+
+impl std::ops::Deref for IoGuard<'_> {
+    type Target = IoState;
+    fn deref(&self) -> &IoState {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for IoGuard<'_> {
+    fn deref_mut(&mut self) -> &mut IoState {
+        &mut self.state
+    }
+}
+
 /// State shared by the store facade, its worker, descriptions and snapshots.
 pub(crate) struct StoreShared {
+    /// Locked only through [`StoreShared::lock_io`] and
+    /// [`StoreShared::try_lock_io`], which announce each release.
     state: Mutex<IoState>,
+    /// Notified after every release of the I/O lock: a streamed publication
+    /// waiting for it sleeps on it ([`DiskStore::publish_stream`]).
+    io_released: Arc<Signal>,
     index: Mutex<IndexState>,
     stats: Mutex<DiskStartupStats>,
     verified: Mutex<HashMap<PayloadKey, VerifiedFile>>,
@@ -813,6 +847,21 @@ struct Discovered {
 }
 
 impl StoreShared {
+    /// The I/O lock.
+    fn lock_io(&self) -> IoGuard<'_> {
+        IoGuard { state: lock(&self.state), _released: IoReleased(&self.io_released) }
+    }
+
+    /// The I/O lock, unless another thread holds it.
+    fn try_lock_io(&self) -> Option<IoGuard<'_>> {
+        let state = match self.state.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(IoGuard { state, _released: IoReleased(&self.io_released) })
+    }
+
     /// The charge a decoded manifest of `plan` keeps beside its tokens, and
     /// the tokens' own, which `Separate` holds apart: retained = manifest +
     /// tokens.
@@ -2299,6 +2348,7 @@ impl DiskStore {
             .map_err(|error| io_error("sync cache ancestors", error))?;
         let shared = StoreShared {
             state: Mutex::new(IoState::default()),
+            io_released: Arc::new(Signal::new()),
             index: Mutex::new(IndexState { next_epoch: 1, ..IndexState::default() }),
             stats: Mutex::new(DiskStartupStats::default()),
             verified: Mutex::new(HashMap::new()),
@@ -2330,7 +2380,7 @@ impl DiskStore {
     /// budgeted: invalid or absent history reads as zero.
     pub fn use_history(&self, id: CheckpointId) -> DiskUseHistory {
         let shared = &self.shared;
-        let _io = lock(&shared.state);
+        let _io = shared.lock_io();
         let file = {
             let index = lock(&shared.index);
             match index.entries.iter().find(|e| e.manifest.checkpoint == id) {
@@ -2392,10 +2442,8 @@ impl DiskStore {
             return false;
         }
         let shared = &self.shared;
-        let mut st = match shared.state.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return false,
+        let Some(mut st) = shared.try_lock_io() else {
+            return false;
         };
         if st.recovery_required {
             return false;
@@ -2505,7 +2553,7 @@ impl DiskStore {
     }
 
     pub fn publication_stats(&self) -> DiskPublicationStats {
-        lock(&self.shared.state).publication_stats
+        self.shared.lock_io().publication_stats
     }
 
     /// Publishes from host buffers the caller keeps admitted until return.
@@ -2515,12 +2563,14 @@ impl DiskStore {
         manifest: &DiskManifest,
         buffers: &[DiskWriteBuffer<'_>],
     ) -> Result<()> {
-        let mut st = lock(&self.shared.state);
+        let mut st = self.shared.lock_io();
         self.shared.publish(&mut st, manifest_file, manifest, buffers, &mut [], &mut [], None)
     }
 
     /// Publishes from sources through one caller-admitted staging piece; no
-    /// payload-sized allocation. Waiting for the I/O lock honours `stop`.
+    /// payload-sized allocation. Waiting for the I/O lock honours `stop`: it
+    /// sleeps until the lock is released or `stop` is requested, where Gufo
+    /// retries every 1 ms.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_stream(
         &self,
@@ -2537,17 +2587,19 @@ impl DiskStore {
         }
         let begin = Instant::now();
         let mut st = loop {
+            // Read before trying, so a release after the attempt ends the
+            // wait below.
+            let seen = self.shared.io_released.epoch();
             if stop.stop_requested() {
                 if let Some(observation) = observation {
                     observation.io_lock_ns += nanoseconds(begin);
                 }
                 return Err(Error::Cancelled("cache publication cancelled"));
             }
-            match self.shared.state.try_lock() {
-                Ok(guard) => break guard,
-                Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+            if let Some(guard) = self.shared.try_lock_io() {
+                break guard;
             }
+            self.shared.io_released.wait_or_stop(seen, stop, None);
         };
         let before = st.publication_stats;
         st.publication_stats.io_lock_ns += nanoseconds(begin);
@@ -2909,17 +2961,15 @@ impl DiskStore {
     /// False for a missing or pinned checkpoint. Unlinks and syncs its
     /// manifest before releasing any dependency; shared chunks stay.
     pub fn retire(&self, checkpoint: CheckpointId) -> Result<bool> {
-        let mut st = lock(&self.shared.state);
+        let mut st = self.shared.lock_io();
         Ok(self.shared.retire(&mut st, checkpoint, 0)? == DiskRetireResult::Retired)
     }
 
     /// As [`DiskStore::retire`] for one publication epoch, without waiting
     /// for a busy I/O lock.
     pub fn try_retire(&self, checkpoint: CheckpointId, epoch: u64) -> Result<DiskRetireResult> {
-        let mut st = match self.shared.state.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return Ok(DiskRetireResult::Busy),
+        let Some(mut st) = self.shared.try_lock_io() else {
+            return Ok(DiskRetireResult::Busy);
         };
         self.shared.retire(&mut st, checkpoint, epoch)
     }
@@ -2941,7 +2991,7 @@ impl DiskStore {
         let worker = std::thread::Builder::new()
             .name("cache-disk-reclaim".into())
             .spawn(move || {
-                let mut st = lock(&shared.state);
+                let mut st = shared.lock_io();
                 shared.reclaim(&mut st)
             })
             .map_err(Error::Io)?;
@@ -2964,7 +3014,7 @@ impl DiskStore {
     /// Called at every publication step, for crash tests.
     #[cfg(feature = "testing")]
     pub fn set_crash_hook(&self, hook: Box<dyn Fn(super::DiskPublicationStep) + Send + Sync>) {
-        lock(&self.shared.state).crash_hook = Some(hook);
+        self.shared.lock_io().crash_hook = Some(hook);
     }
 }
 
@@ -3037,7 +3087,7 @@ impl StoreShared {
         // Rejected manifests still own on-disk claims until durably
         // reclaimed; a new write could otherwise fill their missing
         // dependencies and resurrect conflicting checkpoints on restart.
-        lock(&self.state).recovery_required = stats.rejected_manifests != 0;
+        self.lock_io().recovery_required = stats.rejected_manifests != 0;
         // A process abort can leave unsynced renames or deletions in any
         // managed namespace. Persist it before exposing entries or spending
         // deletion credits.

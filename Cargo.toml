@@ -47,6 +47,8 @@ members = [
   "src/models/embedding_gemma2/kernels",
   "src/models/gemma4",
   "src/models/gemma4/kernels",
+  "src/models/inkling2",
+  "src/models/inkling2/kernels",
   "src/models/loom",
   "src/models/loom/embed",
   "src/models/nemotron",
@@ -172,10 +174,11 @@ gufo-extension-manager = { path = "src/ext/extension_manager" }
 gufo-model = { path = "src/cli/model" }
 gufo-qwen35moe-kernels = { path = "src/models/qwen35moe/kernels" }
 gufo-serve = { path = "src/serving" }
-# Local time for server log lines (`localtime_r` in C++).
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # WebP decoding of chat images (libwebp in C++), pure Rust.
 image-webp = "0.2"
+# Local time for server log lines (`localtime_r` in C++) from the system's
+# zone and tzdb, and UTC report stamps.
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 jobserver = "0.1"
 libc = "0.2"
 # Substring search for the tokenizer's added tokens (`std::string_view::find`

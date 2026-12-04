@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 
 mod deepseek;
 mod gemma4;
+pub(crate) mod inkling2;
 pub(crate) mod loom;
 mod nemotron;
 mod qwen35moe;
@@ -518,8 +519,9 @@ fn parse(args: &[String], command: &str) -> Result<Option<PromptOptions>, String
     if (!o.image_paths.is_empty() || !o.vision_model_path.is_empty()) && !o.use_chat_template {
         return Err("image input requires ROCm and chat framing".into());
     }
-    if !explicit && !o.dspark_model_path.is_empty() {
-        o.speculative_backend = "dspark".into();
+    if !explicit {
+        o.speculative_backend =
+            crate::speculative::implied_backend(&o.dflash_model_path, &o.dspark_model_path).into();
     }
     // The selected model decides whether the backend needs its draft model.
     o.speculative()?;
@@ -1019,6 +1021,12 @@ pub fn run_prompt(args: &[String]) -> ExitCode {
     if let Some(code) = refuse_gemma4_options(&o) {
         return code;
     }
+    // Inkling 2 Mini has no driver of its own: the server's backend runs it
+    // (`RunRunnerPrompt`).
+    if inkling2::supports(&o) {
+        resolve_sampling(&mut o);
+        return inkling2::run_prompt(&o, model_load_start);
+    }
     if let Some(code) = o.refuse_driver_without_draft(model_load_start) {
         return code;
     }
@@ -1224,6 +1232,12 @@ pub fn run_chat(args: &[String]) -> ExitCode {
     }
     if let Some(code) = refuse_gemma4_options(&o) {
         return code;
+    }
+    // Inkling 2 Mini has no driver of its own: the server's backend runs it
+    // (`RunRunnerChat`).
+    if inkling2::supports(&o) {
+        resolve_sampling(&mut o);
+        return inkling2::run_chat(&o, model_load_start);
     }
     if let Some(code) = o.refuse_driver_without_draft(model_load_start) {
         return code;
@@ -1444,7 +1458,8 @@ mod tests {
                     "dflash.gguf",
                 ),
                 (&["--dspark-model", "dspark.gguf"], Backend::DSpark, "dspark.gguf"),
-                (&["--dflash-model", "dflash.gguf"], Backend::Disabled, ""),
+                // DFlash2 selected by its model alone (Gufo #1527).
+                (&["--dflash-model", "dflash.gguf"], Backend::DFlash, "dflash.gguf"),
                 (&[], Backend::Disabled, ""),
                 (&["--speculative", "mtp"], Backend::Mtp, ""),
                 (&["--speculative", "dflash2"], Backend::DFlash, ""),
@@ -1483,6 +1498,8 @@ mod tests {
             (&["--speculative", "dspark", "--dspark-model", "support.gguf"], "dspark"),
             (&["--speculative", "off", "--dspark-model", "support.gguf"], ""),
             (&["--dspark-model", "support.gguf", "--speculative", "off"], ""),
+            // DSpark's model wins over DFlash2's (Gufo #1527).
+            (&["--dflash-model", "d.gguf", "--dspark-model", "support.gguf"], "dspark"),
         ] {
             let o = parse_prompt(args);
             assert_eq!(o.speculative_backend, backend, "{args:?}");

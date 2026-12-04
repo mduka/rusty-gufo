@@ -10,7 +10,7 @@ publish.workspace = true
 include = ["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]
 
 [dependencies]
-chrono.workspace = true
+jiff.workspace = true
 gufo-cache.workspace = true
 gufo-chat-request.workspace = true
 gufo-embedding-request.workspace = true

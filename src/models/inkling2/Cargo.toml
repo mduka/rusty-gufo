@@ -1,0 +1,52 @@
+[package]
+name = "gufo-inkling2"
+version = "0.1.0"
+description = "Thinking Machines' Inkling 2 Mini (26B mixture of experts, NVFP4 experts) text and image generation on gfx1151"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+include = [
+    "Cargo.toml",
+    "LICENSE.inkling2",
+    "build.rs",
+    "src/**/*.rs",
+    "tests/*.rs",
+    "models.json",
+    "models.lock.json",
+]
+
+[features]
+# Tests that need a gfx1151 device: cargo test -p gufo-inkling2 --features gpu
+gpu = []
+# Tests that need the released files (GUFO_INKLING2_MODEL, GUFO_INKLING2_MMPROJ,
+# GUFO_INKLING2_DSPARK_MODEL, GUFO_INKLING2_DFLASH_MODEL): --features gpu,models
+models = []
+
+[dependencies]
+# The component descriptors of the checkpoint layout (state_layout).
+gufo-cache.workspace = true
+gufo-core.workspace = true
+gufo-formats.workspace = true
+# Maps the GGUF (the tokenizer, the probe), uploads the weights, takes a
+# session's state buffers and backs the component cache (cache_backing).
+gufo-hip = { workspace = true, features = ["cache"] }
+# Gufo's JSON parser, which the C++ text front-end parses with too.
+gufo-json.workspace = true
+# The engine's kernels (engine).
+gufo-inkling2-kernels = { path = "kernels" }
+# The session state declaration (state_layout).
+gufo-mem.workspace = true
+memchr.workspace = true
+# The checkpoints' compatibility identity (continuation).
+sha2.workspace = true
+
+[dev-dependencies]
+# Reads the renderer's output back with the serving parser (tests/text.rs).
+gufo-serve.workspace = true
+
+[build-dependencies]
+gufo-kernel-build.workspace = true
+
+[lints]
+workspace = true

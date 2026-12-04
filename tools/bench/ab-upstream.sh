@@ -38,6 +38,7 @@
 #   GUFO_QWEN27B_DFLASH (the DFlash2 draft)
 #   GUFO_FLASH_NEXT_MODEL, GUFO_FLASH_NEXT_MTP_MODEL
 #   GUFO_DEEPSEEK_V4_FLASH_MODEL, GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL
+#   GUFO_INKLING2_MODEL, GUFO_INKLING2_DFLASH_MODEL
 #   GUFO_QWEN3_ASR_MODEL, GUFO_QWEN3_ASR_AUDIO (an English recording, WAV)
 #   GUFO_QWEN3_TTS_CUSTOMVOICE, GUFO_QWEN3_TTS_VOICEDESIGN (checkpoint dirs)
 #   GUFO_QWEN_IMAGE_MODEL, GUFO_EMBEDDING_GEMMA2_MODEL (checkpoint dirs)
@@ -164,6 +165,7 @@ ab() { # name rounds repeat VARIABLE... -- workload args...
 Q4=${GUFO_QWEN27B_MODEL:-} Q8=${GUFO_QWEN27B_Q8_MODEL:-} DF=${GUFO_QWEN27B_DFLASH:-}
 FN=${GUFO_FLASH_NEXT_MODEL:-} MTP=${GUFO_FLASH_NEXT_MTP_MODEL:-}
 DS=${GUFO_DEEPSEEK_V4_FLASH_MODEL:-} DSP=${GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL:-}
+IK=${GUFO_INKLING2_MODEL:-} IKD=${GUFO_INKLING2_DFLASH_MODEL:-}
 
 # Text: prompt processing and generation, autoregressive and speculative.
 ab q27-q4-ar 8 3 GUFO_QWEN27B_MODEL -- \
@@ -196,6 +198,13 @@ ab serve-fn-mtp 6 1 GUFO_FLASH_NEXT_MODEL GUFO_FLASH_NEXT_MTP_MODEL -- \
 ab serve-ds-dspark 4 1 GUFO_DEEPSEEK_V4_FLASH_MODEL GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL -- \
   serve --model "$DS" --name dspark \
   --server-args "--speculative dspark --dspark-model $DSP" --concurrency 1,4
+# Inkling 2 Mini has no bench driver of its own (Gufo's RunRunnerBench prints
+# no token traces): it is compared through the server, AR and DFlash2.
+ab serve-inkling-ar 6 1 GUFO_INKLING2_MODEL -- \
+  serve --model "$IK" --name ar --concurrency 1,4
+ab serve-inkling-dflash2 6 1 GUFO_INKLING2_MODEL GUFO_INKLING2_DFLASH_MODEL -- \
+  serve --model "$IK" --name dflash2 \
+  --server-args "--speculative dflash2 --dflash-model $IKD" --concurrency 1,4
 # Sampled without top-k: verification takes a target distribution over the
 # whole vocabulary per drafted token, on the host for Flash-Next and DeepSeek.
 ab serve-q27-dflash2-t08 6 1 GUFO_QWEN27B_MODEL GUFO_QWEN27B_DFLASH -- \

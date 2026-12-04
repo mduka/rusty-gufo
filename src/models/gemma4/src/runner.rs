@@ -779,6 +779,13 @@ impl TextModelRunner for Gemma4Runner {
         ReasoningMarkup { start: THOUGHT_START, end: THOUGHT_END, model_opens: true }
     }
 
+    /// The Gemma 4 extension's rule: a request that turns thinking off keeps
+    /// the thought channel closed under a grammar and a budget (Gufo 0.39.0
+    /// leaves it open for every runner; Gemma 4's reference predates that).
+    fn reasoning_room_when_off(&self) -> bool {
+        false
+    }
+
     fn render_and_tokenize(&self, request: &ChatRequest) -> Result<Option<Vec<Token>>> {
         Ok(self.prepare_prompt(request)?.map(|prepared| prepared.tokens))
     }

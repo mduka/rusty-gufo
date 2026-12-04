@@ -88,6 +88,7 @@ mod record;
 #[cfg(feature = "gpu")]
 pub mod remap_probe;
 pub mod scratch_arena;
+mod slots;
 mod stream;
 pub mod sys;
 mod table;
@@ -114,6 +115,10 @@ pub use memory::{
 };
 pub use probe::{DeviceProbe, DeviceProbeStatus, exit_immediately};
 pub use queues::cap_hardware_queues;
+pub use slots::{
+    SLOT_ENTRY_BYTES, Slot, SlotBatch, SlotEntries, SlotExtents, SlotNeeds, SlotSessions, SlotStep,
+    SlotTable, SlotViews,
+};
 pub use stream::{
     DISPATCH_RESERVE, Event, Fork, PinnedDownload, Stream, StreamFence, cap_reported_device_free,
     device_memory, device_memory_raw, heap_fits_above_reserve, runtime_version,

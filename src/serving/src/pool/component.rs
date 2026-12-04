@@ -1378,6 +1378,13 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         }
     }
 
+    /// The text the runner's pieces hold back, counting the selected token
+    /// not advanced yet (`TextRunnerPool::Request::HeldText`).
+    pub(super) fn held_text(&self) -> Result<Vec<u8>> {
+        let state = self.lease.as_ref().ok_or_else(missing_lease)?.state()?;
+        self.runner.held_text(state, self.pending_selection.as_ref().map(|s| s.token))
+    }
+
     /// The n-gram rows this request gathered (`ngram_rows`).
     fn ngram_rows(&self) -> TextRunnerNgramRows {
         self.lease

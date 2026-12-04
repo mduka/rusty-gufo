@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::extent::{Expr, Relation};
-use crate::manifest::{Elem, Kind, Launcher, Manifest, Param, Returns, Scalar};
+use crate::manifest::{Elem, Kind, Launcher, Manifest, Param, Returns, Scalar, SlotSessions};
 
 /// The parameter's type in the C++ launcher signature; `f16` and `bf16`
 /// buffers use the library's `f16_type` and `bf16_type` (default `void`).
@@ -27,9 +27,10 @@ fn cpp_param_type(p: &Param, format_type: &str, f16_type: &str, bf16_type: &str)
         (Kind::IndicesOut, _, _) => format!("{index}*"),
         (Kind::Quant, _, _) => "const void*".into(),
         (Kind::Format, _, _) => format_type.into(),
-        (Kind::Const | Kind::Table | Kind::CopyRuns, _, _) => {
+        (Kind::Const | Kind::Table | Kind::CopyRuns | Kind::SlotStep | Kind::SlotTable, _, _) => {
             p.cpp_type.clone().unwrap_or_default()
         }
+        (Kind::SlotRows, _, _) => "const std::int32_t*".into(),
         (Kind::Stream | Kind::SideStream, _, _) => "hipStream_t".into(),
         (Kind::Event, _, _) => "hipEvent_t".into(),
         (Kind::Alias, Some(e), _) if p.read_only => format!("const {}*", elem(e)),
@@ -54,7 +55,10 @@ fn rust_ffi_type(p: &Param) -> String {
         (Kind::IndicesOut, _, _) => "*mut u32".into(),
         (Kind::Quant, _, _) => "*const u8".into(),
         (Kind::Format, _, _) => "u16".into(),
-        (Kind::Table | Kind::CopyRuns, _, _) => "*const ::std::ffi::c_void".into(),
+        (Kind::Table | Kind::CopyRuns | Kind::SlotStep | Kind::SlotTable, _, _) => {
+            "*const ::std::ffi::c_void".into()
+        }
+        (Kind::SlotRows, _, _) => "*const i32".into(),
         (Kind::SideStream | Kind::Event, _, _) => "*mut ::std::ffi::c_void".into(),
         (Kind::Alias, Some(e), _) if p.read_only => format!("*const {}", e.rust()),
         (Kind::Alias, Some(e), _) => format!("*mut {}", e.rust()),
@@ -140,6 +144,19 @@ pub fn cpp_shim(m: &Manifest) -> String {
                 p.cpp_type.as_deref().unwrap_or_default(),
                 l.name,
                 p.name
+            );
+        }
+        // A slot entry is the `{ k, v, history, i32 rows, i32 pad }` that
+        // `gufo_hip::SlotTable` writes; the launcher checks its fields.
+        for p in passed.iter().filter(|p| matches!(p.kind, Kind::SlotStep | Kind::SlotTable)) {
+            let pointer = p.cpp_type.as_deref().unwrap_or_default();
+            let _ = writeln!(
+                s,
+                "static_assert(std::is_pointer_v<{pointer}> && \
+                 std::is_standard_layout_v<std::remove_cv_t<std::remove_pointer_t<{pointer}>>> && \
+                 sizeof(std::remove_pointer_t<{pointer}>) == 32 && alignof(std::remove_pointer_t<{pointer}>) == 8, \
+                 \"launch.toml `{}`: `{}` must point to 32-byte slot entries\");",
+                l.name, p.name
             );
         }
         let params: Vec<String> = passed
@@ -274,6 +291,7 @@ pub fn rust_bindings(m: &Manifest) -> String {
 /// survive. Catches extents that are too small for what a kernel writes (not
 /// for what it reads).
 fn probe_module(m: &Manifest) -> String {
+    let prefix = format!("gufo_{}_", m.library.name);
     let mut s = String::from(
         "\n/// Extent probes generated from launch.toml; run by the crate's GPU tests.\n\
          #[doc(hidden)]\n\
@@ -299,10 +317,50 @@ fn probe_module(m: &Manifest) -> String {
          let mut values = vec![0u32; GUARD];\n        \
          stream.download(buffer.slice(len..len + GUARD).values(), &mut values)?;\n        \
          Ok(values.iter().all(|&v| v == value))\n    \
+         }\n\n    \
+         /// A table of `slots` slots of one-row caches whose K, V and\n    \
+         /// history buffers hold `extents` and then a guard, all filled\n    \
+         /// with the pattern.\n    \
+         #[allow(dead_code)]\n    \
+         fn slot_table(\n        \
+         stream: &::gufo_hip::Stream,\n        \
+         slots: usize,\n        \
+         extents: ::gufo_hip::SlotExtents,\n    \
+         ) -> Result<::gufo_hip::SlotTable<u8, u8>, ::gufo_hip::LaunchError> {\n        \
+         let part = |bytes: usize| -> Result<::gufo_hip::DeviceBuffer<u8>, ::gufo_hip::LaunchError> {\n            \
+         let mut buffer = stream.alloc::<u8>(bytes + GUARD)?;\n            \
+         stream.fill_bytes(buffer.as_mut_slice(), PATTERN)?;\n            \
+         Ok(buffer)\n        \
+         };\n        \
+         let mut list = Vec::new();\n        \
+         for _ in 0..slots {\n            \
+         let (k, v, history) =\n                \
+         (part(extents.row_bytes)?, part(extents.row_bytes)?, part(extents.history_bytes)?);\n            \
+         list.push(::gufo_hip::Slot { k, v, history, rows: 1 });\n        \
+         }\n        \
+         let storage = stream.alloc::<u8>(slots * ::gufo_hip::SLOT_ENTRY_BYTES)?;\n        \
+         Ok(::gufo_hip::SlotTable::new(stream, storage, list)?)\n    \
+         }\n\n    \
+         /// Whether every slot's guards survived.\n    \
+         #[allow(dead_code)]\n    \
+         fn slots_intact(\n        \
+         stream: &::gufo_hip::Stream,\n        \
+         table: &::gufo_hip::SlotTable<u8, u8>,\n        \
+         extents: ::gufo_hip::SlotExtents,\n    \
+         ) -> Result<bool, ::gufo_hip::LaunchError> {\n        \
+         for slot in 0..table.len() {\n            \
+         if !guard_intact(stream, table.k(slot), extents.row_bytes)?\n                \
+         || !guard_intact(stream, table.v(slot), extents.row_bytes)?\n                \
+         || !guard_intact(stream, table.history(slot), extents.history_bytes)?\n            \
+         {\n                \
+         return Ok(false);\n            \
+         }\n        \
+         }\n        \
+         Ok(true)\n    \
          }\n",
     );
     for l in &m.launchers {
-        s.push_str(&probe_function(l));
+        s.push_str(&probe_function(l, &prefix));
     }
     let names: Vec<String> = m
         .launchers
@@ -319,7 +377,7 @@ fn probe_module(m: &Manifest) -> String {
     s
 }
 
-fn probe_function(l: &Launcher) -> String {
+fn probe_function(l: &Launcher, prefix: &str) -> String {
     let probes = l.probes().unwrap_or_default();
     let name = &l.name;
     let mut s = String::new();
@@ -340,6 +398,7 @@ fn probe_function(l: &Launcher) -> String {
         let mut indices_guarded = Vec::new();
         let mut derivations = String::new();
         let mut listed_guards = Vec::new();
+        let mut slot_guards = Vec::new();
         for p in &l.params {
             let n = &p.name;
             match (p.kind, p.elem, p.scalar) {
@@ -389,6 +448,17 @@ fn probe_function(l: &Launcher) -> String {
                         indices_guarded.push(n.clone());
                     } else {
                         args.push(format!("buffer_{n}.slice(0..len_{n})"));
+                        if p.produced_by.is_some() {
+                            let _ = writeln!(
+                                derivations,
+                                "            // SAFETY: probe values of produced indices are chosen in\n            \
+                                 // launch.toml to keep every access in its extent, which\n            \
+                                 // the guards verify.\n            \
+                                 unsafe {{ buffer_{n}.assume_derived(0..len_{n}, ::gufo_hip::Derivation::geometry({:#x}, {} as u64)) }};",
+                                producer_key(prefix, p.produced_by.as_deref().unwrap_or_default()),
+                                tag_expr(p)
+                            );
+                        }
                         if let Some(source) = &p.derived_from {
                             let _ = writeln!(
                                 derivations,
@@ -422,7 +492,57 @@ fn probe_function(l: &Launcher) -> String {
                         "::gufo_hip::QuantSlice::new(buffer_{n}.slice(0..len_{n}), format_{n})"
                     ));
                 }
-                (Kind::Format | Kind::Const | Kind::Alias | Kind::Stream, _, _) => {}
+                (
+                    Kind::Format | Kind::Const | Kind::Alias | Kind::Stream | Kind::SlotRows,
+                    _,
+                    _,
+                ) => {}
+                (Kind::SlotStep, _, _) => {
+                    // Sessions of one row each, or one session of every row.
+                    let counts = if p.sessions == Some(SlotSessions::Distinct) {
+                        format!("vec![1usize; len_{n}]")
+                    } else {
+                        format!("vec![len_{n}]")
+                    };
+                    let _ = writeln!(
+                        body,
+                        "            // `{n}`: the step, its batch and its sessions' tables.\n            \
+                         let len_{n} = l::add({}, {}, \"{n}\")?;\n            \
+                         let spec_{n} = {};\n            \
+                         let mut buffer_{n} = Vec::new();\n            \
+                         for _ in 0..{counts}.len() {{\n                \
+                         buffer_{n}.push(slot_table(stream, {}, spec_{n})?);\n            \
+                         }}\n            \
+                         let mut format_{n} = ::gufo_hip::SlotBatch::new(stream, len_{n}, {})?;\n            \
+                         let below_{n} = format_{n}.fill(stream, buffer_{n}.iter_mut().zip({counts}))?;",
+                        field_expr(p.first.as_deref(), n),
+                        field_expr(p.rows.as_deref(), n),
+                        slot_extents(p),
+                        field_expr(p.stride.as_deref(), n),
+                        field_expr(p.stride.as_deref(), n),
+                    );
+                    args.push(format!("&below_{n}"));
+                    slot_guards.push(format!(
+                        "            for (session, table) in buffer_{n}.iter().enumerate() {{\n                \
+                         if !slots_intact(stream, table, spec_{n})? {{\n                    \
+                         violations.push(format!(\"{name} probe {index}: `{n}` (session {{session}}) was written beyond its declared extent\"));\n                \
+                         }}\n            }}\n"
+                    ));
+                }
+                (Kind::SlotTable, _, _) => {
+                    let _ = writeln!(
+                        body,
+                        "            let spec_{n} = {};\n            \
+                         let mut buffer_{n} = slot_table(stream, {}, spec_{n})?;",
+                        slot_extents(p),
+                        field_expr(p.entries.as_deref(), n)
+                    );
+                    args.push(format!("buffer_{n}.entries()"));
+                    slot_guards.push(format!(
+                        "            if !slots_intact(stream, &buffer_{n}, spec_{n})? {{\n                \
+                         violations.push(\"{name} probe {index}: `{n}` was written beyond its declared extent\".to_string());\n            }}\n"
+                    ));
+                }
                 (kind, Some(e), _) if p.list.is_some() => {
                     let count = l.list_count().unwrap_or_default();
                     let input = kind == Kind::In;
@@ -531,6 +651,7 @@ fn probe_function(l: &Launcher) -> String {
                  violations.push(\"{name} probe {index}: `{n}` was written beyond its declared extent\".to_string());\n            }}\n"
             );
         }
+        checks.extend(slot_guards);
         for n in &listed_guards {
             let _ = write!(
                 checks,
@@ -587,6 +708,12 @@ fn extent_conversions(l: &Launcher, indent: &str) -> String {
                 p.rows.as_deref(),
                 p.cols.as_deref(),
                 p.tag.as_deref(),
+                p.stride.as_deref(),
+                p.entry.as_deref(),
+                p.first.as_deref(),
+                p.row_bytes.as_deref(),
+                p.history_bytes.as_deref(),
+                p.entries.as_deref(),
             ]
         })
         .flatten()
@@ -615,6 +742,29 @@ fn extent_conversions(l: &Launcher, indent: &str) -> String {
 /// The Rust literal of an index parameter's mask (all bits by default).
 fn mask_literal(p: &Param) -> String {
     format!("{}u32", p.mask.unwrap_or(u32::MAX))
+}
+
+/// The Rust expression of an optional integer field over the `x_` scalars
+/// (0 when absent).
+fn field_expr(text: Option<&str>, param: &str) -> String {
+    Expr::parse(text.unwrap_or("0")).map(|e| e.rust(param)).unwrap_or_default()
+}
+
+/// The identity of launcher `name` in geometry derivations: FNV-1a of its
+/// exported symbol (`gufo_<library>_<name>`), unique within the program.
+fn producer_key(prefix: &str, name: &str) -> u64 {
+    format!("{prefix}{name}").bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The `gufo_hip::SlotExtents` a slot parameter requires.
+fn slot_extents(p: &Param) -> String {
+    format!(
+        "::gufo_hip::SlotExtents {{ row_bytes: {}, history_bytes: {} }}",
+        field_expr(p.row_bytes.as_deref(), &p.name),
+        field_expr(p.history_bytes.as_deref(), &p.name)
+    )
 }
 
 /// The Rust expression of a derivation tag over the `x_` scalars (0 when
@@ -775,6 +925,51 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
                 let cast = if p.read_only { "cast_const()" } else { "cast()" };
                 args.push(format!("{of}_ptr.{cast}"));
             }
+            (Kind::SlotStep, _, _) => {
+                let stride = field_expr(p.stride.as_deref(), n);
+                let entry = field_expr(p.entry.as_deref(), n);
+                let first = field_expr(p.first.as_deref(), n);
+                let rows = field_expr(p.rows.as_deref(), n);
+                signature.push(format!("{n}: &::gufo_hip::SlotStep<'_>"));
+                let _ = writeln!(
+                    checks,
+                    "    {n}.require(\n        stream,\n        \"{n}\",\n        &::gufo_hip::SlotNeeds {{\n            \
+                     stride: {stride},\n            entry: {entry},\n            first: {first},\n            \
+                     rows: {rows},\n            extents: {},\n            sessions: ::gufo_hip::SlotSessions::{},\n        }},\n    )?;",
+                    slot_extents(p),
+                    SlotSessions::rust(p.sessions)
+                );
+                args.push(format!("{n}.entries_ptr({first}, {entry})"));
+                // The batch, never the sessions' buffers: a graph replays on
+                // any step of the same geometry.
+                recorded.push(format!(
+                    "l::Arg::buffer(\"{n}\", Some({n}.allocation()), {n}.entries_address({first}, {entry}), \
+                     l::mul({rows}, {stride}, \"{n}\")?)"
+                ));
+            }
+            (Kind::SlotRows, _, _) => {
+                let of = p.of.as_deref().unwrap_or_default();
+                let step = l.params.iter().find(|q| q.name == of);
+                let first = field_expr(step.and_then(|q| q.first.as_deref()), of);
+                let rows = field_expr(step.and_then(|q| q.rows.as_deref()), of);
+                args.push(format!("{of}.row_index_ptr({first})"));
+                recorded.push(format!(
+                    "l::Arg::buffer(\"{n}\", Some({of}.allocation()), {of}.row_index_address({first}), {rows})"
+                ));
+            }
+            (Kind::SlotTable, _, _) => {
+                signature.push(format!("{n}: ::gufo_hip::SlotEntries<'_>"));
+                let _ = writeln!(
+                    checks,
+                    "    {n}.require(stream, \"{n}\", {}, {})?;",
+                    field_expr(p.entries.as_deref(), n),
+                    slot_extents(p)
+                );
+                args.push(format!("{n}.as_ptr()"));
+                recorded.push(format!(
+                    "l::Arg::buffer(\"{n}\", Some({n}.allocation()), {n}.address(), {n}.bytes())"
+                ));
+            }
             (Kind::Indices, _, _) => {
                 let len = Expr::parse(p.len.as_deref().unwrap_or_default())
                     .map(|e| e.rust(n))
@@ -804,6 +999,14 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
                         tag_expr(p)
                     );
                 }
+                if let Some(producer) = &p.produced_by {
+                    let _ = writeln!(
+                        checks,
+                        "    l::require_produced(\"{n}\", &{n}, \"{producer}\", {:#x}, {} as u64)?;",
+                        producer_key(prefix, producer),
+                        tag_expr(p)
+                    );
+                }
                 let cast = if p.signed { ".cast::<i32>()" } else { "" };
                 args.push(format!("{n}.values().as_ptr(){cast}"));
                 recorded.push(format!(
@@ -825,16 +1028,25 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
                     p.padded,
                     p.signed
                 );
-                let derived = p.derived_from.as_ref().map_or("None".to_string(), |source| {
-                    format!("Some({source}.derivation({} as u64))", tag_expr(p))
-                });
+                let derived = match (&p.derived_from, &p.tag) {
+                    (Some(source), _) => {
+                        format!("Some({source}.derivation({} as u64))", tag_expr(p))
+                    }
+                    // Computed from the launch's geometry alone.
+                    (None, Some(_)) => format!(
+                        "Some(::gufo_hip::Derivation::geometry({:#x}, {} as u64))",
+                        producer_key(prefix, &l.name),
+                        tag_expr(p)
+                    ),
+                    (None, None) => "None".to_string(),
+                };
                 let from_output = p.derived_from.as_ref().is_some_and(|source| {
                     l.params.iter().any(|q| q.name == *source && q.kind == Kind::IndicesOut)
                 });
                 let _ = writeln!(
                     if from_output { &mut derived_commits } else { &mut commits },
                     "    // SAFETY: the kernel writes `{n}` in this launch, from the\n    \
-                     // source launch.toml names (`derived_from`).\n    \
+                     // source launch.toml names (`derived_from`, or its `tag`).\n    \
                      unsafe {{ l::commit(&mut {n}, {derived}) }};"
                 );
                 let cast = if p.signed { ".cast::<i32>()" } else { "" };
@@ -1036,15 +1248,42 @@ fn rust_wrapper(l: &Launcher, prefix: &str) -> String {
         );
     }
     s.push_str(&bindings);
-    let _ = writeln!(
+    let _ = write!(
         s,
         "    // SAFETY: every buffer was checked above to belong to `stream` and to\n    \
          // cover the extent launch.toml declares; the shim cannot unwind.\n    \
-         let raw = unsafe {{ ffi::{prefix}{}({}) }};\n    l::{finish}(stream, raw, \"{}\")\n}}",
+         let raw = unsafe {{ ffi::{prefix}{}({}) }};\n",
         l.name,
         with_last(&args, "stream.as_raw()"),
-        l.cpp
     );
+    // Kernel-written indices were committed before the launch: a launch that
+    // wrote nothing (declined, failed or threw) leaves them without a
+    // derivation, so no consumer takes stale values for derived ones.
+    let outputs: Vec<&str> =
+        l.params.iter().filter(|p| p.kind == Kind::IndicesOut).map(|p| p.name.as_str()).collect();
+    if outputs.is_empty() {
+        let _ = writeln!(s, "    l::{finish}(stream, raw, \"{}\")\n}}", l.cpp);
+    } else {
+        let wrote_nothing = match l.returns {
+            Returns::Void => "launched.is_err()",
+            Returns::Supported => "launched != Ok(::gufo_hip::Launch::Launched)",
+        };
+        let uncommits: String = outputs
+            .iter()
+            .map(|n| {
+                format!(
+                    "        // SAFETY: dropping a derivation only makes consumers refuse.\n        \
+                     unsafe {{ l::commit(&mut {n}, None) }};\n"
+                )
+            })
+            .collect();
+        let _ = writeln!(
+            s,
+            "    let launched = l::{finish}(stream, raw, \"{}\");\n    \
+             if {wrote_nothing} {{\n{uncommits}    }}\n    launched\n}}",
+            l.cpp
+        );
+    }
     s
 }
 
@@ -1707,6 +1946,161 @@ mod tests {
         let default = text.replace("bf16_type = \"std::uint16_t\"\n", "");
         let cpp = cpp_shim(&Manifest::parse(&default).unwrap());
         assert!(cpp.contains("const std::uint16_t*, void*, std::size_t, hipStream_t"));
+    }
+
+    const SLOTS: &str = r#"
+        [library]
+        name = "demo"
+        root = "."
+        namespace = "ns"
+        headers = []
+        [[launcher]]
+        name = "attend"
+        cpp = "LaunchAttend"
+        returns = "void"
+        params = [
+          { name = "slots", kind = "slot_step", cpp_type = "const ns::SlotEntry*", stride = "48", entry = "visit", first = "row0", rows = "rows", row_bytes = "2048", sessions = "one" },
+          { name = "slot_rows", kind = "slot_rows", of = "slots" },
+          { name = "visit", kind = "scalar", type = "u32" },
+          { name = "row0", kind = "scalar", type = "u32" },
+          { name = "rows", kind = "scalar", type = "u32" },
+        ]
+        probes = [{ visit = 47, row0 = 1, rows = 2 }]
+
+        [[launcher]]
+        name = "commit"
+        cpp = "LaunchCommit"
+        returns = "void"
+        params = [
+          { name = "table", kind = "slot_table", cpp_type = "const ns::SlotEntry*", entries = "48", history_bytes = "79872" },
+        ]
+        probes = [{}]
+    "#;
+
+    #[test]
+    fn slot_steps_pass_the_batch_at_the_rows_entry_and_check_the_step() {
+        let m = Manifest::parse(SLOTS).unwrap();
+        let cpp = cpp_shim(&m);
+        assert!(cpp.contains(
+            "static_cast<void (*)(const ns::SlotEntry*, const std::int32_t*, std::uint32_t, \
+             std::uint32_t, std::uint32_t, hipStream_t)>(&ns::LaunchAttend)"
+        ));
+        assert!(cpp.contains("sizeof(std::remove_pointer_t<const ns::SlotEntry*>) == 32"));
+        let rust = rust_bindings(&m);
+        let attend = &rust[rust.find("pub fn attend(").unwrap()..];
+        let attend = &attend[..attend.find("\n}\n").unwrap()];
+        assert!(attend.contains("slots: &::gufo_hip::SlotStep<'_>"));
+        assert!(!attend.contains("slot_rows:"));
+        for needed in [
+            "stride: 48usize,",
+            "entry: x_visit,",
+            "first: x_row0,",
+            "rows: x_rows,",
+            "row_bytes: 2048usize, history_bytes: 0usize",
+            "sessions: ::gufo_hip::SlotSessions::One,",
+        ] {
+            assert!(attend.contains(needed), "{needed}");
+        }
+        // The kernel gets row `row0`'s entry `visit` and row indices; the
+        // recorder sees the batch only.
+        assert!(attend.contains("slots.entries_ptr(x_row0, x_visit), slots.row_index_ptr(x_row0)"));
+        assert!(attend.contains("l::Arg::buffer(\"slots\", Some(slots.allocation()), slots.entries_address(x_row0, x_visit), l::mul(x_rows, 48usize, \"slots\")?)"));
+        assert!(attend.contains("l::Arg::buffer(\"slot_rows\", Some(slots.allocation()), slots.row_index_address(x_row0), x_rows)"));
+        // The probe fills one session of every row, then checks its guards.
+        let probe = &rust[rust
+            .find("pub fn attend(stream: &::gufo_hip::Stream) -> Result<Vec<String>")
+            .unwrap()..];
+        assert!(probe.contains("let len_slots = l::add(x_row0, x_rows, \"slots\")?;"));
+        assert!(probe.contains("buffer_slots.iter_mut().zip(vec![len_slots])"));
+        assert!(probe.contains("if !slots_intact(stream, table, spec_slots)?"));
+    }
+
+    #[test]
+    fn slot_tables_pass_their_entries_and_check_extents() {
+        let m = Manifest::parse(SLOTS).unwrap();
+        let rust = rust_bindings(&m);
+        let commit = &rust[rust.find("pub fn commit(").unwrap()..];
+        assert!(commit.contains("table: ::gufo_hip::SlotEntries<'_>"));
+        assert!(commit.contains(
+            "table.require(stream, \"table\", 48usize, ::gufo_hip::SlotExtents { row_bytes: 0usize, history_bytes: 79872usize })?;"
+        ));
+        assert!(commit.contains("ffi::gufo_demo_commit(table.as_ptr(), stream.as_raw())"));
+        assert!(rust.contains("let mut buffer_table = slot_table(stream, 48usize, spec_table)?;"));
+    }
+
+    #[test]
+    fn geometry_indices_name_their_producer() {
+        let m = Manifest::parse(
+            r#"
+            [library]
+            name = "demo"
+            root = "."
+            namespace = "ns"
+            headers = []
+            [[launcher]]
+            name = "items"
+            cpp = "LaunchItems"
+            returns = "void"
+            params = [
+              { name = "list", kind = "indices_out", len = "n + 1", below = "n + 1", tag = "n * 2 + 1" },
+              { name = "n", kind = "scalar", type = "u32" },
+            ]
+            probes = [{ n = 3 }]
+
+            [[launcher]]
+            name = "gemm"
+            cpp = "LaunchGemm"
+            returns = "void"
+            params = [
+              { name = "list", kind = "indices", len = "n + 1", below = "n + 1", produced_by = "items", tag = "n * 2 + 1" },
+              { name = "n", kind = "scalar", type = "u32" },
+            ]
+            probes = [{ n = 3, list = 1 }]
+            "#,
+        )
+        .unwrap();
+        let rust = rust_bindings(&m);
+        let key = format!("{:#x}", producer_key("gufo_demo_", "items"));
+        assert!(rust.contains(&format!(
+            "unsafe {{ l::commit(&mut list, Some(::gufo_hip::Derivation::geometry({key}, (l::add(l::mul(x_n, 2usize, \"list\")?, 1usize, \"list\")?) as u64))) }};"
+        )));
+        assert!(rust.contains(&format!(
+            "l::require_produced(\"list\", &list, \"items\", {key}, (l::add(l::mul(x_n, 2usize, \"list\")?, 1usize, \"list\")?) as u64)?;"
+        )));
+        assert!(rust.contains(&format!(
+            "buffer_list.assume_derived(0..len_list, ::gufo_hip::Derivation::geometry({key}, "
+        )));
+        assert_ne!(producer_key("gufo_demo_", "items"), producer_key("gufo_other_", "items"));
+    }
+
+    #[test]
+    fn indices_of_a_launch_that_wrote_nothing_lose_their_derivation() {
+        let m = Manifest::parse(
+            r#"
+            [library]
+            name = "demo"
+            root = "."
+            namespace = "ns"
+            headers = []
+            [[launcher]]
+            name = "route"
+            cpp = "LaunchRoute"
+            returns = "supported"
+            params = [
+              { name = "ids", kind = "indices", len = "n", below = "8" },
+              { name = "counts", kind = "indices_out", len = "8", below = "n + 1", derived_from = "ids", tag = "n" },
+              { name = "n", kind = "scalar", type = "u32" },
+            ]
+            probes = [{ n = 4 }]
+            "#,
+        )
+        .unwrap();
+        let rust = rust_bindings(&m);
+        let route = &rust[rust.find("pub fn route(").unwrap()..];
+        let launch = route.find("let raw = unsafe").unwrap();
+        let drop = route.find("unsafe { l::commit(&mut counts, None) };").unwrap();
+        assert!(launch < drop);
+        assert!(route.contains("if launched != Ok(::gufo_hip::Launch::Launched) {"));
     }
 
     #[test]

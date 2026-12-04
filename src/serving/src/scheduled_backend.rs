@@ -98,10 +98,16 @@ fn resident_kib() -> usize {
 }
 
 /// Whether `request`'s output may open the model's reasoning itself in an
-/// automatic output state ([`ReasoningMarkup::model_opens`]): not when the
-/// request turned reasoning off.
-fn model_opens_reasoning(markup: &ReasoningMarkup, request: &ChatRequest) -> bool {
-    markup.model_opens && request.reasoning.enabled != Some(false)
+/// automatic output state ([`ReasoningMarkup::model_opens`]): also when the
+/// request turned reasoning off, unless the runner keeps both off then
+/// ([`TextModelRunner::reasoning_room_when_off`], Gufo #1340).
+fn model_opens_reasoning<R: TextModelRunner>(
+    runner: &R,
+    markup: &ReasoningMarkup,
+    request: &ChatRequest,
+) -> bool {
+    markup.model_opens
+        && (request.reasoning.enabled != Some(false) || runner.reasoning_room_when_off())
 }
 
 /// Grammars kept bound, with their masks, for repeated schemas.
@@ -131,6 +137,7 @@ struct ScheduledGenerationRequest {
     decode: DecodeToken,
     tool_format: Option<ToolFormat>,
     reasoning_markup: ReasoningMarkup,
+    reasoning_repeats: bool,
 }
 
 impl GenerationRequest for ScheduledGenerationRequest {
@@ -155,6 +162,10 @@ impl GenerationRequest for ScheduledGenerationRequest {
 
     fn reasoning_markup(&self) -> ReasoningMarkup {
         self.reasoning_markup
+    }
+
+    fn reasoning_repeats(&self) -> bool {
+        self.reasoning_repeats
     }
 }
 
@@ -272,7 +283,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
         let opens = match runner.initial_output_state(request) {
             InitialOutputState::Reasoning => false,
             InitialOutputState::Auto
-                if model_opens_reasoning(&runner.reasoning_markup(), request) =>
+                if model_opens_reasoning(&**runner, &runner.reasoning_markup(), request) =>
             {
                 true
             }
@@ -565,7 +576,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
                     false,
                 )?;
             }
-            InitialOutputState::Auto if model_opens_reasoning(&markup, request) => {
+            InitialOutputState::Auto if model_opens_reasoning(&**runner, &markup, request) => {
                 grammar = JsonConstraint::with_reasoning_strict(
                     grammar,
                     markup.end,
@@ -887,6 +898,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
             // constraints, e.g. Qwen's separator after `</think>`.
             tool_format: Some(self.scheduler.runner().tool_format()),
             reasoning_markup: self.scheduler.runner().reasoning_markup(),
+            reasoning_repeats: self.scheduler.runner().reasoning_repeats(),
         })))
     }
 
@@ -936,6 +948,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
             decode: self.token_decoder(),
             tool_format: None,
             reasoning_markup: self.scheduler.runner().reasoning_markup(),
+            reasoning_repeats: self.scheduler.runner().reasoning_repeats(),
         })))
     }
 

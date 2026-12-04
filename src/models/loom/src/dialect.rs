@@ -159,6 +159,26 @@ pub fn native_dialect_of(chat: &Value) -> NativeDialect {
                 ..ToolSyntax::default()
             });
         }
+        // Inkling 2: each call is its own model message that names the
+        // function, then names it again in compact JSON with its arguments
+        // under "args":
+        //   <|message_model|>NAME<|content_invoke_tool_json|>
+        //   {"name":"NAME","args":{...}}<|end_message|>
+        "inkling2" => {
+            dialect.tools = Some(ToolSyntax {
+                open: "<|message_model|>".into(),
+                name_suffix: chat.member_str("call_marker", "<|content_invoke_tool_json|>"),
+                repeat_prefix: "{\"name\":\"".into(),
+                repeat_suffix: "\",\"args\":".into(),
+                close: "}<|end_message|>".into(),
+                name_delimiters: "<\"".into(),
+                values: ValueSyntax { whitespace: false, ..ValueSyntax::default() },
+                ..ToolSyntax::default()
+            });
+            // Every Inkling message, text and thinking included, starts with
+            // <|message_model|>.
+            dialect.auto_on_device = true;
+        }
         // Glimmer's channel format. After the generation prompt
         // (<|start|>assistant) a call is addressed to its function and
         // written as an XML block that names the function again; the next

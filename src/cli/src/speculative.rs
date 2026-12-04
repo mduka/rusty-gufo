@@ -42,6 +42,19 @@ pub fn speculative_config_for(
     Ok(SpeculativeConfig { backend, draft_model_path: draft_model_path.to_owned() })
 }
 
+/// The backend a draft model implies when `--speculative` is not given
+/// (`ImpliedSpeculativeBackend`, Gufo #1527): DSpark's model selects
+/// DSpark, else DFlash2's selects DFlash2; none selects nothing.
+pub fn implied_backend(dflash_model_path: &str, dspark_model_path: &str) -> &'static str {
+    if !dspark_model_path.is_empty() {
+        "dspark"
+    } else if !dflash_model_path.is_empty() {
+        "dflash2"
+    } else {
+        ""
+    }
+}
+
 /// An error when `backend` has no draft model (`RequireDraftModel`).
 pub fn require_draft_model(
     backend: &str,
@@ -99,6 +112,16 @@ pub fn loom_backend(backend: SpeculativeBackend) -> gufo_loom::SpeculativeBacken
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without `--speculative`, DSpark's model selects DSpark, else
+    /// DFlash2's selects DFlash2 (`ImpliedSpeculativeBackend`, Gufo #1527).
+    #[test]
+    fn a_draft_model_implies_its_backend() {
+        assert_eq!(implied_backend("", ""), "");
+        assert_eq!(implied_backend("d.gguf", ""), "dflash2");
+        assert_eq!(implied_backend("", "s.gguf"), "dspark");
+        assert_eq!(implied_backend("d.gguf", "s.gguf"), "dspark");
+    }
 
     /// Each backend drafts from its own option's model, which may be empty;
     /// unknown backends are refused, and `require_draft_model` refuses an

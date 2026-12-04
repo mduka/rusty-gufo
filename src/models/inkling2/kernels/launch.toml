@@ -1,0 +1,2995 @@
+# Kernel contract for Inkling 2 Mini (docs/development/DESIGN.md): the
+# kernels of Gufo v0.39.0's src/models/inkling2/hip (kernels.hpp, fast.hpp),
+# called directly or through the flat adapters of adapters.hpp. Extents are
+# element counts (bytes for `bytes`); a launcher without a `stream` parameter
+# takes `hipStream_t` last. Trusted base: a wrong extent compiles and lets a
+# kernel overrun its buffer. Review changes like unsafe code; every launcher
+# needs probes (tests/extents.rs).
+#
+# Recurring layouts:
+# - Rows are 2304 floats (hidden), 3072 (attention output), 1024 (K, V); a
+#   decode projection row holds q | gate | rel | k | v = 8576 floats (q at 0,
+#   gate at 3072, rel at 6144, k at 6528, v at 7552).
+# - Q8_0 is 34 bytes per 32 values, NVFP4 36 bytes per 64; the fast kernels'
+#   dense weights are Q8_0 with K 2304 (output projection 3072), the experts
+#   Q8_0 or NVFP4: gate/up [experts][2304][2304], down [experts][2304][1152].
+# - Experts: at most 128 (the routing kernels count in 128 bins), 8 per token.
+# - Session state: per session and visit, K and V caches of `rows` rows of
+#   1024 binary16 values (2048 bytes; position p in row p % rows) and the
+#   short-convolution history [6656][3] floats (K at channel 0, V at 1024,
+#   attention output at 2048, experts at 4352), named by the 48 entries
+#   (fast::SlotEntry) of the session's gufo_hip::SlotTable. Decode and
+#   verification launchers take a step of a gufo_hip::SlotBatch of 48
+#   entries per row (`slots`: the visit's entry of each row, as Gufo's d_tbl
+#   + slot index; `slot_rows`: each row's index among its session's rows),
+#   commit_verify_conv the session's own table.
+# - Positions are non-negative and below 2^30 (the decode kernels' bucket
+#   loop doubles past the position); `pos` is device memory of one per row.
+# - Verification captures (`capture`): row r's convolution inputs at
+#   r * 6656 + channel (Engine's d_vcap plane of one visit).
+# - The decode attention workspaces hold, per row, `ws_tok` floats (ws_o 128
+#   times as many) of which a launch of nsplit splits writes 96 * nsplit - 9.
+
+[library]
+name = "inkling2"
+root = "../../../.."
+namespace = "gufo::models::inkling2"
+format_type = "int"
+headers = ["src/models/inkling2/kernels/adapters.hpp", "src/models/inkling2/kernels/adapters_drafters.hpp"]
+
+# The extension's HIP sources (extension.cmake, gufo_inkling2_hip): -O3 over
+# the preset's -O2.
+[[source]]
+path = "src/models/inkling2/hip/kernels.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+[[source]]
+path = "src/models/inkling2/hip/fast.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+[[source]]
+path = "src/models/inkling2/kernels/adapters.hip"
+
+
+# --- kernels.hpp: the generic kernels ------------------------------------------
+
+[[launcher]]
+name = "gemm"
+cpp = "hip::Gemm"
+returns = "void"
+doc = "`out[t * ldo + r] = W[r] . x[t * ldx ..]` for r < n, t < t_count; W is n rows of k values in its GGML format (throws for k that does not fill whole blocks of F32/F16/BF16 items)."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "w_type", kind = "format", of = "w" },
+  { name = "w", kind = "quant", rows = "n", cols = "k", formats = ["F32", "F16", "BF16", "Q8_0", "NVFP4", "Q5_0", "IQ4_NL", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K"] },
+  { name = "n", kind = "scalar", type = "i32" },
+  { name = "k", kind = "scalar", type = "i32" },
+  { name = "x", kind = "in", elem = "f32", len = "(t_count - 1) * ldx + k" },
+  { name = "ldx", kind = "scalar", type = "i32" },
+  { name = "out", kind = "out", elem = "f32", len = "(t_count - 1) * ldo + n" },
+  { name = "ldo", kind = "scalar", type = "i32" },
+  { name = "t_count", kind = "scalar", type = "i32" },
+]
+requires = ["t_count >= 1", "t_count <= 524280", "n >= 1", "ldx >= k", "ldo >= n"]
+probes = [
+  { w = "Q4_K", n = 40, k = 256, ldx = 300, ldo = 48, t_count = 9 },
+  { w = "NVFP4", n = 8, k = 128, ldx = 128, ldo = 8, t_count = 1 },
+  { w = "F32", n = 3, k = 64, ldx = 64, ldo = 3, t_count = 2 },
+]
+
+[[launcher]]
+name = "moe_gemm"
+cpp = "hip::MoeGemm"
+returns = "void"
+doc = "Expert-grouped GEMM: expert e owns sorted_pairs[offsets[e] .. offsets[e + 1]); pair p reads x row p / gather_div and writes `out[p * ldo + r] = scale[e] * W[e][r] . x_row`. The reference passes gather_div 0 for no gather; 1 gives the same rows."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "w_type", kind = "format", of = "w" },
+  { name = "w", kind = "quant", rows = "n_expert * n", cols = "k", formats = ["F32", "F16", "BF16", "Q8_0", "NVFP4", "Q5_0", "IQ4_NL", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K"] },
+  { name = "n", kind = "scalar", type = "i32" },
+  { name = "k", kind = "scalar", type = "i32" },
+  { name = "n_expert", kind = "scalar", type = "i32" },
+  { name = "scale", kind = "in", elem = "f32", optional = true, len = "n_expert" },
+  { name = "x", kind = "in", elem = "f32", len = "(n_pairs - 1) / gather_div * ldx + k" },
+  { name = "ldx", kind = "scalar", type = "i32" },
+  { name = "gather_div", kind = "scalar", type = "i32" },
+  { name = "sorted_pairs", kind = "indices", signed = true, len = "n_pairs", below = "n_pairs" },
+  { name = "offsets", kind = "indices", signed = true, len = "n_expert + 1", below = "n_pairs + 1" },
+  { name = "out", kind = "out", elem = "f32", len = "(n_pairs - 1) * ldo + n" },
+  { name = "ldo", kind = "scalar", type = "i32" },
+  { name = "n_pairs", kind = "scalar", type = "i32" },
+]
+requires = ["n_pairs >= 1", "n_expert >= 1", "n_expert <= 65535", "gather_div >= 1", "n >= 1", "ldx >= k", "ldo >= n"]
+probes = [
+  { w = "Q8_0", n = 16, k = 64, n_expert = 4, ldx = 64, gather_div = 8, ldo = 16, n_pairs = 16, offsets = 0, with = ["scale"] },
+  { w = "NVFP4", n = 9, k = 128, n_expert = 2, ldx = 130, gather_div = 1, ldo = 9, n_pairs = 3 },
+]
+
+[[launcher]]
+name = "embed_rows"
+cpp = "hip::EmbedRows"
+returns = "void"
+doc = "`out[t * ldo ..]` = row ids[t] of the `vocab` x k table, dequantised to F32."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "w_type", kind = "format", of = "w" },
+  { name = "w", kind = "quant", rows = "vocab", cols = "k", formats = ["F32", "F16", "BF16", "Q8_0", "NVFP4", "Q5_0", "IQ4_NL", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K"] },
+  { name = "k", kind = "scalar", type = "i32" },
+  { name = "ids", kind = "indices", signed = true, len = "t_count", below = "vocab" },
+  { name = "t_count", kind = "scalar", type = "i32" },
+  { name = "out", kind = "out", elem = "f32", len = "(t_count - 1) * ldo + k" },
+  { name = "ldo", kind = "scalar", type = "i32" },
+  { name = "vocab", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["t_count >= 1", "ldo >= k"]
+probes = [{ w = "Q6_K", k = 256, t_count = 3, ldo = 300, vocab = 10 }]
+
+[[launcher]]
+name = "rms_norm"
+cpp = "hip::RmsNorm"
+returns = "void"
+doc = "`out[r * ldo ..] = x[r * ldx ..] / rms * w` for `rows` rows of `dim` (w absent: 1); out16 (when given) holds a binary16 copy, rows of `dim`."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "(rows - 1) * ldx + dim" },
+  { name = "ldx", kind = "scalar", type = "i32" },
+  { name = "w", kind = "in", elem = "f32", optional = true, len = "dim" },
+  { name = "out", kind = "out", elem = "f32", optional = true, len = "(rows - 1) * ldo + dim" },
+  { name = "ldo", kind = "scalar", type = "i32" },
+  { name = "dim", kind = "scalar", type = "i32" },
+  { name = "rows", kind = "scalar", type = "i32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "out16", kind = "out", elem = "f16", optional = true, len = "rows * dim" },
+]
+requires = ["rows >= 1", "dim >= 1", "ldx >= dim", "ldo >= dim"]
+probes = [
+  { ldx = 2304, ldo = 2304, dim = 2304, rows = 3, eps = 1e-6, with = ["w", "out", "out16"] },
+  { ldx = 120, ldo = 100, dim = 100, rows = 2, eps = 1e-6, with = ["out16"] },
+]
+
+[[launcher]]
+name = "rms_norm_in_place"
+cpp = "hip::RmsNorm"
+returns = "void"
+doc = "rms_norm of `out` in place (`x` is `out`, ldx is ldo)."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "alias", of = "out", elem = "f32", read_only = true },
+  { name = "ldx", kind = "scalar", type = "i32" },
+  { name = "w", kind = "in", elem = "f32", optional = true, len = "dim" },
+  { name = "out", kind = "inout", elem = "f32", len = "(rows - 1) * ldo + dim" },
+  { name = "ldo", kind = "scalar", type = "i32" },
+  { name = "dim", kind = "scalar", type = "i32" },
+  { name = "rows", kind = "scalar", type = "i32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "out16", kind = "out", elem = "f16", optional = true, len = "rows * dim" },
+]
+requires = ["rows >= 1", "dim >= 1", "ldx == ldo", "ldo >= dim"]
+probes = [{ ldx = 2304, ldo = 2304, dim = 2304, rows = 4, eps = 1e-6, with = ["w"] }]
+
+[[launcher]]
+name = "mix_states"
+cpp = "flat::MixStates"
+returns = "supported"
+doc = "Attention-residual mix (hip::Mix): the `n` states ([t_count][dim] each) RMS-normalised, softmax of query . state, `out[t][q] = sum_j p_j S_j` (rows of nq * dim); inv_out[q][t] the inverse RMS of output row q."
+params = [
+  { name = "states", kind = "in", elem = "f32", list = "n", len = "t_count * dim" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "query", kind = "in", elem = "f32", len = "nq * dim" },
+  { name = "nq", kind = "scalar", type = "u32" },
+  { name = "dim", kind = "scalar", type = "u32" },
+  { name = "t_count", kind = "scalar", type = "u32" },
+  { name = "out", kind = "out", elem = "f32", len = "t_count * nq * dim" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "inv_out", kind = "out", elem = "f32", optional = true, len = "nq * t_count" },
+]
+requires = ["n >= 1", "n <= 8", "nq >= 1", "nq <= 4", "dim >= 1", "t_count >= 1"]
+probes = [
+  { n = 3, nq = 4, dim = 2304, t_count = 2, eps = 1e-6, with = ["inv_out"] },
+  { n = 1, nq = 1, dim = 96, t_count = 3, eps = 1e-6 },
+]
+
+[[launcher]]
+name = "conv"
+cpp = "hip::Conv"
+returns = "void"
+doc = "Short causal depthwise convolution (kernel 4) of [t_count][channels] with the history state [channels][3]: `out = (x_t + w . window + dynamic) * scale`; dyn is [t][channels / hd][4]."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "t_count * channels" },
+  { name = "state", kind = "in", elem = "f32", len = "channels * 3" },
+  { name = "w", kind = "in", elem = "f32", len = "channels * 4" },
+  { name = "taps", kind = "in", elem = "f32", optional = true, len = "t_count * (channels / hd) * 4" },
+  { name = "out", kind = "out", elem = "f32", len = "t_count * channels" },
+  { name = "t_count", kind = "scalar", type = "i32" },
+  { name = "channels", kind = "scalar", type = "i32" },
+  { name = "hd", kind = "scalar", type = "i32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+]
+requires = ["t_count >= 1", "t_count <= 65535", "channels >= 1", "hd >= 1", "channels % hd == 0"]
+probes = [
+  { t_count = 5, channels = 2304, hd = 128, scale = 0.5, with = ["taps"] },
+  { t_count = 1, channels = 100, hd = 10, scale = 1.0 },
+]
+
+[[launcher]]
+name = "conv_state_update"
+cpp = "hip::ConvStateUpdate"
+returns = "void"
+doc = "Advances the history state [channels][3] by the t_count inputs x [t_count][channels]."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "t_count * channels" },
+  { name = "state", kind = "inout", elem = "f32", len = "channels * 3" },
+  { name = "t_count", kind = "scalar", type = "i32" },
+  { name = "channels", kind = "scalar", type = "i32" },
+]
+requires = ["t_count >= 1", "channels >= 1"]
+probes = [{ t_count = 2, channels = 1024 }, { t_count = 7, channels = 100 }]
+
+[[launcher]]
+name = "conv_state_capture"
+cpp = "hip::ConvStateCapture"
+returns = "void"
+doc = "conv_state_update from old_state into dst_state, leaving old_state as it is."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "t_count * channels" },
+  { name = "old_state", kind = "in", elem = "f32", len = "channels * 3" },
+  { name = "dst_state", kind = "out", elem = "f32", len = "channels * 3" },
+  { name = "t_count", kind = "scalar", type = "i32" },
+  { name = "channels", kind = "scalar", type = "i32" },
+]
+requires = ["t_count >= 1", "channels >= 1"]
+probes = [{ t_count = 1, channels = 2304 }, { t_count = 5, channels = 33 }]
+
+[[launcher]]
+name = "add_in_place"
+cpp = "hip::Add"
+returns = "void"
+doc = "`out[i] += b[i]` for i < n."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "a", kind = "alias", of = "out", elem = "f32", read_only = true },
+  { name = "b", kind = "in", elem = "f32", len = "n" },
+  { name = "out", kind = "inout", elem = "f32", len = "n" },
+  { name = "n", kind = "scalar", type = "i32" },
+]
+requires = ["n >= 1"]
+probes = [{ n = 2304 }, { n = 5 }]
+
+[[launcher]]
+name = "copy"
+cpp = "hip::Copy"
+returns = "void"
+doc = "Device copy of n floats."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "a", kind = "in", elem = "f32", len = "n" },
+  { name = "out", kind = "out", elem = "f32", len = "n" },
+  { name = "n", kind = "scalar", type = "i32" },
+]
+requires = ["n >= 1"]
+probes = [{ n = 4608 }]
+
+[[launcher]]
+name = "situ"
+cpp = "hip::Situ"
+returns = "void"
+doc = "SITU activation of `rows` gate/up rows ([rows][2 * n_ff]) into [rows][n_ff]."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "gu", kind = "in", elem = "f32", len = "rows * 2 * n_ff" },
+  { name = "out", kind = "out", elem = "f32", len = "rows * n_ff" },
+  { name = "n_ff", kind = "scalar", type = "i32" },
+  { name = "rows", kind = "scalar", type = "i32" },
+  { name = "beta", kind = "scalar", type = "f32" },
+  { name = "lb", kind = "scalar", type = "f32" },
+]
+requires = ["rows >= 1", "n_ff >= 1"]
+probes = [{ n_ff = 1152, rows = 8, beta = 4.0, lb = 25.0 }]
+
+[[launcher]]
+name = "moe_combine"
+cpp = "hip::MoeCombine"
+returns = "void"
+doc = "`out[t] = sum_k wts[t][k] * y[t][k]` over the n_used expert rows of each token."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "y", kind = "in", elem = "f32", len = "t_count * n_used * dim" },
+  { name = "wts", kind = "in", elem = "f32", len = "t_count * n_used" },
+  { name = "out", kind = "out", elem = "f32", len = "t_count * dim" },
+  { name = "dim", kind = "scalar", type = "i32" },
+  { name = "t_count", kind = "scalar", type = "i32" },
+  { name = "n_used", kind = "scalar", type = "i32" },
+]
+requires = ["dim >= 1", "t_count >= 1", "n_used >= 1"]
+probes = [{ dim = 2304, t_count = 2, n_used = 8 }]
+
+[[launcher]]
+name = "softcap"
+cpp = "flat::Softcap"
+returns = "supported"
+doc = "`x = cap * tanh(x / cap)` for n values."
+params = [
+  { name = "x", kind = "inout", elem = "f32", len = "n" },
+  { name = "n", kind = "scalar", type = "usize" },
+  { name = "cap", kind = "scalar", type = "f32" },
+]
+requires = ["n >= 1"]
+probes = [{ n = 1000, cap = 30.0 }]
+
+
+# --- fast.hpp: decode projections ------------------------------------------------
+
+[[launcher]]
+name = "attn_proj"
+cpp = "flat::AttnProj"
+returns = "supported"
+doc = "fast::ProjMulti of a visit's attention projections for nb (1 to 8) rows: `y[b * ldy ..]` = q | gate | rel | k | v; q, gate and rel read input 0 of `x[b * ldx ..]`, k and v inputs 1 and 2 when `inputs` is 3 (1 or 3)."
+params = [
+  { name = "w_q", kind = "quant", rows = "3072", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_gate", kind = "quant", rows = "3072", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_rel", kind = "quant", rows = "384", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_k", kind = "quant", rows = "1024", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_v", kind = "quant", rows = "1024", cols = "2304", formats = ["Q8_0"] },
+  { name = "x", kind = "in", elem = "f32", len = "(nb - 1) * ldx + inputs * 2304" },
+  { name = "inputs", kind = "scalar", type = "u32" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "y", kind = "out", elem = "f32", len = "(nb - 1) * ldy + 8576" },
+  { name = "ldy", kind = "scalar", type = "u32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+]
+requires = ["nb >= 1", "nb <= 8", "inputs >= 1", "inputs <= 3", "ldx >= inputs * 2304", "ldy >= 8576"]
+probes = [
+  { w_q = "Q8_0", w_gate = "Q8_0", w_rel = "Q8_0", w_k = "Q8_0", w_v = "Q8_0", inputs = 3, ldx = 6912, ldy = 8576, nb = 5 },
+  { w_q = "Q8_0", w_gate = "Q8_0", w_rel = "Q8_0", w_k = "Q8_0", w_v = "Q8_0", inputs = 1, ldx = 2304, ldy = 8600, nb = 1 },
+]
+
+[[launcher]]
+name = "attn_proj_window"
+cpp = "flat::AttnProjWindow"
+returns = "supported"
+doc = "attn_proj with the sink projection (24 rows of F32, F16 or BF16 from input 0) into `sink[b * sink_stride ..]` in the same launch."
+params = [
+  { name = "w_q", kind = "quant", rows = "3072", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_gate", kind = "quant", rows = "3072", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_rel", kind = "quant", rows = "384", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_k", kind = "quant", rows = "1024", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_v", kind = "quant", rows = "1024", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_sink", kind = "quant", rows = "24", cols = "2304", formats = ["F32", "F16", "BF16"] },
+  { name = "sink_type", kind = "format", of = "w_sink" },
+  { name = "x", kind = "in", elem = "f32", len = "(nb - 1) * ldx + inputs * 2304" },
+  { name = "inputs", kind = "scalar", type = "u32" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "y", kind = "out", elem = "f32", len = "(nb - 1) * ldy + 8576" },
+  { name = "ldy", kind = "scalar", type = "u32" },
+  { name = "sink", kind = "out", elem = "f32", len = "(nb - 1) * sink_stride + 24" },
+  { name = "sink_stride", kind = "scalar", type = "u32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+]
+requires = ["nb >= 1", "nb <= 8", "inputs >= 1", "inputs <= 3", "ldx >= inputs * 2304", "ldy >= 8576", "sink_stride >= 24"]
+probes = [
+  { w_q = "Q8_0", w_gate = "Q8_0", w_rel = "Q8_0", w_k = "Q8_0", w_v = "Q8_0", w_sink = "F32", inputs = 1, ldx = 6912, ldy = 8576, sink_stride = 24, nb = 8 },
+  { w_q = "Q8_0", w_gate = "Q8_0", w_rel = "Q8_0", w_k = "Q8_0", w_v = "Q8_0", w_sink = "BF16", inputs = 3, ldx = 6912, ldy = 8576, sink_stride = 30, nb = 1 },
+]
+
+[[launcher]]
+name = "attn_proj_global"
+cpp = "flat::AttnProjGlobal"
+returns = "supported"
+doc = "attn_proj with the sink (24 rows, input 0) and the K and V dynamic-tap projections (32 rows each, inputs 1 and 2 when `inputs` is 3) into `taps[b * taps_stride ..]` (K taps, then V taps) in the same launch."
+params = [
+  { name = "w_q", kind = "quant", rows = "3072", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_gate", kind = "quant", rows = "3072", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_rel", kind = "quant", rows = "384", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_k", kind = "quant", rows = "1024", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_v", kind = "quant", rows = "1024", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_sink", kind = "quant", rows = "24", cols = "2304", formats = ["F32", "F16", "BF16"] },
+  { name = "sink_type", kind = "format", of = "w_sink" },
+  { name = "w_kconv", kind = "quant", rows = "32", cols = "2304", formats = ["F32", "F16", "BF16"] },
+  { name = "kconv_type", kind = "format", of = "w_kconv" },
+  { name = "w_vconv", kind = "quant", rows = "32", cols = "2304", formats = ["F32", "F16", "BF16"] },
+  { name = "vconv_type", kind = "format", of = "w_vconv" },
+  { name = "x", kind = "in", elem = "f32", len = "(nb - 1) * ldx + inputs * 2304" },
+  { name = "inputs", kind = "scalar", type = "u32" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "y", kind = "out", elem = "f32", len = "(nb - 1) * ldy + 8576" },
+  { name = "ldy", kind = "scalar", type = "u32" },
+  { name = "sink", kind = "out", elem = "f32", len = "(nb - 1) * sink_stride + 24" },
+  { name = "sink_stride", kind = "scalar", type = "u32" },
+  { name = "taps", kind = "out", elem = "f32", len = "(nb - 1) * taps_stride + 64" },
+  { name = "taps_stride", kind = "scalar", type = "u32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+]
+requires = ["nb >= 1", "nb <= 8", "inputs >= 1", "inputs <= 3", "ldx >= inputs * 2304", "ldy >= 8576", "sink_stride >= 24", "taps_stride >= 64"]
+probes = [
+  { w_q = "Q8_0", w_gate = "Q8_0", w_rel = "Q8_0", w_k = "Q8_0", w_v = "Q8_0", w_sink = "F32", w_kconv = "F16", w_vconv = "BF16", inputs = 3, ldx = 6912, ldy = 8576, sink_stride = 24, taps_stride = 64, nb = 7 },
+  { w_q = "Q8_0", w_gate = "Q8_0", w_rel = "Q8_0", w_k = "Q8_0", w_v = "Q8_0", w_sink = "F32", w_kconv = "F32", w_vconv = "F32", inputs = 3, ldx = 6912, ldy = 8576, sink_stride = 24, taps_stride = 64, nb = 4 },
+]
+
+[[launcher]]
+name = "attn_proj_mma"
+cpp = "flat::AttnProjMma"
+returns = "supported"
+doc = "fast::ProjMma (int8 WMMA) of attn_proj's projections for nb rows from quant_rows(2304, x, inputs): vector b * inputs + i of `qa` (4608 bytes) and `qs` (288 floats) is row b's input i."
+params = [
+  { name = "w_q", kind = "quant", rows = "3072", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_gate", kind = "quant", rows = "3072", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_rel", kind = "quant", rows = "384", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_k", kind = "quant", rows = "1024", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_v", kind = "quant", rows = "1024", cols = "2304", formats = ["Q8_0"] },
+  { name = "qa", kind = "in", elem = "bytes", len = "nb * inputs * 4608" },
+  { name = "qs", kind = "in", elem = "f32", len = "nb * inputs * 288" },
+  { name = "inputs", kind = "scalar", type = "u32" },
+  { name = "y", kind = "out", elem = "f32", len = "(nb - 1) * ldy + 8576" },
+  { name = "ldy", kind = "scalar", type = "u32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+]
+requires = ["nb >= 1", "nb <= 64", "inputs >= 1", "inputs <= 3", "ldy >= 8576"]
+probes = [
+  { w_q = "Q8_0", w_gate = "Q8_0", w_rel = "Q8_0", w_k = "Q8_0", w_v = "Q8_0", inputs = 3, ldy = 8576, nb = 9 },
+  { w_q = "Q8_0", w_gate = "Q8_0", w_rel = "Q8_0", w_k = "Q8_0", w_v = "Q8_0", inputs = 1, ldy = 8576, nb = 17 },
+]
+
+[[launcher]]
+name = "attn_proj_mma_window"
+cpp = "flat::AttnProjMmaWindow"
+returns = "supported"
+doc = "attn_proj_mma with the sink projection of attn_proj_window; its rows read `x` in chunks of 8 rows (the last chunk's rows past nb too)."
+params = [
+  { name = "w_q", kind = "quant", rows = "3072", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_gate", kind = "quant", rows = "3072", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_rel", kind = "quant", rows = "384", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_k", kind = "quant", rows = "1024", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_v", kind = "quant", rows = "1024", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_sink", kind = "quant", rows = "24", cols = "2304", formats = ["F32", "F16", "BF16"] },
+  { name = "sink_type", kind = "format", of = "w_sink" },
+  { name = "qa", kind = "in", elem = "bytes", len = "nb * inputs * 4608" },
+  { name = "qs", kind = "in", elem = "f32", len = "nb * inputs * 288" },
+  { name = "x", kind = "in", elem = "f32", len = "((nb + 7) / 8 * 8 - 1) * ldx + inputs * 2304" },
+  { name = "inputs", kind = "scalar", type = "u32" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "y", kind = "out", elem = "f32", len = "(nb - 1) * ldy + 8576" },
+  { name = "ldy", kind = "scalar", type = "u32" },
+  { name = "sink", kind = "out", elem = "f32", len = "(nb - 1) * sink_stride + 24" },
+  { name = "sink_stride", kind = "scalar", type = "u32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+]
+requires = ["nb >= 1", "nb <= 64", "inputs >= 1", "inputs <= 3", "ldx >= inputs * 2304", "ldy >= 8576", "sink_stride >= 24"]
+probes = [
+  { w_q = "Q8_0", w_gate = "Q8_0", w_rel = "Q8_0", w_k = "Q8_0", w_v = "Q8_0", w_sink = "F32", inputs = 1, ldx = 6912, ldy = 8576, sink_stride = 24, nb = 9 },
+  { w_q = "Q8_0", w_gate = "Q8_0", w_rel = "Q8_0", w_k = "Q8_0", w_v = "Q8_0", w_sink = "F16", inputs = 3, ldx = 6912, ldy = 8576, sink_stride = 24, nb = 16 },
+]
+
+[[launcher]]
+name = "attn_proj_mma_global"
+cpp = "flat::AttnProjMmaGlobal"
+returns = "supported"
+doc = "attn_proj_mma with the sink and dynamic-tap projections of attn_proj_global; their rows read `x` in chunks of 8 rows (the last chunk's rows past nb too)."
+params = [
+  { name = "w_q", kind = "quant", rows = "3072", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_gate", kind = "quant", rows = "3072", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_rel", kind = "quant", rows = "384", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_k", kind = "quant", rows = "1024", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_v", kind = "quant", rows = "1024", cols = "2304", formats = ["Q8_0"] },
+  { name = "w_sink", kind = "quant", rows = "24", cols = "2304", formats = ["F32", "F16", "BF16"] },
+  { name = "sink_type", kind = "format", of = "w_sink" },
+  { name = "w_kconv", kind = "quant", rows = "32", cols = "2304", formats = ["F32", "F16", "BF16"] },
+  { name = "kconv_type", kind = "format", of = "w_kconv" },
+  { name = "w_vconv", kind = "quant", rows = "32", cols = "2304", formats = ["F32", "F16", "BF16"] },
+  { name = "vconv_type", kind = "format", of = "w_vconv" },
+  { name = "qa", kind = "in", elem = "bytes", len = "nb * inputs * 4608" },
+  { name = "qs", kind = "in", elem = "f32", len = "nb * inputs * 288" },
+  { name = "x", kind = "in", elem = "f32", len = "((nb + 7) / 8 * 8 - 1) * ldx + inputs * 2304" },
+  { name = "inputs", kind = "scalar", type = "u32" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "y", kind = "out", elem = "f32", len = "(nb - 1) * ldy + 8576" },
+  { name = "ldy", kind = "scalar", type = "u32" },
+  { name = "sink", kind = "out", elem = "f32", len = "(nb - 1) * sink_stride + 24" },
+  { name = "sink_stride", kind = "scalar", type = "u32" },
+  { name = "taps", kind = "out", elem = "f32", len = "(nb - 1) * taps_stride + 64" },
+  { name = "taps_stride", kind = "scalar", type = "u32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+]
+requires = ["nb >= 1", "nb <= 64", "inputs >= 1", "inputs <= 3", "ldx >= inputs * 2304", "ldy >= 8576", "sink_stride >= 24", "taps_stride >= 64"]
+probes = [
+  { w_q = "Q8_0", w_gate = "Q8_0", w_rel = "Q8_0", w_k = "Q8_0", w_v = "Q8_0", w_sink = "F32", w_kconv = "BF16", w_vconv = "F16", inputs = 3, ldx = 6912, ldy = 8576, sink_stride = 24, taps_stride = 64, nb = 8 },
+  { w_q = "Q8_0", w_gate = "Q8_0", w_rel = "Q8_0", w_k = "Q8_0", w_v = "Q8_0", w_sink = "F32", w_kconv = "F32", w_vconv = "F32", inputs = 3, ldx = 6912, ldy = 8576, sink_stride = 24, taps_stride = 64, nb = 21 },
+]
+
+[[launcher]]
+name = "gemv_q8"
+cpp = "flat::GemvQ8"
+returns = "supported"
+doc = "fast::GemvQ8: `y[b * m + r]` = W[r] . x[b * k ..] (soft-capped when softcap > 0) for nb (1 to 8) rows; k 2304 or 3072."
+params = [
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["Q8_0"] },
+  { name = "x", kind = "in", elem = "f32", len = "nb * k" },
+  { name = "y", kind = "out", elem = "f32", len = "nb * m" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "softcap", kind = "scalar", type = "f32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+]
+requires = ["nb >= 1", "nb <= 8", "m >= 1"]
+probes = [
+  { w = "Q8_0", k = 3072, m = 2304, softcap = 0.0, nb = 3 },
+  { w = "Q8_0", k = 2304, m = 100, softcap = 30.0, nb = 8 },
+]
+
+[[launcher]]
+name = "quant_rows"
+cpp = "flat::QuantRows"
+returns = "supported"
+doc = "fast::QuantRows: the `per` inputs of each of nb rows (`x[b * ldt + i * k ..]`) quantized for the WMMA projections: vector b * per + i takes 2 * k bytes of `qa` and k / 8 floats of `qs`; k 2304 or 3072."
+params = [
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "x", kind = "in", elem = "f32", len = "(nb - 1) * ldt + per * k" },
+  { name = "per", kind = "scalar", type = "u32" },
+  { name = "ldt", kind = "scalar", type = "u32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "out", elem = "bytes", len = "nb * per * 2 * k" },
+  { name = "qs", kind = "out", elem = "f32", len = "nb * per * k / 8" },
+]
+requires = ["nb >= 1", "per >= 1", "ldt >= per * k"]
+probes = [
+  { k = 2304, per = 3, ldt = 6912, nb = 9 },
+  { k = 3072, per = 1, ldt = 3072, nb = 2 },
+]
+
+[[launcher]]
+name = "gemv_mma"
+cpp = "flat::GemvMma"
+returns = "supported"
+doc = "fast::GemvMma: gemv_q8 through int8 WMMA from quant_rows(k, x, 1)."
+params = [
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["Q8_0"] },
+  { name = "qa", kind = "in", elem = "bytes", len = "nb * 2 * k" },
+  { name = "qs", kind = "in", elem = "f32", len = "nb * k / 8" },
+  { name = "y", kind = "out", elem = "f32", len = "nb * m" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "softcap", kind = "scalar", type = "f32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+]
+requires = ["nb >= 1", "m >= 1"]
+probes = [
+  { w = "Q8_0", k = 3072, m = 2304, softcap = 0.0, nb = 9 },
+  { w = "Q8_0", k = 2304, m = 1000, softcap = 30.0, nb = 33 },
+]
+
+[[launcher]]
+name = "tiny_window"
+cpp = "flat::TinyWindow"
+returns = "supported"
+doc = "fast::Tiny of the sink projection (24 rows of F32, F16 or BF16) from input 0 of `x[b * ldx ..]` into `sink[b * sink_stride ..]`."
+params = [
+  { name = "w_sink", kind = "quant", rows = "24", cols = "2304", formats = ["F32", "F16", "BF16"] },
+  { name = "sink_type", kind = "format", of = "w_sink" },
+  { name = "x", kind = "in", elem = "f32", len = "(nb - 1) * ldx + inputs * 2304" },
+  { name = "inputs", kind = "scalar", type = "u32" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "sink", kind = "out", elem = "f32", len = "(nb - 1) * sink_stride + 24" },
+  { name = "sink_stride", kind = "scalar", type = "u32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+]
+requires = ["nb >= 1", "nb <= 65535", "inputs >= 1", "inputs <= 3", "ldx >= inputs * 2304", "sink_stride >= 24"]
+probes = [{ w_sink = "F16", inputs = 1, ldx = 6912, sink_stride = 24, nb = 3 }]
+
+[[launcher]]
+name = "tiny_global"
+cpp = "flat::TinyGlobal"
+returns = "supported"
+doc = "fast::Tiny of the sink (input 0) and the K and V dynamic-tap projections (32 rows each, inputs 1 and 2 when `inputs` is 3) into `taps[b * taps_stride ..]` (K taps, then V taps)."
+params = [
+  { name = "w_sink", kind = "quant", rows = "24", cols = "2304", formats = ["F32", "F16", "BF16"] },
+  { name = "sink_type", kind = "format", of = "w_sink" },
+  { name = "w_kconv", kind = "quant", rows = "32", cols = "2304", formats = ["F32", "F16", "BF16"] },
+  { name = "kconv_type", kind = "format", of = "w_kconv" },
+  { name = "w_vconv", kind = "quant", rows = "32", cols = "2304", formats = ["F32", "F16", "BF16"] },
+  { name = "vconv_type", kind = "format", of = "w_vconv" },
+  { name = "x", kind = "in", elem = "f32", len = "(nb - 1) * ldx + inputs * 2304" },
+  { name = "inputs", kind = "scalar", type = "u32" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "sink", kind = "out", elem = "f32", len = "(nb - 1) * sink_stride + 24" },
+  { name = "sink_stride", kind = "scalar", type = "u32" },
+  { name = "taps", kind = "out", elem = "f32", len = "(nb - 1) * taps_stride + 64" },
+  { name = "taps_stride", kind = "scalar", type = "u32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+]
+requires = ["nb >= 1", "nb <= 65535", "inputs >= 1", "inputs <= 3", "ldx >= inputs * 2304", "sink_stride >= 24", "taps_stride >= 64"]
+probes = [{ w_sink = "BF16", w_kconv = "F32", w_vconv = "F16", inputs = 3, ldx = 6912, sink_stride = 24, taps_stride = 64, nb = 2 }]
+
+
+# --- fast.hpp: router and experts ------------------------------------------------
+
+[[launcher]]
+name = "router"
+cpp = "flat::Router"
+returns = "supported"
+doc = "fast::Router of nb rows over the F32 [128][2304] router: sigmoid, biased top-8, renormalised x rscale. `counter` ([nb]) must hold zeros at the first launch (the last block of each row finds itself through it and writes the row's IDs); every launch leaves it so. The IDs are always below 128."
+params = [
+  { name = "w", kind = "in", elem = "f32", len = "128 * 2304" },
+  { name = "bias", kind = "in", elem = "f32", len = "128" },
+  { name = "x", kind = "in", elem = "f32", len = "nb * 2304" },
+  { name = "logit_ws", kind = "out", elem = "f32", len = "nb * 128" },
+  { name = "counter", kind = "inout", elem = "u32", len = "nb" },
+  { name = "ids", kind = "indices_out", signed = true, len = "nb * 8", below = "128" },
+  { name = "wts", kind = "out", elem = "f32", len = "nb * 8" },
+  { name = "rscale", kind = "scalar", type = "f32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+]
+requires = ["nb >= 1", "nb <= 65535"]
+probes = [{ counter = 0, rscale = 2.5, nb = 3 }]
+
+[[launcher]]
+name = "router_bf16"
+cpp = "flat::RouterBf16"
+returns = "supported"
+doc = "router over the BF16 copy of the router weights (f32_to_bf16)."
+params = [
+  { name = "w", kind = "in", elem = "bf16", len = "128 * 2304" },
+  { name = "bias", kind = "in", elem = "f32", len = "128" },
+  { name = "x", kind = "in", elem = "f32", len = "nb * 2304" },
+  { name = "logit_ws", kind = "out", elem = "f32", len = "nb * 128" },
+  { name = "counter", kind = "inout", elem = "u32", len = "nb" },
+  { name = "ids", kind = "indices_out", signed = true, len = "nb * 8", below = "128" },
+  { name = "wts", kind = "out", elem = "f32", len = "nb * 8" },
+  { name = "rscale", kind = "scalar", type = "f32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+]
+requires = ["nb >= 1", "nb <= 65535"]
+probes = [{ counter = 0, rscale = 2.5, nb = 8 }]
+
+[[launcher]]
+name = "moe_gu"
+cpp = "flat::MoeGu"
+returns = "supported"
+doc = "fast::MoeGu: `a[p][1152]` = SITU(gate, up) of pair p (row p / 8 of x, expert ids[p]); unsupported unless beta is 4 and lb 25 (the kernels' constants)."
+params = [
+  { name = "w", kind = "quant", rows = "experts * 2304", cols = "2304", formats = ["Q8_0", "NVFP4"] },
+  { name = "w_type", kind = "format", of = "w" },
+  { name = "escale", kind = "in", elem = "f32", optional = true, len = "experts" },
+  { name = "x", kind = "in", elem = "f32", len = "nb * 2304" },
+  { name = "ids", kind = "indices", signed = true, len = "nb * 8", below = "experts" },
+  { name = "a", kind = "out", elem = "f32", len = "nb * 8 * 1152" },
+  { name = "beta", kind = "scalar", type = "f32" },
+  { name = "lb", kind = "scalar", type = "f32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+  { name = "experts", kind = "scalar", type = "u32", contract_only = true },
+]
+requires = ["nb >= 1", "nb <= 8192", "experts >= 1", "experts <= 128"]
+probes = [
+  { w = "Q8_0", beta = 4.0, lb = 25.0, nb = 1, experts = 2, with = ["escale"] },
+  { w = "NVFP4", beta = 4.0, lb = 25.0, nb = 3, experts = 3 },
+]
+
+[[launcher]]
+name = "moe_down_e"
+cpp = "flat::MoeDownE"
+returns = "supported"
+doc = "fast::MoeDownE: `yp[p][2304]` = wts[p] * W[ids[p]] . a[p] for the 8 * nb pairs."
+params = [
+  { name = "w", kind = "quant", rows = "experts * 2304", cols = "1152", formats = ["Q8_0", "NVFP4"] },
+  { name = "w_type", kind = "format", of = "w" },
+  { name = "escale", kind = "in", elem = "f32", optional = true, len = "experts" },
+  { name = "a", kind = "in", elem = "f32", len = "nb * 8 * 1152" },
+  { name = "ids", kind = "indices", signed = true, len = "nb * 8", below = "experts" },
+  { name = "wts", kind = "in", elem = "f32", len = "nb * 8" },
+  { name = "yp", kind = "out", elem = "f32", len = "nb * 8 * 2304" },
+  { name = "nb", kind = "scalar", type = "u32" },
+  { name = "experts", kind = "scalar", type = "u32", contract_only = true },
+]
+requires = ["nb >= 1", "nb <= 8192", "experts >= 1", "experts <= 128"]
+probes = [
+  { w = "Q8_0", nb = 1, experts = 2, with = ["escale"] },
+  { w = "NVFP4", nb = 2, experts = 2 },
+]
+
+[[launcher]]
+name = "moe_gu_down"
+cpp = "flat::MoeGuDown"
+returns = "supported"
+doc = "fast::MoeGuDown: moe_gu then moe_down_e in one launch for NVFP4 experts. `cnt` ([2][8 * nb]) must hold zeros at the first launch; every launch leaves it so (the down blocks wait for their pair's gate/up blocks through it)."
+params = [
+  { name = "wgu", kind = "quant", rows = "experts * 2304", cols = "2304", formats = ["NVFP4"] },
+  { name = "gu_type", kind = "format", of = "wgu" },
+  { name = "gscale", kind = "in", elem = "f32", optional = true, len = "experts" },
+  { name = "wd", kind = "quant", rows = "experts * 2304", cols = "1152", formats = ["NVFP4"] },
+  { name = "d_type", kind = "format", of = "wd" },
+  { name = "dscale", kind = "in", elem = "f32", optional = true, len = "experts" },
+  { name = "x", kind = "in", elem = "f32", len = "nb * 2304" },
+  { name = "ids", kind = "indices", signed = true, len = "nb * 8", below = "experts" },
+  { name = "wts", kind = "in", elem = "f32", len = "nb * 8" },
+  { name = "a", kind = "out", elem = "f32", len = "nb * 8 * 1152" },
+  { name = "yp", kind = "out", elem = "f32", len = "nb * 8 * 2304" },
+  { name = "cnt", kind = "inout", elem = "u32", len = "16 * nb" },
+  { name = "beta", kind = "scalar", type = "f32" },
+  { name = "lb", kind = "scalar", type = "f32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+  { name = "experts", kind = "scalar", type = "u32", contract_only = true },
+]
+requires = ["nb >= 1", "nb <= 8192", "experts >= 1", "experts <= 128"]
+probes = [{ wgu = "NVFP4", wd = "NVFP4", cnt = 0, beta = 4.0, lb = 25.0, nb = 2, experts = 2, with = ["gscale", "dscale"] }]
+
+[[launcher]]
+name = "moe_route_group"
+cpp = "flat::MoeRouteGroup"
+returns = "supported"
+doc = "fast::MoeRouteGroup: the expert-group table of `pairs` IDs, derived from exactly these IDs: sorted pairs (grouped by ascending expert), then 128 used experts, 128 first pairs, 128 pair counts and the used-expert count. Entries past the used experts keep earlier values, which the grouped kernels never read. Trusted: first pair + count <= pairs."
+params = [
+  { name = "ids", kind = "indices", signed = true, len = "pairs", below = "experts" },
+  { name = "groups", kind = "indices_out", signed = true, len = "pairs + 385", below = "pairs + 129", derived_from = "ids", tag = "pairs * 256 + experts" },
+  { name = "pairs", kind = "scalar", type = "u32" },
+  { name = "experts", kind = "scalar", type = "u32", contract_only = true },
+]
+requires = ["pairs >= 1", "experts >= 1", "experts <= 128"]
+probes = [{ pairs = 64, experts = 128 }, { pairs = 3, experts = 2 }]
+
+[[launcher]]
+name = "moe_quant_grouped"
+cpp = "flat::MoeQuantGrouped"
+returns = "supported"
+doc = "fast::MoeQuantGrouped: the nv inputs x [nv][k] (k 2304 or 1152) quantized for the grouped expert kernels of the same format, 2.5 * k bytes each."
+params = [
+  { name = "nvfp4", kind = "scalar", type = "bool" },
+  { name = "x", kind = "in", elem = "f32", len = "nv * k" },
+  { name = "nv", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "qx", kind = "out", elem = "bytes", len = "nv * k * 5 / 2" },
+]
+requires = ["nv >= 1", "k >= 2"]
+probes = [
+  { nvfp4 = true, nv = 3, k = 2304 },
+  { nvfp4 = false, nv = 24, k = 1152 },
+]
+
+[[launcher]]
+name = "moe_gu_grouped"
+cpp = "flat::MoeGuGrouped"
+returns = "supported"
+doc = "fast::MoeGuGrouped: `a[p][1152]` = SITU(gate, up) of every pair, each used expert's weights read once; the inputs are moe_quant_grouped(k 2304) of the pairs' rows (pair p reads vector p / 8). The groups may sit in a buffer bounded for more pairs: its bound is `group_bound`."
+params = [
+  { name = "w", kind = "quant", rows = "experts * 2304", cols = "2304", formats = ["Q8_0", "NVFP4"] },
+  { name = "w_type", kind = "format", of = "w" },
+  { name = "escale", kind = "in", elem = "f32", optional = true, len = "experts" },
+  { name = "ids", kind = "indices", signed = true, len = "pairs", below = "experts" },
+  { name = "groups", kind = "indices", signed = true, len = "pairs + 385", below = "group_bound", derived_from = "ids", tag = "pairs * 256 + experts" },
+  { name = "qx", kind = "in", elem = "bytes", len = "pairs / 8 * 5760" },
+  { name = "a", kind = "out", elem = "f32", len = "pairs * 1152" },
+  { name = "pairs", kind = "scalar", type = "u32" },
+  { name = "slots", kind = "scalar", type = "u32" },
+  { name = "beta", kind = "scalar", type = "f32" },
+  { name = "lb", kind = "scalar", type = "f32" },
+  { name = "experts", kind = "scalar", type = "u32", contract_only = true },
+  { name = "group_bound", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["pairs >= 8", "pairs % 8 == 0", "slots >= 1", "experts >= 1", "experts <= 128", "pairs + 129 <= group_bound"]
+probes = [{ w = "NVFP4", groups = 0, pairs = 16, slots = 16, beta = 4.0, lb = 25.0, experts = 2, with = ["escale"], group_bound = 4096 }]
+
+[[launcher]]
+name = "moe_down_grouped"
+cpp = "flat::MoeDownGrouped"
+returns = "supported"
+doc = "fast::MoeDownGrouped: `yp[p][2304]` = wts[p] * W[e] . a[p] of every pair, each used expert's weights read once; the inputs are moe_quant_grouped(k 1152) of the pairs' activations. The groups may sit in a buffer bounded for more pairs: its bound is `group_bound`."
+params = [
+  { name = "w", kind = "quant", rows = "experts * 2304", cols = "1152", formats = ["Q8_0", "NVFP4"] },
+  { name = "w_type", kind = "format", of = "w" },
+  { name = "escale", kind = "in", elem = "f32", optional = true, len = "experts" },
+  { name = "ids", kind = "indices", signed = true, len = "pairs", below = "experts" },
+  { name = "groups", kind = "indices", signed = true, len = "pairs + 385", below = "group_bound", derived_from = "ids", tag = "pairs * 256 + experts" },
+  { name = "qx", kind = "in", elem = "bytes", len = "pairs * 2880" },
+  { name = "wts", kind = "in", elem = "f32", len = "pairs" },
+  { name = "yp", kind = "out", elem = "f32", len = "pairs * 2304" },
+  { name = "pairs", kind = "scalar", type = "u32" },
+  { name = "slots", kind = "scalar", type = "u32" },
+  { name = "experts", kind = "scalar", type = "u32", contract_only = true },
+  { name = "group_bound", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["pairs >= 1", "slots >= 1", "experts >= 1", "experts <= 128", "pairs + 129 <= group_bound"]
+probes = [{ w = "Q8_0", groups = 0, pairs = 16, slots = 16, experts = 2, group_bound = 4096 }]
+
+[[launcher]]
+name = "route_build"
+cpp = "fast::RouteBuild"
+returns = "void"
+doc = "Counting sort of the p pairs by expert: `off` [e + 1] prefix counts (at most p), `sorted` the pair IDs grouped by expert."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "ids", kind = "indices", signed = true, len = "p", below = "e" },
+  { name = "p", kind = "scalar", type = "i32" },
+  { name = "e", kind = "scalar", type = "i32" },
+  { name = "off", kind = "indices_out", signed = true, len = "e + 1", below = "p + 1" },
+  { name = "sorted", kind = "indices_out", signed = true, len = "p", below = "p" },
+]
+requires = ["p >= 1", "e >= 1", "e <= 256"]
+probes = [{ p = 16, e = 4 }, { p = 2048, e = 128 }]
+
+[[launcher]]
+name = "touch"
+cpp = "flat::Touch"
+returns = "supported"
+doc = "fast::TouchN: reads the 16-byte units of up to 16 ranges with `blocks` blocks (a last-level-cache prefetch); writes nothing."
+params = [
+  { name = "ranges", kind = "in", elem = "bytes", list = "count", len = "bytes" },
+  { name = "bytes", kind = "scalar", type = "usize", list = "count" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "blocks", kind = "scalar", type = "u32" },
+]
+requires = ["count <= 16", "blocks >= 1"]
+probes = [{ bytes = [65536, 100], count = 2, blocks = 8 }]
+
+
+# --- fast.hpp: mixes, norms, residuals, loop controllers -----------------------
+
+[[launcher]]
+name = "mix_rows"
+cpp = "flat::MixRows"
+returns = "supported"
+doc = "fast::Mix of ntok tokens: query q < nq (1 to 3) mixes the `n` states into out_q [ntok][2304], normalised with nw_q when given, with a binary16 copy in half_q when given. out_q is given exactly for q < nq."
+params = [
+  { name = "states", kind = "in", elem = "f32", list = "n", len = "ntok * 2304" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "query", kind = "in", elem = "f32", len = "nq * 2304" },
+  { name = "nq", kind = "scalar", type = "u32" },
+  { name = "out0", kind = "out", elem = "f32", len = "ntok * 2304" },
+  { name = "out1", kind = "out", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "out2", kind = "out", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "half0", kind = "out", elem = "f16", optional = true, len = "ntok * 2304" },
+  { name = "half1", kind = "out", elem = "f16", optional = true, len = "ntok * 2304" },
+  { name = "half2", kind = "out", elem = "f16", optional = true, len = "ntok * 2304" },
+  { name = "nw0", kind = "in", elem = "f32", optional = true, len = "2304" },
+  { name = "nw1", kind = "in", elem = "f32", optional = true, len = "2304" },
+  { name = "nw2", kind = "in", elem = "f32", optional = true, len = "2304" },
+  { name = "ntok", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["n >= 1", "n <= 8", "nq >= 1", "nq <= 3", "ntok >= 1", "ntok <= 65535"]
+probes = [
+  { n = 2, nq = 3, ntok = 3, eps = 1e-6, with = ["out1", "out2", "half0", "half1", "half2", "nw0", "nw1", "nw2"] },
+  { n = 5, nq = 1, ntok = 70, eps = 1e-6, with = ["nw0"] },
+]
+
+[[launcher]]
+name = "mix"
+cpp = "flat::MixOut"
+returns = "supported"
+doc = "fast::Mix of ntok decode rows into `out[t * ostride + q * 2304 ..]` (q < nq), query q < 3 normalised with nw_q when given."
+params = [
+  { name = "states", kind = "in", elem = "f32", list = "n", len = "ntok * 2304" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "query", kind = "in", elem = "f32", len = "nq * 2304" },
+  { name = "nq", kind = "scalar", type = "u32" },
+  { name = "out", kind = "out", elem = "f32", len = "(ntok - 1) * ostride + nq * 2304" },
+  { name = "ostride", kind = "scalar", type = "u32" },
+  { name = "nw0", kind = "in", elem = "f32", optional = true, len = "2304" },
+  { name = "nw1", kind = "in", elem = "f32", optional = true, len = "2304" },
+  { name = "nw2", kind = "in", elem = "f32", optional = true, len = "2304" },
+  { name = "ntok", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["n >= 1", "n <= 8", "nq >= 1", "ostride >= nq * 2304", "ntok >= 1", "ntok <= 65535"]
+probes = [
+  { n = 2, nq = 48, ostride = 110592, ntok = 2, eps = 1e-6 },
+  { n = 5, nq = 3, ostride = 6912, ntok = 4, eps = 1e-6, with = ["nw0", "nw1", "nw2"] },
+]
+
+[[launcher]]
+name = "mix_conv_resid"
+cpp = "flat::MixConvResid"
+returns = "supported"
+doc = "fast::Mix (one query) of a decode step with the deferred post-convolution and residual first (conv_resid of the same arguments): the states are the given prefix of st0..st5, then `blk` when given (written first: blk = cur), then `cur`."
+params = [
+  { name = "st0", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st1", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st2", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st3", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st4", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st5", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "query", kind = "in", elem = "f32", len = "2304" },
+  { name = "out", kind = "out", elem = "f32", len = "(ntok - 1) * ostride + 2304" },
+  { name = "ostride", kind = "scalar", type = "u32" },
+  { name = "nw", kind = "in", elem = "f32", optional = true, len = "2304" },
+  { name = "x", kind = "in", elem = "f32", len = "ntok * parts * 2304" },
+  { name = "parts", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f32", len = "2304 * 4" },
+  { name = "conv_off", kind = "scalar", type = "u32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "cur", kind = "inout", elem = "f32", len = "ntok * 2304" },
+  { name = "blk", kind = "out", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "capture", kind = "const", cpp_type = "float*", value = "nullptr" },
+  { name = "slots", kind = "slot_step", cpp_type = "const gufo::models::inkling2::fast::SlotEntry*", stride = "48", entry = "visit", rows = "ntok", history_bytes = "(conv_off + 2304) * 12", sessions = "distinct" },
+  { name = "slot_rows", kind = "const", cpp_type = "const std::int32_t*", value = "nullptr" },
+  { name = "visit", kind = "scalar", type = "u32", contract_only = true },
+  { name = "ntok", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["ntok >= 1", "ntok <= 64", "ostride >= 2304", "parts >= 1", "parts <= 8", "conv_off <= 4352"]
+probes = [
+  { ostride = 6912, parts = 1, conv_off = 2048, scale = 0.4, visit = 47, ntok = 4, eps = 1e-6, with = ["st0", "nw", "blk"] },
+  { ostride = 2304, parts = 8, conv_off = 4352, scale = 0.4, visit = 0, ntok = 1, eps = 1e-6 },
+]
+
+[[launcher]]
+name = "mix_conv_resid_verify"
+cpp = "flat::MixConvResid"
+returns = "supported"
+doc = "mix_conv_resid of a verification step: the post-convolution of each row reads the visit's history (read only) and the step's earlier rows of the same session, and each row's input goes to capture[row * 6656 + conv_off ..]."
+params = [
+  { name = "st0", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st1", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st2", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st3", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st4", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st5", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "query", kind = "in", elem = "f32", len = "2304" },
+  { name = "out", kind = "out", elem = "f32", len = "(ntok - 1) * ostride + 2304" },
+  { name = "ostride", kind = "scalar", type = "u32" },
+  { name = "nw", kind = "in", elem = "f32", optional = true, len = "2304" },
+  { name = "x", kind = "in", elem = "f32", len = "ntok * parts * 2304" },
+  { name = "parts", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f32", len = "2304 * 4" },
+  { name = "conv_off", kind = "scalar", type = "u32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "cur", kind = "inout", elem = "f32", len = "ntok * 2304" },
+  { name = "blk", kind = "out", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "capture", kind = "out", elem = "f32", len = "ntok * 6656" },
+  { name = "slots", kind = "slot_step", cpp_type = "const gufo::models::inkling2::fast::SlotEntry*", stride = "48", entry = "visit", rows = "ntok", history_bytes = "(conv_off + 2304) * 12" },
+  { name = "slot_rows", kind = "slot_rows", of = "slots" },
+  { name = "visit", kind = "scalar", type = "u32", contract_only = true },
+  { name = "ntok", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["ntok >= 1", "ntok <= 64", "ostride >= 2304", "parts >= 1", "parts <= 8", "conv_off <= 4352"]
+probes = [{ ostride = 2304, parts = 8, conv_off = 4352, scale = 0.4, visit = 5, ntok = 3, eps = 1e-6, with = ["st0", "st1", "nw", "blk"] }]
+
+[[launcher]]
+name = "conv_resid"
+cpp = "flat::ConvResid"
+returns = "supported"
+doc = "fast::ConvResid of a decode step (a session per row): per row, the post-convolution of x (summed over `parts`, 1 or 8, rows per row) with its session's history at the visit and conv_off, which it advances, and `cur += out * scale` (with `blk`: blk = cur, cur = out)."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * parts * 2304" },
+  { name = "parts", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f32", len = "2304 * 4" },
+  { name = "conv_off", kind = "scalar", type = "u32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "cur", kind = "inout", elem = "f32", len = "rows * 2304" },
+  { name = "blk", kind = "out", elem = "f32", optional = true, len = "rows * 2304" },
+  { name = "capture", kind = "const", cpp_type = "float*", value = "nullptr" },
+  { name = "slots", kind = "slot_step", cpp_type = "const gufo::models::inkling2::fast::SlotEntry*", stride = "48", entry = "visit", rows = "rows", history_bytes = "(conv_off + 2304) * 12", sessions = "distinct" },
+  { name = "slot_rows", kind = "const", cpp_type = "const std::int32_t*", value = "nullptr" },
+  { name = "visit", kind = "scalar", type = "u32", contract_only = true },
+  { name = "rows", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 64", "parts >= 1", "parts <= 8", "conv_off <= 4352"]
+probes = [
+  { parts = 8, conv_off = 4352, scale = 0.4, visit = 47, rows = 3, with = ["blk"] },
+  { parts = 1, conv_off = 0, scale = 0.4, visit = 0, rows = 1 },
+]
+
+[[launcher]]
+name = "conv_resid_verify"
+cpp = "flat::ConvResid"
+returns = "supported"
+doc = "conv_resid of a verification step: each row's post-convolution reads the visit's history (read only) and the step's earlier rows of the same session, and its input goes to capture[row * 6656 + conv_off ..]."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * parts * 2304" },
+  { name = "parts", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f32", len = "2304 * 4" },
+  { name = "conv_off", kind = "scalar", type = "u32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "cur", kind = "inout", elem = "f32", len = "rows * 2304" },
+  { name = "blk", kind = "out", elem = "f32", optional = true, len = "rows * 2304" },
+  { name = "capture", kind = "out", elem = "f32", len = "rows * 6656" },
+  { name = "slots", kind = "slot_step", cpp_type = "const gufo::models::inkling2::fast::SlotEntry*", stride = "48", entry = "visit", rows = "rows", history_bytes = "(conv_off + 2304) * 12" },
+  { name = "slot_rows", kind = "slot_rows", of = "slots" },
+  { name = "visit", kind = "scalar", type = "u32", contract_only = true },
+  { name = "rows", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 64", "parts >= 1", "parts <= 8", "conv_off <= 4352"]
+probes = [{ parts = 1, conv_off = 2048, scale = 0.4, visit = 6, rows = 5 }]
+
+[[launcher]]
+name = "commit_verify_conv"
+cpp = "flat::CommitVerifyConv"
+returns = "supported"
+doc = "fast::CommitVerifyConv: each of the session's 48 histories becomes the last 3 inputs of (history, the first `keep` captured rows from step row row0); capture is the step's [48][64][6656] inputs."
+params = [
+  { name = "table", kind = "slot_table", cpp_type = "const gufo::models::inkling2::fast::SlotEntry*", entries = "48", history_bytes = "79872" },
+  { name = "capture", kind = "in", elem = "f32", len = "48 * 64 * 6656" },
+  { name = "keep", kind = "scalar", type = "u32" },
+  { name = "row0", kind = "scalar", type = "u32" },
+]
+requires = ["keep <= 64", "row0 + keep <= 64"]
+probes = [{ keep = 3, row0 = 61 }, { keep = 1, row0 = 0 }]
+
+[[launcher]]
+name = "rms_jobs"
+cpp = "flat::RmsJobs"
+returns = "supported"
+doc = "fast::Rms: job j < jobs (1 to 3) normalises the 2304 values of x[b * xstride ..] with w[j] into out[b * ostride + j * 2304 ..]."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "(nb - 1) * xstride + 2304" },
+  { name = "xstride", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f32", list = "jobs", len = "2304" },
+  { name = "jobs", kind = "scalar", type = "u32" },
+  { name = "out", kind = "out", elem = "f32", len = "(nb - 1) * ostride + jobs * 2304" },
+  { name = "ostride", kind = "scalar", type = "u32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["jobs >= 1", "jobs <= 3", "nb >= 1", "nb <= 65535", "xstride >= 2304", "ostride >= jobs * 2304"]
+probes = [{ xstride = 2304, jobs = 3, ostride = 6912, nb = 4, eps = 1e-6 }]
+
+[[launcher]]
+name = "ctl_gate"
+cpp = "flat::CtlGate"
+returns = "supported"
+doc = "fast::CtlGate (F32 weights): job j < jobs (1 to 3) reads x[b * xstride + j * input_step ..] (input_step 0 or 2304), msg[b * mstride + j * 2304 ..] and down[j] [64][4608], and writes g64[b * gstride + j * 64 ..]."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "(nb - 1) * xstride + (jobs - 1) * input_step + 2304" },
+  { name = "input_step", kind = "scalar", type = "u32" },
+  { name = "xstride", kind = "scalar", type = "u32" },
+  { name = "msg", kind = "in", elem = "f32", len = "(nb - 1) * mstride + jobs * 2304" },
+  { name = "mstride", kind = "scalar", type = "u32" },
+  { name = "down", kind = "in", elem = "f32", list = "jobs", len = "64 * 4608" },
+  { name = "jobs", kind = "scalar", type = "u32" },
+  { name = "g64", kind = "out", elem = "f32", len = "(nb - 1) * gstride + jobs * 64" },
+  { name = "gstride", kind = "scalar", type = "u32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["jobs >= 1", "jobs <= 3", "nb >= 1", "nb <= 65535", "input_step <= 2304", "gstride >= jobs * 64"]
+probes = [{ input_step = 2304, xstride = 6912, mstride = 110592, jobs = 3, gstride = 256, nb = 2, eps = 1e-6 }]
+
+[[launcher]]
+name = "ctl_gate_bf16"
+cpp = "flat::CtlGateBf16"
+returns = "supported"
+doc = "ctl_gate with BF16 down matrices (f32_to_bf16 copies)."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "(nb - 1) * xstride + (jobs - 1) * input_step + 2304" },
+  { name = "input_step", kind = "scalar", type = "u32" },
+  { name = "xstride", kind = "scalar", type = "u32" },
+  { name = "msg", kind = "in", elem = "f32", len = "(nb - 1) * mstride + jobs * 2304" },
+  { name = "mstride", kind = "scalar", type = "u32" },
+  { name = "down", kind = "in", elem = "bf16", list = "jobs", len = "64 * 4608" },
+  { name = "jobs", kind = "scalar", type = "u32" },
+  { name = "g64", kind = "out", elem = "f32", len = "(nb - 1) * gstride + jobs * 64" },
+  { name = "gstride", kind = "scalar", type = "u32" },
+  { name = "nb", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["jobs >= 1", "jobs <= 3", "nb >= 1", "nb <= 65535", "input_step <= 2304", "gstride >= jobs * 64"]
+probes = [{ input_step = 0, xstride = 6912, mstride = 9216, jobs = 3, gstride = 256, nb = 3, eps = 1e-6 }]
+
+[[launcher]]
+name = "ctl_apply_rms"
+cpp = "flat::CtlApplyRms"
+returns = "supported"
+doc = "fast::CtlApplyRms (F32 gain/forget [2304][64]): job j's controller output into ctl[b * cstride + j * 2304 ..], then its RMS norm with nw[j] into norm[b * nstride + j * 2304 ..]. `cnt` ([nb][4]) must hold zeros at the first launch; every launch leaves it so."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "(nb - 1) * xstride + (jobs - 1) * input_step + 2304" },
+  { name = "input_step", kind = "scalar", type = "u32" },
+  { name = "xstride", kind = "scalar", type = "u32" },
+  { name = "msg", kind = "in", elem = "f32", len = "(nb - 1) * mstride + jobs * 2304" },
+  { name = "mstride", kind = "scalar", type = "u32" },
+  { name = "g64", kind = "in", elem = "f32", len = "(nb - 1) * gstride + jobs * 64" },
+  { name = "gstride", kind = "scalar", type = "u32" },
+  { name = "gain", kind = "in", elem = "f32", list = "jobs", len = "2304 * 64" },
+  { name = "forget", kind = "in", elem = "f32", list = "jobs", len = "2304 * 64" },
+  { name = "nw", kind = "in", elem = "f32", list = "jobs", len = "2304" },
+  { name = "jobs", kind = "scalar", type = "u32" },
+  { name = "ctl", kind = "out", elem = "f32", len = "(nb - 1) * cstride + jobs * 2304" },
+  { name = "cstride", kind = "scalar", type = "u32" },
+  { name = "norm", kind = "out", elem = "f32", len = "(nb - 1) * nstride + jobs * 2304" },
+  { name = "nstride", kind = "scalar", type = "u32" },
+  { name = "cnt", kind = "inout", elem = "u32", len = "nb * 4" },
+  { name = "nb", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["jobs >= 1", "jobs <= 3", "nb >= 1", "nb <= 65535", "input_step <= 2304", "cstride >= jobs * 2304", "nstride >= jobs * 2304"]
+probes = [{ input_step = 2304, xstride = 6912, mstride = 110592, gstride = 256, jobs = 3, cstride = 9216, nstride = 6912, cnt = 0, nb = 2, eps = 1e-6 }]
+
+[[launcher]]
+name = "ctl_apply_rms_bf16"
+cpp = "flat::CtlApplyRmsBf16"
+returns = "supported"
+doc = "ctl_apply_rms with BF16 gain/forget in ctl_weights_k4's [16][2304][4] layout."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "(nb - 1) * xstride + (jobs - 1) * input_step + 2304" },
+  { name = "input_step", kind = "scalar", type = "u32" },
+  { name = "xstride", kind = "scalar", type = "u32" },
+  { name = "msg", kind = "in", elem = "f32", len = "(nb - 1) * mstride + jobs * 2304" },
+  { name = "mstride", kind = "scalar", type = "u32" },
+  { name = "g64", kind = "in", elem = "f32", len = "(nb - 1) * gstride + jobs * 64" },
+  { name = "gstride", kind = "scalar", type = "u32" },
+  { name = "gain", kind = "in", elem = "bf16", list = "jobs", len = "2304 * 64" },
+  { name = "forget", kind = "in", elem = "bf16", list = "jobs", len = "2304 * 64" },
+  { name = "nw", kind = "in", elem = "f32", list = "jobs", len = "2304" },
+  { name = "jobs", kind = "scalar", type = "u32" },
+  { name = "ctl", kind = "out", elem = "f32", len = "(nb - 1) * cstride + jobs * 2304" },
+  { name = "cstride", kind = "scalar", type = "u32" },
+  { name = "norm", kind = "out", elem = "f32", len = "(nb - 1) * nstride + jobs * 2304" },
+  { name = "nstride", kind = "scalar", type = "u32" },
+  { name = "cnt", kind = "inout", elem = "u32", len = "nb * 4" },
+  { name = "nb", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["jobs >= 1", "jobs <= 3", "nb >= 1", "nb <= 65535", "input_step <= 2304", "cstride >= jobs * 2304", "nstride >= jobs * 2304"]
+probes = [{ input_step = 0, xstride = 2304, mstride = 110592, gstride = 256, jobs = 1, cstride = 9216, nstride = 2304, cnt = 0, nb = 5, eps = 1e-6 }]
+
+
+# --- fast.hpp: decode attention ---------------------------------------------------
+
+[[launcher]]
+name = "kv_prep"
+cpp = "flat::KvPrep"
+returns = "supported"
+doc = "fast::KvPrep of a verification step: per row, the K/V short convolutions of kv[b * ld ..] (K) and kv[b * ld + 1024 ..] (V) over the visit's history (read only) and the step's earlier rows of the same session, with the dynamic taps taps[b * ldd ..] (K, then V at + 32) when given, clipped and written to the session's cache at pos % rows; each row's inputs go to capture[b * 6656 ..]."
+params = [
+  { name = "kv", kind = "in", elem = "f32", len = "(rows - 1) * ld + 2048" },
+  { name = "ld", kind = "scalar", type = "u32" },
+  { name = "taps", kind = "in", elem = "f32", optional = true, len = "(rows - 1) * ldd + 64" },
+  { name = "ldd", kind = "scalar", type = "u32" },
+  { name = "wk", kind = "in", elem = "f32", len = "1024 * 4" },
+  { name = "wv", kind = "in", elem = "f32", len = "1024 * 4" },
+  { name = "pos", kind = "indices", signed = true, len = "rows", below = "1073741824" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "qk_thr", kind = "scalar", type = "f32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "capture", kind = "out", elem = "f32", len = "rows * 6656" },
+  { name = "slots", kind = "slot_step", cpp_type = "const gufo::models::inkling2::fast::SlotEntry*", stride = "48", entry = "visit", rows = "rows", row_bytes = "2048", history_bytes = "24576" },
+  { name = "slot_rows", kind = "slot_rows", of = "slots" },
+  { name = "visit", kind = "scalar", type = "u32", contract_only = true },
+  { name = "rows", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 64", "ld >= 2048", "ldd >= 64"]
+probes = [
+  { ld = 8576, ldd = 64, pos = 5, scale = 0.33, qk_thr = 10.0, eps = 1e-6, visit = 47, rows = 3, with = ["taps"] },
+  { ld = 2048, ldd = 64, pos = 70, scale = 0.33, qk_thr = 10.0, eps = 1e-6, visit = 0, rows = 2 },
+]
+
+[[launcher]]
+name = "attn_decode"
+cpp = "flat::AttnDecode"
+returns = "supported"
+doc = "fast::AttnDecode of step rows row0 .. row0 + rows: per row, attention of q (proj[b * ldp ..]) over its session's cache at the visit (window visits: the last 1024 positions) in nsplit splits of the workspaces, reduced with the sinks and the gate (proj[b * ldp + 3072 ..]) into out[b * 3072 ..]."
+params = [
+  { name = "proj", kind = "in", elem = "f32", len = "(rows - 1) * ldp + 6528" },
+  { name = "ldp", kind = "scalar", type = "u32" },
+  { name = "qscale", kind = "in", elem = "f32", len = "3072" },
+  { name = "rclip", kind = "in", elem = "f32", len = "384" },
+  { name = "bt", kind = "in", elem = "f16", len = "1024 * 16" },
+  { name = "sink", kind = "in", elem = "f32", len = "rows * 24" },
+  { name = "pos", kind = "indices", signed = true, len = "rows", below = "1073741824" },
+  { name = "out", kind = "out", elem = "f32", len = "rows * 3072" },
+  { name = "ws_o", kind = "out", elem = "f32", len = "((rows - 1) * ws_tok + 96 * nsplit - 9) * 128" },
+  { name = "ws_m", kind = "out", elem = "f32", len = "(rows - 1) * ws_tok + 96 * nsplit - 9" },
+  { name = "ws_l", kind = "out", elem = "f32", len = "(rows - 1) * ws_tok + 96 * nsplit - 9" },
+  { name = "ws_tok", kind = "scalar", type = "u32" },
+  { name = "swa", kind = "scalar", type = "bool" },
+  { name = "chunk", kind = "scalar", type = "u32" },
+  { name = "nsplit", kind = "scalar", type = "u32" },
+  { name = "qk_thr", kind = "scalar", type = "f32" },
+  { name = "r_thr", kind = "scalar", type = "f32" },
+  { name = "tau_floor", kind = "scalar", type = "f32" },
+  { name = "tau_alpha", kind = "scalar", type = "f32" },
+  { name = "slots", kind = "slot_step", cpp_type = "const gufo::models::inkling2::fast::SlotEntry*", stride = "48", entry = "visit", first = "row0", rows = "rows", row_bytes = "2048" },
+  { name = "visit", kind = "scalar", type = "u32", contract_only = true },
+  { name = "row0", kind = "scalar", type = "u32", contract_only = true },
+  { name = "rows", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 64", "ldp >= 6528", "nsplit >= 1", "nsplit <= 1024", "ws_tok >= 96 * nsplit", "chunk >= 1"]
+probes = [
+  { ldp = 8576, pos = 5, ws_tok = 768, swa = true, chunk = 128, nsplit = 8, qk_thr = 10.0, r_thr = 10.0, tau_floor = 8192.0, tau_alpha = 0.1, visit = 3, row0 = 1, rows = 3 },
+  { ldp = 8576, pos = 1500, ws_tok = 192, swa = false, chunk = 128, nsplit = 2, qk_thr = 10.0, r_thr = 10.0, tau_floor = 8192.0, tau_alpha = 0.1, visit = 47, row0 = 0, rows = 1 },
+]
+
+[[launcher]]
+name = "attn_decode_rows"
+cpp = "flat::AttnDecodeRows"
+returns = "supported"
+doc = "fast::AttnDecodeRows: attn_decode of step rows row0 .. row0 + rows (1 to 10) of a one-session step at consecutive positions on a global visit, every key tile read once for the rows of a group."
+params = [
+  { name = "proj", kind = "in", elem = "f32", len = "(rows - 1) * ldp + 6528" },
+  { name = "ldp", kind = "scalar", type = "u32" },
+  { name = "qscale", kind = "in", elem = "f32", len = "3072" },
+  { name = "rclip", kind = "in", elem = "f32", len = "384" },
+  { name = "bt", kind = "in", elem = "f16", len = "1024 * 16" },
+  { name = "sink", kind = "in", elem = "f32", len = "rows * 24" },
+  { name = "pos", kind = "indices", signed = true, len = "rows", below = "1073741824" },
+  { name = "out", kind = "out", elem = "f32", len = "rows * 3072" },
+  { name = "ws_o", kind = "out", elem = "f32", len = "((rows - 1) * ws_tok + 96 * nsplit - 9) * 128" },
+  { name = "ws_m", kind = "out", elem = "f32", len = "(rows - 1) * ws_tok + 96 * nsplit - 9" },
+  { name = "ws_l", kind = "out", elem = "f32", len = "(rows - 1) * ws_tok + 96 * nsplit - 9" },
+  { name = "ws_tok", kind = "scalar", type = "u32" },
+  { name = "nsplit", kind = "scalar", type = "u32" },
+  { name = "qk_thr", kind = "scalar", type = "f32" },
+  { name = "r_thr", kind = "scalar", type = "f32" },
+  { name = "tau_floor", kind = "scalar", type = "f32" },
+  { name = "tau_alpha", kind = "scalar", type = "f32" },
+  { name = "slots", kind = "slot_step", cpp_type = "const gufo::models::inkling2::fast::SlotEntry*", stride = "48", entry = "visit", first = "row0", rows = "rows", row_bytes = "2048", sessions = "one" },
+  { name = "visit", kind = "scalar", type = "u32", contract_only = true },
+  { name = "row0", kind = "scalar", type = "u32", contract_only = true },
+  { name = "rows", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 10", "ldp >= 6528", "nsplit >= 1", "nsplit <= 1024", "ws_tok >= 96 * nsplit"]
+probes = [
+  { ldp = 8576, pos = 9, ws_tok = 96, nsplit = 1, qk_thr = 10.0, r_thr = 10.0, tau_floor = 8192.0, tau_alpha = 0.1, visit = 5, row0 = 0, rows = 4 },
+  { ldp = 8576, pos = 3000, ws_tok = 384, nsplit = 4, qk_thr = 10.0, r_thr = 10.0, tau_floor = 8192.0, tau_alpha = 0.1, visit = 47, row0 = 2, rows = 8 },
+]
+
+[[launcher]]
+name = "attn_decode_segs"
+cpp = "flat::AttnDecodeSegs"
+returns = "supported"
+doc = "fast::AttnDecodeSegs: attn_decode of step rows row0 .. row0 + rows of several sessions on a global visit (each session's rows at consecutive positions), each session's key tiles read once for its rows."
+params = [
+  { name = "proj", kind = "in", elem = "f32", len = "(rows - 1) * ldp + 6528" },
+  { name = "ldp", kind = "scalar", type = "u32" },
+  { name = "qscale", kind = "in", elem = "f32", len = "3072" },
+  { name = "rclip", kind = "in", elem = "f32", len = "384" },
+  { name = "bt", kind = "in", elem = "f16", len = "1024 * 16" },
+  { name = "sink", kind = "in", elem = "f32", len = "rows * 24" },
+  { name = "pos", kind = "indices", signed = true, len = "rows", below = "1073741824" },
+  { name = "out", kind = "out", elem = "f32", len = "rows * 3072" },
+  { name = "ws_o", kind = "out", elem = "f32", len = "((rows - 1) * ws_tok + 96 * nsplit - 9) * 128" },
+  { name = "ws_m", kind = "out", elem = "f32", len = "(rows - 1) * ws_tok + 96 * nsplit - 9" },
+  { name = "ws_l", kind = "out", elem = "f32", len = "(rows - 1) * ws_tok + 96 * nsplit - 9" },
+  { name = "ws_tok", kind = "scalar", type = "u32" },
+  { name = "nsplit", kind = "scalar", type = "u32" },
+  { name = "qk_thr", kind = "scalar", type = "f32" },
+  { name = "r_thr", kind = "scalar", type = "f32" },
+  { name = "tau_floor", kind = "scalar", type = "f32" },
+  { name = "tau_alpha", kind = "scalar", type = "f32" },
+  { name = "slots", kind = "slot_step", cpp_type = "const gufo::models::inkling2::fast::SlotEntry*", stride = "48", entry = "visit", first = "row0", rows = "rows", row_bytes = "2048" },
+  { name = "slot_rows", kind = "slot_rows", of = "slots" },
+  { name = "visit", kind = "scalar", type = "u32", contract_only = true },
+  { name = "row0", kind = "scalar", type = "u32", contract_only = true },
+  { name = "rows", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 64", "ldp >= 6528", "nsplit >= 1", "nsplit <= 1024", "ws_tok >= 96 * nsplit"]
+probes = [{ ldp = 8576, pos = 7, ws_tok = 192, nsplit = 2, qk_thr = 10.0, r_thr = 10.0, tau_floor = 8192.0, tau_alpha = 0.1, visit = 11, row0 = 1, rows = 7 }]
+
+[[launcher]]
+name = "kv_attn_decode"
+cpp = "flat::KvAttnDecode"
+returns = "supported"
+doc = "fast::KvAttnDecode of a decode step (a session per row): kv_prep (K at proj[b * ldp + 6528 ..], V at + 7552, taps when given; writes the cache row and the histories of the visit) and attn_decode in one launch, then the reduction."
+params = [
+  { name = "proj", kind = "in", elem = "f32", len = "(rows - 1) * ldp + 8576" },
+  { name = "ldp", kind = "scalar", type = "u32" },
+  { name = "taps", kind = "in", elem = "f32", optional = true, len = "(rows - 1) * ldd + 64" },
+  { name = "ldd", kind = "scalar", type = "u32" },
+  { name = "wk", kind = "in", elem = "f32", len = "1024 * 4" },
+  { name = "wv", kind = "in", elem = "f32", len = "1024 * 4" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "qscale", kind = "in", elem = "f32", len = "3072" },
+  { name = "rclip", kind = "in", elem = "f32", len = "384" },
+  { name = "bt", kind = "in", elem = "f16", len = "1024 * 16" },
+  { name = "sink", kind = "in", elem = "f32", len = "rows * 24" },
+  { name = "pos", kind = "indices", signed = true, len = "rows", below = "1073741824" },
+  { name = "out", kind = "out", elem = "f32", len = "rows * 3072" },
+  { name = "ws_o", kind = "out", elem = "f32", len = "((rows - 1) * ws_tok + 96 * nsplit - 9) * 128" },
+  { name = "ws_m", kind = "out", elem = "f32", len = "(rows - 1) * ws_tok + 96 * nsplit - 9" },
+  { name = "ws_l", kind = "out", elem = "f32", len = "(rows - 1) * ws_tok + 96 * nsplit - 9" },
+  { name = "ws_tok", kind = "scalar", type = "u32" },
+  { name = "swa", kind = "scalar", type = "bool" },
+  { name = "chunk", kind = "scalar", type = "u32" },
+  { name = "nsplit", kind = "scalar", type = "u32" },
+  { name = "qk_thr", kind = "scalar", type = "f32" },
+  { name = "r_thr", kind = "scalar", type = "f32" },
+  { name = "tau_floor", kind = "scalar", type = "f32" },
+  { name = "tau_alpha", kind = "scalar", type = "f32" },
+  { name = "slots", kind = "slot_step", cpp_type = "const gufo::models::inkling2::fast::SlotEntry*", stride = "48", entry = "visit", rows = "rows", row_bytes = "2048", history_bytes = "24576", sessions = "distinct" },
+  { name = "visit", kind = "scalar", type = "u32", contract_only = true },
+  { name = "rows", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 64", "ldp >= 8576", "ldd >= 64", "nsplit >= 1", "nsplit <= 1024", "ws_tok >= 96 * nsplit", "chunk >= 1"]
+probes = [
+  { ldp = 8576, ldd = 64, scale = 0.33, eps = 1e-6, pos = 5, ws_tok = 768, swa = true, chunk = 128, nsplit = 8, qk_thr = 10.0, r_thr = 10.0, tau_floor = 8192.0, tau_alpha = 0.1, visit = 0, rows = 2 },
+  { ldp = 8576, ldd = 64, scale = 0.33, eps = 1e-6, pos = 100, ws_tok = 96, swa = false, chunk = 128, nsplit = 1, qk_thr = 10.0, r_thr = 10.0, tau_floor = 8192.0, tau_alpha = 0.1, visit = 47, rows = 3, with = ["taps"] },
+]
+
+[[launcher]]
+name = "rows_argmax"
+cpp = "fast::RowsArgmax"
+returns = "void"
+doc = "`out[r]` = the first maximum of the finite values of row r of x [rows][n] (0 when none); ws holds rows * 128 floats."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "rows * n" },
+  { name = "rows", kind = "scalar", type = "i32" },
+  { name = "n", kind = "scalar", type = "i32" },
+  { name = "ws", kind = "out", elem = "f32", len = "rows * 128" },
+  { name = "out", kind = "out", elem = "i32", len = "rows" },
+]
+requires = ["rows >= 1", "rows <= 1024", "n >= 1"]
+probes = [{ rows = 3, n = 100000 }, { rows = 64, n = 7 }]
+
+[[launcher]]
+name = "rows_linear_sample"
+cpp = "flat::RowsLinearSample"
+returns = "supported"
+doc = "fast::RowsLinearSample: linear sampling (temperature, optional min_p, FP64 softmax weights, uniform draw u[r] as f64 bits) of the rows with temp[r] > 0 into out[r]; other rows keep their out value."
+params = [
+  { name = "logits", kind = "in", elem = "f32", len = "rows * vocab" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "vocab", kind = "scalar", type = "u32" },
+  { name = "temp", kind = "in", elem = "f32", len = "rows" },
+  { name = "min_p", kind = "in", elem = "f32", len = "rows" },
+  { name = "u", kind = "in", elem = "u64", len = "rows" },
+  { name = "ws", kind = "out", elem = "u64", len = "rows * 129" },
+  { name = "out", kind = "out", elem = "i32", len = "rows" },
+]
+requires = ["rows >= 1", "rows <= 65535", "vocab >= 1"]
+probes = [{ rows = 4, vocab = 1000 }]
+
+
+# --- fast.hpp: prefill ------------------------------------------------------------
+
+[[launcher]]
+name = "cvt_f16"
+cpp = "fast::CvtF16"
+returns = "void"
+doc = "Binary16 copy of n floats (n a multiple of 4: the kernel can miss a partial tail)."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "n" },
+  { name = "h", kind = "out", elem = "f16", len = "n" },
+  { name = "n", kind = "scalar", type = "usize" },
+]
+requires = ["n >= 4", "n % 4 == 0"]
+probes = [{ n = 16384 }, { n = 4 }]
+
+[[launcher]]
+name = "cvt_f16_rows"
+cpp = "fast::CvtF16Rows"
+returns = "void"
+doc = "`h[r * ldh + c]` = binary16 of x[r * cols + c] (cols and ldh multiples of 4)."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "rows * cols" },
+  { name = "rows", kind = "scalar", type = "i32" },
+  { name = "cols", kind = "scalar", type = "i32" },
+  { name = "h", kind = "out", elem = "f16", len = "(rows - 1) * ldh + cols" },
+  { name = "ldh", kind = "scalar", type = "i32" },
+]
+requires = ["rows >= 1", "cols >= 4", "cols % 4 == 0", "ldh % 4 == 0", "ldh >= cols"]
+probes = [{ rows = 3, cols = 2304, ldh = 9216 }]
+
+[[launcher]]
+name = "check_bf16_exact"
+cpp = "fast::CheckBf16Exact"
+returns = "void"
+doc = "Sets `non_exact[0] = 1` when any of the n floats has non-zero low 16 bits (the caller zeroes it)."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "n" },
+  { name = "n", kind = "scalar", type = "usize" },
+  { name = "non_exact", kind = "inout", elem = "u32", len = "1" },
+]
+requires = ["n >= 1"]
+probes = [{ n = 1027 }, { n = 2 }]
+
+[[launcher]]
+name = "f32_to_bf16"
+cpp = "fast::F32ToBf16"
+returns = "void"
+doc = "High-16-bit truncation of n floats to BF16."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "n" },
+  { name = "dst", kind = "out", elem = "bf16", len = "n" },
+  { name = "n", kind = "scalar", type = "usize" },
+]
+requires = ["n >= 1"]
+probes = [{ n = 1027 }, { n = 3 }]
+
+[[launcher]]
+name = "ctl_weights_k4"
+cpp = "fast::CtlWeightsK4"
+returns = "void"
+doc = "BF16 copy of a BF16-exact F32 [rows][64] controller gain/forget matrix in the k-interleaved layout [16][rows][4]."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "rows * 64" },
+  { name = "dst", kind = "out", elem = "bf16", len = "rows * 64" },
+  { name = "rows", kind = "scalar", type = "i32" },
+]
+requires = ["rows >= 1"]
+probes = [{ rows = 2304 }]
+
+[[launcher]]
+name = "pad_rows_to_f32"
+cpp = "fast::PadRowsToF32"
+returns = "void"
+doc = "`dst` [padded_rows][cols] F32 = the rows x cols F32, F16 or BF16 weights, zero rows after them."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "src", kind = "quant", rows = "rows", cols = "cols", formats = ["F32", "F16", "BF16"] },
+  { name = "src_type", kind = "format", of = "src" },
+  { name = "rows", kind = "scalar", type = "i32" },
+  { name = "padded_rows", kind = "scalar", type = "i32" },
+  { name = "cols", kind = "scalar", type = "i32" },
+  { name = "dst", kind = "out", elem = "f32", len = "padded_rows * cols" },
+]
+requires = ["rows >= 1", "padded_rows >= rows", "cols >= 1"]
+probes = [{ src = "BF16", rows = 24, padded_rows = 64, cols = 2304 }, { src = "F32", rows = 3, padded_rows = 3, cols = 5 }]
+
+[[launcher]]
+name = "gemm_dense"
+cpp = "flat::GemmDense"
+returns = "supported"
+doc = "fast::GemmDense: `out[t * m + r]` = W[r] . ah[t] for t < tokens (binary16 activations [tokens][k]) over the work items gemm_dense_items wrote for these tokens and `tile` (64 or 128; m a multiple of it; k 2304 or 3072, or 9216 with 64-token items). The items may sit in a buffer bounded for more tokens: its bound is `item_bound`."
+params = [
+  { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["Q8_0"] },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "ah", kind = "in", elem = "f16", len = "tokens * k" },
+  { name = "out", kind = "out", elem = "f32", len = "tokens * m" },
+  { name = "items", kind = "indices", signed = true, len = "1 + 3 * ((tokens + tile - 1) / tile)", below = "item_bound", produced_by = "gemm_dense_items", tag = "tokens * 256 + tile" },
+  { name = "tokens", kind = "scalar", type = "u32" },
+  { name = "tile", kind = "scalar", type = "u32" },
+  { name = "item_bound", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["tokens >= 1", "tile >= 64", "tile <= 128", "tile % 64 == 0", "tokens <= 1024 * tile", "m >= 1", "tokens + 1 <= item_bound"]
+probes = [
+  { w = "Q8_0", m = 384, k = 2304, items = 1, tokens = 70, tile = 64, item_bound = 4097 },
+  { w = "Q8_0", m = 2304, k = 3072, items = 1, tokens = 300, tile = 128, item_bound = 4097 },
+]
+
+[[launcher]]
+name = "gemm_dense_items"
+cpp = "flat::GemmDenseItems"
+returns = "void"
+doc = "fast::DenseItemsOf: the work items of gemm_dense over `tokens` rows in `tile`-row items, once per shape: the item count n = ceil(tokens / tile), then n experts (0), n first rows and n row counts."
+params = [
+  { name = "items", kind = "indices_out", signed = true, len = "1 + 3 * ((tokens + tile - 1) / tile)", below = "tokens + 1", tag = "tokens * 256 + tile" },
+  { name = "tokens", kind = "scalar", type = "u32" },
+  { name = "tile", kind = "scalar", type = "u32" },
+]
+requires = ["tokens >= 1", "tile >= 64", "tile <= 128", "tile % 64 == 0", "tokens <= 1024 * tile"]
+probes = [{ tokens = 70, tile = 64 }, { tokens = 4096, tile = 128 }]
+
+[[launcher]]
+name = "moe_route"
+cpp = "flat::MoeRoute"
+returns = "supported"
+doc = "fast::MoeRoute: the p = 8 * tokens (token, slot) pairs grouped by expert into `tile`-pair items (tile 32, 64 or 128), derived from exactly these IDs: `route` holds MoeWs's index arrays (moe_route words: cnt 128, goff 129, fill 128, nitems 1, three item lists of (p + tile - 1) / tile + 128, postok p, pair p; the item lists past `nitems` keep earlier values, which the expert kernels never read), posw[pos] the weight of sorted pair pos. Trusted: every item's start + count <= p."
+params = [
+  { name = "ids", kind = "indices", signed = true, len = "p", below = "experts" },
+  { name = "wts", kind = "in", elem = "f32", len = "p" },
+  { name = "route", kind = "indices_out", signed = true, len = "386 + 3 * ((p + tile - 1) / tile + 128) + 2 * p", below = "p + 129", derived_from = "ids", tag = "p * 65536 + tile * 256 + experts" },
+  { name = "posw", kind = "out", elem = "f32", len = "p" },
+  { name = "p", kind = "scalar", type = "u32" },
+  { name = "tile", kind = "scalar", type = "u32" },
+  { name = "experts", kind = "scalar", type = "u32", contract_only = true },
+]
+requires = ["p >= 8", "p % 8 == 0", "tile >= 1", "tile <= 128", "experts >= 1", "experts <= 128"]
+probes = [{ p = 64, tile = 32, experts = 2 }, { p = 4096, tile = 128, experts = 128 }]
+
+[[launcher]]
+name = "moe_gu_prefill"
+cpp = "flat::MoeGuPrefill"
+returns = "supported"
+doc = "fast::MoeGuPrefill: act16[pos][1152] (binary16) = SITU(gate, up) of sorted pair pos over the binary16 rows ah [p / 8][2304], items from moe_route of the same IDs and tile. The route may sit in a buffer bounded for more pairs: its bound is `route_bound`."
+params = [
+  { name = "w", kind = "quant", rows = "experts * 2304", cols = "2304", formats = ["Q8_0", "NVFP4"] },
+  { name = "w_type", kind = "format", of = "w" },
+  { name = "escale", kind = "in", elem = "f32", optional = true, len = "experts" },
+  { name = "ah", kind = "in", elem = "f16", len = "p / 8 * 2304" },
+  { name = "act16", kind = "out", elem = "f16", len = "p * 1152" },
+  { name = "ids", kind = "indices", signed = true, len = "p", below = "experts" },
+  { name = "route", kind = "indices", signed = true, len = "386 + 3 * ((p + tile - 1) / tile + 128) + 2 * p", below = "route_bound", derived_from = "ids", tag = "p * 65536 + tile * 256 + experts" },
+  { name = "p", kind = "scalar", type = "u32" },
+  { name = "tile", kind = "scalar", type = "u32" },
+  { name = "beta", kind = "scalar", type = "f32" },
+  { name = "lb", kind = "scalar", type = "f32" },
+  { name = "experts", kind = "scalar", type = "u32", contract_only = true },
+  { name = "route_bound", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["p >= 8", "p % 8 == 0", "tile >= 1", "tile <= 128", "experts >= 1", "experts <= 128", "p + 129 <= route_bound"]
+probes = [{ w = "NVFP4", route = 0, p = 64, tile = 32, beta = 4.0, lb = 25.0, experts = 2, with = ["escale"], route_bound = 40000 }]
+
+[[launcher]]
+name = "moe_down_prefill"
+cpp = "flat::MoeDownPrefill"
+returns = "supported"
+doc = "fast::MoeDownPrefill: `pairs[pair][2304]` = posw * W[e] . act16[pos] of every sorted pair (summed per token by moe_tail), items from moe_route of the same IDs and tile. The route may sit in a buffer bounded for more pairs: its bound is `route_bound`."
+params = [
+  { name = "w", kind = "quant", rows = "experts * 2304", cols = "1152", formats = ["Q8_0", "NVFP4"] },
+  { name = "w_type", kind = "format", of = "w" },
+  { name = "escale", kind = "in", elem = "f32", optional = true, len = "experts" },
+  { name = "act16", kind = "in", elem = "f16", len = "p * 1152" },
+  { name = "pairs", kind = "out", elem = "f32", len = "p * 2304" },
+  { name = "ids", kind = "indices", signed = true, len = "p", below = "experts" },
+  { name = "route", kind = "indices", signed = true, len = "386 + 3 * ((p + tile - 1) / tile + 128) + 2 * p", below = "route_bound", derived_from = "ids", tag = "p * 65536 + tile * 256 + experts" },
+  { name = "posw", kind = "in", elem = "f32", len = "p" },
+  { name = "p", kind = "scalar", type = "u32" },
+  { name = "tile", kind = "scalar", type = "u32" },
+  { name = "experts", kind = "scalar", type = "u32", contract_only = true },
+  { name = "route_bound", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["p >= 8", "p % 8 == 0", "tile >= 1", "tile <= 128", "experts >= 1", "experts <= 128", "p + 129 <= route_bound"]
+probes = [{ w = "Q8_0", route = 0, p = 64, tile = 128, experts = 2, route_bound = 40000 }]
+
+[[launcher]]
+name = "moe_tail"
+cpp = "fast::MoeTail"
+returns = "void"
+doc = "`cur[t] += post-conv(sum of the 8 slot rows of pairs [t][8][c]) * scale` with the history `state` [c][3], which then advances by the t inputs."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "pairs", kind = "in", elem = "f32", len = "t * 8 * c" },
+  { name = "state", kind = "inout", elem = "f32", len = "c * 3" },
+  { name = "w", kind = "in", elem = "f32", len = "c * 4" },
+  { name = "cur", kind = "inout", elem = "f32", len = "t * c" },
+  { name = "t", kind = "scalar", type = "i32" },
+  { name = "c", kind = "scalar", type = "i32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+]
+requires = ["t >= 1", "t <= 1048560", "c >= 1"]
+probes = [{ t = 17, c = 2304, scale = 0.45 }, { t = 1, c = 10, scale = 1.0 }]
+
+[[launcher]]
+name = "moe_tail_state_capture"
+cpp = "fast::MoeTailStateCapture"
+returns = "void"
+doc = "The history moe_tail would leave after the first t rows of pairs, from old_state into dst_state."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "pairs", kind = "in", elem = "f32", len = "t * 8 * c" },
+  { name = "old_state", kind = "in", elem = "f32", len = "c * 3" },
+  { name = "dst_state", kind = "out", elem = "f32", len = "c * 3" },
+  { name = "t", kind = "scalar", type = "i32" },
+  { name = "c", kind = "scalar", type = "i32" },
+]
+requires = ["t >= 1", "c >= 1"]
+probes = [{ t = 2, c = 2304 }]
+
+[[launcher]]
+name = "conv_add"
+cpp = "fast::ConvAdd"
+returns = "void"
+doc = "`cur[t] += post-conv(x[t]) * scale` with the history `state` [c][3], which then advances (conv, conv_state_update and add in one pass)."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "t * c" },
+  { name = "state", kind = "inout", elem = "f32", len = "c * 3" },
+  { name = "w", kind = "in", elem = "f32", len = "c * 4" },
+  { name = "cur", kind = "inout", elem = "f32", len = "t * c" },
+  { name = "t", kind = "scalar", type = "i32" },
+  { name = "c", kind = "scalar", type = "i32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+]
+requires = ["t >= 1", "t <= 1048560", "c >= 1"]
+probes = [{ t = 33, c = 2304, scale = 0.45 }]
+
+[[launcher]]
+name = "attn_prefill"
+cpp = "flat::AttnPrefill"
+returns = "supported"
+doc = "fast::AttnPrefill of n tokens from position pos0: the K/V short convolutions (histories conv[0 .. 6144), taps kdyn/vdyn [n][32] when given) written to the caches kc/vc (row p % cap), the Q/R prologue into the scratch qn/rn, then flash attention with sinks and the gate into out (F32) or out16 (binary16)."
+params = [
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "pos0", kind = "scalar", type = "u32" },
+  { name = "cap", kind = "scalar", type = "u32" },
+  { name = "swa", kind = "scalar", type = "bool" },
+  { name = "kraw", kind = "in", elem = "f32", len = "n * 1024" },
+  { name = "vraw", kind = "in", elem = "f32", len = "n * 1024" },
+  { name = "conv", kind = "in", elem = "f32", len = "2048 * 3" },
+  { name = "kw", kind = "in", elem = "f32", len = "1024 * 4" },
+  { name = "vw", kind = "in", elem = "f32", len = "1024 * 4" },
+  { name = "kdyn", kind = "in", elem = "f32", optional = true, len = "n * 32" },
+  { name = "vdyn", kind = "in", elem = "f32", optional = true, len = "n * 32" },
+  { name = "conv_scale", kind = "scalar", type = "f32" },
+  { name = "q", kind = "in", elem = "f32", len = "n * 3072" },
+  { name = "r", kind = "in", elem = "f32", len = "n * 384" },
+  { name = "qscale", kind = "in", elem = "f32", len = "3072" },
+  { name = "rclip", kind = "in", elem = "f32", len = "384" },
+  { name = "kc", kind = "inout", elem = "f16", len = "cap * 1024" },
+  { name = "vc", kind = "inout", elem = "f16", len = "cap * 1024" },
+  { name = "qn", kind = "out", elem = "f16", len = "n * 3072" },
+  { name = "rn", kind = "out", elem = "f32", len = "n * 384" },
+  { name = "bt", kind = "in", elem = "f16", len = "1024 * 16" },
+  { name = "sink", kind = "in", elem = "f32", len = "n * 24" },
+  { name = "gate", kind = "in", elem = "f32", optional = true, len = "n * 3072" },
+  { name = "out", kind = "out", elem = "f32", optional = true, len = "n * 3072" },
+  { name = "out16", kind = "out", elem = "f16", optional = true, len = "n * 3072" },
+  { name = "qk_thr", kind = "scalar", type = "f32" },
+  { name = "r_thr", kind = "scalar", type = "f32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "tau_floor", kind = "scalar", type = "f32" },
+  { name = "tau_alpha", kind = "scalar", type = "f32" },
+]
+requires = ["n >= 1", "cap >= 1", "pos0 + n <= 1073741824"]
+probes = [
+  { n = 70, pos0 = 10, cap = 2048, swa = false, conv_scale = 0.33, qk_thr = 10.0, r_thr = 10.0, eps = 1e-6, tau_floor = 8192.0, tau_alpha = 0.1, with = ["kdyn", "vdyn", "gate", "out"] },
+  { n = 600, pos0 = 1100, cap = 1624, swa = true, conv_scale = 0.45, qk_thr = 10.0, r_thr = 10.0, eps = 1e-6, tau_floor = 8192.0, tau_alpha = 0.1, with = ["gate", "out16"] },
+  { n = 520, pos0 = 1030, cap = 2048, swa = false, conv_scale = 0.33, qk_thr = 10.0, r_thr = 10.0, eps = 1e-6, tau_floor = 8192.0, tau_alpha = 0.1, with = ["out16"] },
+]
+
+[[launcher]]
+name = "ctl_prefill"
+cpp = "flat::CtlPrefill"
+returns = "supported"
+doc = "fast::CtlPrefill (F32 weights) over t tokens: job j < jobs (1 to 3) reads x[t * ldx + j * input_step ..] (input_step 0 or 2304), msg[t * ldm + j * 2304 ..], the inverse RMS minv[j * t + t'] and xinv[(input_step ? j * t : 0) + t'] when given, down [64][4608], gain and forget [2304][64], and writes g64[j] [t][64] and out[j] [t][2304]."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "(t - 1) * ldx + (jobs - 1) * input_step + 2304" },
+  { name = "input_step", kind = "scalar", type = "u32" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "msg", kind = "in", elem = "f32", len = "(t - 1) * ldm + jobs * 2304" },
+  { name = "ldm", kind = "scalar", type = "u32" },
+  { name = "minv", kind = "in", elem = "f32", optional = true, len = "jobs * t" },
+  { name = "xinv", kind = "in", elem = "f32", optional = true, len = "jobs * t" },
+  { name = "down", kind = "in", elem = "f32", list = "jobs", len = "64 * 4608" },
+  { name = "gain", kind = "in", elem = "f32", list = "jobs", len = "2304 * 64" },
+  { name = "forget", kind = "in", elem = "f32", list = "jobs", len = "2304 * 64" },
+  { name = "g64", kind = "out", elem = "f32", list = "jobs", len = "t * 64" },
+  { name = "out", kind = "out", elem = "f32", list = "jobs", len = "t * 2304" },
+  { name = "jobs", kind = "scalar", type = "u32" },
+  { name = "t", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["jobs >= 1", "jobs <= 3", "t >= 1", "t <= 65535", "input_step <= 2304"]
+probes = [
+  { input_step = 2304, ldx = 6912, ldm = 9216, jobs = 3, t = 5, eps = 1e-6, with = ["minv", "xinv"] },
+  { input_step = 0, ldx = 2304, ldm = 9216, jobs = 1, t = 800, eps = 1e-6 },
+  { input_step = 2304, ldx = 6912, ldm = 9216, jobs = 2, t = 400, eps = 1e-6, with = ["xinv"] },
+]
+
+[[launcher]]
+name = "ctl_prefill_bf16"
+cpp = "flat::CtlPrefillBf16"
+returns = "supported"
+doc = "ctl_prefill with BF16 down, gain and forget matrices (f32_to_bf16 copies)."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "(t - 1) * ldx + (jobs - 1) * input_step + 2304" },
+  { name = "input_step", kind = "scalar", type = "u32" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "msg", kind = "in", elem = "f32", len = "(t - 1) * ldm + jobs * 2304" },
+  { name = "ldm", kind = "scalar", type = "u32" },
+  { name = "minv", kind = "in", elem = "f32", optional = true, len = "jobs * t" },
+  { name = "xinv", kind = "in", elem = "f32", optional = true, len = "jobs * t" },
+  { name = "down", kind = "in", elem = "bf16", list = "jobs", len = "64 * 4608" },
+  { name = "gain", kind = "in", elem = "bf16", list = "jobs", len = "2304 * 64" },
+  { name = "forget", kind = "in", elem = "bf16", list = "jobs", len = "2304 * 64" },
+  { name = "g64", kind = "out", elem = "f32", list = "jobs", len = "t * 64" },
+  { name = "out", kind = "out", elem = "f32", list = "jobs", len = "t * 2304" },
+  { name = "jobs", kind = "scalar", type = "u32" },
+  { name = "t", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["jobs >= 1", "jobs <= 3", "t >= 1", "t <= 65535", "input_step <= 2304"]
+probes = [{ input_step = 2304, ldx = 6912, ldm = 9216, jobs = 3, t = 100, eps = 1e-6, with = ["minv", "xinv"] }]
+
+[[launcher]]
+name = "ctl_prefill_norm"
+cpp = "flat::CtlPrefillNorm"
+returns = "supported"
+doc = "ctl_prefill_bf16 with the input norms (nw[j]) fused into the apply, which reads gain4/forget4 in ctl_weights_k4's layout: job j writes its normalised rows to half[j] (binary16 [t][2304]) and, when given, out_j (F32 [t][2304]); out_j is absent for j >= jobs."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "(t - 1) * ldx + (jobs - 1) * input_step + 2304" },
+  { name = "input_step", kind = "scalar", type = "u32" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "msg", kind = "in", elem = "f32", len = "(t - 1) * ldm + jobs * 2304" },
+  { name = "ldm", kind = "scalar", type = "u32" },
+  { name = "minv", kind = "in", elem = "f32", optional = true, len = "jobs * t" },
+  { name = "xinv", kind = "in", elem = "f32", optional = true, len = "jobs * t" },
+  { name = "down", kind = "in", elem = "bf16", list = "jobs", len = "64 * 4608" },
+  { name = "gain4", kind = "in", elem = "bf16", list = "jobs", len = "2304 * 64" },
+  { name = "forget4", kind = "in", elem = "bf16", list = "jobs", len = "2304 * 64" },
+  { name = "nw", kind = "in", elem = "f32", list = "jobs", len = "2304" },
+  { name = "g64", kind = "out", elem = "f32", list = "jobs", len = "t * 64" },
+  { name = "half", kind = "out", elem = "f16", list = "jobs", len = "t * 2304" },
+  { name = "jobs", kind = "scalar", type = "u32" },
+  { name = "out0", kind = "out", elem = "f32", optional = true, len = "t * 2304" },
+  { name = "out1", kind = "out", elem = "f32", optional = true, len = "t * 2304" },
+  { name = "out2", kind = "out", elem = "f32", optional = true, len = "t * 2304" },
+  { name = "t", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["jobs >= 1", "jobs <= 3", "t >= 1", "t <= 65535", "input_step <= 2304"]
+probes = [
+  { input_step = 2304, ldx = 6912, ldm = 9216, jobs = 3, t = 515, eps = 1e-6, with = ["minv", "xinv", "out0", "out1", "out2"] },
+  { input_step = 0, ldx = 2304, ldm = 9216, jobs = 1, t = 512, eps = 1e-6, with = ["out0"] },
+]
+
+[[launcher]]
+name = "router_prefill"
+cpp = "flat::RouterPrefill"
+returns = "supported"
+doc = "fast::RouterPrefill: `logits[t][r]` = W[r] . x[t] for the F32 [128][2304] router."
+params = [
+  { name = "w", kind = "in", elem = "f32", len = "128 * 2304" },
+  { name = "x", kind = "in", elem = "f32", len = "t * 2304" },
+  { name = "logits", kind = "out", elem = "f32", len = "t * 128" },
+  { name = "t", kind = "scalar", type = "u32" },
+]
+requires = ["t >= 1", "t <= 65535"]
+probes = [{ t = 3 }, { t = 1000 }]
+
+[[launcher]]
+name = "router_prefill_bf16"
+cpp = "flat::RouterPrefillBf16"
+returns = "supported"
+doc = "router_prefill over the BF16 copy of the router weights."
+params = [
+  { name = "w", kind = "in", elem = "bf16", len = "128 * 2304" },
+  { name = "x", kind = "in", elem = "f32", len = "t * 2304" },
+  { name = "logits", kind = "out", elem = "f32", len = "t * 128" },
+  { name = "t", kind = "scalar", type = "u32" },
+]
+requires = ["t >= 1", "t <= 65535"]
+probes = [{ t = 400 }]
+
+[[launcher]]
+name = "topk_prefill"
+cpp = "fast::TopkPrefill"
+returns = "void"
+doc = "Sigmoid, biased top-8 and renormalisation (x rscale) of router logits [t][128]; IDs are always below 128."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "logits", kind = "in", elem = "f32", len = "t * 128" },
+  { name = "bias", kind = "in", elem = "f32", len = "128" },
+  { name = "ids", kind = "indices_out", signed = true, len = "t * 8", below = "128" },
+  { name = "wts", kind = "out", elem = "f32", len = "t * 8" },
+  { name = "t", kind = "scalar", type = "i32" },
+  { name = "rscale", kind = "scalar", type = "f32" },
+]
+requires = ["t >= 1"]
+probes = [{ t = 9, rscale = 2.5 }]
+
+[[launcher]]
+name = "skinny_prefill"
+cpp = "fast::SkinnyPrefill"
+returns = "void"
+doc = "`out[t * ldo + r]` = W[r] . x[t * ldx ..] for r < rows (1 to 32) of the F32 [.][2304] weights (pad_rows_to_f32 copies; the kernel reads rows 0 .. 32)."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "(t - 1) * ldx + 2304" },
+  { name = "ldx", kind = "scalar", type = "i32" },
+  { name = "w", kind = "in", elem = "f32", len = "32 * 2304" },
+  { name = "rows", kind = "scalar", type = "i32" },
+  { name = "out", kind = "out", elem = "f32", len = "(t - 1) * ldo + rows" },
+  { name = "ldo", kind = "scalar", type = "i32" },
+  { name = "t", kind = "scalar", type = "i32" },
+]
+requires = ["rows >= 1", "rows <= 32", "ldo >= rows", "ldx >= 2304", "t >= 1"]
+probes = [
+  { ldx = 2304, rows = 24, ldo = 24, t = 17 },
+  { ldx = 6912, rows = 32, ldo = 32, t = 1000 },
+]
+
+# --- vision/vision_encoder.hip: the vision encoder (adapters_vision.hip) -------
+#
+# Gufo's vision kernels, launched with VisionEncoder::Impl::EncodeFast's grids
+# by the flat adapters of adapters_vision.hip, which includes the kernel
+# source once (its kernels sit in an anonymous namespace) and compiles with
+# the extension's -O3. Rows are 1024 values (16 heads of 64), the FFN 4096
+# and a merged token 4096; patches hold 20 x 20 x 3 values (1200) and the
+# position table 32 x 32 rows. Binary16 operands (`f16`) must be 16-byte
+# aligned with row strides of whole 8-value chunks; the f16 GEMMs (FastGemm)
+# take N in 128-column tiles and K in steps of 32, read A rows past m - 1 as
+# row m - 1 and refuse other geometry. V^T rows hold `ldvt` keys, a multiple
+# of 128 the attention reads whole tiles of. The QKV epilogue reads the RoPE
+# table for every row of its 128-row tiles (rows past m too, unused), so
+# the table must reach the position of the last tile row.
+
+[[source]]
+path = "src/models/inkling2/kernels/adapters_vision.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+
+[[launcher]]
+name = "vision_patchify"
+cpp = "flat::VisionPatchify"
+returns = "supported"
+doc = "k_patchify: the RGB8 image ([height][width][3]) as grid_h x grid_w patches of 1200 values ordered channel, row, column; -1 past the image; `(v - mean255[c]) / std255[c]`."
+params = [
+  { name = "image", kind = "in", elem = "u8", len = "width * height * 3" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "height", kind = "scalar", type = "u32" },
+  { name = "grid_w", kind = "scalar", type = "u32" },
+  { name = "grid_h", kind = "scalar", type = "u32" },
+  { name = "mean255", kind = "in", elem = "f32", len = "3" },
+  { name = "std255", kind = "in", elem = "f32", len = "3" },
+  { name = "patches", kind = "out", elem = "f32", len = "grid_w * grid_h * 1200" },
+]
+requires = ["width >= 1", "height >= 1", "grid_w >= 1", "grid_h >= 1"]
+probes = [
+  { width = 40, height = 28, grid_w = 2, grid_h = 2 },
+  { width = 100, height = 61, grid_w = 6, grid_h = 4 },
+]
+
+[[launcher]]
+name = "vision_gemm_f32"
+cpp = "flat::VisionGemmF32"
+returns = "supported"
+doc = "The patch embedding (k_gemm_ref<F32, store>, 64 x 64 tiles): `c[i * ldc + j] = a[i * lda ..] . w[j * ldw ..]` over k values for i < m, j < n, FP32."
+params = [
+  { name = "a", kind = "in", elem = "f32", len = "(m - 1) * lda + k" },
+  { name = "lda", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f32", len = "(n - 1) * ldw + k" },
+  { name = "ldw", kind = "scalar", type = "u32" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "c", kind = "out", elem = "f32", len = "(m - 1) * ldc + n" },
+  { name = "ldc", kind = "scalar", type = "u32" },
+]
+requires = ["m >= 1", "n >= 1", "k >= 1", "lda >= k", "ldw >= k", "ldc >= n"]
+probes = [
+  { lda = 1200, ldw = 1200, m = 4, n = 1024, k = 1200, ldc = 1024 },
+  { lda = 40, ldw = 37, m = 70, n = 65, k = 37, ldc = 66 },
+]
+
+[[launcher]]
+name = "vision_embed"
+cpp = "flat::VisionEmbed"
+returns = "supported"
+doc = "k_embed: `x` row 0 = cls + cls_pos, row 1 + p = patch row p + the 32 x 32 position table resized bilinearly (align_corners false) to grid_h x grid_w."
+params = [
+  { name = "patch_rows", kind = "in", elem = "f32", len = "grid_w * grid_h * 1024" },
+  { name = "cls", kind = "in", elem = "f32", len = "1024" },
+  { name = "cls_pos", kind = "in", elem = "f32", len = "1024" },
+  { name = "pos", kind = "in", elem = "f32", len = "32 * 32 * 1024" },
+  { name = "grid_w", kind = "scalar", type = "u32" },
+  { name = "grid_h", kind = "scalar", type = "u32" },
+  { name = "x", kind = "out", elem = "f32", len = "(grid_w * grid_h + 1) * 1024" },
+]
+requires = ["grid_w >= 1", "grid_h >= 1"]
+probes = [{ grid_w = 2, grid_h = 2 }, { grid_w = 7, grid_h = 3 }]
+
+[[launcher]]
+name = "vision_layer_norm_in_place"
+cpp = "flat::VisionLayerNormInPlace"
+returns = "supported"
+doc = "k_layernorm<float> of `rows` rows of 1024 in place (every value is read before any is written)."
+params = [
+  { name = "x", kind = "inout", elem = "f32", len = "rows * 1024" },
+  { name = "w", kind = "in", elem = "f32", len = "1024" },
+  { name = "b", kind = "in", elem = "f32", len = "1024" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["rows >= 1"]
+probes = [{ rows = 5, eps = 1e-5 }]
+
+[[launcher]]
+name = "vision_layer_norm_half"
+cpp = "flat::VisionLayerNormHalf"
+returns = "supported"
+doc = "k_layernorm<_Float16>: rows of 1024 to binary16 rows of stride ldy."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * 1024" },
+  { name = "w", kind = "in", elem = "f32", len = "1024" },
+  { name = "b", kind = "in", elem = "f32", len = "1024" },
+  { name = "y", kind = "out", elem = "f16", len = "(rows - 1) * ldy + 1024" },
+  { name = "ldy", kind = "scalar", type = "u32" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["rows >= 1", "ldy >= 1024"]
+probes = [{ ldy = 1040, rows = 5, eps = 1e-5 }, { ldy = 1024, rows = 3, eps = 1e-5 }]
+
+[[launcher]]
+name = "vision_rope_table"
+cpp = "flat::VisionRopeTable"
+returns = "supported"
+doc = "k_rope_table: `rope[p][i] = (cos, sin)(p * theta^(-2i/32))` for p < positions, i < 16 (float pairs)."
+params = [
+  { name = "rope", kind = "out", elem = "f32", len = "positions * 32" },
+  { name = "positions", kind = "scalar", type = "u32" },
+  { name = "theta", kind = "scalar", type = "f32" },
+]
+requires = ["positions >= 1"]
+probes = [{ positions = 3, theta = 10000.0 }, { positions = 129, theta = 10000.0 }]
+
+[[launcher]]
+name = "vision_gemm_qkv"
+cpp = "flat::VisionGemmQkv"
+returns = "supported"
+doc = "FastGemm<kFQkv> of the fused Wq | Wk | Wv (3072 rows of k): columns 0..1023 + bias to `q` (2-D RoPE from `rope`, times qscale), 1024..2047 to `key` (RoPE), 2048.. to `vt` transposed ([1024][ldvt], rows past m up to the next 16 written too); binary16."
+params = [
+  { name = "a", kind = "in", elem = "f16", len = "(m - 1) * lda + k" },
+  { name = "lda", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f16", len = "3071 * ldw + k" },
+  { name = "ldw", kind = "scalar", type = "u32" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "bias", kind = "in", elem = "f32", len = "3072" },
+  { name = "q", kind = "out", elem = "f16", len = "m * 1024" },
+  { name = "key", kind = "out", elem = "f16", len = "m * 1024" },
+  { name = "vt", kind = "out", elem = "f16", len = "1024 * ldvt" },
+  { name = "ldvt", kind = "scalar", type = "u32" },
+  { name = "grid_w", kind = "scalar", type = "u32" },
+  { name = "qscale", kind = "scalar", type = "f32" },
+  { name = "rope", kind = "in", elem = "f32", len = "rope_rows * 32" },
+  { name = "rope_rows", kind = "scalar", type = "u32", contract_only = true },
+]
+requires = [
+  "m >= 1", "k >= 32", "k % 32 == 0", "lda >= k", "ldw >= k", "lda % 8 == 0",
+  "ldw % 8 == 0", "ldvt % 128 == 0", "ldvt >= m", "grid_w >= 1",
+  "grid_w + 1 <= rope_rows", "((m + 127) / 128 * 128 - 2) / grid_w + 2 <= rope_rows",
+]
+probes = [
+  { lda = 72, ldw = 72, m = 5, k = 64, ldvt = 128, grid_w = 2, qscale = 0.18, rope_rows = 65 },
+  { lda = 1040, ldw = 1040, m = 130, k = 1024, ldvt = 256, grid_w = 16, qscale = 0.18, rope_rows = 18 },
+]
+
+[[launcher]]
+name = "vision_attention"
+cpp = "flat::VisionAttention"
+returns = "supported"
+doc = "k_attn_h: full attention of n tokens per head over the binary16 q, key and vt of `vision_gemm_qkv` (keys past n masked), binary16 output rows of stride ldo."
+params = [
+  { name = "q", kind = "in", elem = "f16", len = "n * 1024" },
+  { name = "k", kind = "in", elem = "f16", len = "n * 1024" },
+  { name = "vt", kind = "in", elem = "f16", len = "1024 * ldvt" },
+  { name = "ldvt", kind = "scalar", type = "u32" },
+  { name = "out", kind = "out", elem = "f16", len = "(n - 1) * ldo + 1024" },
+  { name = "ldo", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+]
+requires = ["n >= 1", "ldvt % 128 == 0", "ldvt >= n", "ldo >= 1024", "ldo % 8 == 0"]
+probes = [{ ldvt = 128, ldo = 1040, n = 5 }, { ldvt = 384, ldo = 1024, n = 300 }]
+
+[[launcher]]
+name = "vision_gemm_res_scale"
+cpp = "flat::VisionGemmResScale"
+returns = "supported"
+doc = "FastGemm<kFResScale>: `c[i * ldc + j] += ls[j] * (a[i] . w[j] + bias[j])` for i < m, j < n (no bias: 0)."
+params = [
+  { name = "a", kind = "in", elem = "f16", len = "(m - 1) * lda + k" },
+  { name = "lda", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f16", len = "(n - 1) * ldw + k" },
+  { name = "ldw", kind = "scalar", type = "u32" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "bias", kind = "in", elem = "f32", optional = true, len = "n" },
+  { name = "ls", kind = "in", elem = "f32", len = "n" },
+  { name = "c", kind = "inout", elem = "f32", len = "(m - 1) * ldc + n" },
+  { name = "ldc", kind = "scalar", type = "u32" },
+]
+requires = [
+  "m >= 1", "n >= 128", "n % 128 == 0", "k >= 32", "k % 32 == 0", "lda >= k",
+  "ldw >= k", "lda % 8 == 0", "ldw % 8 == 0", "ldc >= n",
+]
+probes = [
+  { lda = 72, ldw = 72, m = 5, n = 128, k = 64, ldc = 128, with = ["bias"] },
+  { lda = 4112, ldw = 4112, m = 200, n = 256, k = 4096, ldc = 260 },
+]
+
+[[launcher]]
+name = "vision_gemm_gelu_half"
+cpp = "flat::VisionGemmGeluHalf"
+returns = "supported"
+doc = "FastGemm<kFGeluH>: `h[i * ldh + j] = f16(gelu_erf(a[i] . w[j] + bias[j]))` for i < m, j < n (no bias: 0)."
+params = [
+  { name = "a", kind = "in", elem = "f16", len = "(m - 1) * lda + k" },
+  { name = "lda", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f16", len = "(n - 1) * ldw + k" },
+  { name = "ldw", kind = "scalar", type = "u32" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "bias", kind = "in", elem = "f32", optional = true, len = "n" },
+  { name = "h", kind = "out", elem = "f16", len = "(m - 1) * ldh + n" },
+  { name = "ldh", kind = "scalar", type = "u32" },
+]
+requires = [
+  "m >= 1", "n >= 128", "n % 128 == 0", "k >= 32", "k % 32 == 0", "lda >= k",
+  "ldw >= k", "lda % 8 == 0", "ldw % 8 == 0", "ldh >= n",
+]
+probes = [
+  { lda = 72, ldw = 72, m = 5, n = 256, k = 64, ldh = 264, with = ["bias"] },
+  { lda = 1040, ldw = 1040, m = 130, n = 128, k = 1024, ldh = 128 },
+]
+
+[[launcher]]
+name = "vision_gemm_store"
+cpp = "flat::VisionGemmStore"
+returns = "supported"
+doc = "FastGemm<kFStore>: `c[i * ldc + j] = a[i] . w[j] + bias[j]` for i < m, j < n (no bias: 0)."
+params = [
+  { name = "a", kind = "in", elem = "f16", len = "(m - 1) * lda + k" },
+  { name = "lda", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f16", len = "(n - 1) * ldw + k" },
+  { name = "ldw", kind = "scalar", type = "u32" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "bias", kind = "in", elem = "f32", optional = true, len = "n" },
+  { name = "c", kind = "out", elem = "f32", len = "(m - 1) * ldc + n" },
+  { name = "ldc", kind = "scalar", type = "u32" },
+]
+requires = [
+  "m >= 1", "n >= 128", "n % 128 == 0", "k >= 32", "k % 32 == 0", "lda >= k",
+  "ldw >= k", "lda % 8 == 0", "ldw % 8 == 0", "ldc >= n",
+]
+probes = [
+  { lda = 72, ldw = 72, m = 3, n = 128, k = 64, ldc = 130, with = ["bias"] },
+  { lda = 4112, ldw = 4112, m = 129, n = 2304, k = 4096, ldc = 2304 },
+]
+
+[[launcher]]
+name = "vision_merge_half"
+cpp = "flat::VisionMergeHalf"
+returns = "supported"
+doc = "k_merge_h: patch rows 1.. of `x` (grid_w per row) as tok_h x tok_w merged tokens of 4096 binary16 values, token (i, j) = patches (2i + dh, 2j + dw) in (dh, dw, value) order, rows of stride ldm."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "(1 + grid_w * 2 * tok_h) * 1024" },
+  { name = "grid_w", kind = "scalar", type = "u32" },
+  { name = "tok_w", kind = "scalar", type = "u32" },
+  { name = "tok_h", kind = "scalar", type = "u32" },
+  { name = "out", kind = "out", elem = "f16", len = "(tok_w * tok_h - 1) * ldm + 4096" },
+  { name = "ldm", kind = "scalar", type = "u32" },
+]
+requires = ["tok_w >= 1", "tok_h >= 1", "grid_w >= 2 * tok_w", "ldm >= 4096"]
+probes = [
+  { grid_w = 2, tok_w = 1, tok_h = 1, ldm = 4112 },
+  { grid_w = 6, tok_w = 3, tok_h = 2, ldm = 4096 },
+]
+
+# --- hip/dspark.hpp, hip/dflash2.hpp: the drafters ---
+#
+# Gufo's DSpark (dsp::) and DFlash2 (d2::) drafter kernels and
+# fast::GemmDenseK (DFlash2's prefill injection), called through the flat
+# adapters of adapters_drafters.hip with the arguments dspark.cpp and
+# dflash2.cpp pass. Rows are 2304 floats; a block is 8 rows (the anchor,
+# then 7 masks) per session; DSpark's Q has 24 heads (3072), DFlash2's 32
+# (4096), both 8 KV heads of 128 (1024).
+# - Int8 activation tiles of the WMMA GEMVs: `rows` rows of k values in
+#   16-row tiles of k / 32 blocks, (rows + 15) / 16 * (k / 32) * 512 bytes of
+#   `qa`, 32 times fewer floats of `qs` (d2: and of the block sums `xs`, twice
+#   as many of the 16-value sums `xs16`). A GEMV reads whole tiles; a
+#   producer's copy of its own output (dsp::QuantOut qa, qs from row0;
+#   d2::KqOut qa, qs, xs) writes its rows' tiles and is given whole or not at
+#   all.
+# - Positions (`pos`, one i32 of device memory) are non-negative and below
+#   2^30; context caches hold `cap` rows of 1024 binary16 values (position p
+#   in row p % cap). The block attention reads the rows of positions
+#   [max(first, pos - window), pos) (dsp: window 0 for all) and the block's
+#   own K/V.
+# - Proposals: entry `row` of `tokens` and `conf`, and the token into `prev`
+#   (which the Markov step reads as a row of markov_w1): map[i] for the
+#   proposal head's row i (its token ids), or i itself without a map.
+# - The K-quant GEMV weights are rows of 84 (Q2_K, d2::Q8ToQ2K's tiled
+#   layout), 144 (Q4_K) or 210 (Q6_K) bytes per 256 values: for w_type 10,
+#   12, 14, u = (w_type - 10) / 2 gives 84 + 57 u + 3 u^2.
+# - Floats a list cannot carry (d2::SelectSeq's temperature, min_p and u)
+#   travel as their bits (f32::to_bits).
+
+[[source]]
+path = "src/models/inkling2/hip/dspark.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+[[source]]
+path = "src/models/inkling2/hip/dflash2.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+[[source]]
+path = "src/models/inkling2/kernels/adapters_drafters.hip"
+
+[[launcher]]
+name = "dsp_mix"
+cpp = "flat::DspMix"
+returns = "supported"
+doc = "dsp::Mix: `out[r][j]` = rms_norm(sum_i alpha<j><i> feat[r][i]) * w<j> for the n feature rows [n][4][2304] and j < 4; binary16 copies of j < 3 into out16[j * ld16 + r] (ld16 n for Gufo's ld16 0)."
+params = [
+  { name = "feat", kind = "in", elem = "f32", len = "n * 9216" },
+  { name = "alpha00", kind = "scalar", type = "f32" },
+  { name = "alpha01", kind = "scalar", type = "f32" },
+  { name = "alpha02", kind = "scalar", type = "f32" },
+  { name = "alpha03", kind = "scalar", type = "f32" },
+  { name = "alpha10", kind = "scalar", type = "f32" },
+  { name = "alpha11", kind = "scalar", type = "f32" },
+  { name = "alpha12", kind = "scalar", type = "f32" },
+  { name = "alpha13", kind = "scalar", type = "f32" },
+  { name = "alpha20", kind = "scalar", type = "f32" },
+  { name = "alpha21", kind = "scalar", type = "f32" },
+  { name = "alpha22", kind = "scalar", type = "f32" },
+  { name = "alpha23", kind = "scalar", type = "f32" },
+  { name = "alpha30", kind = "scalar", type = "f32" },
+  { name = "alpha31", kind = "scalar", type = "f32" },
+  { name = "alpha32", kind = "scalar", type = "f32" },
+  { name = "alpha33", kind = "scalar", type = "f32" },
+  { name = "w0", kind = "in", elem = "f32", len = "2304" },
+  { name = "w1", kind = "in", elem = "f32", len = "2304" },
+  { name = "w2", kind = "in", elem = "f32", len = "2304" },
+  { name = "w3", kind = "in", elem = "f32", len = "2304" },
+  { name = "out", kind = "out", elem = "f32", len = "n * 9216" },
+  { name = "out16", kind = "out", elem = "f16", len = "(2 * ld16 + n) * 2304" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "ld16", kind = "scalar", type = "u32" },
+]
+requires = ["n >= 1", "ld16 >= n"]
+probes = [
+  { alpha00 = 0.25, alpha01 = 0.25, alpha02 = 0.25, alpha03 = 0.25, alpha10 = 0.1, alpha11 = 0.2, alpha12 = 0.3, alpha13 = 0.4, alpha20 = 1.0, alpha21 = 0.0, alpha22 = 0.0, alpha23 = 0.0, alpha30 = 0.0, alpha31 = 0.0, alpha32 = 0.0, alpha33 = 1.0, n = 3, eps = 1e-6, ld16 = 5 },
+  { alpha00 = 0.25, alpha01 = 0.25, alpha02 = 0.25, alpha03 = 0.25, alpha10 = 0.25, alpha11 = 0.25, alpha12 = 0.25, alpha13 = 0.25, alpha20 = 0.25, alpha21 = 0.25, alpha22 = 0.25, alpha23 = 0.25, alpha30 = 0.25, alpha31 = 0.25, alpha32 = 0.25, alpha33 = 0.25, n = 70, eps = 1e-6, ld16 = 70 },
+]
+
+[[launcher]]
+name = "dsp_kv_store"
+cpp = "flat::DspKvStore"
+returns = "supported"
+doc = "dsp::KvStore: context rows r < n at position pos0 + r, K (k[r * ldk ..]: per-head RMS norm times knorm, NeoX RoPE at theta) and V (v[r * ldv ..]) as binary16 into cache row (pos0 + r) % cap."
+params = [
+  { name = "k", kind = "in", elem = "f32", len = "(n - 1) * ldk + 1024" },
+  { name = "v", kind = "in", elem = "f32", len = "(n - 1) * ldv + 1024" },
+  { name = "ldk", kind = "scalar", type = "u32" },
+  { name = "ldv", kind = "scalar", type = "u32" },
+  { name = "knorm", kind = "in", elem = "f32", len = "128" },
+  { name = "kc", kind = "out", elem = "f16", len = "cap * 1024" },
+  { name = "vc", kind = "out", elem = "f16", len = "cap * 1024" },
+  { name = "cap", kind = "scalar", type = "u32" },
+  { name = "pos0", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "theta", kind = "scalar", type = "f32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["n >= 1", "ldk >= 1024", "ldv >= 1024", "cap >= 1", "pos0 + n <= 1073741824"]
+probes = [
+  { ldk = 1024, ldv = 2048, cap = 2, pos0 = 7, n = 3, theta = 1e6, eps = 1e-6 },
+  { ldk = 1024, ldv = 1024, cap = 1100, pos0 = 1000, n = 200, theta = 1e6, eps = 1e-6 },
+]
+
+[[launcher]]
+name = "dsp_embed"
+cpp = "flat::DspEmbed"
+returns = "supported"
+doc = "dsp::Embed of one block: x[0] = rms_norm(token_embd[anchor]) * tok_norm (Q8_0 rows), x[1..8] = mask; h = rms_norm(x) * w (F32 and binary16), with the Q8 copy of h as rows row0 .. row0 + 8 when qa and qs are given."
+params = [
+  { name = "token_embd", kind = "quant", rows = "vocab", cols = "2304", formats = ["Q8_0"] },
+  { name = "tok_norm", kind = "in", elem = "f32", len = "2304" },
+  { name = "anchor", kind = "indices", signed = true, len = "1", below = "vocab" },
+  { name = "mask", kind = "in", elem = "f32", len = "2304" },
+  { name = "w", kind = "in", elem = "f32", len = "2304" },
+  { name = "x", kind = "out", elem = "f32", len = "8 * 2304" },
+  { name = "h", kind = "out", elem = "f32", len = "8 * 2304" },
+  { name = "h16", kind = "out", elem = "f16", len = "8 * 2304" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(row0 + 23) / 16 * 72 * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(row0 + 23) / 16 * 72 * 16" },
+  { name = "row0", kind = "scalar", type = "u32" },
+  { name = "vocab", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["vocab >= 1"]
+probes = [
+  { token_embd = "Q8_0", eps = 1e-6, row0 = 56, vocab = 10, with = ["qa", "qs"] },
+  { token_embd = "Q8_0", eps = 1e-6, row0 = 0, vocab = 3 },
+]
+
+[[launcher]]
+name = "dsp_qk_norm_rope"
+cpp = "flat::DspQkNormRope"
+returns = "void"
+doc = "dsp::QkNormRope: per-head RMS norm (qnorm, knorm) and NeoX RoPE at position pos + r of the block rows q [8][3072] and k [8][1024], in place."
+params = [
+  { name = "q", kind = "inout", elem = "f32", len = "8 * 3072" },
+  { name = "k", kind = "inout", elem = "f32", len = "8 * 1024" },
+  { name = "qnorm", kind = "in", elem = "f32", len = "128" },
+  { name = "knorm", kind = "in", elem = "f32", len = "128" },
+  { name = "pos", kind = "indices", signed = true, len = "1", below = "1073741824" },
+  { name = "theta", kind = "scalar", type = "f32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+probes = [{ pos = 100, theta = 1e6, eps = 1e-6 }]
+
+[[launcher]]
+name = "dsp_attn"
+cpp = "flat::DspAttn"
+returns = "supported"
+doc = "dsp::Attn: every block row of q [8][3072] attends to the cache rows of positions [max(first, window ? pos - window : 0), pos) and to the block's k, v [8][1024] (rounded to binary16) in nsplits (1 to 32) splits of `ws`, into out16 [8][3072], with the Q8 copy as rows row0 .. row0 + 8 when qa and qs are given."
+params = [
+  { name = "q", kind = "in", elem = "f32", len = "8 * 3072" },
+  { name = "k", kind = "in", elem = "f32", len = "8 * 1024" },
+  { name = "v", kind = "in", elem = "f32", len = "8 * 1024" },
+  { name = "kc", kind = "in", elem = "f16", len = "cap * 1024" },
+  { name = "vc", kind = "in", elem = "f16", len = "cap * 1024" },
+  { name = "cap", kind = "scalar", type = "u32" },
+  { name = "pos", kind = "indices", signed = true, len = "1", below = "1073741824" },
+  { name = "window", kind = "scalar", type = "u32" },
+  { name = "first", kind = "scalar", type = "u32" },
+  { name = "ws", kind = "out", elem = "f32", len = "24 * nsplits * 8 * 130" },
+  { name = "out16", kind = "out", elem = "f16", len = "8 * 3072" },
+  { name = "nsplits", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(row0 + 23) / 16 * 96 * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(row0 + 23) / 16 * 96 * 16" },
+  { name = "row0", kind = "scalar", type = "u32" },
+]
+requires = ["cap >= 1", "nsplits >= 1", "nsplits <= 32"]
+probes = [
+  { cap = 1100, pos = 1500, window = 1024, first = 0, nsplits = 9, row0 = 56, with = ["qa", "qs"] },
+  { cap = 30, pos = 37, window = 0, first = 0, nsplits = 2, row0 = 0 },
+  { cap = 4096, pos = 2000, window = 0, first = 900, nsplits = 32, row0 = 8, with = ["qa", "qs"] },
+]
+
+[[launcher]]
+name = "dsp_add_norm"
+cpp = "flat::DspAddNorm"
+returns = "supported"
+doc = "dsp::AddNorm: x += y; h = rms_norm(x) * w for the n rows (binary16 copy when h16 is given), with the Q8 copy as rows row0 .. row0 + n when qa and qs are given."
+params = [
+  { name = "x", kind = "inout", elem = "f32", len = "n * 2304" },
+  { name = "y", kind = "in", elem = "f32", len = "n * 2304" },
+  { name = "w", kind = "in", elem = "f32", len = "2304" },
+  { name = "h", kind = "out", elem = "f32", len = "n * 2304" },
+  { name = "h16", kind = "out", elem = "f16", optional = true, len = "n * 2304" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(row0 + n + 15) / 16 * 72 * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(row0 + n + 15) / 16 * 72 * 16" },
+  { name = "row0", kind = "scalar", type = "u32" },
+]
+requires = ["n >= 1"]
+probes = [
+  { n = 16, eps = 1e-6, row0 = 0, with = ["h16", "qa", "qs"] },
+  { n = 3, eps = 1e-6, row0 = 14, with = ["qa", "qs"] },
+  { n = 64, eps = 1e-6, row0 = 0 },
+]
+
+[[launcher]]
+name = "dsp_swiglu"
+cpp = "flat::DspSwiglu"
+returns = "supported"
+doc = "dsp::Swiglu: out16[i] = binary16(silu(g[i]) * u[i]) for n values (a multiple of 32) of rows of 9216, with the Q8 copy as rows row0 .. when qa and qs are given."
+params = [
+  { name = "g", kind = "in", elem = "f32", len = "n" },
+  { name = "u", kind = "in", elem = "f32", len = "n" },
+  { name = "out16", kind = "out", elem = "f16", len = "n" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(row0 + (n + 9215) / 9216 + 15) / 16 * 288 * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(row0 + (n + 9215) / 9216 + 15) / 16 * 288 * 16" },
+  { name = "row0", kind = "scalar", type = "u32" },
+]
+requires = ["n >= 32", "n % 32 == 0"]
+probes = [
+  { n = 18432, row0 = 15, with = ["qa", "qs"] },
+  { n = 96, row0 = 0 },
+]
+
+[[launcher]]
+name = "dsp_markov_step"
+cpp = "flat::DspMarkovStep"
+returns = "supported"
+doc = "dsp::MarkovStep of block row `row`: joint[0 .. 768] = W_j [state, w1[prev], h[row], f] + b_j (BF16 w1 [w1_rows][256] and W_j [768][5120]), the state update, and the latent at joint[768 .. 1024]."
+params = [
+  { name = "w1", kind = "in", elem = "bf16", len = "w1_rows * 256" },
+  { name = "wj", kind = "in", elem = "bf16", len = "768 * 5120" },
+  { name = "bj", kind = "in", elem = "f32", len = "768" },
+  { name = "h", kind = "in", elem = "f32", len = "(row + 1) * 2304" },
+  { name = "f", kind = "in", elem = "f32", len = "2304" },
+  { name = "state", kind = "inout", elem = "f32", len = "256" },
+  { name = "joint", kind = "out", elem = "f32", len = "1024" },
+  { name = "prev", kind = "indices", signed = true, len = "1", below = "w1_rows" },
+  { name = "row", kind = "scalar", type = "u32" },
+  { name = "w1_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["w1_rows >= 1"]
+probes = [{ row = 7, w1_rows = 10 }, { row = 1, w1_rows = 1 }]
+
+[[launcher]]
+name = "dsp_lr_logits8_batch"
+cpp = "flat::DspLrLogits8Batch"
+returns = "supported"
+doc = "dsp::LrLogits8Batch of `count` (1 to 8) sessions: `out[s][r]` = base[s][r] + ps[r] * (pt[.][r] . lat[s]) + cb[r] for r < n (n a multiple of 4) over the int8 table pt [256][n], the Markov sums into acc[s] when given."
+params = [
+  { name = "pt", kind = "in", elem = "bytes", len = "256 * n" },
+  { name = "ps", kind = "in", elem = "f32", len = "n" },
+  { name = "cb", kind = "in", elem = "f32", len = "n" },
+  { name = "base", kind = "in", elem = "f32", list = "count", len = "n" },
+  { name = "lat", kind = "in", elem = "f32", list = "count", len = "256" },
+  { name = "out", kind = "out", elem = "f32", list = "count", len = "n" },
+  { name = "acc", kind = "out", elem = "f32", list = "count", optional = true, len = "n" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+]
+requires = ["count >= 1", "count <= 8", "n >= 4", "n % 4 == 0"]
+probes = [
+  { count = 3, n = 1024, with = ["acc"] },
+  { count = 1, n = 4096, with = ["acc"] },
+  { count = 8, n = 8 },
+  { count = 2, n = 1028 },
+]
+
+[[launcher]]
+name = "dsp_quant_pt_bf16"
+cpp = "flat::DspQuantPtBf16"
+returns = "supported"
+doc = "dsp::QuantPtBf16: the row-major BF16 [n][256] quantized and transposed into int8 q [256][n] with one scale per row."
+params = [
+  { name = "src", kind = "in", elem = "bf16", len = "n * 256" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "q", kind = "out", elem = "bytes", len = "256 * n" },
+  { name = "scale", kind = "out", elem = "f32", len = "n" },
+]
+requires = ["n >= 1"]
+probes = [{ n = 300 }, { n = 1 }]
+
+[[launcher]]
+name = "dsp_row_norm_sq_bf16"
+cpp = "flat::DspRowNormSqBf16"
+returns = "supported"
+doc = "dsp::RowNormSqBf16: `out[r]` = the squared L2 norm of row r of the BF16 [rows][256]."
+params = [
+  { name = "src", kind = "in", elem = "bf16", len = "rows * 256" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "out", kind = "out", elem = "f32", len = "rows" },
+]
+requires = ["rows >= 1"]
+probes = [{ rows = 13 }]
+
+[[launcher]]
+name = "dsp_argmax"
+cpp = "flat::DspArgmax"
+returns = "supported"
+doc = "dsp::Argmax: the first maximum i of logits[0 .. n) gives tokens[row] = prev = map[i]; conf[row] = its softmax probability."
+params = [
+  { name = "logits", kind = "in", elem = "f32", len = "n" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "map", kind = "indices", signed = true, len = "n", below = "vocab" },
+  { name = "ws", kind = "out", elem = "f32", len = "384" },
+  { name = "tokens", kind = "out", elem = "i32", len = "row + 1" },
+  { name = "row", kind = "scalar", type = "u32" },
+  { name = "prev", kind = "indices_out", signed = true, len = "1", below = "vocab" },
+  { name = "conf", kind = "out", elem = "f32", len = "row + 1" },
+  { name = "vocab", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["n >= 1", "vocab >= 1"]
+probes = [{ n = 1000, row = 6, vocab = 50000 }]
+
+[[launcher]]
+name = "dsp_argmax_index"
+cpp = "flat::DspArgmax"
+returns = "supported"
+doc = "dsp_argmax without a map: the token is the index i itself."
+params = [
+  { name = "logits", kind = "in", elem = "f32", len = "n" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "map", kind = "const", cpp_type = "const std::int32_t*", value = "nullptr" },
+  { name = "ws", kind = "out", elem = "f32", len = "384" },
+  { name = "tokens", kind = "out", elem = "i32", len = "row + 1" },
+  { name = "row", kind = "scalar", type = "u32" },
+  { name = "prev", kind = "indices_out", signed = true, len = "1", below = "n" },
+  { name = "conf", kind = "out", elem = "f32", len = "row + 1" },
+]
+requires = ["n >= 1"]
+probes = [{ n = 100000, row = 0 }, { n = 3, row = 2 }]
+
+[[launcher]]
+name = "dsp_gemv8"
+cpp = "flat::DspGemv8"
+returns = "supported"
+doc = "dsp::Gemv8: `y[r * m + i]` = W[i] . x[r] for nrows (1 to 64) binary16 rows x [nrows][k] (k a multiple of 32) and Q8_0 W [m][k] (m a multiple of 16), quantizing x into qa and qs first."
+params = [
+  { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["Q8_0"] },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "x", kind = "in", elem = "f16", len = "nrows * k" },
+  { name = "y", kind = "out", elem = "f32", len = "nrows * m" },
+  { name = "nrows", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "out", elem = "bytes", len = "(nrows + 15) / 16 * (k / 32) * 512" },
+  { name = "qs", kind = "out", elem = "f32", len = "(nrows + 15) / 16 * (k / 32) * 16" },
+]
+requires = ["nrows >= 1", "nrows <= 64", "k >= 32", "k % 32 == 0", "m >= 16", "m % 16 == 0"]
+probes = [
+  { w = "Q8_0", m = 4096, k = 2304, nrows = 16 },
+  { w = "Q8_0", m = 16, k = 9216, nrows = 64 },
+  { w = "Q8_0", m = 48, k = 32, nrows = 3 },
+]
+
+[[launcher]]
+name = "dsp_quant_q8"
+cpp = "flat::DspQuantQ8"
+returns = "supported"
+doc = "dsp::QuantQ8: the binary16 rows x [nrows][k] (k a multiple of 32) as the int8 tiles qa, qs of the Q8_0 GEMVs (rows past nrows of the last tile zero)."
+params = [
+  { name = "x", kind = "in", elem = "f16", len = "nrows * k" },
+  { name = "nrows", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "out", elem = "bytes", len = "(nrows + 15) / 16 * (k / 32) * 512" },
+  { name = "qs", kind = "out", elem = "f32", len = "(nrows + 15) / 16 * (k / 32) * 16" },
+]
+requires = ["nrows >= 1", "k >= 32", "k % 32 == 0"]
+probes = [{ nrows = 40, k = 9216 }, { nrows = 1, k = 2304 }]
+
+[[launcher]]
+name = "dsp_gemv8nq"
+cpp = "flat::DspGemv8NQ"
+returns = "supported"
+doc = "dsp::Gemv8NQ: gemv8 of n (1 to 3) Q8_0 matrices w[i] [m[i]][k] of one input already in qa, qs (dsp_quant_q8, or a producer's copy) into y[i] [nrows][m[i]]."
+params = [
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "bytes", list = "n", len = "m * (k / 32) * 34" },
+  { name = "m", kind = "scalar", type = "u32", list = "n" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "y", kind = "out", elem = "f32", list = "n", len = "nrows * m" },
+  { name = "nrows", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "in", elem = "bytes", len = "(nrows + 15) / 16 * (k / 32) * 512" },
+  { name = "qs", kind = "in", elem = "f32", len = "(nrows + 15) / 16 * (k / 32) * 16" },
+]
+requires = ["n >= 1", "n <= 3", "nrows >= 1", "nrows <= 64", "k >= 32", "k % 32 == 0", "m >= 16", "m % 16 == 0"]
+probes = [
+  { n = 3, m = [3072, 1024, 1024], k = 2304, nrows = 40 },
+  { n = 1, m = 2304, k = 9216, nrows = 8 },
+  { n = 2, m = [16, 32], k = 3072, nrows = 64 },
+]
+
+[[launcher]]
+name = "dsp_sketch_gemv_q"
+cpp = "flat::DspSketchGemvQ"
+returns = "supported"
+doc = "dsp::SketchGemvQ: approximate `y[r * m + i]` over the two-bit sketch (dsp_build_sketch2, 652 bytes per row) of a Q8_0 [m][2304] head (m a multiple of 16) for nrows (1 to 64) inputs already in qa, qs."
+params = [
+  { name = "sketch", kind = "in", elem = "bytes", len = "m * 652" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "y", kind = "out", elem = "f32", len = "nrows * m" },
+  { name = "nrows", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "in", elem = "bytes", len = "(nrows + 15) / 16 * 72 * 512" },
+  { name = "qs", kind = "in", elem = "f32", len = "(nrows + 15) / 16 * 72 * 16" },
+]
+requires = ["nrows >= 1", "nrows <= 64", "m >= 16", "m % 16 == 0"]
+probes = [{ m = 64, nrows = 33 }, { m = 4096, nrows = 8 }]
+
+[[launcher]]
+name = "dsp_gemv8n"
+cpp = "flat::DspGemv8N"
+returns = "supported"
+doc = "dsp::Gemv8N: dsp_quant_q8 of x [nrows][k], then dsp_gemv8nq of the n (1 to 3) matrices."
+params = [
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "bytes", list = "n", len = "m * (k / 32) * 34" },
+  { name = "m", kind = "scalar", type = "u32", list = "n" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "x", kind = "in", elem = "f16", len = "nrows * k" },
+  { name = "y", kind = "out", elem = "f32", list = "n", len = "nrows * m" },
+  { name = "nrows", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "out", elem = "bytes", len = "(nrows + 15) / 16 * (k / 32) * 512" },
+  { name = "qs", kind = "out", elem = "f32", len = "(nrows + 15) / 16 * (k / 32) * 16" },
+]
+requires = ["n >= 1", "n <= 3", "nrows >= 1", "nrows <= 64", "k >= 32", "k % 32 == 0", "m >= 16", "m % 16 == 0"]
+probes = [{ n = 2, m = [1024, 1024], k = 2304, nrows = 16 }, { n = 3, m = [16, 32, 48], k = 64, nrows = 49 }]
+
+[[launcher]]
+name = "dsp_build_sketch2"
+cpp = "flat::DspBuildSketch2"
+returns = "supported"
+doc = "dsp::BuildSketch2: the two-bit sketch (codes, log scales, half row maxima: 652 bytes per row) of the Q8_0 [m][2304] head (m a multiple of 16). Allocates its scratch and synchronizes the stream: load time only, never in a graph capture."
+params = [
+  { name = "q8", kind = "quant", rows = "m", cols = "2304", formats = ["Q8_0"] },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "out", kind = "out", elem = "bytes", len = "m * 652" },
+]
+requires = ["m >= 16", "m % 16 == 0"]
+probes = [{ q8 = "Q8_0", m = 32 }]
+
+[[launcher]]
+name = "dsp_sketch_gemv"
+cpp = "flat::DspSketchGemv"
+returns = "supported"
+doc = "dsp::SketchGemv: dsp_quant_q8 of x [nrows][2304] (as Gemv8 quantizes it), then dsp_sketch_gemv_q."
+params = [
+  { name = "sketch", kind = "in", elem = "bytes", len = "m * 652" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "x", kind = "in", elem = "f16", len = "nrows * 2304" },
+  { name = "y", kind = "out", elem = "f32", len = "nrows * m" },
+  { name = "nrows", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "out", elem = "bytes", len = "(nrows + 15) / 16 * 72 * 512" },
+  { name = "qs", kind = "out", elem = "f32", len = "(nrows + 15) / 16 * 72 * 16" },
+]
+requires = ["nrows >= 1", "nrows <= 64", "m >= 16", "m % 16 == 0"]
+probes = [{ m = 4096, nrows = 8 }, { m = 16, nrows = 64 }]
+
+[[launcher]]
+name = "dsp_rescore_argmax"
+cpp = "flat::DspRescoreArgmax"
+returns = "supported"
+doc = "dsp::RescoreArgmax: every logit of logits[0 .. n) within `margin` of the largest gets the dense head's value (Q8_0 head row i . input row `row` of qa, qs, then base + ps[i] * lra[i] + cb[i], bit for bit), in place; then dsp_argmax with `map` into entry `slot`."
+params = [
+  { name = "logits", kind = "inout", elem = "f32", len = "n" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "head", kind = "quant", rows = "n", cols = "2304", formats = ["Q8_0"] },
+  { name = "row", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "in", elem = "bytes", len = "(row / 16 + 1) * 72 * 512" },
+  { name = "qs", kind = "in", elem = "f32", len = "(row / 16 + 1) * 72 * 16" },
+  { name = "lra", kind = "in", elem = "f32", len = "n" },
+  { name = "ps", kind = "in", elem = "f32", len = "n" },
+  { name = "cb", kind = "in", elem = "f32", len = "n" },
+  { name = "margin", kind = "scalar", type = "f32" },
+  { name = "wsm", kind = "out", elem = "f32", len = "128" },
+  { name = "map", kind = "indices", signed = true, len = "n", below = "vocab" },
+  { name = "ws", kind = "out", elem = "f32", len = "384" },
+  { name = "tokens", kind = "out", elem = "i32", len = "slot + 1" },
+  { name = "slot", kind = "scalar", type = "u32" },
+  { name = "prev", kind = "indices_out", signed = true, len = "1", below = "vocab" },
+  { name = "conf", kind = "out", elem = "f32", len = "slot + 1" },
+  { name = "vocab", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["n >= 1", "vocab >= 1"]
+probes = [{ head = "Q8_0", n = 4096, row = 17, margin = 10.0, slot = 6, vocab = 200000 }]
+
+[[launcher]]
+name = "dsp_rescore_argmax_index"
+cpp = "flat::DspRescoreArgmax"
+returns = "supported"
+doc = "dsp_rescore_argmax without a map: the token is the index i itself."
+params = [
+  { name = "logits", kind = "inout", elem = "f32", len = "n" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "head", kind = "quant", rows = "n", cols = "2304", formats = ["Q8_0"] },
+  { name = "row", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "in", elem = "bytes", len = "(row / 16 + 1) * 72 * 512" },
+  { name = "qs", kind = "in", elem = "f32", len = "(row / 16 + 1) * 72 * 16" },
+  { name = "lra", kind = "in", elem = "f32", len = "n" },
+  { name = "ps", kind = "in", elem = "f32", len = "n" },
+  { name = "cb", kind = "in", elem = "f32", len = "n" },
+  { name = "margin", kind = "scalar", type = "f32" },
+  { name = "wsm", kind = "out", elem = "f32", len = "128" },
+  { name = "map", kind = "const", cpp_type = "const std::int32_t*", value = "nullptr" },
+  { name = "ws", kind = "out", elem = "f32", len = "384" },
+  { name = "tokens", kind = "out", elem = "i32", len = "slot + 1" },
+  { name = "slot", kind = "scalar", type = "u32" },
+  { name = "prev", kind = "indices_out", signed = true, len = "1", below = "n" },
+  { name = "conf", kind = "out", elem = "f32", len = "slot + 1" },
+]
+requires = ["n >= 1"]
+probes = [{ head = "Q8_0", n = 1000, row = 1, margin = 40.0, slot = 2 }]
+
+[[launcher]]
+name = "dsp_coupled_sample"
+cpp = "flat::DspCoupledSample"
+returns = "supported"
+doc = "dsp::CoupledSample: p over logits[0 .. n) = softmax(softcap(logits) / temperature) above the min_p floor; the row i where the running sum first passes u gives tokens[row] = prev = map[i], conf[row] = its p."
+params = [
+  { name = "logits", kind = "in", elem = "f32", len = "n" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "map", kind = "indices", signed = true, len = "n", below = "vocab" },
+  { name = "softcap", kind = "scalar", type = "f32" },
+  { name = "temperature", kind = "scalar", type = "f32" },
+  { name = "min_p", kind = "scalar", type = "f32" },
+  { name = "u", kind = "scalar", type = "f32" },
+  { name = "ws", kind = "out", elem = "f32", len = "385" },
+  { name = "tokens", kind = "out", elem = "i32", len = "row + 1" },
+  { name = "row", kind = "scalar", type = "u32" },
+  { name = "prev", kind = "indices_out", signed = true, len = "1", below = "vocab" },
+  { name = "conf", kind = "out", elem = "f32", len = "row + 1" },
+  { name = "vocab", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["n >= 1", "vocab >= 1"]
+probes = [
+  { n = 1000, softcap = 30.0, temperature = 0.8, min_p = 0.05, u = 0.5, row = 6, vocab = 1000 },
+  { n = 5, softcap = 0.0, temperature = 1.0, min_p = 0.0, u = 0.999, row = 0, vocab = 7 },
+]
+
+[[launcher]]
+name = "dsp_to_half"
+cpp = "flat::DspToHalf"
+returns = "supported"
+doc = "dsp::ToHalf: dst[i] = binary16(src[i]) for i < n."
+params = [
+  { name = "src", kind = "in", elem = "f32", len = "n" },
+  { name = "n", kind = "scalar", type = "usize" },
+  { name = "dst", kind = "out", elem = "f16", len = "n" },
+]
+requires = ["n >= 1"]
+probes = [{ n = 1000 }, { n = 36864 }]
+
+[[launcher]]
+name = "dsp_gather_q8_rows"
+cpp = "flat::DspGatherQ8Rows"
+returns = "supported"
+doc = "dsp::GatherQ8Rows: dst row r = the Q8_0 row ids[r] of src (2304 columns, 2448 bytes per row) for r < n."
+params = [
+  { name = "src", kind = "quant", rows = "rows", cols = "2304", formats = ["Q8_0"] },
+  { name = "ids", kind = "indices", signed = true, len = "n", below = "rows" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "dst", kind = "out", elem = "bytes", len = "n * 2448" },
+  { name = "rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["n >= 1", "rows >= 1"]
+probes = [{ src = "Q8_0", n = 3, rows = 10 }]
+
+[[launcher]]
+name = "d2_rms_norm"
+cpp = "flat::D2RmsNorm"
+returns = "supported"
+doc = "d2::RmsNorm: rms_norm(x) * w of the n rows [n][2304] into out (F32), out16 (binary16) and the int8 copy qa, qs, xs as rows 0 .. n, each when given."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "n * 2304" },
+  { name = "w", kind = "in", elem = "f32", len = "2304" },
+  { name = "out", kind = "out", elem = "f32", optional = true, len = "n * 2304" },
+  { name = "out16", kind = "out", elem = "f16", optional = true, len = "n * 2304" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(n + 15) / 16 * 72 * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * 72 * 16" },
+  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * 72 * 16" },
+]
+requires = ["n >= 1"]
+probes = [
+  { n = 9, eps = 1e-6, with = ["out", "out16", "qa", "qs", "xs"] },
+  { n = 64, eps = 1e-6, with = ["out16"] },
+]
+
+[[launcher]]
+name = "d2_embed"
+cpp = "flat::D2Embed"
+returns = "supported"
+doc = "d2::Embed: the blocks of `sessions` sessions (dsp_embed's arithmetic) at rows 8g .. 8g + 8 of x and h, session g's row 0 from token_embd[anchor[g]]; binary16 copy and int8 copy (rows 0 .. 8 sessions) of h when given."
+params = [
+  { name = "token_embd", kind = "quant", rows = "vocab", cols = "2304", formats = ["Q8_0"] },
+  { name = "tok_norm", kind = "in", elem = "f32", len = "2304" },
+  { name = "anchor", kind = "indices", signed = true, len = "sessions", below = "vocab" },
+  { name = "mask", kind = "in", elem = "f32", len = "2304" },
+  { name = "w", kind = "in", elem = "f32", len = "2304" },
+  { name = "x", kind = "out", elem = "f32", len = "sessions * 8 * 2304" },
+  { name = "h", kind = "out", elem = "f32", len = "sessions * 8 * 2304" },
+  { name = "h16", kind = "out", elem = "f16", optional = true, len = "sessions * 8 * 2304" },
+  { name = "sessions", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(sessions * 8 + 15) / 16 * 72 * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(sessions * 8 + 15) / 16 * 72 * 16" },
+  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(sessions * 8 + 15) / 16 * 72 * 16" },
+  { name = "vocab", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["sessions >= 1", "vocab >= 1"]
+probes = [
+  { token_embd = "Q8_0", sessions = 3, eps = 1e-6, vocab = 20, with = ["h16", "qa", "qs", "xs"] },
+  { token_embd = "Q8_0", sessions = 8, eps = 1e-6, vocab = 2 },
+]
+
+[[launcher]]
+name = "d2_quant_f32"
+cpp = "flat::D2QuantF32"
+returns = "supported"
+doc = "d2::QuantF32: the int8 copy of binary16(x) for the n rows x [n][k] (k a multiple of 256) as rows row0 .. row0 + n of qa, qs, xs."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "n * k" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "out", elem = "bytes", len = "(row0 + n + 15) / 16 * (k / 32) * 512" },
+  { name = "qs", kind = "out", elem = "f32", len = "(row0 + n + 15) / 16 * (k / 32) * 16" },
+  { name = "xs", kind = "out", elem = "f32", len = "(row0 + n + 15) / 16 * (k / 32) * 16" },
+  { name = "row0", kind = "scalar", type = "u32" },
+]
+requires = ["n >= 1", "k >= 256", "k % 256 == 0"]
+probes = [{ n = 5, k = 9216, row0 = 60 }, { n = 64, k = 256, row0 = 0 }]
+
+[[launcher]]
+name = "d2_kv_store5"
+cpp = "flat::D2KvStore5"
+returns = "supported"
+doc = "d2::KvStore5: dsp_kv_store of `layers` (1 to 5) layers in one launch: layer l's rows r < n of k[l] and v[l] (stride ld) at position pos0 + r into kc[l] and vc[l] (cap[l] rows)."
+params = [
+  { name = "layers", kind = "scalar", type = "u32" },
+  { name = "k", kind = "in", elem = "f32", list = "layers", len = "(n - 1) * ld + 1024" },
+  { name = "v", kind = "in", elem = "f32", list = "layers", len = "(n - 1) * ld + 1024" },
+  { name = "knorm", kind = "in", elem = "f32", list = "layers", len = "128" },
+  { name = "kc", kind = "out", elem = "f16", list = "layers", len = "cap * 1024" },
+  { name = "vc", kind = "out", elem = "f16", list = "layers", len = "cap * 1024" },
+  { name = "cap", kind = "scalar", type = "u32", list = "layers" },
+  { name = "ld", kind = "scalar", type = "u32" },
+  { name = "pos0", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "theta", kind = "scalar", type = "f32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+requires = ["layers >= 1", "layers <= 5", "n >= 1", "ld >= 1024", "cap >= 1", "pos0 + n <= 1073741824"]
+probes = [
+  { layers = 5, cap = [2048, 2048, 7, 2048, 100], ld = 1024, pos0 = 2000, n = 64, theta = 1e4, eps = 1e-6 },
+  { layers = 1, cap = 3, ld = 2048, pos0 = 0, n = 5, theta = 1e4, eps = 1e-6 },
+]
+
+[[launcher]]
+name = "d2_dyn_conv"
+cpp = "flat::D2DynConv"
+returns = "supported"
+doc = "d2::DynConv of side `side` (0 or 1): `y[t][c]` = sum over the two taps of (base[side][tap][c] + coef[t][side][tap][c / 16]) * x[t - tap][c] (x[t - 1] zero at each block's first row) for the n rows, into out (F32), out16 (binary16) and the int8 copy (rows 0 .. n), each when given."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "n * 2304" },
+  { name = "coef", kind = "in", elem = "f32", len = "n * 576" },
+  { name = "base", kind = "in", elem = "f32", len = "(side + 1) * 4608" },
+  { name = "side", kind = "scalar", type = "u32" },
+  { name = "out", kind = "out", elem = "f32", optional = true, len = "n * 2304" },
+  { name = "out16", kind = "out", elem = "f16", optional = true, len = "n * 2304" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(n + 15) / 16 * 72 * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * 72 * 16" },
+  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * 72 * 16" },
+]
+requires = ["n >= 1", "side <= 1"]
+probes = [
+  { side = 0, n = 16, with = ["out16", "qa", "qs", "xs"] },
+  { side = 1, n = 9, with = ["out"] },
+]
+
+[[launcher]]
+name = "d2_conv_add_norm"
+cpp = "flat::D2ConvAddNorm"
+returns = "supported"
+doc = "d2::ConvAddNorm: x += d2_dyn_conv(y, side 1); h = rms_norm(x) * w for the n rows, with the binary16 copy and the int8 copy (rows 0 .. n) of h when given."
+params = [
+  { name = "y", kind = "in", elem = "f32", len = "n * 2304" },
+  { name = "coef", kind = "in", elem = "f32", len = "n * 576" },
+  { name = "base", kind = "in", elem = "f32", len = "9216" },
+  { name = "x", kind = "inout", elem = "f32", len = "n * 2304" },
+  { name = "w", kind = "in", elem = "f32", len = "2304" },
+  { name = "h", kind = "out", elem = "f32", len = "n * 2304" },
+  { name = "h16", kind = "out", elem = "f16", optional = true, len = "n * 2304" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(n + 15) / 16 * 72 * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * 72 * 16" },
+  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(n + 15) / 16 * 72 * 16" },
+]
+requires = ["n >= 1"]
+probes = [
+  { n = 16, eps = 1e-6, with = ["h16", "qa", "qs", "xs"] },
+  { n = 3, eps = 1e-6 },
+]
+
+[[launcher]]
+name = "d2_swiglu"
+cpp = "flat::D2Swiglu"
+returns = "supported"
+doc = "d2::Swiglu: binary16(silu(g[i]) * u[i]) for n values (a multiple of 32) of rows of 6912 into out16 and the int8 copy (rows 0 ..), each when given."
+params = [
+  { name = "g", kind = "in", elem = "f32", len = "n" },
+  { name = "u", kind = "in", elem = "f32", len = "n" },
+  { name = "out16", kind = "out", elem = "f16", optional = true, len = "n" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "((n + 6911) / 6912 + 15) / 16 * 216 * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "((n + 6911) / 6912 + 15) / 16 * 216 * 16" },
+  { name = "xs", kind = "out", elem = "f32", optional = true, len = "((n + 6911) / 6912 + 15) / 16 * 216 * 16" },
+]
+requires = ["n >= 32", "n % 32 == 0"]
+probes = [
+  { n = 20736, with = ["out16", "qa", "qs", "xs"] },
+  { n = 110592, with = ["qa", "qs", "xs"] },
+  { n = 32, with = ["out16"] },
+]
+
+[[launcher]]
+name = "d2_qk_norm_rope"
+cpp = "flat::D2QkNormRope"
+returns = "void"
+doc = "d2::QkNormRope: per-head RMS norm (qnorm, knorm) and NeoX RoPE at position pos + r of the block rows q [8][4096] and k [8][1024], in place."
+params = [
+  { name = "q", kind = "inout", elem = "f32", len = "8 * 4096" },
+  { name = "k", kind = "inout", elem = "f32", len = "8 * 1024" },
+  { name = "qnorm", kind = "in", elem = "f32", len = "128" },
+  { name = "knorm", kind = "in", elem = "f32", len = "128" },
+  { name = "pos", kind = "indices", signed = true, len = "1", below = "1073741824" },
+  { name = "theta", kind = "scalar", type = "f32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+probes = [{ pos = 100, theta = 1e4, eps = 1e-6 }]
+
+[[launcher]]
+name = "d2_attn"
+cpp = "flat::D2Attn"
+returns = "supported"
+doc = "d2::Attn: every block row of q [8][4096] attends to the cache rows of positions [max(first, pos - window), pos) and to the block's k, v [8][1024] (rounded to binary16) in nsplits (1 to 32) splits of `ws`, into out16 [8][4096] and the int8 copy (rows row0 .. row0 + 8), each when given."
+params = [
+  { name = "q", kind = "in", elem = "f32", len = "8 * 4096" },
+  { name = "k", kind = "in", elem = "f32", len = "8 * 1024" },
+  { name = "v", kind = "in", elem = "f32", len = "8 * 1024" },
+  { name = "kc", kind = "in", elem = "f16", len = "cap * 1024" },
+  { name = "vc", kind = "in", elem = "f16", len = "cap * 1024" },
+  { name = "cap", kind = "scalar", type = "u32" },
+  { name = "pos", kind = "indices", signed = true, len = "1", below = "1073741824" },
+  { name = "window", kind = "scalar", type = "u32" },
+  { name = "first", kind = "scalar", type = "u32" },
+  { name = "ws", kind = "out", elem = "f32", len = "32 * nsplits * 8 * 130" },
+  { name = "out16", kind = "out", elem = "f16", optional = true, len = "8 * 4096" },
+  { name = "nsplits", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "out", elem = "bytes", optional = true, len = "(row0 + 23) / 16 * 128 * 512" },
+  { name = "qs", kind = "out", elem = "f32", optional = true, len = "(row0 + 23) / 16 * 128 * 16" },
+  { name = "xs", kind = "out", elem = "f32", optional = true, len = "(row0 + 23) / 16 * 128 * 16" },
+  { name = "row0", kind = "scalar", type = "u32" },
+]
+requires = ["cap >= 1", "nsplits >= 1", "nsplits <= 32"]
+probes = [
+  { cap = 6144, pos = 7000, window = 2047, first = 6500, nsplits = 32, row0 = 56, with = ["out16", "qa", "qs", "xs"] },
+  { cap = 50, pos = 37, window = 2047, first = 0, nsplits = 2, row0 = 0, with = ["out16"] },
+  { cap = 2048, pos = 3000, window = 2047, first = 0, nsplits = 16, row0 = 8, with = ["qa", "qs", "xs"] },
+]
+
+[[launcher]]
+name = "d2_top_k"
+cpp = "flat::D2TopK"
+returns = "supported"
+doc = "d2::TopK: the top kout (16 or 64) (value, id) of each of the rows of logits (stride ld) over columns [0, n), largest first, ties by lower id; ws holds rows * ceil(n / 32) group keys. The kernel finds the kout-th largest 32-column group maximum, so n needs kout groups; its ids are then columns below n."
+params = [
+  { name = "logits", kind = "in", elem = "f32", len = "(rows - 1) * ld + n" },
+  { name = "ld", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "ws", kind = "out", elem = "f32", len = "rows * ((n + 31) / 32)" },
+  { name = "vals", kind = "out", elem = "f32", len = "rows * kout" },
+  { name = "ids", kind = "indices_out", signed = true, len = "rows * kout", below = "n" },
+  { name = "kout", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 65535", "ld >= n", "kout >= 16", "kout <= 64", "(n + 31) / 32 >= kout"]
+probes = [
+  { ld = 2100, n = 2048, rows = 3, kout = 64 },
+  { ld = 501, n = 481, rows = 2, kout = 16 },
+]
+
+[[launcher]]
+name = "d2_rescore"
+cpp = "flat::D2Rescore"
+returns = "supported"
+doc = "d2::Rescore: `out[r][c]` = the Q8_0 head row ids[r][c] . h[r] (binary16 [rows][2304]) for the 64 shortlisted rows c of each row r."
+params = [
+  { name = "head", kind = "quant", rows = "head_rows", cols = "2304", formats = ["Q8_0"] },
+  { name = "h", kind = "in", elem = "f16", len = "rows * 2304" },
+  { name = "ids", kind = "indices", signed = true, len = "rows * 64", below = "head_rows" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "out", kind = "out", elem = "f32", len = "rows * 64" },
+  { name = "head_rows", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["rows >= 1", "head_rows >= 1"]
+probes = [{ head = "Q8_0", rows = 3, head_rows = 100 }]
+
+[[launcher]]
+name = "d2_top16_of_list"
+cpp = "flat::D2Top16OfList"
+returns = "supported"
+doc = "d2::Top16OfList: the 16 best (value, id) of each row's 64 pairs v, id, largest first, ties by lower id. The ids are copied, not bounded: a row with fewer than 16 non-NaN values gets 0x7fffffff."
+params = [
+  { name = "v", kind = "in", elem = "f32", len = "rows * 64" },
+  { name = "id", kind = "in", elem = "i32", len = "rows * 64" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "vals", kind = "out", elem = "f32", len = "rows * 16" },
+  { name = "ids", kind = "out", elem = "i32", len = "rows * 16" },
+]
+requires = ["rows >= 1"]
+probes = [{ rows = 4 }]
+
+[[launcher]]
+name = "d2_select"
+cpp = "flat::D2Select"
+returns = "supported"
+doc = "d2::Select of `count` (1 to 8) sequences of n (1 to 7) proposals: proposal j scores its 16 candidates (vals[j], ids[j]) with the codebook rows (hid [n][256], successor rows sf [n][16][256], predecessor rows pf [n - 1][16][256] of the earlier proposals' candidates, pa [256] of the anchor) and picks greedily (temperature 0) or by the uniform u<j>; tokens[j] and conf[j]. temperature (finite, not negative), min_p and u0 .. u6 (in [0, 1]) are f32 bits."
+params = [
+  { name = "cap", kind = "scalar", type = "f32" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "vals", kind = "in", elem = "f32", list = "count", len = "n * 16" },
+  { name = "ids", kind = "in", elem = "i32", list = "count", len = "n * 16" },
+  { name = "hid", kind = "in", elem = "f32", list = "count", len = "n * 256" },
+  { name = "sf", kind = "in", elem = "f32", list = "count", len = "n * 4096" },
+  { name = "pf", kind = "in", elem = "f32", list = "count", len = "(n - 1) * 4096" },
+  { name = "pa", kind = "in", elem = "f32", list = "count", len = "256" },
+  { name = "tokens", kind = "out", elem = "i32", list = "count", len = "n" },
+  { name = "conf", kind = "out", elem = "f32", list = "count", len = "n" },
+  { name = "n", kind = "scalar", type = "u32", list = "count" },
+  { name = "temperature_bits", kind = "scalar", type = "u32", list = "count" },
+  { name = "min_p_bits", kind = "scalar", type = "u32", list = "count" },
+  { name = "u0_bits", kind = "scalar", type = "u32", list = "count" },
+  { name = "u1_bits", kind = "scalar", type = "u32", list = "count" },
+  { name = "u2_bits", kind = "scalar", type = "u32", list = "count" },
+  { name = "u3_bits", kind = "scalar", type = "u32", list = "count" },
+  { name = "u4_bits", kind = "scalar", type = "u32", list = "count" },
+  { name = "u5_bits", kind = "scalar", type = "u32", list = "count" },
+  { name = "u6_bits", kind = "scalar", type = "u32", list = "count" },
+]
+requires = [
+  "count >= 1", "count <= 8", "n >= 1", "n <= 7", "temperature_bits < 2139095040",
+  "min_p_bits <= 1065353216", "u0_bits <= 1065353216", "u1_bits <= 1065353216",
+  "u2_bits <= 1065353216", "u3_bits <= 1065353216", "u4_bits <= 1065353216",
+  "u5_bits <= 1065353216", "u6_bits <= 1065353216",
+]
+probes = [
+  { cap = 30.0, count = 2, n = [7, 1], temperature_bits = [0, 1061997773], min_p_bits = [0, 1028443341], u0_bits = 1056964608, u1_bits = 1056964608, u2_bits = 1056964608, u3_bits = 1056964608, u4_bits = 1056964608, u5_bits = 1056964608, u6_bits = 1056964608 },
+  { cap = 30.0, count = 8, n = 7, temperature_bits = 1065353216, min_p_bits = 0, u0_bits = 1065336439, u1_bits = 0, u2_bits = 0, u3_bits = 0, u4_bits = 0, u5_bits = 0, u6_bits = 0 },
+]
+
+[[launcher]]
+name = "d2_gemv_k"
+cpp = "flat::D2GemvK"
+returns = "supported"
+doc = "d2::GemvK: `y[i][r][j]` = w[i] row j . x[r] for n (1 to 12) matrices [m[i]][k] (m[i] multiples of 16, k of 256) of one K-quant ggml type w_type (10 Q2_K tiled, 12 Q4_K, 14 Q6_K) and nrows (1 to 64) binary16 rows x [nrows][k], quantizing x into qa, qs, xs (and xs16, which Q2_K needs) first."
+params = [
+  { name = "w_type", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "bytes", list = "n", len = "m * (k / 256) * (84 + 57 * ((w_type - 10) / 2) + 3 * ((w_type - 10) / 2) * ((w_type - 10) / 2))" },
+  { name = "m", kind = "scalar", type = "u32", list = "n" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "x", kind = "in", elem = "f16", len = "nrows * k" },
+  { name = "y", kind = "out", elem = "f32", list = "n", len = "nrows * m" },
+  { name = "nrows", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "out", elem = "bytes", len = "(nrows + 15) / 16 * (k / 32) * 512" },
+  { name = "qs", kind = "out", elem = "f32", len = "(nrows + 15) / 16 * (k / 32) * 16" },
+  { name = "xs", kind = "out", elem = "f32", len = "(nrows + 15) / 16 * (k / 32) * 16" },
+  { name = "xs16", kind = "out", elem = "f32", optional = true, len = "(nrows + 15) / 16 * (k / 32) * 32" },
+]
+requires = ["w_type >= 10", "w_type <= 14", "w_type % 2 == 0", "n >= 1", "n <= 12", "nrows >= 1", "nrows <= 64", "k >= 256", "k % 256 == 0", "m >= 16", "m % 16 == 0"]
+probes = [
+  { w_type = 12, n = 2, m = [576, 208], k = 2304, nrows = 40 },
+  { w_type = 10, n = 1, m = 256, k = 2304, nrows = 8, with = ["xs16"] },
+  { w_type = 10, n = 2, m = [16, 48], k = 2304, nrows = 20, with = ["xs16"] },
+  { w_type = 14, n = 3, m = [16, 32, 2304], k = 6912, nrows = 64 },
+  { w_type = 12, n = 12, m = 16, k = 256, nrows = 1 },
+]
+
+[[launcher]]
+name = "d2_gemv_k_quantized"
+cpp = "flat::D2GemvKQuantized"
+returns = "supported"
+doc = "d2_gemv_k of an input already in qa, qs, xs (and xs16 for Q2_K): a d2_gemv_k of the same input just before, or a producer's int8 copy."
+params = [
+  { name = "w_type", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "bytes", list = "n", len = "m * (k / 256) * (84 + 57 * ((w_type - 10) / 2) + 3 * ((w_type - 10) / 2) * ((w_type - 10) / 2))" },
+  { name = "m", kind = "scalar", type = "u32", list = "n" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "y", kind = "out", elem = "f32", list = "n", len = "nrows * m" },
+  { name = "nrows", kind = "scalar", type = "u32" },
+  { name = "qa", kind = "in", elem = "bytes", len = "(nrows + 15) / 16 * (k / 32) * 512" },
+  { name = "qs", kind = "in", elem = "f32", len = "(nrows + 15) / 16 * (k / 32) * 16" },
+  { name = "xs", kind = "in", elem = "f32", len = "(nrows + 15) / 16 * (k / 32) * 16" },
+  { name = "xs16", kind = "in", elem = "f32", optional = true, len = "(nrows + 15) / 16 * (k / 32) * 32" },
+]
+requires = ["w_type >= 10", "w_type <= 14", "w_type % 2 == 0", "n >= 1", "n <= 12", "nrows >= 1", "nrows <= 64", "k >= 256", "k % 256 == 0", "m >= 16", "m % 16 == 0"]
+probes = [
+  { w_type = 12, n = 10, m = 1024, k = 2304, nrows = 64 },
+  { w_type = 10, n = 1, m = 208, k = 2304, nrows = 5, with = ["xs16"] },
+  { w_type = 14, n = 1, m = 2304, k = 6912, nrows = 33 },
+]
+
+[[launcher]]
+name = "d2_q8_to_q2k"
+cpp = "flat::D2Q8ToQ2K"
+returns = "supported"
+doc = "d2::Q8ToQ2K: the Q8_0 rows [rows][k] (rows a multiple of 16, k of 256) requantized to Q2_K (84 bytes per 256 values) in the tiled layout d2_gemv_k reads."
+params = [
+  { name = "src", kind = "quant", rows = "rows", cols = "k", formats = ["Q8_0"] },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "dst", kind = "out", elem = "bytes", len = "rows * (k / 256) * 84" },
+]
+requires = ["rows >= 16", "rows % 16 == 0", "k >= 256", "k % 256 == 0"]
+probes = [{ src = "Q8_0", rows = 32, k = 2304 }]
+
+[[launcher]]
+name = "gemm_dense_k"
+cpp = "flat::GemmDenseK"
+returns = "supported"
+doc = "fast::GemmDenseK: gemm_dense for ggml Q8_0 (gemm_dense's geometry), Q4_K or Q6_K weights (k 2304 or 9216; m a multiple of `tile`), over the work items gemm_dense_items wrote for these tokens and `tile`. The items may sit in a buffer bounded for more tokens: its bound is `item_bound`."
+params = [
+  { name = "w_type", kind = "format", of = "w" },
+  { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["Q8_0", "Q4_K", "Q6_K"] },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "ah", kind = "in", elem = "f16", len = "tokens * k" },
+  { name = "out", kind = "out", elem = "f32", len = "tokens * m" },
+  { name = "items", kind = "indices", signed = true, len = "1 + 3 * ((tokens + tile - 1) / tile)", below = "item_bound", produced_by = "gemm_dense_items", tag = "tokens * 256 + tile" },
+  { name = "tokens", kind = "scalar", type = "u32" },
+  { name = "tile", kind = "scalar", type = "u32" },
+  { name = "item_bound", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["tokens >= 1", "tile >= 64", "tile <= 128", "tile % 64 == 0", "tokens <= 1024 * tile", "m >= 1", "tokens + 1 <= item_bound"]
+probes = [
+  { w = "Q4_K", m = 128, k = 2304, items = 1, tokens = 200, tile = 128, item_bound = 4097 },
+  { w = "Q6_K", m = 64, k = 9216, items = 1, tokens = 70, tile = 64, item_bound = 4097 },
+  { w = "Q8_0", m = 64, k = 9216, items = 1, tokens = 70, tile = 64, item_bound = 4097 },
+]
+
+[[launcher]]
+name = "d2_bound_ids"
+cpp = "flat::D2BoundIds"
+returns = "supported"
+doc = "Not Gufo's: the candidate ids d2_top16_of_list wrote as indices for the codebook gathers and the selection, idx[i] = id[i] when 0 <= id[i] < bound, else 0 (as Gufo's RowsArgmax maps its 0x7fffffff), for i < n. Gufo's EmbedRows reads those ids unbounded: a row with fewer than 16 non-NaN values would read row 0x7fffffff."
+params = [
+  { name = "id", kind = "in", elem = "i32", len = "n" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "idx", kind = "indices_out", signed = true, len = "n", below = "bound" },
+  { name = "bound", kind = "scalar", type = "u32" },
+]
+requires = ["n >= 1", "bound >= 1", "bound <= 2147483648"]
+probes = [{ n = 896, bound = 200058 }, { n = 1, bound = 1 }]

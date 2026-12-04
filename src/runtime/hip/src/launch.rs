@@ -237,6 +237,22 @@ pub fn require_derived(
     Ok(())
 }
 
+/// Indices a kernel may use only as launcher `producer` (whose hash is
+/// `key`) wrote them for geometry `tag`: the last write of exactly this
+/// range must be that launch.
+pub fn require_produced(
+    param: &'static str,
+    indices: &IndexSlice<'_>,
+    producer: &'static str,
+    key: u64,
+    tag: u64,
+) -> Result<(), LaunchError> {
+    if indices.derived() != Some(Derivation::geometry(key, tag)) {
+        return Err(LaunchError::Provenance { param, source: producer });
+    }
+    Ok(())
+}
+
 /// Quantized arguments: `rows` rows of `cols` values in the slice's format,
 /// with `cols` a whole number of format blocks, followed by `tail` bytes the
 /// kernel may read past the last row.

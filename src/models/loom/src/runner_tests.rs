@@ -567,7 +567,7 @@ fn required_call(syntax: &ToolSyntax) -> Arc<JsonConstraint> {
 /// llm_config.json (upstream's `TestDialects`).
 #[test]
 fn dialects_follow_the_package() {
-    let cases: [(&str, &str, &str, &str); 8] = [
+    let cases: [(&str, &str, &str, &str); 9] = [
         (
             "qwen_xml",
             r#"{"call_format":"qwen_xml","think_open":"<think>\n","think_end":"</think>","thinking":"toggle"}"#,
@@ -611,6 +611,12 @@ fn dialects_follow_the_package() {
             "<|tool_call_start|>[",
         ),
         (
+            "inkling2",
+            r#"{"call_format":"inkling2","call_marker":"<|content_invoke_tool_json|>","think_open":"<|message_model|><|content_thinking|>","think_end":"<|end_message|>","thinking":"toggle"}"#,
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>",
+            "<|message_model|>",
+        ),
+        (
             "atem",
             r#"{"call_format":"atem","think_open":"<|start|>assistant to=self<|message|>","think_end":"<|start|>assistant to=user<|message|>","thinking":"always"}"#,
             " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
@@ -622,7 +628,7 @@ fn dialects_follow_the_package() {
         // cannot tell a call from other output by its start.
         assert_eq!(
             native_dialect_of(&json::parse_str(chat).unwrap()).auto_on_device,
-            format == "harmony" || format == "atem",
+            format == "harmony" || format == "atem" || format == "inkling2",
             "{format}: auto tool use on the device"
         );
         let runtime = runtime(Arc::new(peak));

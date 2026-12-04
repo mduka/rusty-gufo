@@ -79,7 +79,7 @@ fn parser(options: &mut Options) -> ArgParser<'_> {
             "-m",
             "--model",
             "PATH",
-            "Speech recognition model (Qwen3-ASR-1.7B directory, or an extension model's artifact)",
+            "Speech recognition model (Qwen3-ASR-1.7B or Nemotron 3.5 ASR directory)",
             "Model",
             model,
         )

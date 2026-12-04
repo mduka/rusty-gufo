@@ -31,8 +31,9 @@ use crate::disk::{
 use crate::error::{Error, Result};
 use crate::ledger::{PersistencePin, ResourceCategory, ResourceCharge, ResourceLedger};
 use crate::memory::Region;
+use crate::signal::Signal;
 use crate::slot::{self, BorrowedRows, RowPin};
-use crate::stop::{StopSource, StopToken};
+use crate::stop::{self as stops, StopSource, StopToken, StopWake};
 use crate::types::{ComponentDescriptor, ComponentPosition, Rows, Token, first_chunk_row};
 
 /// Disk writes move two pieces at a time, reading one while writing the
@@ -106,15 +107,33 @@ fn check_stop(stop: &StopToken) -> Result<()> {
     Ok(())
 }
 
-/// Sleeps up to `duration`, waking early once `stop` is requested.
-fn pause(stop: &StopToken, duration: Duration) {
-    let deadline = Instant::now() + duration;
-    loop {
-        let now = Instant::now();
-        if now >= deadline || stop.stop_requested() {
-            return;
+/// What a disk write yields to before each staging piece: it waits while
+/// the model is busy, until `deadline` or a stop. Gufo polls `idle` every
+/// 2 ms; this sleeps until `changed` announces that the model may have gone
+/// idle, as a timed poll costs GPU clock on gfx1151.
+#[derive(Clone, Copy)]
+pub struct ModelYield<'a> {
+    /// Whether the model is idle. Called without any lock of the writer but
+    /// the disk store's I/O lock.
+    pub idle: &'a (dyn Fn() -> bool + Sync),
+    /// Notified after every change that may turn `idle` true.
+    pub changed: &'a Arc<Signal>,
+    /// From then on the write no longer yields.
+    pub deadline: Option<Instant>,
+}
+
+impl ModelYield<'_> {
+    fn wait(&self, stop: &StopToken) -> Result<()> {
+        loop {
+            // Read before checking, so a change after the check ends the
+            // wait below.
+            let seen = self.changed.epoch();
+            if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) || (self.idle)() {
+                return Ok(());
+            }
+            check_stop(stop)?;
+            self.changed.wait_or_stop(seen, stop, self.deadline);
         }
-        std::thread::sleep((deadline - now).min(crate::stop::POLL));
     }
 }
 
@@ -707,6 +726,7 @@ impl Drop for StopPrefetch<'_> {
 }
 
 /// The staging lease: held per piece by writers and for a whole restore.
+/// `busy` is a leaf lock.
 struct StagingLock {
     busy: Mutex<bool>,
     released: Condvar,
@@ -719,7 +739,17 @@ struct StagingGuard<'a> {
 impl Drop for StagingGuard<'_> {
     fn drop(&mut self) {
         *lock(&self.lock.busy) = false;
-        self.lock.released.notify_one();
+        // Every waiter rechecks: one that leaves for its stop request must
+        // not take the only notification.
+        self.lock.released.notify_all();
+    }
+}
+
+/// Ends a stop-aware wait for staging.
+impl StopWake for StagingLock {
+    fn wake(&self) {
+        drop(lock(&self.busy));
+        self.released.notify_all();
     }
 }
 
@@ -728,19 +758,17 @@ impl StagingLock {
         Self { busy: Mutex::new(false), released: Condvar::new() }
     }
 
-    /// Waits for staging, polling `stop` every 2 ms.
-    fn acquire(&self, stop: &StopToken, timing: &mut TransferTiming) -> Result<StagingGuard<'_>> {
+    /// Waits for staging until its holder releases it or `stop` is
+    /// requested; Gufo polls `stop` every 2 ms.
+    fn acquire<'a>(
+        self: &'a Arc<Self>,
+        stop: &StopToken,
+        timing: &mut TransferTiming,
+    ) -> Result<StagingGuard<'a>> {
         let start = Instant::now();
         let result = (|| {
-            let mut busy = lock(&self.busy);
-            while *busy {
-                check_stop(stop)?;
-                busy = self
-                    .released
-                    .wait_timeout(busy, Duration::from_millis(2))
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-            }
+            let (mut busy, _) =
+                stops::wait_until(&self.released, lock(&self.busy), stop, self, |busy| !*busy);
             check_stop(stop)?;
             *busy = true;
             Ok(StagingGuard { lock: self })
@@ -764,7 +792,7 @@ pub struct StreamedStore {
     piece_bytes: usize,
     // Physical staging drops before its charge.
     staging: Region,
-    staging_lock: StagingLock,
+    staging_lock: Arc<StagingLock>,
     ledger: ResourceLedger,
     allocation_ns: u64,
     _staging_charge: ResourceCharge,
@@ -813,7 +841,7 @@ impl StreamedStore {
             restore_lease: None,
             piece_bytes,
             staging,
-            staging_lock: StagingLock::new(),
+            staging_lock: Arc::new(StagingLock::new()),
             ledger: ledger.clone(),
             allocation_ns: elapsed(start),
             _staging_charge: staging_charge,
@@ -866,7 +894,9 @@ impl StreamedStore {
     /// independently through slot guards and idle workers; this never holds
     /// staging, a stream, publication locks or a live source pin while
     /// waiting, so a foreground restore can preempt it. `model_idle` gates
-    /// each piece.
+    /// each piece. Waiting for a borrowed source's preservation sleeps until
+    /// a slot announces a preservation transition, where Gufo polls every
+    /// 1 ms.
     pub fn write(
         &self,
         file: DiskFileId,
@@ -874,7 +904,7 @@ impl StreamedStore {
         sources: &mut [PersistenceSource],
         timing: &mut TransferTiming,
         stop: &StopToken,
-        model_idle: Option<&(dyn Fn() -> bool + Sync)>,
+        model_idle: Option<ModelYield<'_>>,
     ) -> Result<()> {
         check_stop(stop)?;
         let preservation_start = Instant::now();
@@ -886,6 +916,9 @@ impl StreamedStore {
                 continue;
             }
             loop {
+                // Read before checking the rows, so a transition after the
+                // check ends the wait below.
+                let epoch = slot::preservation_epoch();
                 check_stop(stop)?;
                 if !rows.is_valid() {
                     return Err(Error::Runtime("borrowed persistence source retired".into()));
@@ -896,7 +929,7 @@ impl StreamedStore {
                 if rows.location().is_none() {
                     break;
                 }
-                pause(stop, Duration::from_millis(1));
+                slot::wait_for_preservation_or_stop(epoch, stop);
             }
         }
         timing.yield_ns += elapsed(preservation_start);
@@ -916,7 +949,7 @@ impl StreamedStore {
         timing: &Mutex<TransferTiming>,
         start: Instant,
         stop: &StopToken,
-        model_idle: Option<&(dyn Fn() -> bool + Sync)>,
+        model_idle: Option<ModelYield<'_>>,
     ) -> Result<()> {
         let prepared = (|| -> Result<_> {
             let reservation = self.ledger.reserve(
@@ -947,15 +980,9 @@ impl StreamedStore {
         let piece = Mutex::new(None::<StagingGuard<'_>>);
         let acquire = || -> Result<()> {
             check_stop(stop)?;
-            if let Some(idle) = model_idle {
+            if let Some(model) = &model_idle {
                 let yield_start = Instant::now();
-                let waited: Result<()> = (|| {
-                    while !idle() {
-                        check_stop(stop)?;
-                        pause(stop, Duration::from_millis(2));
-                    }
-                    Ok(())
-                })();
+                let waited = model.wait(stop);
                 lock(timing).yield_ns += elapsed(yield_start);
                 waited?;
             }
@@ -1922,6 +1949,9 @@ pub struct PersistenceQueueConfig {
     pub max_depth: usize,
     pub max_pinned_bytes: usize,
     pub model_idle: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Notified after every change that may turn `model_idle` true: the
+    /// writer sleeps on it while it yields ([`ModelYield`]).
+    pub model_idle_changed: Arc<Signal>,
     pub completed: Option<PersistenceCompleted>,
     pub reclaim: Option<PersistenceReclaim>,
     pub yield_limit: Duration,
@@ -1932,11 +1962,13 @@ impl PersistenceQueueConfig {
         max_depth: usize,
         max_pinned_bytes: usize,
         model_idle: Arc<dyn Fn() -> bool + Send + Sync>,
+        model_idle_changed: Arc<Signal>,
     ) -> Self {
         Self {
             max_depth,
             max_pinned_bytes,
             model_idle,
+            model_idle_changed,
             completed: None,
             reclaim: None,
             yield_limit: PERSISTENCE_YIELD_LIMIT,
@@ -2501,9 +2533,11 @@ impl QueueShared {
             // load the model is never idle, and a job that never starts
             // keeps its sources pinned, so later captures fail for want of
             // RAM.
-            let deadline = Instant::now() + self.config.yield_limit;
-            let idle = &self.config.model_idle;
-            let idle_or_late = || Instant::now() >= deadline || idle();
+            let model = ModelYield {
+                idle: &*self.config.model_idle,
+                changed: &self.config.model_idle_changed,
+                deadline: Some(Instant::now() + self.config.yield_limit),
+            };
             while !token.stop_requested() {
                 let job = &mut *job;
                 match self.store.write(
@@ -2512,7 +2546,7 @@ impl QueueShared {
                     &mut job.sources,
                     &mut timing,
                     &token,
-                    Some(&idle_or_late),
+                    Some(model),
                 ) {
                     Ok(()) => {
                         succeeded = true;
@@ -2876,6 +2910,9 @@ impl PersistenceQueue {
         let mut worker = lock(&self.worker);
         self.shared.change(|state| {
             state.stopped = true;
+            // Its wakes take only leaf locks (staging, the signals of the
+            // model's idleness, preservation and the disk store's I/O lock),
+            // so they may run under the state lock.
             self.shared.stop.request_stop();
             let QueueState { pending, stats, .. } = state;
             for job in pending.iter_mut() {

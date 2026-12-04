@@ -45,7 +45,7 @@ impl Check {
 
 /// UTC now as `%Y-%m-%dT%H:%M:%SZ`.
 pub fn iso8601_utc() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 /// `EscapeJson` of the report: JSON escapes with `\u00XX` for other
@@ -270,6 +270,20 @@ impl DiagnosticReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stamp is UTC, as `date -u` prints it.
+    #[test]
+    fn timestamps_are_utc() {
+        let before = iso8601_utc();
+        let out = std::process::Command::new("date")
+            .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
+            .output()
+            .unwrap();
+        let after = iso8601_utc();
+        let date = String::from_utf8(out.stdout).unwrap();
+        let date = date.trim_end();
+        assert!(date == before || date == after, "{before} / {after}, date: {date}");
+    }
 
     #[test]
     fn status_follows_checks_errors_and_compatibility() {

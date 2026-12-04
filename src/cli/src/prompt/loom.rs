@@ -1,7 +1,9 @@
 //! `prompt` and `chat` for a Loom package (`RunRunnerPrompt` and
 //! `RunRunnerChat` of Gufo's `runner_cli.cpp`, #1303): a model directory
 //! that the Loom provider claims runs on the server's backend in-process,
-//! with one session. Like `serve`, it makes no HIP call.
+//! with one session. Like `serve`, it makes no HIP call. Other providers
+//! without a driver of their own (Inkling 2 Mini) run the same way
+//! ([`prompt_on`], [`chat_on`]).
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -10,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gufo_core::text::{
-    ChatMessage, ChatRequest, ChatRole, Error, ReasoningMarkup, TextModelRunner as _,
+    ChatMessage, ChatRequest, ChatRole, Error, ReasoningMarkup, Result, TextModelRunner,
 };
 use gufo_loom::{LoomOptions, LoomRunner};
 use gufo_serve::backend::{GenerationResult, TextGenerationBackend, TokenPiece};
@@ -71,6 +73,11 @@ pub(crate) fn load_backend(
         )?;
         ScheduledBackend::new(Arc::new(pool), TextSchedulerPolicy::default())
     })();
+    loaded_backend(loaded, model, start)
+}
+
+/// Reports a backend `LoadBackend` loaded, or why it did not.
+pub(crate) fn loaded_backend<B>(loaded: Result<B>, model: &str, start: Instant) -> Option<B> {
     match loaded {
         Ok(backend) => {
             eprintln!("Model loaded in {} s", cpp_double(start.elapsed().as_secs_f64()));
@@ -155,6 +162,14 @@ pub(super) fn run_prompt(options: &PromptOptions, start: Instant) -> ExitCode {
     else {
         return ExitCode::from(1);
     };
+    prompt_on(&backend, options)
+}
+
+/// One prompt on a loaded backend (`RunRunnerPrompt` after `LoadBackend`).
+pub(super) fn prompt_on<R: TextModelRunner>(
+    backend: &ScheduledBackend<R>,
+    options: &PromptOptions,
+) -> ExitCode {
     let result = if options.use_chat_template {
         let mut request = ChatRequest::default();
         if !options.system_prompt.is_empty() {
@@ -199,6 +214,15 @@ pub(super) fn run_chat(options: &PromptOptions, start: Instant) -> ExitCode {
     else {
         return ExitCode::from(1);
     };
+    chat_on(&backend, options)
+}
+
+/// A conversation on a loaded backend (`RunRunnerChat` after
+/// `LoadBackend`).
+pub(super) fn chat_on<R: TextModelRunner>(
+    backend: &ScheduledBackend<R>,
+    options: &PromptOptions,
+) -> ExitCode {
     let mut request = ChatRequest::default();
     request.reasoning.enabled = thinking(options);
     if !options.system_prompt.is_empty() {

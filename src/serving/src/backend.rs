@@ -306,6 +306,13 @@ pub trait GenerationRequest: Send {
     fn reasoning_markup(&self) -> ReasoningMarkup {
         ReasoningMarkup::default()
     }
+
+    /// Whether content may open further thoughts, which the response
+    /// parsers move to the reasoning
+    /// ([`TextModelRunner::reasoning_repeats`](gufo_core::text::TextModelRunner::reasoning_repeats)).
+    fn reasoning_repeats(&self) -> bool {
+        false
+    }
 }
 
 /// The model-agnostic text generation boundary the HTTP transport uses

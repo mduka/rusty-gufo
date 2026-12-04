@@ -128,15 +128,21 @@ pub struct Param {
     /// parameter's current generation; `indices_out`: the launch computes
     /// them from it.
     pub derived_from: Option<String>,
-    /// With `derived_from`: the geometry of the producing launch, an integer
-    /// expression both sides must agree on.
+    /// With `derived_from` or `produced_by`, or alone on `indices_out`
+    /// (values computed from the launch's geometry only): the geometry of
+    /// the producing launch, an integer expression both sides must agree on.
     pub tag: Option<String>,
+    /// `indices` only: the values must be what launcher `produced_by` of
+    /// this library last wrote to exactly this range for geometry `tag`
+    /// (its `indices_out` with a `tag` and no `derived_from`).
+    pub produced_by: Option<String>,
     /// Scalars only: part of the Rust contract (extents, bounds,
     /// requirements) but not an argument of the C++ launcher.
     #[serde(default)]
     pub contract_only: bool,
     /// `quant` only: rows and columns of the weights, and the storage formats
-    /// the launcher supports (by GGML name).
+    /// the launcher supports (by GGML name). `slot_step`: the step rows the
+    /// kernel reads.
     pub rows: Option<String>,
     pub cols: Option<String>,
     #[serde(default)]
@@ -158,6 +164,21 @@ pub struct Param {
     pub read_only: bool,
     /// `table` only: values per row.
     pub width: Option<u32>,
+    /// `slot_step` only: entries per row of the batch the kernel assumes
+    /// (its row stride), the entry it reads of each row, and its first row
+    /// (0 by default).
+    pub stride: Option<String>,
+    pub entry: Option<String>,
+    pub first: Option<String>,
+    /// `slot_step` and `slot_table`: bytes the kernel touches of each K and
+    /// V cache row and of each history (0 by default).
+    pub row_bytes: Option<String>,
+    pub history_bytes: Option<String>,
+    /// `slot_step` only: how the step's rows map to sessions (any mapping by
+    /// default).
+    pub sessions: Option<SlotSessions>,
+    /// `slot_table` only: the entries the kernel reads, from the first.
+    pub entries: Option<String>,
     /// Buffers and scalars: one value per element of a list whose length is
     /// this integer scalar; C++ takes a host array (of device pointers for
     /// buffers), Rust a slice. Element extents and requirements may use the
@@ -218,7 +239,45 @@ pub enum Kind {
     /// (absent: a null pointer).
     #[serde(rename = "copy_runs")]
     CopyRuns,
+    /// The step table of a `gufo_hip::SlotBatch`, passed as
+    /// `&gufo_hip::SlotStep`: the C++ launcher takes a pointer of
+    /// `cpp_type` (a 32-byte `{ k, v, history, i32 rows, pad }` entry) at
+    /// entry `entry` of row `first`; the kernel reads `rows` rows of entries
+    /// `stride` apart and `row_bytes`/`history_bytes` of the slots they name.
+    #[serde(rename = "slot_step")]
+    SlotStep,
+    /// Each row's index among its session's rows in the `slot_step` named
+    /// `of` (`const std::int32_t*`, from its first row on).
+    #[serde(rename = "slot_rows")]
+    SlotRows,
+    /// One session's `gufo_hip::SlotTable`, passed as its
+    /// `gufo_hip::SlotEntries` (the kernel may write the slots): a pointer
+    /// of `cpp_type` to its first entry.
+    #[serde(rename = "slot_table")]
+    SlotTable,
     Scalar,
+}
+
+/// How a `slot_step`'s rows map to sessions.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum SlotSessions {
+    /// Every row a session of its own (kernels that write each row's
+    /// session state).
+    Distinct,
+    /// All rows one session.
+    One,
+}
+
+impl SlotSessions {
+    /// The `gufo_hip::SlotSessions` variant.
+    pub fn rust(sessions: Option<Self>) -> &'static str {
+        match sessions {
+            None => "Any",
+            Some(Self::Distinct) => "Distinct",
+            Some(Self::One) => "One",
+        }
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -350,6 +409,27 @@ impl Manifest {
                 ));
             }
             launcher.validate()?;
+        }
+        // A consumer's producer writes geometry-derived indices.
+        for launcher in &self.launchers {
+            for p in &launcher.params {
+                let Some(producer) = &p.produced_by else { continue };
+                let writes = self.launchers.iter().any(|q| {
+                    q.name == *producer
+                        && q.params.iter().any(|r| {
+                            r.kind == Kind::IndicesOut
+                                && r.tag.is_some()
+                                && r.derived_from.is_none()
+                        })
+                });
+                if !writes {
+                    return Err(format!(
+                        "launcher `{}` param `{}`: `produced_by` must name a launcher of this \
+                         library with an `indices_out` that has a `tag` and no `derived_from`",
+                        launcher.name, p.name
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -639,10 +719,32 @@ impl Launcher {
                     || p.signed
                     || p.mask.is_some()
                     || p.derived_from.is_some()
+                    || p.produced_by.is_some()
                     || p.tag.is_some())
             {
                 return Err(format!(
-                    "{at}: `padded`, `signed`, `mask`, `derived_from` and `tag` belong to indices"
+                    "{at}: `padded`, `signed`, `mask`, `derived_from`, `produced_by` and `tag` \
+                     belong to indices"
+                ));
+            }
+            if p.kind != Kind::SlotStep
+                && (p.stride.is_some()
+                    || p.entry.is_some()
+                    || p.first.is_some()
+                    || p.sessions.is_some())
+            {
+                return Err(format!(
+                    "{at}: `stride`, `entry`, `first` and `sessions` belong to slot_step"
+                ));
+            }
+            if p.kind != Kind::SlotTable && p.entries.is_some() {
+                return Err(format!("{at}: `entries` belongs to slot_table"));
+            }
+            if !matches!(p.kind, Kind::SlotStep | Kind::SlotTable)
+                && (p.row_bytes.is_some() || p.history_bytes.is_some())
+            {
+                return Err(format!(
+                    "{at}: `row_bytes` and `history_bytes` belong to slot_step and slot_table"
                 ));
             }
             if p.kind != Kind::Quant && (p.same_format.is_some() || p.tail.is_some()) {
@@ -716,16 +818,33 @@ impl Launcher {
                             ));
                         }
                     }
-                    match (&p.derived_from, &p.tag) {
-                        (Some(_), Some(tag)) => {
+                    if p.produced_by.is_some()
+                        && (p.kind != Kind::Indices || p.derived_from.is_some())
+                    {
+                        return Err(format!(
+                            "{at}: `produced_by` takes read indices without `derived_from`"
+                        ));
+                    }
+                    // A tag alone marks written indices computed from the
+                    // launch's geometry only.
+                    let tagged = p.derived_from.is_some()
+                        || p.produced_by.is_some()
+                        || p.kind == Kind::IndicesOut;
+                    match &p.tag {
+                        Some(tag) if tagged => {
                             let tag = Expr::parse(tag).map_err(|e| format!("{at}: {e}"))?;
                             integer_names(&at, "tag", tag.idents())?;
                             whole(&at, "tag", &tag)?;
                         }
-                        (None, Some(_)) => {
-                            return Err(format!("{at}: a `tag` needs `derived_from`"));
+                        Some(_) => {
+                            return Err(format!(
+                                "{at}: a `tag` needs `derived_from` or `produced_by`"
+                            ));
                         }
-                        _ => {}
+                        None if p.produced_by.is_some() => {
+                            return Err(format!("{at}: `produced_by` needs a `tag`"));
+                        }
+                        None => {}
                     }
                 }
                 Kind::Quant => {
@@ -810,6 +929,87 @@ impl Launcher {
                         ));
                     }
                 }
+                Kind::SlotStep => {
+                    let (
+                        Some(_),
+                        Some(stride),
+                        Some(entry),
+                        Some(rows),
+                        None,
+                        None,
+                        None,
+                        false,
+                        false,
+                    ) = (
+                        &p.cpp_type,
+                        &p.stride,
+                        &p.entry,
+                        &p.rows,
+                        p.elem,
+                        &p.len,
+                        &p.below,
+                        p.optional,
+                        p.contract_only,
+                    )
+                    else {
+                        return Err(format!(
+                            "{at}: a slot step takes `cpp_type`, `stride`, `entry` and `rows` \
+                             (never optional)"
+                        ));
+                    };
+                    let zero = String::from("0");
+                    for (what, text) in [
+                        ("stride", stride),
+                        ("entry", entry),
+                        ("rows", rows),
+                        ("first", p.first.as_ref().unwrap_or(&zero)),
+                        ("row_bytes", p.row_bytes.as_ref().unwrap_or(&zero)),
+                        ("history_bytes", p.history_bytes.as_ref().unwrap_or(&zero)),
+                    ] {
+                        let expr = Expr::parse(text).map_err(|e| format!("{at}: {e}"))?;
+                        integer_names(&at, what, expr.idents())?;
+                        whole(&at, what, &expr)?;
+                    }
+                }
+                Kind::SlotRows => {
+                    let of = p.of.as_deref().ok_or(format!("{at}: slot rows name `of`"))?;
+                    if !self.params.iter().any(|q| q.name == of && q.kind == Kind::SlotStep) {
+                        return Err(format!("{at}: `{of}` is not a slot_step parameter"));
+                    }
+                    if p.elem.is_some()
+                        || p.len.is_some()
+                        || p.cpp_type.is_some()
+                        || p.optional
+                        || p.contract_only
+                    {
+                        return Err(format!("{at}: slot rows take `of` only"));
+                    }
+                }
+                Kind::SlotTable => {
+                    let (Some(_), Some(entries), None, None, None, false, false) = (
+                        &p.cpp_type,
+                        &p.entries,
+                        p.elem,
+                        &p.len,
+                        &p.below,
+                        p.optional,
+                        p.contract_only,
+                    ) else {
+                        return Err(format!(
+                            "{at}: a slot table takes `cpp_type` and `entries` (never optional)"
+                        ));
+                    };
+                    let zero = String::from("0");
+                    for (what, text) in [
+                        ("entries", entries),
+                        ("row_bytes", p.row_bytes.as_ref().unwrap_or(&zero)),
+                        ("history_bytes", p.history_bytes.as_ref().unwrap_or(&zero)),
+                    ] {
+                        let expr = Expr::parse(text).map_err(|e| format!("{at}: {e}"))?;
+                        integer_names(&at, what, expr.idents())?;
+                        whole(&at, what, &expr)?;
+                    }
+                }
                 Kind::Alias => {
                     let of = p.of.as_deref().ok_or(format!("{at}: an alias names `of`"))?;
                     let target = self.params.iter().find(|q| q.name == of);
@@ -890,6 +1090,96 @@ mod tests {
             probes = [{probes}]
             "#
         ))
+    }
+
+    #[test]
+    fn slot_parameters_take_their_fields_only() {
+        let step = r#"{ name = "slots", kind = "slot_step", cpp_type = "const E*", stride = "48", entry = "visit", rows = "rows" },
+               { name = "visit", kind = "scalar", type = "u32" },
+               { name = "rows", kind = "scalar", type = "u32" }"#;
+        assert!(manifest(step).is_ok());
+        let with_rows =
+            format!(r#"{step}, {{ name = "slot_rows", kind = "slot_rows", of = "slots" }}"#);
+        assert!(manifest(&with_rows).is_ok());
+        let table = r#"{ name = "t", kind = "slot_table", cpp_type = "const E*", entries = "48" }"#;
+        assert!(manifest(table).is_ok());
+        for (params, expected) in [
+            (step.replace(r#"entry = "visit", "#, ""), "a slot step takes"),
+            (step.replace(r#"cpp_type = "const E*", "#, ""), "a slot step takes"),
+            (step.replace(r#"rows = "rows""#, r#"rows = "depth""#), "not a scalar param"),
+            (
+                format!(r#"{step}, {{ name = "slot_rows", kind = "slot_rows", of = "visit" }}"#),
+                "not a slot_step",
+            ),
+            (
+                r#"{ name = "x", kind = "in", elem = "f32", len = "4", stride = "4" }"#.into(),
+                "belong to slot_step",
+            ),
+            (
+                r#"{ name = "x", kind = "in", elem = "f32", len = "4", row_bytes = "4" }"#.into(),
+                "belong to slot_step and slot_table",
+            ),
+            (table.replace(r#", entries = "48""#, ""), "a slot table takes"),
+            (table.replace("slot_table", "slot_step"), "belongs to slot_table"),
+        ] {
+            let error = manifest(&params).err().unwrap_or_default();
+            assert!(error.contains(expected), "{params}: {error}");
+        }
+    }
+
+    #[test]
+    fn geometry_tags_mark_written_indices_and_name_their_producer() {
+        let producer = r#"
+            [[launcher]]
+            name = "items"
+            cpp = "LaunchItems"
+            returns = "void"
+            params = [
+              { name = "list", kind = "indices_out", len = "n", below = "n", tag = "n" },
+              { name = "n", kind = "scalar", type = "u32" },
+            ]
+            probes = [{ n = 2 }]"#;
+        let parse = |consumer: &str, producer: &str| {
+            Manifest::parse(&format!(
+                r#"
+                [library]
+                name = "demo"
+                root = "."
+                namespace = "demo"
+                headers = []
+                [[launcher]]
+                name = "op"
+                cpp = "LaunchOp"
+                returns = "void"
+                params = [{consumer}, {{ name = "n", kind = "scalar", type = "u32" }}]
+                probes = [{{ n = 2 }}]
+                {producer}
+                "#
+            ))
+        };
+        let consumer = r#"{ name = "list", kind = "indices", len = "n", below = "n", produced_by = "items", tag = "n" }"#;
+        assert!(parse(consumer, producer).is_ok());
+        for (consumer, producer, expected) in [
+            (consumer, "", "`produced_by` must name a launcher"),
+            (consumer, &producer.replace(r#", tag = "n""#, "") as &str, "`produced_by` must name"),
+            (&consumer.replace(r#", tag = "n""#, "") as &str, producer, "needs a `tag`"),
+            (
+                &consumer.replace(
+                    r#"produced_by = "items""#,
+                    r#"produced_by = "items", derived_from = "list""#,
+                ) as &str,
+                producer,
+                "without `derived_from`",
+            ),
+            (
+                &consumer.replace(r#"produced_by = "items", "#, "") as &str,
+                producer,
+                "a `tag` needs `derived_from` or `produced_by`",
+            ),
+        ] {
+            let error = parse(consumer, producer).err().unwrap_or_default();
+            assert!(error.contains(expected), "{consumer}: {error}");
+        }
     }
 
     #[test]

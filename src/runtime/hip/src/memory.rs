@@ -1180,6 +1180,17 @@ pub struct Derivation {
     pub tag: u64,
 }
 
+impl Derivation {
+    /// Values a launcher computes from its geometry alone (the work items
+    /// of a dense GEMM over a token count, for example): `producer` names
+    /// the launcher (a hash of its library and name), `tag` the geometry.
+    /// No allocation has id 0, so it never equals a derivation from source
+    /// indices.
+    pub fn geometry(producer: u64, tag: u64) -> Self {
+        Self { source: 0, address: 0, len: 0, generation: producer, tag }
+    }
+}
+
 /// Kernel-written values of a [`DeviceIndices`] range and their source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Product {
@@ -1684,7 +1695,17 @@ impl<T: DeviceCopy> Drop for PinnedBuffer<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bf16, F16};
+    use super::{Bf16, Derivation, F16};
+
+    #[test]
+    fn geometry_derivations_name_their_producer_and_tag() {
+        let items = Derivation::geometry(1, 7);
+        assert_eq!(items, Derivation::geometry(1, 7));
+        assert_ne!(items, Derivation::geometry(2, 7));
+        assert_ne!(items, Derivation::geometry(1, 8));
+        // Allocation ids start at 1: never a source's derivation.
+        assert_eq!(items.source, 0);
+    }
 
     #[test]
     fn bf16_rounds_to_nearest_even() {

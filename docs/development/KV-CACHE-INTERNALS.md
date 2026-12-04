@@ -21,6 +21,7 @@ logic of `text_model_runner.cpp`), the only continuation contract since Gufo
 | Resource ledger, committed backing | `gufo-cache`: `ledger.rs`, `backing.rs`, `resources.rs` |
 | Disk format, store, catalog | `gufo-cache`: `disk/` (manifests v2/v3, `DiskStore`, `DiskCatalog`); the manifest codec and CRC-64 are `gufo-cache-manifest`'s |
 | Disk staging, restores, persistence queue | `gufo-cache`: `streaming.rs` (`StreamedStore`, `PersistenceQueue`, `PrefetchCursor`) |
+| Cancellation and wakeups | `gufo-cache`: `stop.rs` (`StopSource`, `StopToken`, `StopWake`), `signal.rs` (`Signal`) |
 | Pinned pages, transfer streams, copies | `gufo-hip`: `src/runtime/hip/src/cache_backing.rs` (feature `cache`; `PinnedPages`, `TransferPool`, `TransferStream`, `Settled`, `DeviceRows`, `CopyRuns`), Gufo's snapshot copy kernel in `src/runtime/hip/shim/snapshot_copy.hip` |
 | Serving cache: slots, leases, captures, persistence, logs | `ComponentTextCache`, `src/serving/src/component_text_cache.rs` |
 | Request logic: alignment, stops, planned and in-pass captures, commit and cancel | `PoolRequest`, `src/serving/src/pool/` (`component.rs`, `acquire.rs`, `batch.rs`) |
@@ -252,6 +253,18 @@ capture is a skipped optimisation. The request must still complete.
 **Eviction cannot skip a victim.** If removing an entry fails, the eviction
 loop stops rather than trying the next candidate, in both tiers.
 
+**Waits do not poll.** On gfx1151 a thread that wakes every millisecond or two
+keeps a CCD out of deep sleep and lowers the GPU clock, so cache threads sleep
+until a producer notifies them, and a timeout is only a real deadline (the
+writer's 500 ms yield, a capture's 20 s staging wait). A stop request runs the
+`StopWake`s that waits register on their `StopToken` while they block; a
+`Signal` carries preservation transitions, the model's idleness for the disk
+writer, releases of the disk store's I/O lock and the ledger's releases of
+backing. A new wait needs its producers' notifications and a test that fails
+without them. Two retries still poll: idle spill backs off from 1 to 32 ms
+while the device is busy or no stream is free, and foreground preservation
+retries a transfer stream every 1 ms (`slot.rs`).
+
 ## Backing
 
 `CommittedBackingPool` divides the RAM budget's backing into 64 KiB blocks
@@ -313,7 +326,9 @@ taken: the write would be skipped anyway, so the capture is refused with
 most 9 of the 16 slots, so all are taken only while about 7 or more captures
 race between taking a slot and completing, and no test reaches it. A write
 the queue or an allocation refuses later still evicts first. Staging waits
-for queued writes (`await_staging`) only with the RAM cache off.
+for queued writes (`await_staging`) only with the RAM cache off, sleeping
+until the ledger gives backing back (`ResourceLedger::wait_for_backing_release`)
+or its 20 s deadline passes.
 
 The demotion hook receives the prefix index. A victim whose tokens already
 have a disk checkpoint of the same input identity and purpose is not demoted,

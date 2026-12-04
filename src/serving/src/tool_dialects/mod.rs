@@ -1,13 +1,14 @@
 //! The tool-call dialects whose calls the server reads back from generated
 //! text: the built-in Qwen scanner and the scanners of the registered
-//! dialects (Gufo 0.39.0's `ext::ToolDialect`), DeepSeek's DSML and Gemma 4.
-//! Each scanner reports calls exactly as written; the generation parser
-//! (gufo-generation-parse) applies the declared schemas.
+//! dialects (Gufo 0.39.0's `ext::ToolDialect`), DeepSeek's DSML, Gemma 4
+//! and Inkling 2. Each scanner reports calls exactly as written; the
+//! generation parser (gufo-generation-parse) applies the declared schemas.
 
 use gufo_generation_parse::config::DialectScan;
 
 pub mod deepseek;
 pub mod gemma4;
+pub mod inkling2;
 pub mod qwen;
 
 /// A registered dialect with its own call scanner.
@@ -15,6 +16,7 @@ pub mod qwen;
 pub enum Dialect {
     DeepSeek,
     Gemma4,
+    Inkling2,
 }
 
 impl Dialect {
@@ -23,6 +25,7 @@ impl Dialect {
         match self {
             Self::DeepSeek => &deepseek::MARKERS,
             Self::Gemma4 => &gemma4::MARKERS,
+            Self::Inkling2 => &inkling2::MARKERS,
         }
     }
 
@@ -32,6 +35,7 @@ impl Dialect {
         match self {
             Self::DeepSeek => &deepseek::REASONING_MARKERS,
             Self::Gemma4 => &[],
+            Self::Inkling2 => &inkling2::REASONING_MARKERS,
         }
     }
 
@@ -40,6 +44,7 @@ impl Dialect {
         match self {
             Self::DeepSeek => &[],
             Self::Gemma4 => &gemma4::CLOSERS,
+            Self::Inkling2 => &inkling2::CLOSERS,
         }
     }
 
@@ -50,6 +55,7 @@ impl Dialect {
         match self {
             Self::DeepSeek => deepseek::scan_tool_calls(text, markers, partial),
             Self::Gemma4 => gemma4::scan_tool_calls(text, markers, partial),
+            Self::Inkling2 => inkling2::scan_tool_calls(text, markers, partial),
         }
     }
 }

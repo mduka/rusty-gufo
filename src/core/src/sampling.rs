@@ -120,6 +120,10 @@ pub enum TextModelPreset {
     /// `general.sampling.*`) defaults, temperature 1.0, top-k 64 and top-p
     /// 0.95, with or without thinking.
     Gemma4,
+    /// Thinking Machines' Inkling 2 Mini (`inkling2_loop`): temperature 1.0
+    /// without truncation in every thinking mode, the Unsloth and OpenAI
+    /// defaults Gufo 0.39.0's runner publishes (`sampling_defaults`).
+    Inkling2,
 }
 
 /// Which sampling fields the caller set explicitly: presence, not value,
@@ -155,7 +159,8 @@ impl SamplingOverrides {
 }
 
 /// The preset of a text model artifact (`TextPreset`): DeepSeek V4 Flash,
-/// Nemotron 3.5 Bolt, Gemma 4, Qwen3.8 Flash-Next and the 27B.
+/// Nemotron 3.5 Bolt, Gemma 4, Inkling 2 Mini, Qwen3.8 Flash-Next and the
+/// 27B.
 pub fn text_preset(gguf: &crate::gguf::Gguf<'_>) -> TextModelPreset {
     let architecture = gguf.string("general.architecture").unwrap_or_default();
     if architecture == b"deepseek4" {
@@ -166,6 +171,9 @@ pub fn text_preset(gguf: &crate::gguf::Gguf<'_>) -> TextModelPreset {
     }
     if architecture == b"gemma4" {
         return TextModelPreset::Gemma4;
+    }
+    if architecture == b"inkling2_loop" {
+        return TextModelPreset::Inkling2;
     }
     let key = |name: &str| format!("{}.{name}", String::from_utf8_lossy(architecture));
     // Embedded MTP layers count towards block_count but not to the stack.
@@ -187,7 +195,8 @@ pub fn text_preset(gguf: &crate::gguf::Gguf<'_>) -> TextModelPreset {
 /// on top (`ResolveTextSampling`). Qwen3.8 thinks at temperature 1.0,
 /// top-p 0.95 and top-k 20, answers directly at 0.7, 0.8, 20 with presence
 /// penalty 1.5; DeepSeek V4 Flash and Nemotron 3.5 Bolt sample at 1.0 and
-/// 0.95, Gemma 4 at 1.0, 0.95 and top-k 64.
+/// 0.95, Gemma 4 at 1.0, 0.95 and top-k 64, Inkling 2 Mini at 1.0 without
+/// truncation.
 pub fn resolve_text_sampling(
     model: TextModelPreset,
     thinking: Option<bool>,
@@ -200,6 +209,9 @@ pub fn resolve_text_sampling(
     let mut result = SamplingConfig { temperature: 1.0, top_p: 0.95, ..SamplingConfig::default() };
     if model == TextModelPreset::Gemma4 {
         result.top_k = 64;
+    }
+    if model == TextModelPreset::Inkling2 {
+        result.top_p = 1.0;
     }
     if model == TextModelPreset::Qwen38 {
         result.top_k = 20;
@@ -989,6 +1001,21 @@ impl crate::text::Sampler for SamplerState {
     }
 }
 
+/// Rows at least twice this long spread their exps over a few threads.
+const ROW_CHUNK: usize = 8192;
+/// The threads beside the caller (`RowWorkers`: 7 with 16 or more cores, 3
+/// with 8, 1 with 4).
+static ROW_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+fn row_threads() -> usize {
+    match std::thread::available_parallelism().map_or(1, usize::from) {
+        16.. => 7,
+        8.. => 3,
+        4.. => 1,
+        _ => 0,
+    }
+}
+
 impl SamplerState {
     /// `initial_history` seeds the repetition window only.
     pub fn new(config: SamplingConfig, initial_history: &[TokenId]) -> Result<Self> {
@@ -1733,8 +1760,138 @@ impl SamplerState {
             }
             return self.sample_greedy(logits);
         }
+        // The distribution's linear case (the whole row, temperature and
+        // min-p only), drawn without materializing the distribution.
+        let needs_floor = self.config.min_p > 0.0 && self.config.min_keep > 1;
+        if self.config.top_k == 0 && self.config.top_p == 1.0 && !needs_floor {
+            return self.sample_linear_row(logits);
+        }
         let distribution = self.distribution(logits)?;
         distribution.sample(&mut self.rng_state)
+    }
+
+    /// `linear_distribution(logits)?.sample(rng)` without the list of
+    /// candidates (`SampleLinearRow`, Gufo #1340): the same weights (each
+    /// exp from the same operands), their sum taken in token order, the same
+    /// quotients subtracted from the same uniform in token order, and no
+    /// draw when a single token keeps a non-zero probability.
+    fn sample_linear_row(&mut self, logits: &[f32]) -> Result<TokenId> {
+        /// Not a candidate: below every threshold, and exp(-inf) = 0.
+        const SKIPPED: f64 = f64::NEG_INFINITY;
+        thread_local! {
+            static WEIGHTS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        WEIGHTS.with_borrow_mut(|weight| {
+            let size = logits.len();
+            weight.clear();
+            let mut maximum = f64::NEG_INFINITY;
+            let mut finite = 0usize;
+            let penalized = !self.penalty_counts.is_empty();
+            if penalized {
+                weight.resize(size, SKIPPED);
+                self.for_each_adjusted(logits, |index, value| {
+                    maximum = maximum.max(value);
+                    weight[index] = value;
+                    finite += 1;
+                })?;
+            } else {
+                // The maximum of the finite entries does not depend on the
+                // order they are compared in, so eight independent chains
+                // take it.
+                const CHAINS: usize = 8;
+                let mut best = [f32::NEG_INFINITY; CHAINS];
+                let mut count = [0usize; CHAINS];
+                let (blocks, rest) = logits.as_chunks::<CHAINS>();
+                for block in blocks {
+                    for chain in 0..CHAINS {
+                        let ok = block[chain].is_finite();
+                        let value = if ok { block[chain] } else { f32::NEG_INFINITY };
+                        best[chain] = if value > best[chain] { value } else { best[chain] };
+                        count[chain] += usize::from(ok);
+                    }
+                }
+                for &logit in rest {
+                    if logit.is_finite() {
+                        best[0] = if logit > best[0] { logit } else { best[0] };
+                        count[0] += 1;
+                    }
+                }
+                for chain in 0..CHAINS {
+                    maximum = maximum.max(f64::from(best[chain]));
+                    finite += count[chain];
+                }
+                weight.extend(
+                    logits.iter().map(
+                        |&logit| {
+                            if logit.is_finite() { f64::from(logit) } else { SKIPPED }
+                        },
+                    ),
+                );
+            }
+            if finite == 0 {
+                return Err(Error::runtime("logit distribution contains no finite values"));
+            }
+            let temperature = f64::from(self.config.temperature);
+            let threshold = if self.config.min_p > 0.0 {
+                maximum + temperature * f64::from(self.config.min_p).ln()
+            } else {
+                f64::NEG_INFINITY
+            };
+            let exps = |part: &mut [f64]| {
+                for value in part {
+                    *value = if *value >= threshold {
+                        ((*value - maximum) / temperature).exp()
+                    } else {
+                        0.0
+                    };
+                }
+            };
+            let threads = *ROW_THREADS.get_or_init(row_threads);
+            if size >= 2 * ROW_CHUNK && threads > 0 {
+                let part = size.div_ceil(threads + 1);
+                std::thread::scope(|scope| {
+                    let mut parts = weight.chunks_mut(part);
+                    let own = parts.next();
+                    for rest in parts {
+                        scope.spawn(|| exps(rest));
+                    }
+                    if let Some(own) = own {
+                        exps(own);
+                    }
+                });
+            } else {
+                exps(weight);
+            }
+            let mut total = 0.0;
+            for &value in weight.iter() {
+                total += value;
+            }
+            if !positive_finite(total) {
+                return Err(Error::runtime("logit softmax normalization failed"));
+            }
+            // The distribution keeps the tokens whose quotient is not zero.
+            let mut kept = weight.iter().enumerate().filter(|&(_, &w)| w / total != 0.0);
+            let Some((first, _)) = kept.next() else {
+                return Err(Error::logic("sampling distribution is empty"));
+            };
+            if kept.next().is_none() {
+                return Ok(first as TokenId);
+            }
+            let mut sample = uniform(&mut self.rng_state);
+            let mut last = first;
+            for (index, &w) in weight.iter().enumerate().skip(first) {
+                let value = w / total;
+                if value == 0.0 {
+                    continue;
+                }
+                sample -= value;
+                if sample < 0.0 {
+                    return Ok(index as TokenId);
+                }
+                last = index;
+            }
+            Ok(last as TokenId)
+        })
     }
 
     pub fn sample_residual(
@@ -2154,6 +2311,14 @@ mod tests {
             &none,
         );
         assert_eq!((deepseek.temperature, deepseek.top_p, deepseek.top_k), (1.0, 0.95, 0));
+        for thinking in [None, Some(false)] {
+            let inkling =
+                resolve_text_sampling(TextModelPreset::Inkling2, thinking, &configured, &none);
+            assert_eq!(
+                (inkling.temperature, inkling.top_p, inkling.top_k, inkling.min_p),
+                (1.0, 1.0, 0, 0.0)
+            );
+        }
         // An explicit zero overrides the preset; unset fields follow it.
         let greedy = resolve_text_sampling(
             TextModelPreset::Qwen38,

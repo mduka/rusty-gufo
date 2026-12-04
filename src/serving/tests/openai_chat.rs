@@ -45,6 +45,9 @@ struct Config {
     tool_format: Option<ToolFormat>,
     /// The reasoning delimiters generations report.
     reasoning_markup: ReasoningMarkup,
+    /// Whether generations report repeating reasoning
+    /// (`GenerationRequest::reasoning_repeats`).
+    reasoning_repeats: bool,
     /// The phase the output starts in, instead of the one the request's
     /// reasoning selects.
     initial: Option<InitialOutputState>,
@@ -93,6 +96,7 @@ impl FakeBackend {
                 reject_on_start: None,
                 tool_format: None,
                 reasoning_markup: ReasoningMarkup::default(),
+                reasoning_repeats: false,
                 initial: None,
                 image_support: true,
                 reasoning_tokens: 0,
@@ -277,9 +281,14 @@ impl TextGenerationBackend for FakeBackend {
         is_cancelled: Option<CancellationCheck>,
         _: bool,
     ) -> Result<Option<Box<dyn GenerationRequest>>> {
-        let (reject, tool_format, reasoning_markup) = {
+        let (reject, tool_format, reasoning_markup, reasoning_repeats) = {
             let config = self.config();
-            (config.reject_on_start, config.tool_format, config.reasoning_markup)
+            (
+                config.reject_on_start,
+                config.tool_format,
+                config.reasoning_markup,
+                config.reasoning_repeats,
+            )
         };
         if let Some(code) = reject {
             return Err(Error::generation(code, "injected admission rejection"));
@@ -296,6 +305,7 @@ impl TextGenerationBackend for FakeBackend {
             cancelled: Arc::new(AtomicBool::new(false)),
             tool_format,
             reasoning_markup,
+            reasoning_repeats,
         })))
     }
 
@@ -314,6 +324,7 @@ struct FormattedRequest {
     cancelled: Arc<AtomicBool>,
     tool_format: ToolFormat,
     reasoning_markup: ReasoningMarkup,
+    reasoning_repeats: bool,
 }
 
 impl GenerationRequest for FormattedRequest {
@@ -336,6 +347,10 @@ impl GenerationRequest for FormattedRequest {
 
     fn reasoning_markup(&self) -> ReasoningMarkup {
         self.reasoning_markup
+    }
+
+    fn reasoning_repeats(&self) -> bool {
+        self.reasoning_repeats
     }
 }
 
@@ -5568,6 +5583,7 @@ fn tool_boundary_request(
         pieces,
         format,
         ReasoningMarkup::default(),
+        false,
         api,
         stream,
         initial,
@@ -5575,11 +5591,14 @@ fn tool_boundary_request(
     )
 }
 
-/// [`tool_boundary_request`] for a model with its own reasoning delimiters.
+/// [`tool_boundary_request`] for a model with its own reasoning delimiters,
+/// which may repeat (`GenerationRequest::reasoning_repeats`).
+#[allow(clippy::too_many_arguments)]
 fn tool_boundary_request_with(
     pieces: &[Vec<u8>],
     format: ToolFormat,
     markup: ReasoningMarkup,
+    repeats: bool,
     api: u8,
     stream: bool,
     initial: InitialOutputState,
@@ -5591,6 +5610,7 @@ fn tool_boundary_request_with(
         config.pieces = pieces.to_vec();
         config.tool_format = Some(format);
         config.reasoning_markup = markup;
+        config.reasoning_repeats = repeats;
         config.initial = Some(initial);
         config.finish_reason = finish;
         config.stop_sequence = "HALT".into();
@@ -7212,6 +7232,7 @@ fn gemma4_calls_through_every_api() {
                     &pieces,
                     ToolFormat::Gemma4,
                     GEMMA4,
+                    false,
                     api,
                     stream,
                     InitialOutputState::Auto,
@@ -7227,6 +7248,102 @@ fn gemma4_calls_through_every_api() {
                     json::parse_str(r#"{"text":"a, \"b\""}"#).expect("json"),
                     "{case}"
                 );
+            }
+        }
+    }
+}
+
+/// Inkling 2's streamed text through Chat, Responses and Messages (Gufo
+/// 0.39.0's `stream_dialect.hpp` and the runner's `Piece()`): a thought
+/// framed by its block header and `<|end_message|>`, an answer block's words
+/// without framing, a call as
+/// `<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`, and a
+/// later thought after an answer, which joins the reasoning
+/// (`ReasoningMarkup::repeats`), in token-like pieces and byte by byte.
+#[test]
+fn inkling2_blocks_through_every_api() {
+    const INKLING2: ReasoningMarkup = ReasoningMarkup {
+        start: "<|message_model|><|content_thinking|>",
+        end: "<|end_message|>",
+        model_opens: true,
+    };
+    let tokens = |pieces: &[&str]| -> Vec<Vec<u8>> {
+        pieces.iter().map(|piece| piece.as_bytes().to_vec()).collect()
+    };
+    let thought_call = [
+        "<|message_model|><|content_thinking|>",
+        "Plan",
+        ".",
+        "<|end_message|>",
+        "Rec",
+        "ording.",
+        "<|content_invoke_tool_json|>",
+        "{\"",
+        "name",
+        "\":\"",
+        "record",
+        "\",\"",
+        "args",
+        "\":{\"",
+        "text",
+        "\":\"",
+        "a, \\\"b\\\"",
+        "\"}}",
+        "<|end_message|>",
+    ];
+    let again = [
+        "<|message_model|><|content_thinking|>",
+        "Plan.",
+        "<|end_message|>",
+        "Answer.",
+        "<|message_model|><|content_thinking|>",
+        "Again.",
+        "<|end_message|>",
+        "More.",
+    ];
+    for api in 0..3 {
+        for stream in [false, true] {
+            let raw = thought_call.concat();
+            for pieces in [tokens(&thought_call), bytewise(&raw)] {
+                let case = format!("call: api {api} stream {stream} pieces {}", pieces.len());
+                let out = tool_boundary_request_with(
+                    &pieces,
+                    ToolFormat::Inkling2,
+                    INKLING2,
+                    true,
+                    api,
+                    stream,
+                    InitialOutputState::Auto,
+                    FinishReason::Stop,
+                );
+                assert!(!out.failed, "{case}");
+                assert_eq!(out.reasoning, "Plan.", "{case}");
+                assert_eq!(out.content, "Recording.", "{case}");
+                assert_eq!(out.names, ["record"], "{case}");
+                assert_eq!(out.arguments.len(), 1, "{case}");
+                assert_eq!(
+                    json::parse_str(&out.arguments[0]).expect("arguments"),
+                    json::parse_str(r#"{"text":"a, \"b\""}"#).expect("json"),
+                    "{case}"
+                );
+            }
+            let raw = again.concat();
+            for pieces in [tokens(&again), bytewise(&raw)] {
+                let case = format!("again: api {api} stream {stream} pieces {}", pieces.len());
+                let out = tool_boundary_request_with(
+                    &pieces,
+                    ToolFormat::Inkling2,
+                    INKLING2,
+                    true,
+                    api,
+                    stream,
+                    InitialOutputState::Auto,
+                    FinishReason::Stop,
+                );
+                assert!(!out.failed, "{case}");
+                assert_eq!(out.reasoning, "Plan.Again.", "{case}");
+                assert_eq!(out.content, "Answer.More.", "{case}");
+                assert!(out.names.is_empty(), "{case}");
             }
         }
     }

@@ -140,6 +140,7 @@ pub fn select_generation_markup(format: Option<ToolFormat>) -> GenerationMarkup 
         },
         Some(ToolFormat::DeepSeek) => registered(Dialect::DeepSeek),
         Some(ToolFormat::Gemma4) => registered(Dialect::Gemma4),
+        Some(ToolFormat::Inkling2) => registered(Dialect::Inkling2),
     }
 }
 
@@ -159,6 +160,9 @@ fn registered(dialect: Dialect) -> GenerationMarkup {
 pub struct GenerationSetup<'a> {
     pub initial: InitialOutputState,
     pub reasoning: ReasoningMarkup,
+    /// Content may open further thoughts (`ReasoningMarkup::repeats`,
+    /// [`TextModelRunner::reasoning_repeats`](gufo_core::text::TextModelRunner::reasoning_repeats)).
+    pub reasoning_repeats: bool,
     pub markup: GenerationMarkup,
     pub chat: &'a ChatRequest,
     /// Final content reports its source spans.
@@ -167,14 +171,25 @@ pub struct GenerationSetup<'a> {
     pub buffered: bool,
 }
 
-/// The request fields the generation parser reads (`ParseSetup`).
+/// The request fields the generation parser reads (`ParseSetup`);
+/// `reasoning_repeats` is the runner's
+/// [`reasoning_repeats`](gufo_core::text::TextModelRunner::reasoning_repeats).
 pub fn parse_setup<'a>(
     chat: &'a ChatRequest,
     initial: InitialOutputState,
     reasoning: ReasoningMarkup,
+    reasoning_repeats: bool,
     markup: GenerationMarkup,
 ) -> GenerationSetup<'a> {
-    GenerationSetup { initial, reasoning, markup, chat, track_spans: false, buffered: false }
+    GenerationSetup {
+        initial,
+        reasoning,
+        reasoning_repeats,
+        markup,
+        chat,
+        track_spans: false,
+        buffered: false,
+    }
 }
 
 fn bytes(values: &[&str]) -> Vec<Vec<u8>> {
@@ -220,9 +235,7 @@ impl GenerationSetup<'_> {
             reasoning: generation::Reasoning {
                 open: self.reasoning.start.as_bytes().to_vec(),
                 close: self.reasoning.end.as_bytes().to_vec(),
-                // No runner here writes its turn as a list of thought and
-                // content blocks.
-                repeats: false,
+                repeats: self.reasoning_repeats && !self.reasoning.start.is_empty(),
             },
             markup: Markup {
                 markers: bytes(markup.markers),

@@ -124,13 +124,16 @@ must reproduce the target's tokens; sampled decoding must preserve the target's
 distribution, but need not match an autoregressive run's sequence for the same
 seed. Speed depends on acceptance and verification cost.
 
-- `--speculative` — `dflash2` for Qwen3.8 27B and for Nemotron 3.5 Bolt with
-  its LiLiCorr drafter, `dspark` for DeepSeek V4 Flash, `mtp` for Flash-Next
-  and Gemma 4, or `off`. Every mode works in `prompt`, `chat`, `bench` and
+- `--speculative` — `dflash2` for Qwen3.8 27B, Inkling 2 Mini and for
+  Nemotron 3.5 Bolt with its LiLiCorr drafter, `dspark` for DeepSeek V4 Flash
+  and Inkling 2 Mini, `mtp` for Flash-Next and Gemma 4, or `off`. Every mode works in `prompt`, `chat`, `bench` and
   HTTP serving. A Loom package drafts with its own drafter, so it needs no
   draft model option, and refuses `--speculative` without one.
 - `--dflash-model` — path to the DFlash2 companion draft.
 - `--dspark-model` — path to the DSpark support GGUF.
+- Without `--speculative`, `--dspark-model` selects `dspark`, else
+  `--dflash-model` selects `dflash2` (Gufo #1527); `--speculative off`
+  decodes without drafts.
 - `--mtp-model` — path to the MTP draft model.
 - `--draft-tokens`, `--min-draft-tokens`, `--draft-policy` — deprecated and
   ignored with a warning, as in Gufo: each model sets its own draft settings.

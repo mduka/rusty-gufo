@@ -10,6 +10,17 @@ Notable user-facing changes are recorded here. Versions follow
   size and SHA-256, downloaded over parallel, resumable connections with the
   Hugging Face cache reused; `--model <ID>` then names an installed model in
   every command.
+* Inkling 2 Mini (Thinking Machines), as in Gufo 0.39.0: Unsloth's
+  UD-Q4_K_XL GGUF with its native NVFP4 experts through `prompt`, `chat`,
+  `bench` and `serve llm` (`gufo model install inkling-2-mini`), images with
+  `--mmproj` in `serve`, the DFlash2 and DSpark drafters, the native context
+  of 1,048,576 tokens mapped as a conversation grows, repeated thoughts,
+  thinking levels per reasoning effort and its tool-call dialect; long
+  prefills pause between layer groups so other sessions keep decoding.
+* With reasoning off, a model whose prompt leaves the choice to it (a Loom
+  package that reports the automatic output state) may still think before
+  constrained output, and a reasoning budget waits for its start tag, as in
+  Gufo 0.39.0 (#1340).
 * Loom packages, as in Gufo 0.36.0 (experimental): the loom-fun text
   packages on Hugging Face (Qwen3, Qwen3.5, Qwen3.8, Gemma, gpt-oss, Llama
   3.2 and more) run on AMD's Loom runtime, which drives the GPU through its
@@ -20,9 +31,10 @@ Notable user-facing changes are recorded here. Versions follow
   from hrx-system v0.2.0) is found through `GUFO_LOOM_LIBRARY`, Gufo's
   install layout or the loader's path. Tool calls follow each package's own
   syntax (Qwen XML, hermes, GLM, Gemma 4, harmony, Llama JSON, pythonic or
-  Glimmer), with grammars built from Gufo 0.36.0's tool-syntax descriptors,
-  keyword arguments and call lists included; harmony and Glimmer calls are
-  constrained only for `required` or a named tool choice. A Loom package and
+  Glimmer or Inkling 2), with grammars built from Gufo 0.36.0's tool-syntax
+  descriptors, keyword arguments and call lists included; harmony, Glimmer
+  and Inkling 2 calls are constrained only for `required` or a named tool
+  choice (Gufo #1347). A Loom package and
   a HIP model run in separate servers.
 * Nemotron 3.5 ASR Streaming 0.6B (NVIDIA) speech recognition in 40
   languages through `gufo serve asr`, from the Nemotron ASR extension for
@@ -337,6 +349,11 @@ Notable user-facing changes are recorded here. Versions follow
   aliases of `--host` and `--port` are gone (Gufo #1406). A built-in model
   given `--speculative` without its draft model is refused before it loads
   (Gufo #1374), and a Loom package drafts with its own drafter (Gufo #1373).
+  Without `--speculative`, `--dflash-model` alone now selects DFlash2, as
+  `--dspark-model` selects DSpark (Gufo #1527).
+  The `--model` help of `gufo transcribe`, `serve asr` and `serve tts` names
+  the speech models built into gufo where Gufo's names an extension model's
+  artifact.
 * **Breaking:** Chat Completions, Responses and Messages requests are decoded
   and their replies and streams encoded by Gufo 0.39.0's Rust components
   (Gufo #1380, #1381, #1398). Responses and Messages refuse

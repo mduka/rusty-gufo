@@ -350,11 +350,59 @@ impl<R: TextModelRunner> Worker<R> {
         false
     }
 
+    /// Generation ended before a token showed what the runner's held-back
+    /// text is ([`TextModelRunner::held_text`]): it is the reply's last
+    /// text, after the last token's piece, through the stop-sequence filter
+    /// and within the output byte limit (`PublishHeldText`, Gufo #1451).
+    fn publish_held_text(
+        &self,
+        work: &mut Work<R>,
+        finish_reason: &mut FinishReason,
+    ) -> Result<()> {
+        let held = match &work.runner_request {
+            Some(request) => request.held_text()?,
+            None => Vec::new(),
+        };
+        if held.is_empty() {
+            return Ok(());
+        }
+        if held.len() > work.max_output_bytes - work.generated_output_bytes {
+            return Err(Error::generation(
+                GenerationErrorCode::OutputLimit,
+                "text generation output byte limit exceeded",
+            ));
+        }
+        work.generated_output_bytes += held.len();
+        if self.incremental_text_is_exact
+            && let Some(end) = work.result.piece_ends.last_mut()
+        {
+            *end += held.len();
+        }
+        let piece = if work.stop_filter.enabled() { work.stop_filter.push(&held) } else { held };
+        if self.incremental_text_is_exact {
+            work.result.text.extend_from_slice(&piece);
+        }
+        if !piece.is_empty() && !work.shared.publish_piece(piece, None) {
+            return Err(Error::generation(
+                GenerationErrorCode::OutputBackpressure,
+                "text generation buffered output limit exceeded",
+            ));
+        }
+        if let Some(sequence) = work.stop_filter.matched_sequence() {
+            work.result.stop_sequence = sequence.to_owned();
+            *finish_reason = FinishReason::StopSequence;
+        }
+        Ok(())
+    }
+
     pub(super) fn complete_success(
         &self,
         work: &mut Work<R>,
-        finish_reason: FinishReason,
+        mut finish_reason: FinishReason,
     ) -> Result<()> {
+        if matches!(finish_reason, FinishReason::Stop | FinishReason::Length) {
+            self.publish_held_text(work, &mut finish_reason)?;
+        }
         if work.stop_filter.enabled() {
             let tail = work.stop_filter.finish();
             work.result.text.extend_from_slice(&tail);

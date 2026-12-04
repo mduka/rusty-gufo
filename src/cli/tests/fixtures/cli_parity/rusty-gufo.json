@@ -31,6 +31,11 @@
     ],
     "transcribe": [
       {
+        "old": "Speech recognition model (Qwen3-ASR-1.7B directory, or an extension model's artifact)\n",
+        "new": "Speech recognition model (Qwen3-ASR-1.7B or Nemotron 3.5 ASR directory)\n",
+        "reason": "Gufo's extension system is not ported: the speech models it serves as extensions are built into gufo (docs/development/PARITY.md, Not carried over)"
+      },
+      {
         "old": "      --mmproj <GGUF>        Audio projector sidecar of models that take one (default: the model's own lookup)\n",
         "new": "",
         "reason": "--mmproj for speech models (Gufo #942) is not ported: no ported speech model takes an audio projector (docs/development/PARITY.md, Not carried over)"
@@ -107,6 +112,11 @@
     ],
     "serve-tts": [
       {
+        "old": "Speech synthesis model (Qwen3-TTS 12Hz 1.7B directory, or an extension model's artifact)\n",
+        "new": "Speech synthesis model (Qwen3-TTS 12Hz 1.7B or OmniVoice directory, or VoxCPM2 directory or GGUF)\n",
+        "reason": "Gufo's extension system is not ported: the speech models it serves as extensions are built into gufo (docs/development/PARITY.md, Not carried over)"
+      },
+      {
         "old": "      --mmproj <GGUF>        Audio projector sidecar of models that take one (default: the model's own lookup)\n",
         "new": "",
         "reason": "--mmproj for speech models (Gufo #942) is not ported: no ported speech model takes an audio projector (docs/development/PARITY.md, Not carried over)"
@@ -128,6 +138,11 @@
       }
     ],
     "serve-asr": [
+      {
+        "old": "Speech recognition model (Qwen3-ASR 1.7B directory, or an extension model's artifact)\n",
+        "new": "Speech recognition model (Qwen3-ASR 1.7B or Nemotron 3.5 ASR directory)\n",
+        "reason": "Gufo's extension system is not ported: the speech models it serves as extensions are built into gufo (docs/development/PARITY.md, Not carried over)"
+      },
       {
         "old": "      --mmproj <GGUF>        Audio projector sidecar of models that take one (default: the model's own lookup)\n",
         "new": "",

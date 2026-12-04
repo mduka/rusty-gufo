@@ -1716,3 +1716,99 @@ fn constrained_greedy_matches_masked_row() {
     }
     assert!(compared > 200 && penalized > 100, "covered {compared} rows, {penalized} penalized");
 }
+
+/// `sample` draws the whole-row case (temperature and min-p only) without
+/// building the distribution (Gufo #1340): token and RNG state must equal
+/// `distribution(logits).sample()` for every row, including rows with one
+/// surviving token (no draw), masked entries, penalties and rows of
+/// Inkling's vocabulary (`TestLinearSampleMatchesDistribution`).
+#[test]
+fn linear_sample_matches_its_distribution() {
+    let mut rng: u64 = 0x243F_6A88_85A3_08D3;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let (mut draws, mut single) = (0, 0);
+    for trial in 0..400 {
+        let vocab = match trial % 8 {
+            0 => 200_058,
+            1 => 16_384 + (next() % 40_000) as usize,
+            _ => 2 + (next() % 5000) as usize,
+        };
+        let mut config = SamplingConfig {
+            temperature: 0.1 + (next() % 200) as f32 / 100.0,
+            ..SamplingConfig::default()
+        };
+        if next() % 3 == 0 {
+            config.min_p = (1 + next() % 30) as f32 / 100.0;
+        }
+        config.min_keep = (next() % 2) as usize;
+        if next() % 3 == 0 {
+            config.presence_penalty = (next() % 41) as f32 / 10.0 - 2.0;
+        }
+        if next() % 3 == 0 {
+            config.frequency_penalty = (next() % 41) as f32 / 10.0 - 2.0;
+        }
+        if next() % 4 == 0 {
+            config.repeat_penalty = 1.0 + (next() % 5) as f32 / 10.0;
+        }
+        config.seed = (next() % 100_000) as i64;
+        config.top_k = 0;
+        config.top_p = 1.0;
+        let prompt: Vec<TokenId> =
+            (0..next() % 60).map(|_| (next() % vocab as u64) as TokenId).collect();
+        let shape = next() % 4;
+        let mut logits: Vec<f32> = (0..vocab)
+            .map(|_| {
+                if shape == 0 {
+                    (next() % 16) as f32 / 4.0 - 2.0
+                } else {
+                    ((next() % 600_000) as f64 / 10_000.0 - 30.0) as f32
+                }
+            })
+            .collect();
+        if shape == 2 {
+            // one token far above the rest
+            logits[(next() % vocab as u64) as usize] = 2000.0;
+        }
+        if shape == 3 {
+            let mut i = 0;
+            while i < vocab {
+                logits[i] = f32::NEG_INFINITY;
+                i += 1 + (next() % 7) as usize;
+            }
+        }
+        logits[(next() % vocab as u64) as usize] = 1.0; // at least one finite entry
+        let mut fast = SamplerState::new(config.clone(), &prompt).unwrap();
+        let mut reference = SamplerState::new(config, &prompt).unwrap();
+        for _ in 0..3 {
+            let before = reference.rng_state();
+            let expected = reference.distribution(&logits).unwrap();
+            let expected = expected.sample(reference.mutable_rng_state()).unwrap();
+            let token = fast.sample(&logits).unwrap();
+            assert_eq!(
+                token, expected,
+                "trial {trial}: linear sample differs from its distribution"
+            );
+            assert_eq!(
+                fast.rng_state(),
+                reference.rng_state(),
+                "trial {trial}: RNG advanced differently"
+            );
+            if reference.rng_state() == before {
+                single += 1;
+            } else {
+                draws += 1;
+            }
+            fast.accept(token).unwrap();
+            reference.accept(expected).unwrap();
+        }
+    }
+    assert!(
+        draws > 600 && single > 30,
+        "linear sample cases not covered: {draws} draws, {single} single"
+    );
+}

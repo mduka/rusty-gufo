@@ -831,7 +831,8 @@ fn start_backend<R: TextModelRunner>(
 }
 
 /// Starts the runner of the text model at `options.model`: Gemma 4,
-/// Flash-Next, DeepSeek V4 Flash, Nemotron 3.5 Bolt, Qwen3.6 35B-A3B
+/// Flash-Next, DeepSeek V4 Flash, Nemotron 3.5 Bolt, Inkling 2 Mini,
+/// Qwen3.6 35B-A3B
 /// (`qwen35moe`), or else dense Qwen (`qwen35`, with the 27B's vision
 /// sidecar), autoregressive or with DFlash2, whose loader reports any other
 /// artifact.
@@ -869,6 +870,9 @@ fn start_text(
     }
     if gufo_nemotron::runner::supports(model) {
         return start_nemotron(options, session_count);
+    }
+    if gufo_inkling2::runner::supports(model) {
+        return start_inkling2(options, session_count);
     }
     if gufo_qwen35moe::runner::is_qwen35moe(model) {
         return start_qwen35moe(options, session_count);
@@ -1197,6 +1201,72 @@ fn start_nemotron(
         ..TextRunnerDiskCacheOptions::default()
     });
     Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
+}
+
+/// Inkling 2 Mini text serving, autoregressive or with its DSpark or
+/// DFlash2 drafter, and with `--mmproj` image input, with the checks of the
+/// extension's `CreateInkling2TextRunner`.
+fn start_inkling2(
+    options: &LlmOptions,
+    session_count: usize,
+) -> Result<Arc<dyn TextGenerationBackend>> {
+    use gufo_inkling2::runner::Inkling2Runner;
+    let persistence = !options.cache_disk_directory.as_os_str().is_empty();
+    let runner = Inkling2Runner::load(&inkling2_options(
+        &options.model,
+        options.max_context,
+        persistence,
+        options.speculative,
+        &options.draft_model_path,
+        options.max_draft_tokens,
+        &options.vision_model,
+    )?)?;
+    let disk_cache = persistence.then(|| TextRunnerDiskCacheOptions {
+        directory: options.cache_disk_directory.clone(),
+        capacity_bytes: options.cache_disk_bytes,
+        staging_capacity_bytes: options.cache_disk_staging_bytes,
+        ..TextRunnerDiskCacheOptions::default()
+    });
+    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
+}
+
+/// The runner options of Inkling 2 Mini (`CreateInkling2TextRunner`'s
+/// checks): DSpark (`--speculative dspark --dspark-model`) or DFlash2
+/// (`--speculative dflash2 --dflash-model`) drafting, nothing else; and
+/// the vision projector of `--mmproj`.
+pub(crate) fn inkling2_options(
+    model: &str,
+    max_context: u32,
+    persistence: bool,
+    speculative: serve_cli::SpeculativeBackend,
+    draft_model: &str,
+    max_draft_tokens: u32,
+    vision_model: &str,
+) -> Result<gufo_inkling2::runner::RunnerOptions> {
+    use gufo_inkling2::runner::{Drafting, RunnerOptions};
+    let drafting = match speculative {
+        serve_cli::SpeculativeBackend::Disabled => Drafting::None,
+        serve_cli::SpeculativeBackend::DSpark => Drafting::Dspark,
+        serve_cli::SpeculativeBackend::DFlash => Drafting::Dflash2,
+        serve_cli::SpeculativeBackend::Mtp => {
+            return Err(Error::invalid(
+                "inkling2: the speculative backends are dspark and dflash2",
+            ));
+        }
+    };
+    Ok(RunnerOptions {
+        model_path: model.into(),
+        max_context,
+        persistence,
+        drafting,
+        draft_model_path: if drafting == Drafting::None {
+            Default::default()
+        } else {
+            draft_model.into()
+        },
+        max_draft_tokens,
+        vision_model_path: vision_model.into(),
+    })
 }
 
 /// The draft limit the loaded backend uses: Gemma 4 defaults to its own.

@@ -15,7 +15,8 @@ use gufo_cache::disk::DiskStore;
 use gufo_cache::{Completion, CostEstimate, Region, ResourceLedger, ResourceLimits, Stream};
 use gufo_core::text::{CancellationCheck, TextModelRunner, TextRunnerDescriptor, Token};
 use gufo_serve::component_text_cache::{
-    ComponentLease, ComponentTextCache, DiskMetadataTesting, WriteWaitTesting,
+    ComponentLease, ComponentTextCache, DiskMetadataTesting, PersistenceYieldTesting,
+    WriteWaitTesting,
 };
 use gufo_serve::continuation_types::SnapshotPurpose;
 use gufo_serve::pool::{
@@ -490,6 +491,66 @@ fn write(
     // Idle now, the writer starts at once and is held reading.
     gate.await_reading(entered);
     *ids.last().expect("a captured checkpoint")
+}
+
+/// The disk writer yields to a busy session until the session ends, which
+/// wakes it, where Gufo polls every 2 ms. Its yield limit (20 s) is beyond
+/// the test's patience (10 s), so only that wakeup can start the write in
+/// time; a missed wakeup fails the test, whose teardown then drains the
+/// write once the limit has passed.
+#[test]
+fn yielding_writer_starts_when_the_session_ends() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let disk = disk(temp.path(), 1 << 24, 1);
+    let gate = Arc::new(WriteGate::default());
+    let runner = Arc::new(FakeRunner {
+        row_bytes: 64,
+        ..FakeRunner::with_hooks(HeldWrites { gate: gate.clone(), engine: true })
+    });
+    let prompt = iota(512, 10);
+    capture_cache_log(
+        || {
+            let _yield = PersistenceYieldTesting::new(Duration::from_secs(20));
+            let cache =
+                ComponentTextCache::new(runner.clone(), 1, 1 << 22, Some(&disk), false, 0, false)
+                    .expect("cache");
+            let mut lease = acquire(&cache, &prompt);
+            runner
+                .prefill(lease.state_mut().expect("state"), &prompt, 0, prompt.len())
+                .expect("prefill");
+            let entered = gate.hold(true);
+            // Dropped first, also when an assertion fails: the cache's
+            // teardown then finds no read held.
+            struct Release(Arc<WriteGate>);
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    self.0.hold(false);
+                }
+            }
+            let _release = Release(gate.clone());
+            let bytes = lease.capture_bytes().expect("capture bytes");
+            assert!(lease.try_reserve_snapshot(
+                bytes,
+                prompt.len(),
+                false,
+                SnapshotPurpose::Continuation,
+                &prompt
+            ));
+            let snapshot = lease.capture().expect("capture");
+            let _ = lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false);
+            assert!(lease.metrics().disk_queued_bytes > 0);
+            // The write is queued and yields while the session is busy.
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(lock(&gate.state).1, entered, "the writer did not yield");
+            let mut frontier = prompt.clone();
+            frontier.extend([4, 5]);
+            runner.advance(lease.state_mut().expect("state"), 4).expect("advance");
+            runner.advance(lease.state_mut().expect("state"), 5).expect("advance");
+            lease.commit(Vec::new(), None, frontier).expect("commit");
+            gate.await_reading(entered);
+        },
+        |_| {},
+    );
 }
 
 /// One case of [`in_place_write_waits`].

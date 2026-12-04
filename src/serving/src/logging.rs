@@ -101,7 +101,7 @@ fn safe_line(input: &str, limit: usize) -> String {
 
 /// Local time as `YYYY-MM-DD HH:MM:SS` (`localtime_r` in C++).
 fn timestamp() -> String {
-    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 pub fn log(level: LogLevel, component: &str, message: &str) {
@@ -278,6 +278,18 @@ pub fn intercept_all<T>(hook: impl Fn(&str) + Send + Sync + 'static, f: impl FnO
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stamp is the system's local time, as `date` (`localtime_r`)
+    /// prints it.
+    #[test]
+    fn timestamps_are_the_local_time() {
+        let before = timestamp();
+        let out = std::process::Command::new("date").arg("+%Y-%m-%d %H:%M:%S").output().unwrap();
+        let after = timestamp();
+        let date = String::from_utf8(out.stdout).unwrap();
+        let date = date.trim_end();
+        assert!(date == before || date == after, "{before} / {after}, date: {date}");
+    }
 
     #[test]
     fn control_bytes_are_escaped_and_long_lines_truncated() {

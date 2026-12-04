@@ -181,6 +181,11 @@ pub enum ToolFormat {
     /// in its chat template's syntax, `<|"|>`-delimited raw strings, bare
     /// keys, sorted and compact; each parallel call has its own markers.
     Gemma4,
+    /// Inkling 2's call as its runner streams it,
+    /// `<|content_invoke_tool_json|>{"name":"NAME","args":{ARGUMENTS}}<|end_message|>`:
+    /// compact JSON arguments with sorted keys; each parallel call has its
+    /// own markers.
+    Inkling2,
 }
 
 /// How JSON-shaped native arguments spell JSON values (`ValueSyntax`). The
@@ -305,11 +310,14 @@ impl ToolFormat {
     /// for the JSON envelope. A provider variant can copy one and change its
     /// tag text. Qwen's and DeepSeek's follow llama.cpp
     /// `common/parsers/qwen3-coder.cpp` and `deepseek.cpp` at 6a2743f0;
-    /// Gemma 4's is the extension's `ToolGrammarSyntax`.
+    /// Gemma 4's is the extension's `ToolGrammarSyntax`, Inkling 2's the
+    /// dialect Gufo 0.39.0's `src/models/inkling2/stream_dialect.hpp`
+    /// registers (`MakeStreamToolDialect`).
     pub fn syntax(self) -> Option<&'static ToolSyntax> {
         static QWEN: OnceLock<ToolSyntax> = OnceLock::new();
         static DEEPSEEK: OnceLock<ToolSyntax> = OnceLock::new();
         static GEMMA4: OnceLock<ToolSyntax> = OnceLock::new();
+        static INKLING2: OnceLock<ToolSyntax> = OnceLock::new();
         match self {
             Self::Json => None,
             Self::Qwen => Some(QWEN.get_or_init(|| ToolSyntax {
@@ -356,6 +364,28 @@ impl ToolFormat {
                     sorted_keys: true,
                     keyword_root: false,
                 },
+                ..ToolSyntax::default()
+            })),
+            // The runner streams the call without the block header and the
+            // first of the two names the model writes, so the name is
+            // written once.
+            Self::Inkling2 => Some(INKLING2.get_or_init(|| ToolSyntax {
+                open: "<|content_invoke_tool_json|>".into(),
+                name_prefix: "{\"name\":\"".into(),
+                name_suffix: "\",\"args\":".into(),
+                close: "}<|end_message|>".into(),
+                name_delimiters: "<\"\\".into(),
+                values: ValueSyntax {
+                    // The template and the model write compact JSON.
+                    whitespace: false,
+                    // The template declares tools and re-renders call
+                    // arguments with sorted keys, and the model writes them
+                    // so: in schema order it could not go back to a property
+                    // declared before one it already wrote.
+                    sorted_keys: true,
+                    ..ValueSyntax::default()
+                },
+                reasoning_header: true,
                 ..ToolSyntax::default()
             })),
         }

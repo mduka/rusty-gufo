@@ -29,6 +29,7 @@ gufo-serve.workspace = true
 gufo-deepseek-v4-flash = { path = "../models/deepseek_v4_flash" }
 gufo-embedding-gemma2 = { path = "../models/embedding_gemma2" }
 gufo-gemma4 = { path = "../models/gemma4" }
+gufo-inkling2 = { path = "../models/inkling2" }
 gufo-loom = { path = "../models/loom" }
 gufo-nemotron = { path = "../models/nemotron" }
 gufo-nemotron-asr = { path = "../models/nemotron_asr" }
@@ -43,7 +44,7 @@ gufo-qwen-image-21 = { path = "../models/qwen_image_21" }
 gufo-voxcpm = { path = "../models/voxcpm" }
 gufo-audio-decode.workspace = true
 sha2.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 rustix.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 signal-hook.workspace = true

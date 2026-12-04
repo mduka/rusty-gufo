@@ -41,6 +41,7 @@ const EXTENSION_DIALECT: &str = "ledger";
 struct Setup {
     dialect: Option<String>,
     reasoning: ReasoningMarkup,
+    reasoning_repeats: bool,
     initial: InitialOutputState,
     response_format: bool,
     constrained_tools: bool,
@@ -283,6 +284,7 @@ fn markup(dialect: Option<&str>) -> GenerationMarkup {
         Some("json") => select_generation_markup(Some(ToolFormat::Json)),
         Some("qwen") => select_generation_markup(Some(ToolFormat::Qwen)),
         Some("deepseek") => select_generation_markup(Some(ToolFormat::DeepSeek)),
+        Some("inkling2-json") => select_generation_markup(Some(ToolFormat::Inkling2)),
         // A dialect nobody registered has no markup (`SelectToolMarkup`).
         Some(_) => GenerationMarkup::default(),
     }
@@ -310,6 +312,7 @@ fn production<'a>(setup: &Setup, chat: &'a ChatRequest) -> GenerationSetup<'a> {
     GenerationSetup {
         initial: setup.initial,
         reasoning: setup.reasoning,
+        reasoning_repeats: setup.reasoning_repeats,
         markup: markup(setup.dialect.as_deref()),
         chat,
         track_spans: setup.track_spans,
@@ -721,6 +724,8 @@ fn load(path: &Path) -> Vec<Case> {
                     end: delimiter(reasoning[1].as_str().expect("close")),
                     model_opens: false,
                 },
+                // The corpus records no repeating reasoning.
+                reasoning_repeats: false,
                 initial: initial(member_str(entry, "initial")),
                 response_format: member_bool(entry, "response_format"),
                 constrained_tools: member_bool(entry, "constrained_tools"),
@@ -872,5 +877,176 @@ fn exhaustive() {
         ["fake_backend.json", "mutations.json", "trace-flash-next-q4.json", "trace-qwen27-q4.json"]
     {
         check_corpus(file, true);
+    }
+}
+
+/// Inkling 2's streamed text (`stream_dialect.hpp` and the runner's
+/// `Piece()` in Gufo 0.39.0): a thought opens with the block header and
+/// `<|content_thinking|>` and closes with `<|end_message|>`, an answer
+/// block's framing is not streamed, and a call streams as
+/// `<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`. The
+/// model can think again after an answer (`ReasoningMarkup::repeats`).
+mod inkling2 {
+    use super::*;
+
+    const THOUGHT: &str = "<|message_model|><|content_thinking|>";
+    const END: &str = "<|end_message|>";
+    const INVOKE: &str = "<|content_invoke_tool_json|>";
+
+    fn setup(tools: bool, choice: ToolChoice, repeats: bool) -> Setup {
+        Setup {
+            dialect: Some("inkling2-json".into()),
+            reasoning: ReasoningMarkup { start: THOUGHT, end: END, model_opens: true },
+            reasoning_repeats: repeats,
+            initial: InitialOutputState::Auto,
+            response_format: false,
+            constrained_tools: tools,
+            choice,
+            tools: if tools {
+                vec![ChatTool {
+                    name: "get_weather".into(),
+                    parameters_json: r#"{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}"#.into(),
+                    ..ChatTool::default()
+                }]
+            } else {
+                Vec::new()
+            },
+            track_spans: false,
+            buffered: false,
+        }
+    }
+
+    fn call(arguments: &str) -> String {
+        format!(r#"{INVOKE}{{"name":"get_weather","args":{arguments}}}{END}"#)
+    }
+
+    /// The whole response parses to `reasoning`, `content` and `calls`, and
+    /// every split, truncation and mutation of it streams consistently with
+    /// that parse.
+    fn check(name: &str, setup: Setup, response: &str, want: (&str, &str, &[&str])) {
+        let case = Case {
+            name: name.into(),
+            setup,
+            interrupted: false,
+            pieces: vec![response.as_bytes().to_vec()],
+        };
+        let mut totals = Totals::default();
+        results(&case, &mut totals);
+        for failure in totals.failures.iter().take(10) {
+            eprintln!("FAILURE {failure}");
+        }
+        assert!(totals.failures.is_empty(), "{name}: {} failures", totals.failures.len());
+        assert!(totals.runs > response.len(), "{name}: every split ran");
+        let (reasoning, content, calls) = want;
+        let mut events = vec![
+            Event { text: reasoning.into(), ..Event::new(Kind::FinalReasoning) },
+            Event { text: content.into(), ..Event::new(Kind::FinalContent) },
+        ];
+        for (index, arguments) in calls.iter().enumerate() {
+            events.push(Event {
+                index,
+                name: b"get_weather".to_vec(),
+                arguments: arguments.as_bytes().to_vec(),
+                ..Event::new(Kind::FinalCall)
+            });
+        }
+        events.push(Event { hide_tool_markup: !calls.is_empty(), ..Event::new(Kind::FinalEnd) });
+        let want = Run { outcome: Outcome::Complete, events };
+        let parsed = parse(&case.setup, response.as_bytes(), true);
+        assert_eq!(dump(&run_json(&parsed)), dump(&run_json(&want)), "{name}");
+    }
+
+    #[test]
+    fn a_thought_then_a_call() {
+        for (tools, choice) in [(true, ToolChoice::Auto), (true, ToolChoice::Required)] {
+            check(
+                "thought, call",
+                setup(tools, choice, true),
+                &format!("{THOUGHT}Need the weather.{END}{}", call(r#"{"city":"Paris","days":2}"#)),
+                ("Need the weather.", "", &[r#"{"city":"Paris","days":2}"#]),
+            );
+        }
+    }
+
+    /// A text block's words before a call stay content; parallel calls are
+    /// one block each, and the closer after a call is framing.
+    #[test]
+    fn text_and_calls() {
+        check(
+            "text, call",
+            setup(true, ToolChoice::Auto, true),
+            &format!("Checking.{}", call(r#"{"city":"Rome"}"#)),
+            ("", "Checking.", &[r#"{"city":"Rome"}"#]),
+        );
+        check(
+            "two calls",
+            setup(true, ToolChoice::Auto, true),
+            &format!("{}{}", call(r#"{"city":"Rome"}"#), call(r#"{"city":"Oslo"}"#)),
+            ("", "", &[r#"{"city":"Rome"}"#, r#"{"city":"Oslo"}"#]),
+        );
+    }
+
+    /// A later thought joins the reasoning and the answers around it join
+    /// the content, with or without tools; without `repeats` it is content.
+    #[test]
+    fn a_later_thought_joins_the_reasoning() {
+        let response = format!("{THOUGHT}Plan.{END}Answer.{THOUGHT}Again.{END}More.");
+        check(
+            "answer, thought, answer",
+            setup(false, ToolChoice::Auto, true),
+            &response,
+            ("Plan.Again.", "Answer.More.", &[]),
+        );
+        check(
+            "answer, thought, answer under the tool grammar",
+            setup(true, ToolChoice::Auto, true),
+            &response,
+            ("Plan.Again.", "Answer.More.", &[]),
+        );
+        check(
+            "answer, thought, call",
+            setup(true, ToolChoice::Auto, true),
+            &format!("Checking.{THOUGHT}Need the city.{END}{}", call(r#"{"city":"Bern"}"#)),
+            ("Need the city.", "Checking.", &[r#"{"city":"Bern"}"#]),
+        );
+        check(
+            "a later opener without repeats",
+            setup(false, ToolChoice::Auto, false),
+            &response,
+            ("Plan.", &format!("Answer.{THOUGHT}Again.{END}More."), &[]),
+        );
+    }
+
+    /// A native grammar frames the arguments, so a call streams before it
+    /// completes: its name once the header is written, then its arguments.
+    #[test]
+    fn a_call_streams_before_it_completes() {
+        let response = call(r#"{"city":"Paris","days":2}"#);
+        let setup = setup(true, ToolChoice::Required, true);
+        let chat = chat(&setup);
+        let production = production(&setup, &chat);
+        let mut parser = GenerationStream::new(&production).expect("parser");
+        let mut begun = None;
+        let mut arguments = Vec::new();
+        for (at, byte) in response.as_bytes().iter().enumerate() {
+            let mut on_event = |event: ParseEvent<'_>| {
+                if let ParseEvent::ToolDelta { index, name, arguments: delta, begin, .. } = event {
+                    assert_eq!(index, 0);
+                    if begin {
+                        assert_eq!(name, b"get_weather");
+                        begun.get_or_insert(at);
+                    }
+                    arguments.extend_from_slice(delta);
+                }
+                true
+            };
+            assert!(parser.feed(std::slice::from_ref(byte), &mut on_event).expect("feed"));
+        }
+        let begun = begun.expect("the call streamed");
+        assert!(
+            begun < response.find(r#""city""#).expect("arguments"),
+            "the call begins with its header, at byte {begun}"
+        );
+        assert_eq!(String::from_utf8_lossy(&arguments), r#"{"city":"Paris","days":2}"#);
     }
 }

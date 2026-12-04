@@ -811,6 +811,79 @@ impl Stream {
         Ok(self.observe(check(status, "hipMemcpyAsync D2D"))?)
     }
 
+    /// [`Stream::copy_2d`] that may also be part of a graph body, as
+    /// [`Stream::graph_copy`]: while a graph is captured it is recorded like
+    /// a launch (both buffers retained, the rows' spans as extents) and
+    /// captured as a 2D memcpy node; while one is validated it is only
+    /// compared.
+    pub fn graph_copy_2d<T: DeviceCopy>(
+        &self,
+        source: DeviceSlice<'_, T>,
+        source_pitch: usize,
+        mut target: DeviceSliceMut<'_, T>,
+        target_pitch: usize,
+        width: usize,
+        rows: usize,
+    ) -> Result<(), LaunchError> {
+        if !self.is_recording() {
+            return Ok(self.copy_2d(source, source_pitch, target, target_pitch, width, rows)?);
+        }
+        self.ensure_healthy()?;
+        check_2d(source.len(), source_pitch, width, rows)?;
+        check_2d(target.len(), target_pitch, width, rows)?;
+        if source.home_stream().is_some_and(|home| home != self.id())
+            || target.home_stream() != self.id()
+        {
+            return Err(LaunchError::ForeignStream { param: "graph_copy_2d" });
+        }
+        let bytes = size_of::<T>();
+        let span = |pitch: usize| if rows == 0 { 0 } else { ((rows - 1) * pitch + width) * bytes };
+        let recorded = crate::launch::record(
+            self,
+            "hipMemcpy2DAsync D2D",
+            &[
+                Arg::buffer(
+                    "source",
+                    Some(source.allocation()),
+                    source.address(),
+                    span(source_pitch),
+                ),
+                Arg::scalar("source_pitch", source_pitch as u64),
+                Arg::buffer(
+                    "target",
+                    Some(target.allocation()),
+                    target.address(),
+                    span(target_pitch),
+                ),
+                Arg::scalar("target_pitch", target_pitch as u64),
+                Arg::scalar("width", width as u64),
+                Arg::scalar("rows", rows as u64),
+            ],
+        )?;
+        if recorded.is_some() {
+            // Validation: compared, not executed.
+            return Ok(());
+        }
+        if rows == 0 || width == 0 {
+            return Ok(());
+        }
+        // SAFETY: `check_2d` bounds every row of both views inside their
+        // live allocations; the capture retains them for every replay.
+        let status = unsafe {
+            sys::hipMemcpy2DAsync(
+                target.as_mut_ptr().cast(),
+                target_pitch * bytes,
+                source.as_ptr().cast(),
+                source_pitch * bytes,
+                width * bytes,
+                rows,
+                sys::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                self.inner.raw,
+            )
+        };
+        Ok(self.observe(check(status, "hipMemcpy2DAsync D2D"))?)
+    }
+
     /// Copies `rows` rows of `width` elements, `source_pitch` and
     /// `target_pitch` elements apart, in stream order (`hipMemcpy2DAsync`).
     pub fn copy_2d<T: DeviceCopy>(

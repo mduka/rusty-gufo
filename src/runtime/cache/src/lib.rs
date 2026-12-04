@@ -28,6 +28,7 @@ pub mod memory;
 pub mod prefix_index;
 pub mod resources;
 pub mod retention;
+pub mod signal;
 pub mod slot;
 pub mod stop;
 pub mod streaming;
@@ -65,6 +66,7 @@ pub use retention::{
     RetentionEventSink, RetentionPolicy, RetentionPurpose, RetentionReason, RetentionRequest,
     grid_limit, plan_captures,
 };
+pub use signal::Signal;
 pub use slot::{
     AssignedBacking, BorrowedRows, IdleSpillConfig, LeasedSlot, RowPin, SlotLease, SpillMetrics,
     acquire_slot,

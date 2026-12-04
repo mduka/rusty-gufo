@@ -32,7 +32,7 @@ the notices of the versions they actually ship.
 | unicode-normalization / unicode-properties | Compiled in; tokenizer normalization | `MIT OR Apache-2.0` | 0.1.25 / 0.1.4; Cargo.lock | [unicode-rs](https://github.com/unicode-rs) |
 | symphonia (Rust crates) | Compiled in, unmodified; audio decoding (WAV, FLAC, MP3, Ogg Vorbis) of embedding audio and ASR uploads through `gufo-audio-decode`; [license text and source](licenses/symphonia.txt) | `MPL-2.0` | 0.6.1; Cargo.lock | [pdeljanov/Symphonia](https://github.com/pdeljanov/Symphonia) |
 | sha2 | Compiled in; artifact identities and `gufo model`'s SHA-256 file checks | `MIT OR Apache-2.0` | 0.10.9; Cargo.lock | [RustCrypto](https://github.com/RustCrypto/hashes) |
-| Other Rust crates | Compiled in: serde, serde_json, chrono, httparse, libc, memchr, rustix, safe_arch, signal-hook, toml, jobserver | `MIT OR Apache-2.0` (rustix also `Apache-2.0 WITH LLVM-exception`, safe_arch also `Zlib`; memchr `Unlicense OR MIT`) | Cargo.lock | [crates.io](https://crates.io) |
+| Other Rust crates | Compiled in: serde, serde_json, jiff, httparse, libc, memchr, rustix, safe_arch, signal-hook, toml, jobserver | `MIT OR Apache-2.0` (rustix also `Apache-2.0 WITH LLVM-exception`, safe_arch also `Zlib`; jiff and memchr `Unlicense OR MIT`) | Cargo.lock | [crates.io](https://crates.io) |
 | FFmpeg | Loaded on the first video embedding (libavformat, libavcodec, libavutil, libswscale); headers compiled into `gufo-ffmpeg`'s field shim; not linked | `LGPL-2.1-or-later` (a build with GPL components: `GPL-2.0-or-later` or `GPL-3.0-or-later`) | installed FFmpeg, the major version of the build's headers (8.x qualified) | [FFmpeg](https://github.com/FFmpeg/FFmpeg) |
 | Loom runtime (hrx-system) | `libloom_text_embed`, loaded with `dlopen` when the first Loom package opens; not linked and not built or shipped by Cargo | `Apache-2.0 WITH LLVM-exception` | hrx-system v0.2.0 (`0cd370f2`), as Gufo v0.36.0 pins it; the C API of ABI 2 | [ROCm/hrx-system](https://github.com/ROCm/hrx-system) |
 | Loom extension for Gufo (loom-gufo-extension) | Ported to Rust (`src/models/loom`) through Gufo v0.36.0's `src/models/loom`; its C API header `loom_text_embed.h` copied verbatim into `src/models/loom/embed`, with its license in `src/models/loom/LICENSE` | `MIT` | 0.3.6, as in Gufo v0.36.0 (`4a7d8c6d`) | [loom-fun/loom-gufo-extension](https://github.com/loom-fun/loom-gufo-extension) |
@@ -58,6 +58,7 @@ the notices of the versions they actually ship.
 | Gemma 4 extension for Gufo (Francesco Moca) | Ported to Rust (`src/models/gemma4`); its HIP kernels compiled in, among them its copies of Gufo's GGML and binary16 kernels | `MIT` | `a31ce42` | [franzmoca/gemma4-gufo-extension](https://github.com/franzmoca/gemma4-gufo-extension) |
 | Qwen3.6 35B-A3B extension for Gufo (Strycast) | Ported to Rust (`src/models/qwen35moe`); its HIP kernels compiled in, among them its copies of Gufo's Qwen kernels and, through Flash-Next's copies, llama.cpp's quantized matrix kernels (`src/models/qwen35moe/kernels/vendor`) | `MIT` | `4882b7a` (Strycast `8c946372`) | [slimsami/strycast-qwen35moe-gufo-extension](https://github.com/slimsami/strycast-qwen35moe-gufo-extension) |
 | Nemotron extension for Gufo | Ported to Rust (`src/models/nemotron`); its HIP kernels compiled in, among them llama.cpp's quantized matrix kernels through Gufo's and DS4's copies (`src/models/nemotron/kernels/rocm/mmq/VENDOR.md`) | `MIT` | `62f85dc` | [gufo-extensions/nemotron](https://github.com/gufo-extensions/nemotron) |
+| inkling2-gufo | Ported to Rust (`src/models/inkling2`) through Gufo v0.39.0's `src/models/inkling2`: engine, tokenizer, chat template, tool dialect, drafters and vision encoder; its HIP kernels compiled in, among them llama.cpp's `kvalues_fp4` and `kvalues_iq4nl` tables and `get_scale_min_k4`; [license](src/models/inkling2/LICENSE.inkling2), [notices](src/models/inkling2/THIRD_PARTY.md) | `MIT` | 0.1.2 (`8bb6cd5eaa76c3aa27c74ca005622735aa294a98`), as in Gufo v0.39.0 (`ca42c176`) | [headbouyJB/inkling2-gufo](https://github.com/headbouyJB/inkling2-gufo) |
 | NVIDIA Nemotron-H Omni model code | The image processor's patch grid and spans, the C-RADIO encoder and projector, through the Nemotron extension | `Apache-2.0` | BF16 checkpoint `e09a4cedb1787db1760375ee5539f222cae0c672`; transformers 5.22.2 | [nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16) |
 | PyTorch | Antialiased bicubic image resize and bilinear resize of the position table in the Nemotron vision encoder, through the Nemotron extension | `BSD-3-Clause` | 2.15.0 | [pytorch/pytorch](https://github.com/pytorch/pytorch) |
 
@@ -234,6 +235,20 @@ responsible for the terms governing their location and use.
   `182d2987939e12f458298b5d5f6ef98912f4ad6c`).
 - **License**: NVIDIA's model license as published with the files.
   rusty-gufo neither ships nor automatically downloads these weights.
+
+### Inkling 2 Mini
+
+- **Artifact**: Unsloth's `Inkling-2-Mini-UD-Q4_K_XL.gguf`, vision
+  projector `mmproj-BF16.gguf` and DSpark drafter
+  `dspark-Inkling-2-Mini-Q8_0.gguf`
+  ([unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
+  at `8078d149286eec7193795413b9e0643da6d11fa1`), and the DFlash2 drafter
+  `Inkling-2-Mini-DFlash2-Q4_K_M.gguf`
+  ([gufo-org/Inkling-2-Mini-DFlash2-GGUF](https://huggingface.co/gufo-org/Inkling-2-Mini-DFlash2-GGUF)
+  at `96e03104870e60b3ac1220ed24150bba9c4eb5a6`).
+- **License**: Apache-2.0, as the model cards declare. rusty-gufo neither
+  ships nor automatically downloads these weights.
+- **Reference implementation**: Gufo v0.39.0's C++ build; development-only.
 
 ### OmniVoice
 

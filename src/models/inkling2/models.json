@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "name": "inkling2",
+  "version": "0.1.0",
+  "models": [
+    {
+      "id": "inkling-2-mini",
+      "provider": "inkling2",
+      "license": "apache-2.0",
+      "description": "Inkling 2 Mini, Unsloth UD-Q4_K_XL GGUF and BF16 vision projector",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "source": {
+            "hf": "unsloth/Inkling-2-Mini-GGUF",
+            "revision": "8078d149286eec7193795413b9e0643da6d11fa1"
+          },
+          "include": [
+            "Inkling-2-Mini-UD-Q4_K_XL.gguf"
+          ]
+        },
+        {
+          "role": "mmproj",
+          "option": "--mmproj",
+          "install": "default",
+          "source": {
+            "hf": "unsloth/Inkling-2-Mini-GGUF",
+            "revision": "8078d149286eec7193795413b9e0643da6d11fa1"
+          },
+          "include": [
+            "mmproj-BF16.gguf"
+          ]
+        },
+        {
+          "role": "dspark",
+          "option": "--dspark-model",
+          "install": "optional",
+          "source": {
+            "hf": "unsloth/Inkling-2-Mini-GGUF",
+            "revision": "8078d149286eec7193795413b9e0643da6d11fa1"
+          },
+          "include": [
+            "dspark-Inkling-2-Mini-Q8_0.gguf"
+          ]
+        },
+        {
+          "role": "dflash2",
+          "option": "--dflash-model",
+          "install": "default",
+          "source": {
+            "hf": "gufo-org/Inkling-2-Mini-DFlash2-GGUF",
+            "revision": "96e03104870e60b3ac1220ed24150bba9c4eb5a6"
+          },
+          "include": [
+            "Inkling-2-Mini-DFlash2-Q4_K_M.gguf"
+          ]
+        }
+      ]
+    }
+  ]
+}

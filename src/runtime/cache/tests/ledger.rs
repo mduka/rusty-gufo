@@ -798,3 +798,39 @@ fn admission_race() {
         empty(&ledger);
     }
 }
+
+/// A capture waiting for staged backing sleeps until backing comes back to
+/// the pool (`ComponentTextCache`'s staging wait with the RAM cache off),
+/// where Gufo polls every 20 ms. Metadata releases do not wake it.
+#[test]
+fn backing_release_wakes_a_staging_waiter() {
+    use std::time::{Duration, Instant};
+    let ledger = ResourceLedger::new(limits(1 << 20, 1 << 20, 0, 1 << 20));
+    let pool = ledger.reserve(FREE, 64).unwrap().convert().unwrap();
+    let staged = pool.reserve_backing(SPILL).unwrap().convert().unwrap();
+    // The pool's only block is taken.
+    exhausted(pool.reserve_backing(PRIVATE));
+    let metadata = ledger.reserve(METADATA, 8).unwrap().convert().unwrap();
+    let seen = ledger.backing_releases();
+    drop(metadata);
+    let start = Instant::now();
+    assert!(!ledger.wait_for_backing_release(seen, start + Duration::from_millis(30)));
+    assert!(start.elapsed() >= Duration::from_millis(30));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    {
+        let ledger = ledger.clone();
+        std::thread::spawn(move || {
+            let woken =
+                ledger.wait_for_backing_release(seen, Instant::now() + Duration::from_secs(60));
+            let _ = sender.send(woken);
+        });
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    drop(staged);
+    assert_eq!(receiver.recv_timeout(Duration::from_secs(10)).ok(), Some(true));
+    let retried = pool.reserve_backing(PRIVATE).unwrap();
+    // A release before the wait (after `seen`) ends it at once.
+    let seen = ledger.backing_releases();
+    drop(retried);
+    assert!(ledger.wait_for_backing_release(seen, Instant::now() + Duration::from_secs(60)));
+}

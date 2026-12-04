@@ -154,6 +154,13 @@ impl<R: TextModelRunner> PoolRequest<R> {
         self.inner_mut()?.decode_step(max_tokens)
     }
 
+    /// The text the runner's pieces hold back
+    /// ([`TextModelRunner::held_text`]), counting a selected token not
+    /// advanced yet; empty without a request.
+    pub fn held_text(&self) -> Result<Vec<u8>> {
+        self.inner.as_ref().map_or_else(|| Ok(Vec::new()), |inner| inner.held_text())
+    }
+
     /// Publishes a reusable continuation boundary: the immutable prompt
     /// frontier and the final live state.
     pub fn commit(&mut self) -> Result<CommitMetrics> {

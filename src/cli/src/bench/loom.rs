@@ -1,7 +1,9 @@
 //! `gufo bench` for a Loom package (`RunRunnerBench` of Gufo's
 //! `runner_cli.cpp`, #1303): the server's backend in-process with one
 //! session; prompt processing (pp) and token generation (tg) rates are the
-//! medians over the repetitions. Like `serve`, it makes no HIP call.
+//! medians over the repetitions. Like `serve`, it makes no HIP call. Other
+//! providers without a driver of their own (Inkling 2 Mini) run the same
+//! way ([`bench_on`]).
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -28,6 +30,12 @@ pub(super) fn run(o: &CliOptions) -> ExitCode {
     else {
         return ExitCode::from(1);
     };
+    bench_on(&backend, o)
+}
+
+/// The pp and tg rates on a loaded backend (`RunRunnerBench` after
+/// `LoadBackend`).
+pub(super) fn bench_on<B: TextGenerationBackend>(backend: &B, o: &CliOptions) -> ExitCode {
     // A prompt of exactly `tokens` tokens, from repeated text.
     let prompt_of = |tokens: usize| {
         let mut text = String::new();

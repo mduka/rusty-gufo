@@ -353,6 +353,22 @@ probes = [{ count = 257 }]
   memory, 16-byte aligned) through a host header, outside graph captures;
   the kernel reads the batch's descriptors in place from pinned host
   memory that gufo-hip writes only while no gather reads it.
+- Slot tables (Gufo's `SlotEntry` tables of per-slot K/V caches and
+  histories): `slot_table` passes one session's `gufo_hip::SlotTable`,
+  which owns the buffers its entries name and records their byte extents;
+  `slot_step` passes a step of a `gufo_hip::SlotBatch` (each row's session
+  entries at a fixed address, written by one stream-ordered copy from a
+  pinned shadow) at entry `entry` of row `first`, and `slot_rows` its rows'
+  indices within their sessions. The wrapper checks the rows, the table
+  stride, the `row_bytes`/`history_bytes` the kernel touches and, with
+  `sessions`, how rows map to sessions; it records the batch only, so a
+  graph captured on one step replays on another.
+- `indices_out` with a `tag` and no `derived_from` marks values computed
+  from the launch's geometry alone (dense GEMM work items); an `indices`
+  parameter with `produced_by` and the same `tag` takes only what that
+  launcher last wrote to exactly its range. A launch that wrote nothing
+  (declined, failed or threw) leaves its kernel-written indices without a
+  derivation.
 - The shim `static_assert`s the launcher's exact function-pointer type (any
   drift in constness, width or order fails the build), converts exceptions
   to a status so nothing unwinds into Rust, and reads `hipGetLastError()`.

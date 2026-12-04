@@ -409,8 +409,9 @@ fn parse(args: &[String]) -> Result<Option<CliOptions>, ExitCode> {
     if o.sampling.seed < 0 {
         return Err(usage("benchmark seed must be non-negative"));
     }
-    if !o.speculative_explicit && !o.dspark_model_path.is_empty() {
-        o.speculative_backend = "dspark".into();
+    if !o.speculative_explicit {
+        o.speculative_backend =
+            crate::speculative::implied_backend(&o.dflash_model_path, &o.dspark_model_path).into();
     }
     // The selected model decides whether the backend needs its draft model.
     if let Err(error) = o.speculative() {
@@ -614,6 +615,10 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     if let Some(code) = crate::prompt::loom::refuse_directory_path(&cli.model_path.borrow()) {
         return code;
+    }
+    // A provider without a driver runs on the server's backend too.
+    if inkling2::supports(&cli) {
+        return inkling2::run(&cli, model_load_start);
     }
     if gemma4::supports(&cli) {
         if let Some(code) = cli.refuse_driver_without_draft(model_load_start) {
@@ -1047,6 +1052,8 @@ mod tests {
             (&["--speculative", "dspark", "--dspark-model", "support.gguf"], "dspark"),
             (&["--speculative", "off", "--dspark-model", "support.gguf"], ""),
             (&["--dspark-model", "support.gguf", "--speculative", "off"], ""),
+            // DSpark's model wins over DFlash2's (Gufo #1527).
+            (&["--dflash-model", "d.gguf", "--dspark-model", "support.gguf"], "dspark"),
         ] {
             let o = parse(args).unwrap();
             assert_eq!(o.speculative_backend, backend, "{args:?}");
@@ -1102,7 +1109,8 @@ mod tests {
                 "dflash.gguf",
             ),
             (&["--dspark-model", "dspark.gguf"], Backend::DSpark, "dspark.gguf"),
-            (&["--dflash-model", "dflash.gguf"], Backend::Disabled, ""),
+            // DFlash2 selected by its model alone (Gufo #1527).
+            (&["--dflash-model", "dflash.gguf"], Backend::DFlash, "dflash.gguf"),
             (&[], Backend::Disabled, ""),
             (&["--speculative", "mtp"], Backend::Mtp, ""),
             (&["--speculative", "dflash2"], Backend::DFlash, ""),
@@ -1281,6 +1289,7 @@ fn validate_prefill(engine: &mut Engine, length: usize) -> Result<(), String> {
 
 mod deepseek;
 mod gemma4;
+mod inkling2;
 mod loom;
 mod nemotron;
 mod qwen35moe;

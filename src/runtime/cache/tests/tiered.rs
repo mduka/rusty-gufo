@@ -22,7 +22,8 @@ use gufo_cache::prefix_index::{
 };
 use gufo_cache::retention::{RetentionPolicy, RetentionPurpose, RetentionRequest};
 use gufo_cache::streaming::{
-    PersistenceJob, PersistenceQueue, PersistenceQueueConfig, StreamedStore, TransferTiming,
+    ModelYield, PersistenceJob, PersistenceQueue, PersistenceQueueConfig, StreamedStore,
+    TransferTiming,
 };
 use gufo_cache::testing::{DRAFT, FakeAdapter, FakeSlot, FakeStream, TARGET};
 use gufo_cache::{
@@ -1009,7 +1010,8 @@ fn small_queue(
     idle: impl Fn() -> bool + Send + Sync + 'static,
     yield_limit: Option<Duration>,
 ) -> PersistenceQueue {
-    let mut config = PersistenceQueueConfig::new(1, 1, Arc::new(idle));
+    // The tests' models never turn idle on their own: nothing notifies.
+    let mut config = PersistenceQueueConfig::new(1, 1, Arc::new(idle), Arc::default());
     if let Some(limit) = yield_limit {
         config.yield_limit = limit;
     }
@@ -2968,13 +2970,14 @@ fn quarantine_racing_publication() {
             }
         };
         let mut timing = TransferTiming::default();
+        let changed = Arc::default();
         let written = f.streams.write(
             tiered_file(4, 999, 0),
             &manifest,
             &mut [],
             &mut timing,
             &StopToken::none(),
-            Some(&idle),
+            Some(ModelYield { idle: &idle, changed: &changed, deadline: None }),
         );
         assert!(
             written.is_err() && invalidated.load(Ordering::Relaxed),

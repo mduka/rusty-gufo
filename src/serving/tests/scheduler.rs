@@ -3491,3 +3491,145 @@ fn shared_state_pauses_then_preempts() {
     control.accounts.lock().expect("accounts").clear();
     assert_eq!(gufo_mem::StateLedger::process().charged_bytes(), 0);
 }
+
+/// Text a runner holds back until a later token shows what it is (Inkling's
+/// call headers) ends the reply when generation stops first: on a stop
+/// token or the token limit, counting a final token that was never
+/// advanced, and through the stop-sequence filter (Gufo #1451,
+/// `TestHeldTextEndsTheReply`).
+#[test]
+fn held_text_ends_the_reply() {
+    for multi in [false, true] {
+        for final_advance in [true, false] {
+            let make = |held: &'static str| {
+                FakeControl::new(Config {
+                    incremental_text_is_exact: true,
+                    multi_token_decode: multi,
+                    final_token_advance_required: final_advance,
+                    output_pieces: vec!["a", "", ""],
+                    held_text: held,
+                    ..Config::default()
+                })
+            };
+            let run = |control: &Arc<FakeControl>, limit: usize, stops: &[&str]| {
+                let scheduler = scheduler(control, 1);
+                let (result, streamed) =
+                    wait_streamed(&mut submit_with_stops(&scheduler, &[1], limit, stops));
+                assert_eq!(streamed, result.text, "held text streams as it ends");
+                result
+            };
+            let case = format!("multi {multi} final advance {final_advance}");
+
+            let stopped = run(&make("HELD"), 8, &[]);
+            assert!(
+                stopped.finish_reason == FinishReason::Stop
+                    && stopped.text == b"aHELD"
+                    && stopped.tokens.len() == 3
+                    && stopped.piece_ends.last() == Some(&stopped.text.len()),
+                "a stop token publishes the held text after the last piece: {case}"
+            );
+
+            let capped = run(&make("HELD"), 2, &[]);
+            let unadvanced = !multi && !final_advance;
+            assert!(
+                capped.finish_reason == FinishReason::Length
+                    && capped.text == if unadvanced { &b"aHELD*"[..] } else { b"aHELD" },
+                "the token limit publishes the held text, counting a final token that was not \
+                 advanced: {case}: {:?}",
+                String::from_utf8_lossy(&capped.text)
+            );
+
+            let matched = run(&make("HELD"), 8, &["EL"]);
+            assert!(
+                matched.finish_reason == FinishReason::StopSequence
+                    && matched.stop_sequence == "EL"
+                    && matched.text == b"aH",
+                "held text passes the stop-sequence filter: {case}"
+            );
+
+            let plain = run(&make(""), 8, &[]);
+            assert!(
+                plain.finish_reason == FinishReason::Stop && plain.text == b"a",
+                "nothing held adds nothing: {case}"
+            );
+        }
+    }
+}
+
+/// A batch lane whose completion fails reports its own error and leaves its
+/// peer to finish (`TestBatchCompletionFailureIsolation`, failing through
+/// the held text).
+#[test]
+fn batch_completion_failure_isolation() {
+    let control = FakeControl::with_gate(
+        Config {
+            supports_batched_advance: true,
+            throw_held_text_label: Some(1),
+            ..Config::default()
+        },
+        |g| g.block_prefill_label = Some(1),
+    );
+    let scheduler = scheduler(&control, 2);
+    let mut failed = submit(&scheduler, &[1], 2);
+    control.wait_for_prefill(1);
+    let mut healthy = submit(&scheduler, &[2], 4);
+    control.release_prefill();
+    let error = failed.wait(None).expect_err("the failed lane reports its error");
+    assert_eq!(error.message(), "injected held text failure", "a batch reports its own error");
+    let result = wait(&mut healthy);
+    assert!(
+        result.tokens == expected_tokens(2, 4) && result.execution_plan == "batched-w2",
+        "a batch peer finishes after another lane's completion error: {:?} {}",
+        result.tokens,
+        result.execution_plan
+    );
+}
+
+/// A runner may attach a prompt context to every request (Inkling 2 passes
+/// its tool names). A context that declares itself independent of the
+/// tokenization, and carries no cache inputs, keeps the replayed answer
+/// aligned to its frontier (#1154); any other context keeps the rendered
+/// tokens (Gufo #1427, `TestPromptContextAllowsFrontierAlignment`).
+#[test]
+fn prompt_context_allows_frontier_alignment() {
+    for kind in 0..3 {
+        let control = FakeControl::new(Config {
+            snapshots: true,
+            incremental_text_is_exact: true,
+            accepts_prompt_context: true,
+            ..Config::default()
+        });
+        let scheduler = scheduler(&control, 1);
+        let first = wait(&mut submit(&scheduler, &[1, 10], 1));
+        assert_eq!(first.tokens, expected_tokens(1, 1), "the answer samples 100");
+        let context = FakePromptContext {
+            independent: kind != 0,
+            identity: if kind == 2 { vec![1] } else { Vec::new() },
+        };
+        // Pieces "10" and "0" replay the text of the sampled token 100.
+        let replay = wait(
+            &mut scheduler
+                .submit(
+                    vec![1, 10, 10, 0, 7],
+                    1,
+                    &SamplingConfig::with_temperature(0.0),
+                    None,
+                    false,
+                    RequestMetadata {
+                        prompt_context: Some(Arc::new(context)),
+                        ..RequestMetadata::default()
+                    },
+                )
+                .expect("submit"),
+        );
+        let aligned = kind == 1;
+        assert!(
+            replay.prompt_tokens == if aligned { 4 } else { 5 }
+                && (!aligned || replay.cached_prompt_tokens == 3),
+            "context kind {kind} {} the frontier (prompt {}, cached {})",
+            if aligned { "continues" } else { "keeps" },
+            replay.prompt_tokens,
+            replay.cached_prompt_tokens
+        );
+    }
+}

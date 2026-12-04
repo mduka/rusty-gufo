@@ -35,8 +35,8 @@ use gufo_cache::{
     Adapter, BorrowedLocation, BorrowedRows, Checkpoint, CheckpointId, CheckpointPurpose,
     Completion, ComponentKind, ComponentPosition, ExecutionHistory, IdleSpillConfig, InputPrefix,
     LeasedSlot, Region, ResourceCategory, ResourceCharge, ResourceLedger, ResourceLimits,
-    ResourceSnapshot, RestoreSource, Rows, SlotId, SlotLease, SpillMetrics, StopSource, StopToken,
-    Stream, TransferResult, first_chunk_row,
+    ResourceSnapshot, RestoreSource, Rows, Signal, SlotId, SlotLease, SpillMetrics, StopSource,
+    StopToken, Stream, TransferResult, first_chunk_row,
 };
 use gufo_core::json::Value;
 use gufo_core::text::{
@@ -598,6 +598,8 @@ impl Drop for DiskMetadataTesting {
 thread_local! {
     /// The cap a live [`WriteWaitTesting`] installs on its thread.
     static WRITE_WAIT_TESTING: Cell<Option<Duration>> = const { Cell::new(None) };
+    /// The limit a live [`PersistenceYieldTesting`] installs on its thread.
+    static PERSISTENCE_YIELD_TESTING: Cell<Option<Duration>> = const { Cell::new(None) };
     /// The checkpoint [`Shared::discard_retired_writes`] is discarding on
     /// this thread: its completion runs inside `discard_pending`, here, only
     /// when it was discarded.
@@ -625,6 +627,29 @@ impl WriteWaitTesting {
 impl Drop for WriteWaitTesting {
     fn drop(&mut self) {
         let _ = WRITE_WAIT_TESTING.try_with(|testing| testing.set(self.previous));
+    }
+}
+
+/// Tests only. While one is alive, caches constructed on its thread let
+/// their disk writer yield to busy sessions for up to `limit` in place of
+/// [`gufo_cache::streaming::PERSISTENCE_YIELD_LIMIT`]: beyond a test's
+/// patience, only a session's end can start a yielding write.
+pub struct PersistenceYieldTesting {
+    previous: Option<Duration>,
+    /// Restored on the thread that installed it.
+    _thread: std::marker::PhantomData<Rc<()>>,
+}
+
+impl PersistenceYieldTesting {
+    pub fn new(limit: Duration) -> Self {
+        let previous = PERSISTENCE_YIELD_TESTING.with(|testing| testing.replace(Some(limit)));
+        Self { previous, _thread: std::marker::PhantomData }
+    }
+}
+
+impl Drop for PersistenceYieldTesting {
+    fn drop(&mut self) {
+        let _ = PERSISTENCE_YIELD_TESTING.try_with(|testing| testing.set(self.previous));
     }
 }
 
@@ -1005,14 +1030,6 @@ enum Reclaim {
     PendingFull,
 }
 
-/// Signalled when a disk write completes, so captures waiting for staged
-/// backing retry.
-#[derive(Default)]
-struct StagingSignal {
-    mutex: Mutex<()>,
-    released: std::sync::Condvar,
-}
-
 /// A disk checkpoint read into the page cache ahead of its restore
 /// ([`ComponentTextCache::warm_disk`]); stopped and joined on teardown.
 struct Warmup {
@@ -1129,7 +1146,10 @@ struct Shared<R: TextModelRunner> {
     ram_enabled: bool,
     /// The backing disk captures copy through when the RAM cache is off.
     disk_backing: usize,
-    staging: Arc<StagingSignal>,
+    /// Notified after every change that may make [`State::writer_idle`]
+    /// true, so the disk writer sleeps while it yields to the model instead
+    /// of polling it every 2 ms as Gufo does.
+    writer_idle_changed: Arc<Signal>,
     /// Payload bytes of disk restores admitted but not captured yet. Their
     /// captures share no RAM chunks, so each needs backing for its whole
     /// checkpoint, and a new restore must prepare for all of them.
@@ -1333,21 +1353,16 @@ impl<R: TextModelRunner> Shared<R> {
         .sum()
     }
 
-    /// Waits up to one short poll for a queued write to release staged
-    /// backing. False when no capture holds any, or at the deadline.
-    fn await_staging(&self, deadline: Instant) -> bool {
-        let now = Instant::now();
-        if now >= deadline || self.staged_bytes() == 0 {
+    /// Waits for a queued write to release staged backing: until the ledger
+    /// releases backing after `seen`, its count before the allocation that
+    /// failed, or until `deadline`. False when no capture holds any, or at
+    /// the deadline. Gufo polls every 20 ms, and its write completion wakes
+    /// the wait before the job releases the backing.
+    fn await_staging(&self, seen: u64, deadline: Instant) -> bool {
+        if Instant::now() >= deadline || self.staged_bytes() == 0 {
             return false;
         }
-        let guard = lock(&self.staging.mutex);
-        let until = deadline.min(now + std::time::Duration::from_millis(20));
-        let _ = self
-            .staging
-            .released
-            .wait_timeout(guard, until.saturating_duration_since(now))
-            .unwrap_or_else(PoisonError::into_inner);
-        true
+        self.ledger.wait_for_backing_release(seen, deadline)
     }
 
     /// Reclaims one record for a capture outside the index lock, after
@@ -1598,6 +1613,7 @@ impl<R: TextModelRunner> Shared<R> {
         let entry = &mut guard.entries[index];
         entry.busy = true;
         entry.write_waiting = true;
+        self.writer_idle_changed.notify();
         // Both change under the state lock only.
         let mut progress = WaitProgress {
             deadline: started + wait.limit,
@@ -1707,6 +1723,7 @@ impl<R: TextModelRunner> Shared<R> {
         let entry = &mut guard.entries[index];
         entry.busy = false;
         entry.write_waiting = false;
+        self.writer_idle_changed.notify();
         let outcome = if error.is_some() {
             "error"
         } else if stopped {
@@ -2487,7 +2504,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             handed_over: Vec::new(),
         }));
         let demotion = Arc::new(Mutex::new(DemotionSlot::default()));
-        let staging = Arc::new(StagingSignal::default());
+        let writer_idle_changed = Arc::new(Signal::new());
         let write_settled = Arc::new(std::sync::Condvar::new());
         let mut slots = Vec::with_capacity(count);
         for i in 0..count {
@@ -2815,16 +2832,15 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 PERSISTENCE_DEPTH,
                 ram.max(1),
                 Arc::new(move || lock(&idle_state).writer_idle()),
+                writer_idle_changed.clone(),
             );
+            if let Some(limit) = PERSISTENCE_YIELD_TESTING.with(Cell::get) {
+                config.yield_limit = limit;
+            }
             let completed_step = options.min_checkpoint_step_tokens;
             let completed_demotion = demotion.clone();
-            let completed_staging = staging.clone();
             let completed_settled = write_settled.clone();
             config.completed = Some(Arc::new(move |id, success| {
-                // The job releases its staged backing as it completes;
-                // waiting captures also poll, so this only shortens their
-                // wait.
-                completed_staging.released.notify_all();
                 persistence_completed(
                     &completed_state,
                     &completed_store,
@@ -2939,7 +2955,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             budget,
             ram_enabled,
             disk_backing,
-            staging,
+            writer_idle_changed,
             ledger,
             _metadata: metadata,
             host_pressure_reported: AtomicBool::new(false),
@@ -3093,6 +3109,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 let entry = &mut state.entries[index];
                 entry.history = history;
                 entry.busy = false;
+                shared.writer_idle_changed.notify();
                 return Err(error.into());
             }
         };
@@ -4099,6 +4116,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 }
             }
             lock(&shared.state).entries[i].busy = false;
+            shared.writer_idle_changed.notify();
             shared.frontier_ready.notify_all();
             if ledger.chargeable_bytes() >= bytes {
                 log(&done, true);
@@ -6022,6 +6040,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
         let wait_start = Instant::now();
         let mut waited = false;
         while !copies.is_empty() {
+            // Read before allocating, so a release after the attempt ends
+            // the staging wait below.
+            let released = shared.ledger.backing_releases();
             let allocated = (|| -> CacheResult<()> {
                 if let Some(can_capture) = &shared.resources.can_capture
                     && !can_capture(&requests)
@@ -6043,7 +6064,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                     if reclaim == Reclaim::Freed {
                         continue;
                     }
-                    if await_staging && shared.await_staging(wait_start + STAGING_WAIT) {
+                    if await_staging && shared.await_staging(released, wait_start + STAGING_WAIT) {
                         waited = true;
                         continue;
                     }
@@ -6369,12 +6390,14 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 let entry = &mut state.entries[self.index];
                 entry.busy = false;
                 entry.live_tokens.clear();
+                shared.writer_idle_changed.notify();
                 self.active = false;
                 return Err(error.into());
             }
         };
         if indexed {
             state.entries[self.index].busy = false;
+            shared.writer_idle_changed.notify();
         } else {
             drop(guard);
             // Retry under the reclaim's lock, before draining its demotion:
@@ -6406,6 +6429,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             guard = lock(&shared.state);
             let entry = &mut guard.entries[self.index];
             entry.busy = false;
+            shared.writer_idle_changed.notify();
             if !indexed {
                 logging::info(
                     "cache",
@@ -6471,6 +6495,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         entry.branch = None;
         entry.durable = None;
         entry.busy = false;
+        self.shared.writer_idle_changed.notify();
         self.active = false;
     }
 

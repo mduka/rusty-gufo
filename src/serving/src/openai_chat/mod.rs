@@ -379,7 +379,7 @@ fn run_compatibility(
     let setup = GenerationSetup {
         track_spans: observe,
         buffered: !streaming && !observe,
-        ..parse_setup(chat, initial, reasoning, markup)
+        ..parse_setup(chat, initial, reasoning, generation.reasoning_repeats(), markup)
     };
     let parser = RefCell::new(GenerationStream::new(&setup)?);
     let on_event = |event: Event<'_>| {
@@ -640,6 +640,7 @@ fn non_streaming_response(
         &request.chat,
         initial,
         generation.reasoning_markup(),
+        generation.reasoning_repeats(),
         select_generation_markup(generation.tool_format()),
     );
     let generated =
@@ -691,6 +692,7 @@ fn streaming_response(
     let created = created();
     let markup = select_generation_markup(generation.tool_format());
     let reasoning = generation.reasoning_markup();
+    let repeats = generation.reasoning_repeats();
     let stream_log = Arc::new(Mutex::new(StreamLog::default()));
     let log = stream_log.clone();
     let return_progress = request.chat.return_progress;
@@ -717,7 +719,8 @@ fn streaming_response(
             generation.cancel();
             return Ok(());
         }
-        let mut parser = GenerationStream::new(&parse_setup(chat, initial, reasoning, markup))?;
+        let mut parser =
+            GenerationStream::new(&parse_setup(chat, initial, reasoning, repeats, markup))?;
         let final_calls = Cell::new(0_usize);
         let failure = RefCell::new(None::<Error>);
         let on_event = |event: Event<'_>| match event {

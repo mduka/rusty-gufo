@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use crate::error::{Error, Result};
+use crate::signal::Signal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -51,6 +52,7 @@ const FREE: ResourceCategory = ResourceCategory::BackingFree;
 const SPILL: ResourceCategory = ResourceCategory::BackingAssigned;
 const CHUNK: ResourceCategory = ResourceCategory::BackingMaterialized;
 const STAGING: ResourceCategory = ResourceCategory::TransferStaging;
+const METADATA: ResourceCategory = ResourceCategory::Metadata;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResourceLimits {
@@ -165,6 +167,9 @@ impl Inner {
 struct LedgerState {
     inner: Mutex<Inner>,
     timing: bool,
+    /// Notified after each release of backing, outside the lock
+    /// ([`ResourceLedger::wait_for_backing_release`]).
+    backing_released: Signal,
 }
 
 /// The ledger lock, timed per step when the ledger measures lock cost.
@@ -261,6 +266,10 @@ impl Drop for Allocation {
         if category != STAGING {
             s.ram_bytes -= self.bytes;
         }
+        drop(lock);
+        if category != STAGING && category != METADATA {
+            self.ledger.backing_released.notify();
+        }
     }
 }
 
@@ -301,6 +310,8 @@ impl Drop for ChargeToken {
             block.reserved.store(false, Ordering::Relaxed);
         }
         lock.snapshot.peaks();
+        drop(lock);
+        self.allocation.ledger.backing_released.notify();
         // The allocations' references drop after this lock is released.
     }
 }
@@ -649,8 +660,23 @@ impl ResourceLedger {
                     costs: [LedgerLockCost::default(); LEDGER_STEP_COUNT],
                 }),
                 timing: measure_lock_cost,
+                backing_released: Signal::new(),
             }),
         }
+    }
+
+    /// Releases of backing so far: payload storage given back to the free
+    /// pool, and admissions of backing, payload or shared rows dropped. Read
+    /// it before an allocation of backing that may fail for want of room,
+    /// then wait with [`ResourceLedger::wait_for_backing_release`].
+    pub fn backing_releases(&self) -> u64 {
+        self.state.backing_released.epoch()
+    }
+
+    /// Sleeps until a release of backing after `seen` or until `deadline`;
+    /// true when one came.
+    pub fn wait_for_backing_release(&self, seen: u64, deadline: Instant) -> bool {
+        self.state.backing_released.wait(seen, Some(deadline), || true)
     }
 
     /// Both facades share one state.

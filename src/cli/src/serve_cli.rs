@@ -387,11 +387,10 @@ fn add_speech_options<'a>(parser: &mut ArgParser<'a>, tts: bool, options: &'a mu
             "--model",
             "PATH",
             if tts {
-                "Speech synthesis model (Qwen3-TTS 12Hz 1.7B directory, or an extension model's \
-                 artifact)"
+                "Speech synthesis model (Qwen3-TTS 12Hz 1.7B or OmniVoice directory, or VoxCPM2 \
+                 directory or GGUF)"
             } else {
-                "Speech recognition model (Qwen3-ASR 1.7B directory, or an extension model's \
-                 artifact)"
+                "Speech recognition model (Qwen3-ASR 1.7B or Nemotron 3.5 ASR directory)"
             },
             "Model",
             model,
@@ -1457,8 +1456,10 @@ fn resolve_llm(mut cli: LlmCli) -> Result<LlmOptions, String> {
             .ok_or("--responses-reasoning-target must be summary, reasoning-text, or reasoning")?;
     let api_compat =
         ApiCompat::parse(&cli.api_compat).ok_or("--api-compat must be gufo or llama.cpp")?;
-    if cli.speculative_backend.is_empty() && !cli.dspark_model_path.is_empty() {
-        cli.speculative_backend = "dspark".into();
+    if cli.speculative_backend.is_empty() {
+        cli.speculative_backend =
+            crate::speculative::implied_backend(&cli.dflash_model_path, &cli.dspark_model_path)
+                .into();
     }
     let speculative = match cli.speculative_backend.as_str() {
         "" | "off" => SpeculativeBackend::Disabled,
@@ -1955,8 +1956,8 @@ mod tests {
         let Modality::Llm(options) = request.modality else {
             panic!("llm");
         };
-        // Without a backend the DFlash2 path is still the draft path.
-        assert_eq!(options.speculative, SpeculativeBackend::Disabled);
+        // DFlash2 selected by its model alone (Gufo #1527).
+        assert_eq!(options.speculative, SpeculativeBackend::DFlash);
         assert_eq!(options.draft_model_path, "d.gguf");
 
         let request =
